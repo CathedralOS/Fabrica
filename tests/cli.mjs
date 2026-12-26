@@ -215,6 +215,37 @@ try {
   corrupt(firstWide, 11, 1); // n257 is out of range
   corrupt(firstWide, 3, 49);
 
+  // Preserve the declared width of the low field, even when it is zero.
+  // Reversing the two fields rotates a 32-bit word left by one bit.
+  const bus = file('bus.fab', [
+    'data 32 input', 'hi 1 slice data 31', 'lo 31 slice data 0',
+    'joined 32 concat hi lo', 'field 4 slice joined 3', 'rotated 32 concat lo hi',
+    'copy 32 slice data 0', 'sample 32 reg 0 joined', 'held 4 slice sample 3'
+  ].join('\n'));
+  const busBytes = run('build', bus);
+  assert.equal(busBytes.toString('ascii', 0, 4), 'FAB1');
+  const savedBus = file('bus.fabc', busBytes);
+  assert.deepEqual(run('build', savedBus), busBytes);
+  const vectors = [0x80000000, 0xd80000b5, 0x7fffffff, 0xffffffff, 1, 0];
+  const busDrives = ['--edges', vectors.length, ...vectors.flatMap((v, i) => ['--set', i, 'data', v])];
+  const busRun = trace(savedBus, ...busDrives);
+  assert.deepEqual(busRun, trace(bus, ...busDrives));
+  assert.deepEqual(busRun.nodes[1], {name: 'hi', width: 1, op: 'slice', args: [0], literal: 31});
+  assert.deepEqual(busRun.nodes[3], {name: 'joined', width: 32, op: 'concat', args: [1, 2], literal: 0});
+  for (const {edge, before, after} of busRun.edges) {
+    const v = vectors[edge], previous = edge ? vectors[edge - 1] : 0;
+    const current = [v, v >>> 31, v & 0x7fffffff, v, (v >>> 3) & 15, ((v << 1) | (v >>> 31)) >>> 0, v];
+    assert.deepEqual(before, [...current, previous, (previous >>> 3) & 15]);
+    assert.deepEqual(after, [...current, v, (v >>> 3) & 15]);
+  }
+  compareWasm(savedBus, ...busDrives);
+  corrupt(busBytes, 8 + 44 + 8, 32);      // Slice starts beyond bit 31.
+  corrupt(busBytes, 8 + 2 * 44 + 8, 2);   // Slice ends beyond bit 31.
+  corrupt(busBytes, 8 + 3 * 44 + 2, 31);  // Concat would truncate the result.
+  corrupt(busBytes, 8 + 3 * 44 + 8, 1);   // Concat has no literal.
+  reject('check', file('slice.fab', 'x 8 input\ny 4 slice x 5'));
+  reject('check', file('concat.fab', 'x 17 input\ny 32 concat x x'));
+
   compareWasm('samples/life/board.fab', '--edges', 96, '--set', 32, 'pause', 1, '--set', 48, 'pause', 0,
     '--set', 76, 'reset', 1, '--set', 77, 'reset', 0, '--framebuffer', 'screen', 16, 16);
 

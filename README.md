@@ -27,7 +27,7 @@ For a shorter introduction, open **`build/cartridge_boot.html`** and follow the 
 The same command builds five more examples.
 
 - **`build/life.html`** runs [Conway’s Game of Life](samples/life/README.md) on a 956-signal board. The 16 row circuits compute all 256 cells in parallel.
-- **`build/animation.html`** streams [256 frames from a 64 KiB cartridge](samples/animation/README.md). Choose **Display**, then **Live mode** and **Run**. Toggle **reverse** to change direction.
+- **`build/animation.html`** streams [256 frames from a 64 KiB cartridge](samples/animation/README.md). Choose **Display**, then **Live mode** and **Run**. Toggle **reverse** to change direction. Set **scroll_x** to 13 and press **Enter** to shift the scene left by 13 pixels.
 - **`build/ram.html`** demonstrates [two RAM banks](samples/ram/README.md). Change an address and see what happens when the circuit reads and writes the same word on one edge.
 - **`build/dual_timer.html`** connects [two timer instances](samples/dual_timer/README.md) to a shared interrupt. Open either channel and follow its divider, counter and pending interrupt at the same edge.
 - **`build/stopwatch.html`** runs a [single-digit stopwatch](samples/stopwatch/README.md) using the same [timing library](library/timing/). Change the pause input at edge 7 to see the display advance from 3 to 4.
@@ -62,7 +62,7 @@ $fabrica verilog build/counter.fabc > build/counter.sv
 $fabrica wasm build/counter.fabc > build/counter.wasm
 ```
 
-The compiler expands [nested components](wiki/design/components.md) into single-clock circuits with up to 1,024 named 1–32 bit signals, registers, combinational logic, up to 64 KiB of asynchronous ROM and up to 4,096 words of synchronous RAM. The browser can replay edits or continue executing a verified WebAssembly module with [live inputs](source/distribution/viewer/README.md#live-mode). The [cartridge example](samples/cartridge_boot/) is a small custom computer. Multiple clocks, component parameters, schematic editing and console-scale hardware remain open work.
+The compiler expands [nested components](wiki/design/components.md) into single-clock circuits with up to 1,024 named 1–32 bit signals, registers, combinational logic, [bit slicing and concatenation](wiki/design/artifact.md#split-and-join-a-bus), up to 64 KiB of asynchronous ROM and up to 4,096 words of synchronous RAM. The browser can replay edits or continue executing a verified WebAssembly module with [live inputs](source/distribution/viewer/README.md#live-mode). The [cartridge example](samples/cartridge_boot/) is a small custom computer. Multiple clocks, component parameters, schematic editing and console-scale hardware remain open work.
 
 ## Verify a build
 

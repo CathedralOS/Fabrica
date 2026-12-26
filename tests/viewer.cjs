@@ -476,6 +476,22 @@ async function checkAnimation(browser, file) {
     assert.deepEqual(await frameBytes(page), frame(n % 256), 'display frame ' + n);
   }
   assert.equal(await page.textContent('#cursor'), '66559');
+
+  // Scroll one pixel left and one row down. Compare the visible canvas
+  // with the next cartridge frame rotated independently on each axis.
+  for (const [name, value] of [['scroll_x', '1'], ['scroll_y', '31']]) {
+    const field = page.locator('[data-live-input="' + index(name) + '"]');
+    await field.fill(value);
+    await field.press('Enter');
+  }
+  await page.evaluate(() => advanceLive(256));
+  const next = frame(4);
+  const scrolled = next.map((_, i) => {
+    const pos = (i + 248) % 256;
+    const neighbor = pos % 8 === 7 ? pos - 7 : pos + 1;
+    return ((next[pos] << 1) & 255) | (next[neighbor] >>> 7);
+  });
+  assert.deepEqual(await frameBytes(page), scrolled);
   await click('exitLive');
   assert.equal(await page.textContent('#cursor'), '1023');
   await click('overview');
@@ -601,6 +617,45 @@ async function checkLife(browser, file) {
   console.log('Passed Life, FAB3, 1,024 signals, high-index probes, edits, live inputs and import checks.');
 }
 
+// Import a recording with high operand indices and unequal bus widths.
+async function checkBusImport(page) {
+  const nodes = Array.from({length: 256}, (_, i) =>
+    ({name: 's' + i, op: 'const', width: 1, args: [], literal: 0}));
+  nodes.push(
+    {name: 'data', op: 'input', width: 8, args: [], literal: 0},
+    {name: 'field', op: 'slice', width: 4, args: [256], literal: 3},
+    {name: 'lo', op: 'slice', width: 3, args: [256], literal: 0},
+    {name: 'joined', op: 'concat', width: 7, args: [257, 258], literal: 0}
+  );
+  const values = [...Array(256).fill(0), 0xD5, 0xA, 5, 0x55];
+  const edges = [{edge: 0, before: values, after: values}];
+  await upload(page, encodeTrace({nodes, edges}));
+  await page.waitForSelector('#signal259');
+  assert.equal(await page.isVisible('#startLive'), false);
+  await page.click('#signal259 [data-select]');
+  await page.click('#logic');
+  assert.equal(await page.textContent('#source'), 'CONCAT field lo');
+  assert.match(await page.textContent('#scene'), /CONCAT · 7 BIT · 4 \+ 3/);
+  await page.click('#source [data-select="257"]');
+  assert.equal(await page.textContent('#source'), 'SLICE data 3');
+  assert.match(await page.textContent('#scene'), /SLICE · 4 BIT · \[6:3\]/);
+  assert.equal(await page.textContent('#bits'), '1010');
+  await page.click('#source [data-select="256"]');
+  assert.equal(await page.textContent('#probe'), 'data');
+
+  for (const [index, edit, message] of [
+    [257, {literal: 5}, 'Slice exceeds'],
+    [259, {width: 8}, 'Invalid concatenation width'],
+    [259, {literal: 1}, 'Invalid circuit signal']
+  ]) {
+    const malformed = structuredClone(nodes);
+    Object.assign(malformed[index], edit);
+    await upload(page, encodeTrace({nodes: malformed, edges}));
+    await page.waitForFunction(text => document.querySelector('#notice').textContent.includes(text), message);
+    assert.equal(await page.textContent('#probe'), 'data');
+  }
+}
+
 async function check() {
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM});
   try {
@@ -681,8 +736,9 @@ async function check() {
     assert.equal(await mismatch.locator('#cursor').textContent(), '11');
     assert.equal(await mismatch.isVisible('#startLive'), false);
     assert.equal(await mismatch.isVisible('#liveControls'), false);
+    await checkBusImport(page);
     assert.deepEqual(errors, []);
-    console.log('Passed browser input, ROM, reset and playback-only checks.');
+    console.log('Passed browser input, ROM, reset, bus wiring and playback-only checks.');
     const ram = process.argv[3] || (!process.argv[2] && 'build/ram.html');
     if (ram) await checkRam(browser, ram);
     const timers = process.argv[4] || (!process.argv[2] && 'build/dual_timer.html');

@@ -11,6 +11,8 @@ Imported recordings open in playback mode. Standalone exports can also include a
 
 The phase switch changes signal values and waveforms. The panel always shows the recorded bitmap **after** the edge, with the most significant bit at the top left. A single-word panel opens on its first nonzero image if one exists. Rewind to see the entire startup sequence.
 
+For bus wiring, the inspector shows operands in source order. On a four-bit output, `SLICE data 3` selects bits 6 through 3 of `data`. Bit 0 is the least significant bit. **Logic** shows this as `[6:3]`. For `CONCAT hi lo`, the first operand supplies the high bits and the second supplies the low bits. Click either operand to inspect its source.
+
 ## Exploring instances
 
 When names contain dots, **Signals** shows a tree. For example, `left.divider.phase` appears as `phase` under `left` → `divider`. Filtering uses the full name. Click an instance title on the board or the arrow beside its name in the tree to open it. Dashed blocks show signals connected across the boundary. Click a dashed block to visit the other scope.

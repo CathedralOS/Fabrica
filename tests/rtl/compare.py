@@ -178,6 +178,9 @@ def main():
     animation = ROOT / "samples/animation"
     compare(tools, animation / "board.fab", animation / "frames.rom", 520, [
         (0, "reverse", 1), (256, "reverse", 0),
+        (0, "scroll_x", 1), (0, "scroll_y", 3),
+        (256, "scroll_x", 63), (256, "scroll_y", 31),
+        (512, "scroll_x", 8), (512, "scroll_y", 0),
     ])
     # Draw a cartridge image, then invert it through synchronous RAM loads.
     handheld = ROOT / "samples/handheld"

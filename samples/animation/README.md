@@ -12,11 +12,19 @@ Run `make demo` from the repository root and open **build/animation.html**. Choo
 
 | Input | Effect |
 | --- | --- |
+| `scroll_x` | Shift the picture left by 0–63 pixels. Pixels leaving the left edge reappear on the right. |
+| `scroll_y` | Shift the picture up by 0–31 rows. Rows leaving the top reappear at the bottom. |
 | `pause` | Hold both addresses and stop writing. The simulation clock continues. |
 | `reverse` | Sampled on the last write of each frame. Select the preceding frame, wrapping from 0 to 255. |
 | `restart` | Clear both addresses and suppress writes, even while paused. Release it to resume from byte zero. RAM retains its contents until overwritten. |
 
 The toolbar **Pause** button stops execution so you can inspect the waveforms. A frame takes 256 edges to replace. If you stop partway through a frame, you can see rows from two images. Click a pixel to inspect the stored byte and its address.
+
+## Inspect a scrolling row
+
+In live mode, enter `13` in **scroll_x** and press **Enter**. Set **scroll_y** to `7` the same way. Each write uses the current offsets, so allow 256 edges for a complete redraw. The top left pixel now comes from column 13, row 7 of the source frame.
+
+The [scroll circuit](../../library/video/scroll.fab) splits the address into an eight-bit frame number, a five-bit row and a three-bit byte column. The horizontal offset of 13 moves the read by one whole byte and five more pixels. To inspect how it works, search for `view.pair` and open **Logic**. Two ROM ports read adjacent bytes in the same row. The circuit [joins the two bytes](../../wiki/design/artifact.md#split-and-join-a-bus), shifts the pair left by five bits and selects the top eight bits for the display. When the first byte is column 7, the second comes from column 0 of that row.
 
 ## Trace the cartridge boundary
 

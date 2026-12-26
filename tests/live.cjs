@@ -208,6 +208,42 @@ async function checkOscillator(browser) {
   }
 }
 
+// Split on the sign bit, then reassemble both ways. Verify unsigned
+// values across all 32 bits and a full-width slice at offset zero.
+async function checkBusWiring(browser) {
+  const directory = mkdtempSync(join(tmpdir(), 'fabrica-'));
+  try {
+    const source = join(directory, 'bus.fab');
+    writeFileSync(source, [
+      'data 32 input', 'hi 1 slice data 31', 'lo 31 slice data 0',
+      'joined 32 concat hi lo', 'copy 32 slice joined 0', 'swapped 32 concat lo hi',
+      'stored 32 reg 0 copy', ''
+    ].join('\n'));
+    const template = join(__dirname, '../source/distribution/viewer/index.html');
+    const demo = execFileSync(binary, ['trace', source, '--edges', '2',
+      '--set', '0', 'data', '2147483653', '--viewer', template]);
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    await page.setContent(demo.toString());
+    await page.waitForSelector('#startLive');
+    const values = () => page.locator('.signal output').allTextContents();
+    const initial = ['0x80000005', '1', '0x00000005', '0x80000005', '0x80000005', '0x0000000B', '0x80000005'];
+    assert.deepEqual(await values(), initial);
+    await page.click('#startLive');
+    await page.fill('[data-live-input="0"]', '0x7FFFFFFF');
+    await page.press('[data-live-input="0"]', 'Enter');
+    await page.click('#next');
+    assert.deepEqual(await values(),
+      ['0x7FFFFFFF', '0', '0x7FFFFFFF', '0x7FFFFFFF', '0x7FFFFFFF', '0xFFFFFFFE', '0x7FFFFFFF']);
+    await page.click('#before');
+    assert.equal(await page.textContent('#signal6 output'), '0x80000005');
+    await page.click('#exitLive');
+    assert.deepEqual(await values(), initial);
+  } finally {
+    rmSync(directory, {recursive: true, force: true});
+  }
+}
+
 async function main() {
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM});
   try {
@@ -221,7 +257,8 @@ async function main() {
     await checkEditedBranch(page);
     assert.deepEqual(errors, []);
     await checkOscillator(browser);
-    console.log('Passed handheld live replay, rolling RAM and display, edits and recording restoration.');
+    await checkBusWiring(browser);
+    console.log('Passed handheld live replay, rolling RAM and display, bus wiring, edits and recording restoration.');
   } finally {
     await browser.close();
   }
