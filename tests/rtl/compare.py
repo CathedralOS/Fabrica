@@ -154,6 +154,13 @@ def main():
         (16, "right_reset", 1), (17, "right_reset", 0),
         (18, "ack", 1), (20, "ack", 0),
     ])
+    # Pause halfway through a count, resume, wrap from nine and reset.
+    compare(tools, ROOT / "samples/stopwatch/board.fab", None, 30, [
+        (0, "start", 1), (1, "start", 0),
+        (7, "pause", 1), (8, "pause", 0),
+        (11, "start", 1), (12, "start", 0),
+        (27, "reset", 1), (28, "reset", 0),
+    ])
     # Collide at the highest address, overwrite bank B, then switch addresses
     # and confirm that disabling writes leaves both independent banks intact.
     compare(tools, ROOT / "samples/ram/board.fab", None, 8, [

@@ -1,0 +1,101 @@
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {fabrica_projects}/project.omg;
+use {fabrica_compiler}/compiler.omg;
+use {fabrica_compiler}/sources.omg;
+use {fabrica_circuit}/artifact.omg;
+use {fabrica_circuit}/circuit.omg as ir;
+use source/distribution/cli/io.omg;
+use source/distribution/cli/output.omg as out;
+
+// Only this adapter reads the filesystem. The project discovers files,
+// and the compiler receives a closed table of byte ranges and import links.
+public machine open_board(
+    check_only: bool8,
+    board: @mutable |ir|::Circuit,
+    plan: @mutable |ir|::Plan
+) -> i32
+    blocks?
+    reaches |process|::ProcessArguments + |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation {
+    mutable root: [u8; 4096];
+    mutable graph: |project|::Project;
+    mutable bytes: [u8; 262145];
+    let n: u64 = |io|::arg(2, @mutable root[..]);
+    transition {
+        n == 0 || n > root.length || !|project|::begin(@mutable graph, @root[..n]) -> |io|::fail("expected a circuit filename"),
+        _ -> blocks? load(@mutable graph, @mutable bytes[..], board, plan, check_only, 64)
+    }
+}
+
+machine load(
+    graph: @mutable |project|::Project,
+    bytes: @mutable [u8],
+    board: @mutable |ir|::Circuit,
+    plan: @mutable |ir|::Plan,
+    check_only: bool8,
+    remaining: u64
+) -> i32
+    blocks?
+    reaches |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    terminates by remaining {
+    let file: u64 = graph.loaded;
+    let start: u64 = graph.total;
+    transition {
+        start >= bytes.length -> |io|::fail("invalid project range"),
+        file == graph.input.count -> {
+            let d: |compiler|::Diagnostic = match check_only {
+                true -> |compiler|::check_files(@bytes[..start], @graph.input),
+                false -> |compiler|::compile_files(@bytes[..start], @graph.input, board, plan)
+            };
+            match d.code == 0u8 {
+                true -> 0i32,
+                false -> |out|::at_file(|project|::path(graph, d.file), d.line, |compiler|::reason(d.code), "")
+            }
+        },
+        remaining == 0 || file >= graph.via.length -> |io|::fail("too many project files"),
+        _ -> {
+            let end: u64 = match bytes.length - start > 65537 {
+                true -> start +| 65537,
+                false -> bytes.length
+            };
+            transition end > start && end <= bytes.length {
+                false -> |io|::fail("invalid input range"),
+                true -> {
+                    let n: u64 = blocks? |io|::load(|project|::path(graph, file), @mutable bytes[start..end]);
+                    let limit: u64 = start +| n;
+                    transition {
+                        n >= end - start || limit < start || limit > bytes.length -> unreadable(graph, file),
+                        file == 0 && n >= 8 && bytes.length >= 8 && |ir|::equal(@bytes[..3], "FAB") && bytes[7] == 0u8 -> {
+                            let issue: |ir|::Issue = |artifact|::decode(@bytes[..n], board, plan);
+                            match issue.code == 0u8 {
+                                true -> 0i32,
+                                false -> |out|::error_at("node ", issue.index, |artifact|::reason(issue.code))
+                            }
+                        },
+                        _ -> {
+                            let issue: |project|::Issue = |project|::supply(graph, @bytes[start..limit]);
+                            transition issue.code == 0u8 {
+                                true -> blocks? load(graph, bytes, board, plan, check_only, remaining - 1),
+                                false -> |out|::at_file(|project|::path(graph, issue.file), issue.line, |project|::reason(issue.code), "")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+machine unreadable(
+    graph: @|project|::Project,
+    file: u64
+) -> i32
+    reaches |process|::StandardError {
+    transition {
+        file == 0 || file >= graph.via.length -> |out|::at_file(|project|::path(graph, file), 0, "expected readable circuit file (max 65536 bytes)", ""),
+        _ -> {
+            let link: |sources|::Link = graph.via[file];
+            |out|::at_file(|project|::path(graph, link.owner), link.line, "cannot load library within file and project limits", |project|::path(graph, file))
+        }
+    }
+}

@@ -45,9 +45,45 @@ Both registers sample the same pre-edge state. At edge 0 the second register sti
 - Expose a nested output through a local signal, for example `tick 1 buf divider.tick` followed by `output tick`. A reference such as `left.divider.tick` is available for inspection, but only `left.tick` is visible to the board's wiring.
 - Recursive instantiation is an error. Feedback between instances is legal when every cycle crosses clocked state. The verifier checks this across component boundaries.
 
+## Share components across files
+
+A library is a `.fab` file containing component definitions and optional imports. A board imports it with `use PATH as ALIAS`. Put this example in `board.fab` at the repository root to use the [timing library](../../library/timing/).
+
+```text
+use library/timing/timer.fab as timing
+
+enable 1 input
+reset 1 input
+ack 1 input
+instance channel timing.Timer enable reset ack
+irq 1 buf channel.pending
+```
+
+Check the library on its own, then build the board.
+
+```sh
+build/omega-program check library/timing/timer.fab
+build/omega-program build board.fab > build/board.fabc
+build/omega-program trace build/board.fabc --edges 20 --set 0 enable 1 \
+  --viewer source/distribution/viewer/index.html > build/board.html
+```
+
+The `timing` alias belongs to this board. The [timer](../../library/timing/timer.fab) uses a separate alias to instantiate a [prescaler](../../library/timing/prescaler.fab) in its own directory. The [stopwatch](../../samples/stopwatch/) imports the same prescaler directly. Both boards use the same divider logic and keep independent state.
+
+### Paths and names
+
+- Declare imports outside components. Use an unquoted relative path with `/` separators. Whitespace separates tokens and `#` starts a comment. Paths resolve from the file that contains the import, even if the CLI runs in another directory.
+- The project loader removes repeated separators and resolves `.` and `..` before opening files. It identifies files by the resulting path. Two different symlinks to the same file can therefore identify two libraries.
+- Use a plain type name for a definition in the current file. Use `alias.Type` for a definition in a direct import. Files can define the same component name. Each alias must be unique within its file.
+- Importing `timer.fab` makes its `Timer` available. To use `Prescaler` in the board itself, import `prescaler.fab` there. Aliases remain private to the file that declares them.
+- The loader reads a shared dependency once per build and rejects cycles. A library cannot contain board-level signal declarations or instances. `check` accepts a library, while `build`, `trace` and the three code generators require a runnable board.
+- Imports select definitions at compile time. Only instance names form signal paths. For example, the board above exposes `channel.divider.phase` in the viewer. Renaming the alias keeps the path unchanged.
+
+A saved circuit contains the expanded hardware. Loading it requires no library lookup. Rebuild the source project to pick up changes in its libraries.
+
 ## How the compiler lowers a board
 
-The [declaration pass](../../source/compiler/source-to-circuit/design.omg) collects component scopes and remembers source lines. The [compiler](../../source/compiler/source-to-circuit/compiler.omg) expands each instance in place, depth first. Every input port becomes a named buffer whose operand resolves in the parent scope. Output annotations add no nodes. The compiler also checks unused definitions as separate roots. Those definitions contribute no signals to the final board.
+The [project loader](../../source/platform/projects/project.omg) tracks file dependencies. The compiler receives one range of source bytes per file plus a table mapping each import line to a file. The [declaration pass](../../source/compiler/source-to-circuit/design.omg) collects component scopes and remembers source lines. The [compiler](../../source/compiler/source-to-circuit/compiler.omg) expands each instance in place, depth first. Every input port becomes a named buffer whose operand resolves in the parent scope. Output annotations add no nodes. The compiler also checks unused definitions as separate roots. Those definitions contribute no signals to the final board.
 
 The delay example produces six nodes in order, `bus`, `first.d`, `first.q`, `second.d`, `second.q` and `result`. The compiler resolves references after expansion, then invokes the ordinary circuit verifier. Missing arguments and width mismatches point to the instance site. Invalid component logic points to the defining line.
 
@@ -55,4 +91,4 @@ The delay example produces six nodes in order, `bus`, `first.d`, `first.q`, `sec
 
 ## Current limits
 
-A file may define 256 components and contain 768 signal, instance and output statements in total. Each component accepts up to 16 inputs. The expanded board must fit the usual 256-signal limit, including input buffers. Each fully qualified name must fit 32 ASCII bytes including dots. The compiler reports an error for an overlong path.
+A project may include up to 64 files including its root and 256 import declarations. Source paths are limited to 4,096 bytes after normalization. The CLI accepts up to 65,536 bytes per file and 262,144 bytes across the project. Together the files may define 256 components and contain 768 signal, instance and output statements. Each component accepts up to 16 inputs. The expanded board must fit the usual 256-signal limit, including input buffers. Each fully qualified name must fit 32 ASCII bytes including dots. The compiler reports an error for an overlong path.

@@ -200,6 +200,68 @@ async function checkTimers(browser, file) {
   console.log('Passed dual timer pulses, navigation, internal waveform and playback checks.');
 }
 
+async function checkStopwatch(browser, file) {
+  const page = await browser.newPage({viewport: {width: 1440, height: 900}});
+  const html = readFileSync(file, 'utf8');
+  const trace = readTrace(embedded(html, 'trace'));
+  const index = name => trace.nodes.findIndex(n => n.name === name);
+  const value = name => page.textContent('#signal' + index(name) + ' output');
+  const errors = [];
+  page.on('pageerror', error => errors.push(error));
+  page.setDefaultTimeout(5000);
+  await page.setContent(html);
+  await page.waitForSelector('#editInputs');
+  const seek = async edge => {
+    const wave = await page.locator('#wave').boundingBox();
+    await page.mouse.click(wave.x + wave.width * (edge + 0.5) / trace.edges.length, wave.y + 10);
+    assert.equal(await page.textContent('#cursor'), String(edge));
+  };
+  const digit = async (number, glyph) => {
+    assert.equal(await value('digit'), '0x' + number);
+    assert.equal(await value('display.pixels'), '0x' + glyph.toString(16).toUpperCase());
+    // Verify the rendered cells in row order, including leading dark pixels.
+    const bits = await page.locator('.pixel > g').evaluateAll(cells =>
+      cells.map(cell => getComputedStyle(cell).display === 'none' ? '0' : '1').join(''));
+    assert.equal(bits, glyph.toString(2).padStart(15, '0'));
+  };
+
+  await seek(7);
+  await digit(3, 29647);
+  assert.equal(await value('running'), '0');
+  await page.click('.block[data-path="divider"] .title');
+  assert.equal(await page.textContent('#probe'), 'divider.phase');
+  assert.equal(await value('divider.phase'), '1');
+  await seek(10);
+  assert.equal(await value('divider.phase'), '1');
+  assert.equal(await value('digit'), '0x3');
+  await page.click('#overview');
+  await seek(11);
+  await digit(4, 23497);
+  await seek(21);
+  await digit(9, 31695);
+  await seek(23);
+  await digit(0, 31599);
+  await seek(25);
+  await digit(1, 11415);
+  await seek(27);
+  await digit(0, 31599);
+  assert.equal(await value('running'), '0');
+
+  // Suppress the pause on the recorded half-step, then restore the run.
+  await seek(7);
+  await page.click('#editInputs');
+  await page.selectOption('[data-input="' + index('pause') + '"]', '0');
+  await page.click('#applyInputs');
+  await digit(4, 23497);
+  await page.click('.block[data-path="display"] .title');
+  assert.ok(await page.locator('#scopeTrail [data-path="display"]').isVisible());
+  await page.click('#overview');
+  await page.click('#restore');
+  await digit(3, 29647);
+  assert.deepEqual(errors, []);
+  console.log('Passed stopwatch scopes, pause, resume, rollover, reset and panel checks.');
+}
+
 async function check() {
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM});
   try {
@@ -276,6 +338,8 @@ async function check() {
     if (ram) await checkRam(browser, ram);
     const timers = process.argv[4] || (!process.argv[2] && 'build/dual_timer.html');
     if (timers) await checkTimers(browser, timers);
+    const stopwatch = process.argv[5] || (!process.argv[2] && 'build/stopwatch.html');
+    if (stopwatch) await checkStopwatch(browser, stopwatch);
   } finally {
     await browser.close();
   }

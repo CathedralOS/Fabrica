@@ -121,6 +121,23 @@ try {
   for (const backend of ['omega', 'wasm', 'verilog'])
     assert.deepEqual(run(backend, timers), run(backend, savedTimers));
 
+  const watch = 'samples/stopwatch/board.fab';
+  const buttons = ['--edges', 30, '--set', 0, 'start', 1, '--set', 1, 'start', 0,
+    '--set', 7, 'pause', 1, '--set', 8, 'pause', 0, '--set', 11, 'start', 1,
+    '--set', 12, 'start', 0, '--set', 27, 'reset', 1, '--set', 28, 'reset', 0,
+    '--panel', 'display_pixels', 3, 5];
+  const watchTrace = trace(watch, ...buttons);
+  const digit = watchTrace.nodes.findIndex(n => n.name === 'digit');
+  const glyph = [31599, 11415, 29671, 29647, 23497, 31183, 31215, 29257, 31727, 31695];
+  for (const {edge, after} of watchTrace.edges) {
+    const active = edge < 7 ? edge + 1 : edge < 11 ? 7 : edge < 27 ? edge - 3 : 0;
+    const expected = Math.floor(active / 2) % 10;
+    assert.equal(after[digit], expected, 'stopwatch counter at edge ' + edge);
+    assert.equal(after[watchTrace.panel.signal], glyph[expected], 'panel at edge ' + edge);
+  }
+  compareWasm(watch, ...buttons);
+
+
   // RAM inside an instance belongs to that instance. Both read address 0,
   // but only the first receives an enabled write.
   const banksSource = file('banks.fab', [

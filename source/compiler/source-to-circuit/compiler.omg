@@ -2,11 +2,13 @@ use design.omg;
 use {fabrica_circuit}/circuit.omg as ir;
 use {omega}/language/core/collections/slice.omg;
 use tokens.omg;
+use sources.omg;
 
 // Verifier diagnostics keep their original reason code. The source compiler
-// adds the physical line, or zero when there is no corresponding declaration.
+// adds the zero-based file and one-based local line. Line zero means no declaration.
 public data Diagnostic [copy] {
     code: u8;
+    file: u64;
     line: u64;
 }
 
@@ -40,6 +42,7 @@ public machine reason(
 data References [copy] {
     prefix: |ir|::Name;
     exported: bool8;
+    file: u64;
     line: u64;
     a: |tokens|::Span;
     b: |tokens|::Span;
@@ -55,6 +58,7 @@ data Frame [copy] {
     cursor: u64;
     prefix: |ir|::Name;
     port: u64;
+    file: u64;
     line: u64;
 }
 
@@ -65,22 +69,57 @@ data Stack {
     active: [bool8; 257];
 }
 
-// There are at most sixteen instance segments in a 32-byte path. A
-// component must export a local signal, so a valid expansion visits at
-// most 256 nonempty instances. The source walk uses a bounded worklist.
+// The single-file entry point preserves the original flat source API.
 public machine compile(
     source: @[u8],
     board: @mutable |ir|::Circuit,
     plan: @mutable |ir|::Plan
 ) -> Diagnostic {
+    mutable files: |sources|::Files;
+    files.count = 1;
+    files.files[0].end = source.length;
+    compile_files(source, @files, board, plan)
+}
+
+// A library can be checked by itself. Publishing a circuit always requires
+// board statements, even if the project contains valid definitions.
+public machine check_files(
+    source: @[u8],
+    files: @|sources|::Files
+) -> Diagnostic {
+    mutable board: |ir|::Circuit;
+    mutable plan: |ir|::Plan;
+    process(source, files, @mutable board, @mutable plan, true)
+}
+
+public machine compile_files(
+    source: @[u8],
+    files: @|sources|::Files,
+    board: @mutable |ir|::Circuit,
+    plan: @mutable |ir|::Plan
+) -> Diagnostic {
+    process(source, files, board, plan, false)
+}
+
+// There are at most sixteen instance segments in a 32-byte path. A
+// component must export a local signal, so a valid expansion visits at
+// most 256 nonempty instances. The source walk uses a bounded worklist.
+machine process(
+    source: @[u8],
+    files: @|sources|::Files,
+    board: @mutable |ir|::Circuit,
+    plan: @mutable |ir|::Plan,
+    check_only: bool8
+) -> Diagnostic {
     board.count = 0;
     $plan = |ir|::Plan { .. };
     mutable doc: |design|::Design;
-    let parsed: |design|::Issue = |design|::collect(source, @mutable doc, 0, 1, 0);
+    let parsed: |design|::Issue = |design|::collect(source, files, @mutable doc, 0, 0);
     mutable visited: [bool8; 257];
-    let result: Diagnostic = match parsed.code == 0u8 {
-        true -> roots(source, @doc, board, plan, @mutable visited[..], 0),
-        false -> Diagnostic { code: parsed.code, line: parsed.line }
+    let result: Diagnostic = match {
+        parsed.code != 0u8 -> Diagnostic { code: parsed.code, file: parsed.file, line: parsed.line },
+        check_only && doc.count > 0 && doc.scopes[0].first == 0 -> roots(source, @doc, board, plan, @mutable visited[..], 1),
+        _ -> roots(source, @doc, board, plan, @mutable visited[..], 0)
     };
     match result.code != 0u8 {
         true -> {
@@ -149,11 +188,14 @@ machine elaborate(
                 false -> result,
                 true -> {
                     let issue: |ir|::Issue = |ir|::verify(board, plan);
-                    let line: u64 = match issue.code != 0u8 && issue.index < board.count && issue.index < refs.length {
-                        true -> refs[issue.index].line,
-                        false -> 0
-                    };
-                    Diagnostic { code: issue.code, line: line }
+                    match issue.code != 0u8 && issue.index < board.count && issue.index < refs.length {
+                        true -> Diagnostic {
+                                code: issue.code,
+                                file: refs[issue.index].file,
+                                line: refs[issue.index].line
+                            },
+                        false -> Diagnostic { code: issue.code, .. }
+                    }
                 }
             }
         }
@@ -200,12 +242,25 @@ machine expand(
                         _ -> emit(source, doc, row, board, refs, stack)
                     };
                     transition code == 0u8 {
-                        false -> Diagnostic { code: code, line: row.line },
+                        false -> Diagnostic { code: code, file: row.file, line: row.line },
                         true -> expand(source, doc, board, refs, stack, visited, fuel - 1)
                     }
                 }
             }
         }
+    }
+}
+
+machine read_row(
+    source: @[u8],
+    row: |design|::Row,
+    line: @mutable |tokens|::Line
+) {
+    match row.limit <= source.length {
+        true -> {
+            _ = |tokens|::read_line(@source[..row.limit], row.offset, line);
+        },
+        false -> {}
     }
 }
 
@@ -217,11 +272,12 @@ machine enter(
     visited: @mutable [bool8]
 ) -> u8 {
     mutable line: |tokens|::Line;
-    _ = |tokens|::read_line(source, row.offset, @mutable line);
-    let scope: u64 = |design|::lookup(source, doc, |tokens|::text(source, line.words[2]), 1);
+    read_row(source, row, @mutable line);
+    let scope: u64 = |design|::component(source, doc, row.file, |tokens|::text(source, line.words[2]));
     let depth: u64 = stack.depth;
     mutable prefix: |ir|::Name;
     transition {
+        scope == |design|::UNKNOWN_ALIAS -> 228u8,
         scope == 0 || scope >= doc.scopes.length || scope >= stack.active.length || scope >= visited.length -> 215u8,
         stack.active[scope] -> 217u8,
         doc.scopes[scope].inputs != line.count -| 3 -> 216u8,
@@ -236,6 +292,7 @@ machine enter(
                 scope: scope,
                 prefix: prefix,
                 cursor: doc.scopes[scope].first,
+                file: row.file,
                 line: row.line,
                 ..
             };
@@ -281,7 +338,7 @@ machine emit(
     let depth: u64 = stack.depth;
     let slot: u64 = board.count;
     mutable line: |tokens|::Line;
-    _ = |tokens|::read_line(source, row.offset, @mutable line);
+    read_row(source, row, @mutable line);
     transition {
         slot >= refs.length || slot >= board.nodes.length || depth >= stack.frames.length -> TOO_LARGE,
         _ -> {
@@ -295,6 +352,7 @@ machine emit(
                 _ -> {
                     board.count = slot + 1;
                     refs[slot].prefix = frame.prefix;
+                    refs[slot].file = row.file;
                     refs[slot].line = row.line;
                     refs[slot].exported = |design|::find(source, doc, local, doc.scopes[frame.scope].first, true) != 0;
                     transition board.nodes[slot].kind == |ir|::OP_INPUT && depth > 0 {
@@ -327,6 +385,7 @@ machine bind_input(
                     node.kind = |ir|::OP_BUF;
                     refs.a = stack.calls[depth].words[arg];
                     refs.prefix = stack.frames[depth - 1].prefix;
+                    refs.file = stack.frames[depth].file;
                     refs.line = stack.frames[depth].line;
                     0u8
                 }
@@ -406,8 +465,10 @@ machine resolve(
             let c: u64 = operand(source, board, refs, pending.prefix, pending.c, arity >= 3);
             let d: u64 = operand(source, board, refs, pending.prefix, pending.d, arity >= 4);
             transition {
-                a == PRIVATE_SIGNAL || b == PRIVATE_SIGNAL || c == PRIVATE_SIGNAL || d == PRIVATE_SIGNAL -> Diagnostic { code: 219u8, line: pending.line },
-                a >= board.count || b >= board.count || c >= board.count || d >= board.count -> Diagnostic { code: UNDECLARED, line: pending.line },
+                a == PRIVATE_SIGNAL || b == PRIVATE_SIGNAL || c == PRIVATE_SIGNAL || d == PRIVATE_SIGNAL ->
+                    Diagnostic { code: 219u8, file: pending.file, line: pending.line },
+                a >= board.count || b >= board.count || c >= board.count || d >= board.count ->
+                    Diagnostic { code: UNDECLARED, file: pending.file, line: pending.line },
                 _ -> {
                     board.nodes[slot].a = a;
                     board.nodes[slot].b = b;

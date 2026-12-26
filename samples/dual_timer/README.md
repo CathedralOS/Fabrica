@@ -6,11 +6,14 @@ Each channel counts from 0 to 3 and wraps every eight enabled clock edges. On wr
 
 ![Both timer channels and their shared interrupt at edge 7](board.png)
 
-The [board](board.fab) instantiates `Timer` twice. Each timer has its own `Prescaler` named `divider`. The prescaler toggles a one-bit phase and advances the counter every second enabled edge. Disabling a channel freezes both its count and its phase.
+The [board](board.fab) imports the [timing library](../../library/timing/) and instantiates `Timer` twice. Inside [timer.fab](../../library/timing/timer.fab), each timer instantiates a [prescaler](../../library/timing/prescaler.fab) named `divider`. The prescaler toggles a one-bit phase and advances the counter every second enabled edge. Disabling a channel freezes both its count and its phase.
 
 ```text
-instance left Timer left_enable left_reset ack
-instance right Timer right_enable right_reset ack
+use ../../library/timing/timer.fab as timing
+
+# After the board input declarations
+instance left timing.Timer left_enable left_reset ack
+instance right timing.Timer right_enable right_reset ack
 irq 1 or left.pending right.pending
 ```
 
@@ -20,7 +23,7 @@ The three arguments connect to `enable`, `reset` and `ack` in declaration order.
 
 Run `make demo` and open `build/dual_timer.html`. At edge 7 select **left**, then **divider** to inspect the prescaler. The signal tree and waveform controls keep the edge selected as you move between [instances](../../wiki/design/components.md).
 
-Run `make demo` from the repository root and open `build/dual_timer.html`. To vary the timing, rerun the underlying command with different input edges.
+To vary the timing, rerun the underlying command with different input edges.
 
 ```sh
 build/omega-program trace samples/dual_timer/board.fab --edges 26 \
