@@ -168,6 +168,12 @@ def main():
     parser.add_argument("fabrica")
     parser.add_argument("--verilator", default="verilator")
     tools = parser.parse_args()
+    # Move two pixels. The same two opaque rows overlap on consecutive
+    # scans, but the CPU must advance the cartridge page exactly once.
+    sprites = ROOT / "samples/sprites"
+    compare(tools, sprites / "board.fab", sprites / "program.rom", 1536, [
+        (256, "right", 1), (768, "right", 0),
+    ])
     # Two CPU register updates, the first night scan and a mid-frame reset.
     scrolling = ROOT / "samples/scrolling"
     compare(tools, scrolling / "board.fab", scrolling / "program.rom", 1040, [

@@ -21,6 +21,9 @@ ANIMATION_DRIVES = --edges 1024 --rom $(ANIMATION)/frames.rom --framebuffer scre
 SCROLLING = samples/scrolling
 SCROLLING_DRIVES = --edges 1792 --rom $(SCROLLING)/program.rom --set 256 right 1 --set 512 action 1 \
     --set 768 down 1 --set 1024 right 0 --set 1280 action 0 --set 1280 down 0 --framebuffer screen 64 32
+SPRITES = samples/sprites
+SPRITES_DRIVES = --edges 1536 --rom $(SPRITES)/program.rom --set 256 right 1 --set 768 right 0 \
+    --framebuffer screen 64 32
 LIFE = samples/life
 LIFE_DRIVES = --edges 96 --set 32 pause 1 --set 48 pause 0 --set 76 reset 1 --set 77 reset 0 \
     --framebuffer screen 16 16
@@ -39,6 +42,8 @@ cartridges:
 	build/animation/omega-program > build/frames.rom
 	"$(OMEGA)" build --target linux_x86_64 --build-dir build/scrolling $(SCROLLING)/build.omg
 	build/scrolling/omega-program > build/scrolling.rom
+	"$(OMEGA)" build --target linux_x86_64 --build-dir build/sprites $(SPRITES)/build.omg
+	build/sprites/omega-program > build/sprites.rom
 
 demo: all
 	$(FABRICA) trace $(SAMPLE)/board.fab $(DRIVES) --viewer source/distribution/viewer/index.html > build/cartridge_boot.html
@@ -49,15 +54,19 @@ demo: all
 	$(FABRICA) trace $(ANIMATION)/board.fab $(ANIMATION_DRIVES) --viewer source/distribution/viewer/index.html > build/animation.html
 	$(FABRICA) trace $(LIFE)/board.fab $(LIFE_DRIVES) --viewer source/distribution/viewer/index.html > build/life.html
 	$(FABRICA) trace $(SCROLLING)/board.fab $(SCROLLING_DRIVES) --viewer source/distribution/viewer/index.html > build/scrolling.html
-	@echo "Open build/scrolling.html, build/life.html, build/animation.html, build/handheld.html, build/cartridge_boot.html, build/ram.html, build/dual_timer.html or build/stopwatch.html in your browser."
+	$(FABRICA) trace $(SPRITES)/board.fab $(SPRITES_DRIVES) --viewer source/distribution/viewer/index.html > build/sprites.html
+	@echo "Open build/sprites.html, build/scrolling.html, build/life.html, build/animation.html, build/handheld.html, build/cartridge_boot.html, build/ram.html, build/dual_timer.html or build/stopwatch.html in your browser."
 
 test: all cartridges
+	cmp $(SPRITES)/program.rom build/sprites.rom
 	cmp $(SCROLLING)/program.rom build/scrolling.rom
 	cmp $(ANIMATION)/frames.rom build/frames.rom
 	cmp $(HANDHELD)/program.rom build/heart.rom
 	cmp $(HANDHELD)/rocket.rom build/rocket.rom
 	node tests/cartridges.mjs build/cartridges/omega-program
 	node tests/cli.mjs $(FABRICA)
+	node tests/sprite_unit.mjs $(FABRICA)
+	node tests/sprites.mjs $(FABRICA)
 	node tests/display_bus.mjs $(FABRICA)
 	node tests/scrolling.mjs $(FABRICA)
 	node tests/scroll.mjs $(FABRICA)
@@ -70,10 +79,12 @@ test: all cartridges
 
 test-viewer: demo
 	node tests/viewer.cjs
+	node tests/sprites.cjs build/sprites.html
 	node tests/scrolling.cjs build/scrolling.html
 	node tests/live.cjs $(FABRICA) build/handheld.html
 
 compare-omega: all
+	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh $(SPRITES)/board.fab $(SPRITES)/program.rom
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh $(SCROLLING)/board.fab $(SCROLLING)/program.rom
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh $(SAMPLE)/board.fab $(SAMPLE)/program.rom
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh samples/ram/board.fab

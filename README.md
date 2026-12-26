@@ -2,7 +2,7 @@
 
 Fabrica is a digital hardware workbench written in [Omega](https://github.com/CathedralOS/Omega). Describe a circuit, simulate it one edge at a time, and inspect the results in a browser. Change an input or swap a ROM to see which signals and pixels change.
 
-![A programmable handheld with a cartridge, CPU and 16 × 16 display. The CPU has just finished drawing a heart.](samples/handheld/board.png)
+![A ship and a diamond on the hardware sprite board, with the live controls and collision signals below the screen.](samples/sprites/display.png)
 
 ## Run the samples
 
@@ -12,7 +12,11 @@ On **x86-64 Linux**, install [Omega](https://github.com/CathedralOS/Omega/blob/m
 make demo
 ```
 
-Open **`build/handheld.html`** in a current browser. The file contains the circuit evaluator, cartridge and recorded signals. It works offline. Choose **64 Hz**, then press **Home** and **Space** to watch the CPU draw a heart and invert it after a button press. Click a pixel to find the byte that controls it.
+Open **`build/sprites.html`** in a current browser. The file contains the circuit evaluator, cartridge and recorded signals. It works offline. Choose **Display**, **Live mode** and **Run**. Hold **WASD** to steer the ship through five diamonds. **X** restarts the board.
+
+To see how the [sprite hardware](library/video/README.md) detects contact, choose **Back to recording** and inspect `collision` before edge 890. The [sprite guide](samples/sprites/README.md) follows that pixel through the frame flag, CPU read and score update.
+
+For a smaller programmable handheld, open **`build/handheld.html`**. Choose **64 Hz**, then press **Home** and **Space** to watch the CPU draw a heart and invert it after a button press. Click a pixel to find the byte that controls it.
 
 To control the board yourself, choose **Live mode** at the first complete picture and press **Run**. Toggle **button** to invert the display. Toggle it off and on again for another inversion. The CPU keeps executing past the end of the recording. Pause to inspect any recent edge, then choose **Back to recording** to return.
 
