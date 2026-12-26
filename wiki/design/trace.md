@@ -1,12 +1,12 @@
 # Running and inspecting a circuit
 
-[Home](../../README.md) · [Source and FAB1](artifact.md) · [Clock edge rules](simulation.md#one-clock-edge) · [Viewer](../../source/distribution/viewer/README.md)
+[Home](../../README.md) · [Source and circuit files](artifact.md) · [Clock edge rules](simulation.md#one-clock-edge) · [Viewer](../../source/distribution/viewer/README.md)
 
 The [CLI](../../source/distribution/cli/) reads a source file or a saved circuit. A successful `check` verifies the graph without loading media. A `trace` additionally binds media, queues input drives and runs a [session](../../source/platform/session/). Use a separate output path for each result. Shell redirection truncates the destination before the program starts.
 
 ```sh
 build/omega-program trace samples/counter/counter.fab \
-  --set 6 reset 1 --set 7 reset 0 --edges 16 > build/counter.json
+  --set 6 reset 1 --set 7 reset 0 --edges 16 > build/counter.ftrace
 ```
 
 | Option | Meaning |
@@ -17,25 +17,32 @@ build/omega-program trace samples/counter/counter.fab \
 | `--panel SIGNAL WIDTH HEIGHT` | Interpret the post-edge value as a monochrome bitmap. The dimensions must multiply to the signal width. The most significant bit is the upper left pixel. |
 | `--viewer PATH` | Embed the recording and executable circuit in the [HTML template](../../source/distribution/viewer/index.html). This output contains the complete ROM. Share only media you intend to distribute. |
 
-The CLI reads at most 65,536 bytes per circuit file and 131,072 bytes per template. Its JSON writer streams records. The viewer retains both phases for every signal, so use a short recording for wide circuits.
+## Omega Wire records
 
-## Observation format
+The [numbered schemas](../../source/platform/trace/record.omg) use Omega's [CompactBinary codec](https://github.com/CathedralOS/Omega/blob/main/source/library/core/wire/compact_binary.omg). The [CLI](../../source/distribution/cli/trace.omg) streams the header once, then one edge at a time. The viewer retains both phases for every signal. The CLI accepts up to 65,536 bytes of circuit input and 131,072 bytes of HTML template.
 
-A trace is one JSON object with `format` equal to `fabrica-trace-1`. All indices are zero-based. An example with a single input follows.
+An observation file (`.ftrace`) starts with four ASCII bytes `FTR1`, then one header record and exactly the declared number of edge records. It contains the circuit and observations. The separately encoded `FEN1` companion holds the executable evaluator, original cartridge and timed drives for a trusted standalone HTML export.
 
-```json
-{
-  "format": "fabrica-trace-1",
-  "nodes": [{"name":"pin","width":1,"op":"input","args":[],"literal":0}],
-  "groups": [{"name":"signals","nodes":[0]}],
-  "edges": [{"edge":0,"before":[1],"after":[1]}]
-}
-```
+Each record is one length-prefixed blob. Its body begins with era zero followed by every numbered field in ascending order. Each field starts with its field number. Scalars, lengths and field numbers use Omega Wire's canonical unsigned LEB128 encoding. A blob carries a byte count followed by that many bytes. A packed vector is a blob of consecutive encoded unsigned integers. The length counts **bytes**, including when a value needs several bytes. Readers must consume each frame exactly and reject trailing bytes, unknown eras, missing fields and malformed lengths.
 
-- `nodes` follows declaration order. Each `args` entry indexes another node. The operation and literal have [FAB1 semantics](artifact.md#operations).
-- `groups` collects adjacent names with the same prefix before the first underscore. The default group name is `signals`. Groups affect presentation only.
-- An optional `panel` object contains `signal` (a node index), `width` and `height`.
-- Each edge contains all unsigned values in node order. `before` is settled after input changes and before sampling registers. `after` is settled again after all registers commit. Use `before` to determine whether a bus transfer occurred.
+| Record | Field | Encoding | Meaning |
+| --- | ---: | --- | --- |
+| Header | 0 | Blob | Exact [FAB1 or FAB2 artifact](artifact.md#binary-layout), including its magic |
+| Header | 1 | Scalar | Edge count, 1–10,000 |
+| Header | 2 | Scalar | Panel signal index plus one, or zero for no panel |
+| Header | 3, 4 | Scalars | Panel width and height, both zero when absent |
+| Edge | 0 | Scalar | Consecutive edge number, starting at zero for a complete run |
+| Edge | 1 | Packed | Settled input and signal values before sampling |
+| Edge | 2 | Packed | Settled values after the simultaneous state update |
+| Engine | 0 | Blob | WebAssembly module |
+| Engine | 1 | Blob | ROM bytes, empty when absent |
+| Engine | 2 | Packed | Ordered triples of edge, zero-based input index and value |
+
+Each phase contains one value per signal in declaration order. The viewer derives display groups from adjacent names with the same prefix before the first underscore. The circuit bytes remain the only source of signal definitions.
+
+For example, an edge numbered 0 with one signal changing from 127 to 128 encodes as `0A 00 00 00 01 01 7F 02 02 80 01` in hexadecimal. The initial `0A` is the ten-byte body length. The final two bytes encode 128.
+
+For HTML transport the CLI base64-encodes the magic and each complete framed record on separate lines. Decode each line independently and concatenate the bytes. This reconstructs exactly the same stream as a raw file. The viewer never executes bytes from an imported recording.
 
 ## Running the same circuit offline
 
@@ -46,7 +53,10 @@ A trace is one JSON object with `format` equal to `fabrica-trace-1`. All indices
 | 0 | Current signal values in declaration order, little-endian unsigned 32-bit words |
 | 1024 | Pre-edge values in the same order, valid after `step()` |
 | 2048 | Raw ROM bytes, up to 256 bytes |
+| 2304 | Writable RAM, one little-endian 32-bit word per address. Banks are packed in declaration order. |
+
+Each call to `init()` clears all RAM words and registered read outputs. Each `ram` node exposes its registered output in the trace. Its four operands are read address, write address, data and enable. A write uses the **before** values. The output after that edge is the old contents of the sampled read address. [The RAM example](../../samples/ram/README.md) shows how these observations differ.
 
 A host copies the exact ROM into memory and calls `init()` to clear inputs, seed registers and settle. Before each call to `step()`, write only declared inputs with values fitting their widths. The host owns timing and input validation. To swap a ROM, replace the bytes, call `init()` and replay from edge zero.
 
-The standalone viewer embeds this module alongside the ROM and input schedule. It replays the original run and compares every value in both phases before enabling edits. Each edit reruns the same bounded interval. An ordinary JSON trace contains observations only. Imported files stay in playback mode.
+The standalone viewer embeds this module alongside the ROM and input schedule. It replays the original run and compares every value in both phases before enabling edits. Each edit reruns the same bounded interval. An ordinary FTR1 trace contains observations only. Imported files stay in playback mode.

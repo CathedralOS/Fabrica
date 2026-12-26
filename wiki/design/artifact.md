@@ -1,8 +1,8 @@
-# Circuit source and the FAB1 file format
+# Circuit source and binary formats
 
 [Home](../../README.md) · [Circuit design](circuit.md) · [Clock edge rules](simulation.md#one-clock-edge) · [Counter example](../../samples/counter/)
 
-FAB1 stores a flat, single-clock digital circuit. Each node declares one named unsigned signal. The file contains all logic and register initial values. A circuit with a ROM requires the corresponding cartridge bytes when the session starts.
+Each file stores a flat, single-clock digital circuit. A circuit with RAM uses FAB2. All other circuits use FAB1. Each node declares one named unsigned signal. The file contains all logic and register initial values. A circuit with a ROM requires the corresponding cartridge bytes when the session starts.
 
 ## Source syntax
 
@@ -20,7 +20,7 @@ Spaces and tabs separate words. LF, CRLF and CR terminate lines. The last line m
 
 ## Operations
 
-`a`, `b` and `c` are source names encoded as zero-based node indices. `n` is the literal field. An omitted field must be zero. Index zero is a valid reference when the operation uses that field.
+`a`, `b`, `c` and `d` are source names encoded as zero-based node indices. `n` is the literal field. An omitted field must be zero. Index zero is a valid reference when the operation uses that field.
 
 | Tag | Operation and operands | Meaning and width rules |
 | ---: | --- | --- |
@@ -41,12 +41,27 @@ Spaces and tabs separate words. LF, CRLF and CR terminate lines. The last line m
 | 15 | `lt a b` | One bit indicating unsigned `a < b` for equal-width operands. |
 | 16 | `mux a b c` | Selector `a` is one bit. Choose `b` when set, otherwise `c`. Both choices match the output width. |
 | 17 | `bit a n` | One bit from `a`. Zero selects the least significant bit. The index must be below the width of `a`. |
+| 18 | `ram a b c d` | Synchronous memory. Read address `a` and write address `b` have equal widths of 1–12 bits. Data `c` matches the output width and write enable `d` is one bit. |
 
-Shifts discard bits outside the output width. A shift count at or above that width yields zero. Registers break feedback paths. A cycle entirely through combinational nodes is invalid. Every ROM reads the same supplied byte array. All addresses therefore have the same width `w`, and the supplied array must contain exactly `2^w` bytes.
+Shifts discard bits outside the output width. A shift count at or above that width yields zero. Registers and RAM break feedback paths. A cycle entirely through combinational nodes is invalid. Every ROM reads the same supplied byte array. All ROM addresses therefore have the same width `w`, and the supplied array must contain exactly `2^w` bytes.
+
+## Synchronous RAM
+
+Each `ram` declaration creates independent storage. An address width of `w` gives `2^w` words. The declared width sets the bits per word. A circuit may contain up to 4,096 words in total across all RAMs. Every word and the registered read output start at zero.
+
+```text
+r 4 input
+w 4 input
+data 8 input
+enable 1 input
+q 8 ram r w data enable
+```
+
+On each rising edge, `q` receives the previous byte at address `r`. If `enable` is high, the memory also stores `data` at address `w`. Reading and writing the same address returns the old byte. For example, hold both addresses at 3 and write 42 on the first edge. The output stays at 0. Disable writing and sample again on the second edge to see 42. The [two-bank example](../../samples/ram/board.fab) shares address and data wires between two memories with separate enables.
 
 ## Binary layout
 
-The first four bytes are ASCII `FAB1` (hex `46 41 42 31`). The next four bytes hold the little-endian unsigned node count `N`, from 1 to 256 inclusive. Exactly `N` records follow. The file length is `8 + 44 × N` bytes, at most 11,272. Record `i` begins at offset `8 + 44 × i`.
+The first four bytes are ASCII `FAB1` (hex `46 41 42 31`) or `FAB2` (hex `46 41 42 32`). FAB1 forbids RAM nodes. FAB2 requires at least one RAM node, including when its enable signal has index zero. The next four bytes hold the little-endian unsigned node count `N`, from 1 to 256 inclusive. Exactly `N` records follow. The file length is `8 + 44 × N` bytes, at most 11,272. Record `i` begins at offset `8 + 44 × i`.
 
 | Byte offset in record | Size in bytes | Contents |
 | ---: | ---: | --- |
@@ -56,11 +71,12 @@ The first four bytes are ASCII `FAB1` (hex `46 41 42 31`). The next four bytes h
 | 3 | 1 | Operand `a` |
 | 4 | 1 | Operand `b` |
 | 5 | 1 | Operand `c` |
-| 6 | 2 | Reserved, both zero |
+| 6 | 1 | Operand `d` for a FAB2 RAM record. Zero in every other record. |
+| 7 | 1 | Reserved, always zero |
 | 8 | 4 | Unsigned little-endian literal `n` |
 | 12 | 32 | Name bytes followed by zero padding to 32 bytes |
 
-Canonical encoding depends on declaration order. Modifying comments or spacing leaves the bytes unchanged. Reordering declarations can change the bytes and indices. The derived evaluation order, source lines, visual layout and active session state are absent.
+Canonical encoding depends on declaration order. Modifying comments or spacing leaves the bytes unchanged. Reordering declarations can change the bytes and indices. The file omits the derived evaluation order, RAM offsets, source lines, visual layout and active session state, including RAM contents.
 
 The [codec](../../source/circuit/artifact.omg) rejects an unknown version, invalid size, trailing data and nonzero padding. It runs the same [circuit verifier](../../source/circuit/circuit.omg) as the [source compiler](../../source/compiler/source-to-circuit/compiler.omg), including name, width, operand and cycle checks. A rejected load leaves the circuit and plan counts at zero. Use scratch storage if a failed load should preserve a running session.
 

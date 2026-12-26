@@ -1,7 +1,102 @@
-// Optional browser check for the file produced by make demo.
+// Optional browser checks for the standalone files produced by make demo.
 const {chromium} = require('playwright');
 const assert = require('node:assert/strict');
 const {readFileSync} = require('node:fs');
+const {readTrace, readEngine, encodeTrace, encodeEngine, embedded, base64} = require('./wire.cjs');
+
+function upload(page, buffer) {
+  return page.setInputFiles('#file', {name: 'playback.ftrace', mimeType: 'application/octet-stream', buffer});
+}
+
+async function checkRam(browser, file) {
+  const page = await browser.newPage({viewport: {width: 1280, height: 720}});
+  const errors = [];
+  page.on('pageerror', error => errors.push(error));
+  page.setDefaultTimeout(5000);
+  const html = readFileSync(file, 'utf8');
+  await page.setContent(html);
+  const click = id => page.locator('#' + id).click();
+  const text = id => page.locator('#' + id).textContent();
+  const trace = readTrace(embedded(html, 'trace'));
+  const index = name => trace.nodes.findIndex(n => n.name === name);
+  const bank = name => page.selectOption('#bank', String(index(name)));
+  const word = n => page.locator('[data-address="' + n + '"] output').textContent();
+  const load = async data => {
+    await upload(page, encodeTrace(data));
+    await page.waitForSelector('#memory', {state: 'hidden'});
+    await click('ram');
+  };
+  await page.waitForSelector('#editInputs');
+  await click('first');
+  await click('ram');
+  assert.equal(await page.locator('#board').isVisible(), false);
+  assert.equal(await text('readAddress'), '0x3');
+  // The read returns the old word even when this very edge writes it.
+  assert.equal(await text('readData'), '0x00');
+  assert.equal(await word(3), '0xA5');
+  assert.equal(await text('lastWrite'), '0x3 ← 0xA5 · edge 0');
+  await click('before');
+  assert.equal(await word(3), '0x00');
+  assert.equal(await text('lastWrite'), 'None recorded');
+  await click('after');
+  await click('next');
+  assert.equal(await text('readData'), '0xA5');
+  await bank('memory_b');
+  assert.equal(await word(3), '0x00');
+  await click('next');
+  assert.equal(await text('readData'), '0x00');
+  assert.equal(await word(3), '0x5A');
+  await click('next');
+  assert.equal(await text('readData'), '0x5A');
+  await bank('memory_a');
+  assert.equal(await word(3), '0xA5');
+  await click('first');
+  await click('editInputs');
+  await page.fill('[data-input="' + index('bus_data') + '"]', '0xC3');
+  await click('applyInputs');
+  assert.equal(await word(3), '0xC3');
+  await click('next');
+  assert.equal(await text('readData'), '0xC3');
+  await click('restore');
+  assert.equal(await word(3), '0xA5');
+  assert.equal(await text('readData'), '0xA5');
+
+  // A partial capture must not invent initial zeroes or reveal a future read.
+  await page.setViewportSize({width: 390, height: 844});
+  await load({...trace, edges: trace.edges.slice(1)});
+  await click('before');
+  assert.equal(await word(3), '?');
+  await click('after');
+  assert.equal(await word(3), '0xA5');
+  assert.equal(await word(2), '?');
+  assert.equal(await text('lastWrite'), 'None recorded');
+  assert.equal(await page.locator('#editInputs').isVisible(), false);
+
+  // Exercise the full address and word widths without a large fixture.
+  const wide = structuredClone(trace);
+  for (const name of ['bus_read', 'bus_write']) wide.nodes[index(name)].width = 12;
+  for (const name of ['bus_data', 'memory_a', 'memory_b', 'display_pixels']) wide.nodes[index(name)].width = 32;
+  // A 12-bit address uses the full 4096-word budget, so mirror the bank.
+  Object.assign(wide.nodes[index('memory_b')], {op: 'buf', args: [index('memory_a')]});
+  wide.panel.height = 8;
+  wide.edges = wide.edges.slice(0, 1);
+  for (const phase of ['before', 'after']) {
+    wide.edges[0][phase][index('bus_write')] = 4095;
+    wide.edges[0][phase][index('bus_data')] = 0xFFFFFFFF;
+  }
+  await load(wide);
+  await page.fill('#address', '0xFFF');
+  await page.press('#address', 'Enter');
+  assert.equal(await word(4095), '0xFFFFFFFF');
+  await click('seekRead');
+  assert.equal(await word(3), '0x00000000');
+  await click('seekWrite');
+  assert.equal(await word(4095), '0xFFFFFFFF');
+  await click('overview');
+  assert.equal(await page.locator('#board').isVisible(), true);
+  assert.deepEqual(errors, []);
+  console.log('Passed RAM phase, collision, bank, rerun, partial capture and paging checks.');
+}
 
 async function check() {
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM});
@@ -13,9 +108,9 @@ async function check() {
     page.on('pageerror', error => errors.push(error));
     page.setDefaultTimeout(5000);
     await page.setContent(html);
-    const data = id => page.locator('#' + id).textContent().then(JSON.parse);
-    const trace = await data('trace');
-    const engine = await data('engine');
+    const recording = embedded(html, 'trace');
+    const trace = readTrace(recording);
+    const engine = readEngine(embedded(html, 'engine'));
     const signal = name => trace.nodes.findIndex(n => n.name === name);
     const lcd = page.locator('#signal' + trace.panel.signal + ' output');
     const click = id => page.locator('#' + id).click();
@@ -53,24 +148,30 @@ async function check() {
     await click('restore');
     assert.equal(await lcd.textContent(), '0x5A');
 
-    // An imported JSON file cannot opt into execution. An embedded
-    // module must reproduce the original samples before it becomes usable.
-    await page.setInputFiles('#file', {
-      name: 'playback.json', mimeType: 'application/json',
-      buffer: Buffer.from(JSON.stringify({...trace, engine}))
-    });
+    // Imported recordings are always playback only.
+    await upload(page, recording);
     await page.waitForSelector('#runControls', {state: 'hidden'});
     await page.keyboard.press('i');
     assert.equal(await page.locator('#editor').isVisible(), false);
     assert.equal(await lcd.textContent(), '0xA5');
 
+    // An appended engine is invalid. Keep the last good recording.
+    await upload(page, Buffer.concat([recording, embedded(html, 'engine')]));
+    await page.waitForSelector('#notice');
+    assert.equal(await page.locator('#runControls').isVisible(), false);
+    assert.equal(await lcd.textContent(), '0xA5');
+
+    // Bundled code must reproduce both phases before editing becomes usable.
     const mismatch = await browser.newPage();
-    await mismatch.setContent(html.replace(JSON.stringify(engine), JSON.stringify({...engine, inputs: []})));
+    const replacement = base64(encodeEngine({...engine, inputs: []}));
+    await mismatch.setContent(html.replace(/(id="engine">)[^<]*/, (_, prefix) => prefix + replacement));
     await mismatch.waitForSelector('#notice', {timeout: 5000});
     assert.equal(await mismatch.locator('#runControls').isVisible(), false);
     assert.equal(await mismatch.locator('#cursor').textContent(), '11');
     assert.deepEqual(errors, []);
     console.log('Passed browser input, ROM, reset and playback-only checks.');
+    const ram = process.argv[3] || (!process.argv[2] && 'build/ram.html');
+    if (ram) await checkRam(browser, ram);
   } finally {
     await browser.close();
   }

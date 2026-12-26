@@ -4,13 +4,15 @@
 
 The reference simulator defines the expected behavior of a checked circuit for a given sequence of inputs. Faster executors must reproduce that behavior at the agreed observation points.
 
-The current [reference implementation](../../source/simulation/) supports registers and combinational ROM. Build synchronous resets and enables with multiplexers on register inputs. Writable memory and additional clock domains remain design goals.
+The current [reference implementation](../../source/simulation/) supports registers, combinational ROM and [synchronous RAM](../../samples/ram/). Use multiplexers on register inputs to specify reset and enable priority.
 
 ## Initial scope
 
-Start with a single rising-edge clock, explicitly initialized state, fixed-width binary values, one driver per net, and acyclic combinational logic between state elements. Support synchronous reset with declared priority over the normal update. A register holds its old value when its enable is low and reset is inactive.
+A board has one rising-edge clock, initialized state, fixed-width binary values, one driver per signal and acyclic combinational logic between state elements. Registers and synchronous RAM outputs both break combinational feedback paths.
 
-For the first memory model, use a single write port and a synchronous read port. On a simultaneous read and write of the same address, the read returns the old word. Model a read-only combinational ROM as a distinct component. Reject unsupported timing or initialization rules instead of silently substituting zeros.
+A ROM reads an immutable media image as soon as its address settles. A RAM samples both addresses, write data and write enable at each rising edge. The registered read output receives the old word at the read address. With write enable high, the bank also stores the sampled data at the write address. A disabled write leaves storage unchanged and the read still takes place.
+
+Each RAM starts with zero output and zeroed words. Equal-width read and write addresses of 1–12 bits select a bank depth of `2^width` words. Each word holds the declared 1–32 bits. The verifier assigns disjoint ranges in declaration order, with up to 4,096 words across the board. [Circuit artifacts](artifact.md#synchronous-ram) store the definitions. The simulator holds the live contents.
 
 ## One clock edge
 
@@ -39,13 +41,13 @@ Sequential assignments to live state would lose one value. Reversing declaration
 
 Use integer edge numbers for the single-clock model. Wall time determines how quickly the host attempts to run. Pausing the window, drawing slowly or changing playback speed cannot change guest timing.
 
-A checkpoint records the circuit identity, state schema, bound media identities, register and memory state, device internals, pending events, clock phase and input log position. Store the state of simulated peripherals alongside the processor. Exclude host handles, rendering caches and borrowed pointers. Validate the checkpoint against the session before replacing live state.
+An [in-memory checkpoint](../../source/simulation/checkpoint.omg) owns a copy of the edge count, retained inputs, signal samples and RAM contents. It borrows the immutable circuit and media for identity checks. Restore compares every node definition and every media byte before replacing the live state. For instance, changing only a RAM write-enable connection invalidates the checkpoint.
 
-To step backward, restore the nearest earlier checkpoint and replay inputs to the requested edge. Editing a historical input creates a separate continuation. Keep the old trace available for comparison. Effects such as audio output and saving cartridge data need an explicit playback or commit policy so replay cannot repeat an external write.
+The [session](../../source/platform/session/) keeps the timed input log separately. Seeking to `n` starts from power-on and replays `n` edges. An event assigned to edge `n` remains pending. To replay from an earlier checkpoint, restore the saved state and advance against the same input log. Changing later inputs produces a different continuation.
 
 ## Conformance
 
-Compare the reference executor and compiled evaluator with identical circuit, media, initial state and input log. Report the earliest difference with the edge, sampling phase, signal identity and both values. A matching final screenshot alone can miss a dropped bus transaction.
+Compare the reference executor and compiled evaluator with identical circuit, media, initial state and input log. Report the earliest difference with the edge, sampling phase, signal identity and both values. Comparing every allocated RAM word after each edge catches a wrong write even if no later read observes it. The [native comparison harness](compiled_simulation.md#compare-with-the-reference-simulator) checks signal samples and memory contents.
 
 - Swap registers, reverse declaration order and check both sampling phases.
 - Exercise enable and reset together and check memory read-during-write.
