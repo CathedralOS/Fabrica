@@ -52,12 +52,13 @@ def read_trace(data, count):
     if stream.read(4) != b"FTR1":
         raise ValueError("expected an FTR1 trace")
     circuit, edges, _, _, _ = record(stream, blob, uint, uint, uint, uint)
-    if edges != count or circuit[:4] not in (b"FAB1", b"FAB2"):
-        raise ValueError("unexpected trace header")
     size = int.from_bytes(circuit[4:8], "little")
-    if not 1 <= size <= 256 or len(circuit) != 8 + 44 * size:
+    versions = (b"FAB1", b"FAB2") if size <= 256 else (b"FAB3",)
+    if edges != count or circuit[:4] not in versions:
+        raise ValueError("unexpected trace header")
+    if not 1 <= size <= 1024 or len(circuit) != 8 + 44 * size:
         raise ValueError("invalid circuit size")
-    # Both artifact versions share these fields. Only tag 1 is an input.
+    # All artifact versions share these fields. Only tag 1 is an input.
     nodes = [
         (name[:length].decode("ascii"), width, kind == 1)
         for length, kind, width, name in iter_unpack("<BBB9x32s", circuit[8:])
@@ -100,11 +101,16 @@ def testbench(nodes, media, count, events):
     for tick, name, value in events:
         i, width = inputs[name]
         lines.append(f"      if (tick == {tick}) in_{i} = {width}'d{value};")
-    fmt = " ".join("%0d" for _ in nodes)
-    nets = ", ".join(f"n_{i}" for i in range(len(nodes)))
-    sample = f'      #1; $display("sample {fmt}", {nets});'
-    lines += [sample, "      clk = 1;", sample, "      clk = 0;",
-              "    end", "    $finish;", "  end", "endmodule"]
+    # Bound each formatted write independently of the board's signal count.
+    sample = ['      #1; $write("sample");']
+    for start in range(0, len(nodes), 64):
+        ports = range(start, min(start + 64, len(nodes)))
+        fmt = " %0d" * len(ports)
+        nets = ", ".join(f"n_{i}" for i in ports)
+        sample.append(f'      $write("{fmt}", {nets});')
+    sample.append('      $display("");')
+    lines += sample + ["      clk = 1;"] + sample
+    lines += ["      clk = 0;", "    end", "    $finish;", "  end", "endmodule"]
     return "\n".join(lines) + "\n"
 
 
@@ -162,6 +168,11 @@ def main():
     parser.add_argument("fabrica")
     parser.add_argument("--verilator", default="verilator")
     tools = parser.parse_args()
+    # Exercise high signal indices and cross-row wiring in a FAB3 circuit.
+    compare(tools, ROOT / "samples/life/board.fab", None, 96, [
+        (32, "pause", 1), (48, "pause", 0),
+        (76, "reset", 1), (77, "reset", 0),
+    ])
     large_cartridge(tools)
     # Draw frames 0, 255 and the start of 0 across the cartridge boundary.
     animation = ROOT / "samples/animation"

@@ -45,7 +45,7 @@ Each record is one length-prefixed blob. Its body begins with era zero followed 
 
 | Record | Field | Encoding | Meaning |
 | --- | ---: | --- | --- |
-| Header | 0 | Blob | Exact [FAB1 or FAB2 artifact](artifact.md#binary-layout), including its magic |
+| Header | 0 | Blob | Exact [FAB1, FAB2 or FAB3 artifact](artifact.md#binary-layout), including its magic |
 | Header | 1 | Scalar | Edge count, 1–10,000 |
 | Header | 2 | Scalar | Display signal index plus one, or zero for no display |
 | Header | 3, 4 | Scalars | Display width and height in pixels, both zero when absent |
@@ -66,17 +66,17 @@ For HTML transport the CLI base64-encodes the magic and each complete framed rec
 
 ## Running the same circuit offline
 
-`build/omega-program wasm FILE` emits an import-free WebAssembly module with fixed memory. A board with up to 256 ROM bytes, including boards without ROM, uses one 64 KiB page. Larger cartridges use two pages. The [generator](../../source/compiler/circuit-to-wasm/wasm.omg) verifies the circuit and lowers its combinational schedule into straight-line instructions. Register and RAM updates sample the pre-edge values. Integer operations use 32-bit words, mask narrow outputs and explicitly handle oversized shifts. The browser needs WebAssembly bulk memory support.
+`build/omega-program wasm FILE` emits an import-free WebAssembly module with fixed memory. The signal count and cartridge size determine the fixed layout. The [generator](../../source/compiler/circuit-to-wasm/wasm.omg) verifies the circuit and lowers its combinational schedule into straight-line instructions. Register and RAM updates sample the pre-edge values. Integer operations use 32-bit words, mask narrow outputs and explicitly handle oversized shifts. The browser needs WebAssembly bulk memory support.
 
-| Byte offset in exported `memory` | Contents |
-| ---: | --- |
-| 0 | Current signal values in declaration order, little-endian unsigned 32-bit words |
-| 1024 | Pre-edge values in the same order, valid after `step()` |
-| 2048 | Raw ROM bytes, up to 65,536 bytes |
-| 2304 | Start of writable RAM in one-page modules |
-| 67584 | Start of writable RAM in two-page modules |
+These are byte offsets in exported `memory`. Each page contains 65,536 bytes.
 
-Banks are packed in declaration order with one little-endian 32-bit word per address. The larger layout reserves the full ROM range through offset 67583 even if the actual cartridge is smaller. Both layouts leave the ROM in place when resetting RAM.
+| Signals | ROM bytes | Pages | Current values | Pre-edge values | ROM | RAM |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1–256 | 0–256 | 1 | 0 | 1024 | 2048 | 2304 |
+| 1–256 | 512–65,536 | 2 | 0 | 1024 | 2048 | 67584 |
+| 257–1,024 | 0–65,536 | 2 | 0 | 4096 | 8192 | 73728 |
+
+Current and pre-edge values are little-endian unsigned 32-bit words in declaration order. The pre-edge copy is valid after `step()`. RAM banks are packed in declaration order with one little-endian 32-bit word per address. Both two-page layouts reserve the full ROM range even for smaller cartridges. All three layouts leave the ROM in place when resetting RAM.
 
 Each call to `init()` clears all RAM words and registered read outputs. Each `ram` node exposes its registered output in the trace. Its four operands are read address, write address, data and enable. A write uses the **before** values. The output after that edge is the old contents of the sampled read address. [The RAM example](../../samples/ram/README.md) shows how these observations differ.
 

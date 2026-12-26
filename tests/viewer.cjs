@@ -497,6 +497,110 @@ async function checkAnimation(browser, file) {
   console.log('Passed 64 KiB ROM, display, reverse, replacement, restore and damaged companion checks.');
 }
 
+// Exercise the full 10-bit operand range, including four independently
+// packed high fields and a circuit without a single RAM node.
+async function checkWideImports(page) {
+  const nodes = Array.from({length: 1024}, (_, i) =>
+    ({name: 's' + i, op: 'const', width: 1, args: [], literal: 0}));
+  const before = Array(1024).fill(0);
+  for (const [i, width, value] of [[256, 2, 2], [512, 2, 2], [768, 8, 165], [1023, 1, 1]]) {
+    Object.assign(nodes[i], {op: 'input', width});
+    before[i] = value;
+  }
+  Object.assign(nodes[1022], {op: 'ram', width: 8, args: [256, 512, 768, 1023]});
+  const edges = [{edge: 0, before, after: before}];
+  await upload(page, encodeTrace({nodes, edges}));
+  await page.waitForSelector('#runControls', {state: 'hidden'});
+  assert.equal(await page.textContent('#probe'), 's1022');
+  assert.deepEqual(await page.locator('#source button').allTextContents(), ['s256', 's512', 's768', 's1023']);
+  await page.click('#ram');
+  assert.equal(await page.textContent('[data-address="2"] output'), '0xA5');
+
+  Object.assign(nodes[1022], {op: 'buf', args: [768]});
+  before[1022] = 165;
+  const flat = encodeTrace({nodes, edges});
+  await upload(page, flat);
+  await page.waitForSelector('#ram', {state: 'hidden'});
+  assert.equal(await page.textContent('#signal1022 output'), '0xA5');
+  assert.equal(await page.isVisible('#startLive'), false);
+
+  // A legacy version or high bits on a nonexistent operand are invalid.
+  const fab = flat.indexOf('FAB3');
+  assert.ok(fab > 0);
+  for (const [offset, value, message] of [[3, 49, /header/], [8 + 7, 1, /index 0/]]) {
+    const damaged = Buffer.from(flat);
+    damaged[fab + offset] = value;
+    await upload(page, damaged);
+    await page.waitForFunction(pattern => new RegExp(pattern).test(document.querySelector('#notice').textContent),
+      message.source);
+    assert.equal(await page.textContent('#signal1022 output'), '0xA5');
+  }
+}
+
+async function checkLife(browser, file) {
+  const html = readFileSync(file, 'utf8');
+  const trace = readTrace(embedded(html, 'trace'));
+  const index = name => trace.nodes.findIndex(n => n.name === name);
+  const page = await browser.newPage({viewport: {width: 1440, height: 900}});
+  const errors = [];
+  page.on('pageerror', error => errors.push(error));
+  page.setDefaultTimeout(5000);
+  await page.setContent(html);
+  await page.waitForSelector('#startLive');
+  const click = id => page.click('#' + id);
+  const signal = name => page.textContent('#signal' + index(name) + ' output');
+  const live = name => '[data-live-input="' + index(name) + '"]';
+  const lit = async () => (await frameBytes(page)).reduce((sum, byte) =>
+    sum + byte.toString(2).replaceAll('0', '').length, 0);
+  assert.equal(await page.textContent('#cursor'), '15');
+  assert.equal(await lit(), 48);
+  const output = index('grid.r15.next');
+  assert.ok(output > 767 && index('pattern') > 767);
+  await page.click('.block[data-path="grid"] .title');
+  await page.click('.slot[data-path="grid.r15"]');
+  assert.equal(await page.textContent('#probe'), 'grid.r15.next');
+  await page.fill('#search', '#' + output);
+  assert.equal(await page.locator('.signal:visible').count(), 1);
+  await page.locator('[data-remove]').first().click();
+  await page.click('[data-pin="' + output + '"]');
+  const wave = () => page.textContent('[data-label="' + output + '"] output');
+  assert.equal(await wave(), '0x0000');
+  await click('overview');
+  await click('display');
+
+  // A high-index input must change a low-index register in both replays
+  // and live runs. Pause the generation boundary at 15, then release it.
+  assert.equal(await signal('grid.cells0'), '0x0820');
+  await click('editInputs');
+  await page.selectOption('[data-input="' + index('pause') + '"]', '1');
+  await click('applyInputs');
+  assert.equal(await signal('grid.cells0'), '0x0000');
+  await click('restore');
+  assert.equal(await signal('grid.cells0'), '0x0820');
+  await click('startLive');
+  await page.evaluate(() => advanceLive(16));
+  assert.equal(await lit(), 56);
+  await page.evaluate(() => advanceLive(16));
+  assert.equal(await lit(), 72);
+  await page.click(live('write'));
+  for (const [name, value] of [['row', '15'], ['pattern', '0xFFFF']]) {
+    await page.fill(live(name), value);
+    await page.press(live(name), 'Enter');
+  }
+  await click('next');
+  assert.equal(await signal('grid.cells15'), '0xFFFF');
+  assert.equal(await wave(), await signal('grid.r15.next'));
+  await page.click(live('reset'));
+  await click('next');
+  assert.equal(await signal('grid.cells15'), '0x0000');
+  await click('exitLive');
+  assert.equal(await page.textContent('#cursor'), '15');
+  assert.equal(await lit(), 48);
+  await checkWideImports(page);
+  assert.deepEqual(errors, []);
+  console.log('Passed Life, FAB3, 1,024 signals, high-index probes, edits, live inputs and import checks.');
+}
+
 async function check() {
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM});
   try {
@@ -589,6 +693,8 @@ async function check() {
     if (handheld) await checkHandheld(browser, handheld);
     const animation = process.argv[7] || (!process.argv[2] && 'build/animation.html');
     if (animation) await checkAnimation(browser, animation);
+    const life = process.argv[8] || (!process.argv[2] && 'build/life.html');
+    if (life) await checkLife(browser, life);
   } finally {
     await browser.close();
   }

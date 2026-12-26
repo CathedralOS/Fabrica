@@ -47,8 +47,9 @@ function compareWasm(source, ...options) {
   const {wasm, media, inputs} = engine;
   assert.deepEqual(Buffer.from(wasm), run('wasm', source));
   const {memory, init, step} = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(wasm))).exports;
-  assert.equal(memory.buffer.byteLength, media.length <= 256 ? 65536 : 131072);
-  const cartridge = new Uint8Array(memory.buffer, 2048, media.length);
+  const stride = reference.nodes.length > 256 ? 1024 : 256;
+  assert.equal(memory.buffer.byteLength, stride === 256 && media.length <= 256 ? 65536 : 131072);
+  const cartridge = new Uint8Array(memory.buffer, 8 * stride, media.length);
   cartridge.set(media);
   const values = new Uint32Array(memory.buffer);
   // A fresh replay also has to clear input drives from the previous run.
@@ -57,7 +58,7 @@ function compareWasm(source, ...options) {
     for (const edge of reference.edges) {
       for (const [tick, index, value] of inputs) if (edge.edge === tick) values[index] = value;
       step();
-      for (const [phase, base] of [['before', 256], ['after', 0]]) {
+      for (const [phase, base] of [['before', stride], ['after', 0]]) {
         edge[phase].forEach((v, i) => assert.equal(values[base+i], v,
           [source, edge.edge, phase, reference.nodes[i].name].join(' ')));
       }
@@ -166,11 +167,56 @@ try {
 
   // A short source can expand to the entire signal budget.
   const unit = 'component Unit\nx 1 const 1\noutput x\nend\n';
-  const instances = Array.from({length: 256}, (_, i) => 'instance u'+i+' Unit').join('\n');
+  const instances = Array.from({length: 1024}, (_, i) => 'instance u'+i+' Unit').join('\n');
   const max = file('max.fab', unit + instances);
-  assert.equal(trace(max, '--edges', 1).nodes[255].name, 'u255.x');
+  assert.equal(trace(max, '--edges', 1).nodes[1023].name, 'u1023.x');
   reject('check', file('too-many.fab', unit + instances + '\ninstance extra Unit'));
 
+
+  // Each operand occupies a different 256-node page. Include indices
+  // 256 and 257, previously the missing-name and private-name sentinels.
+  const wiring = Array.from({length:1024}, (_, i) => 'n'+i+' 1 const 0');
+  wiring[1] = 'n1 1 reg 0 n256';
+  wiring[256] = 'n256 1 const 1';
+  wiring[257] = 'n257 1 input';
+  wiring[512] = 'n512 8 rom n257';
+  wiring[513] = 'n513 1 bit n512 0';
+  wiring[1023] = 'n1023 1 input';
+  wiring[0] = 'n0 1 ram n2 n257 n513 n1023';
+  const bigBoard = file('pages.fab', wiring.join('\n'));
+  const encoded = run('build', bigBoard);
+  assert.equal(encoded.length, 45064);
+  assert.equal(encoded.toString('ascii', 0, 4), 'FAB3');
+  assert.deepEqual([...encoded.subarray(11, 16)], [2, 1, 1, 255, 0xe4]);
+  const pages = file('pages.fabc', encoded);
+  assert.deepEqual(run('build', pages), encoded);
+  const pageDrives = ['--edges', 5, '--rom', file('pair.rom', Buffer.of(1,0)),
+    '--set', 0, 'n1023', 1, '--set', 2, 'n257', 1, '--panel', 'n513', 1, 1];
+  const pageRun = trace(pages, ...pageDrives);
+  assert.deepEqual(pageRun.nodes[0].args, [2,257,513,1023]);
+  assert.deepEqual(pageRun.edges.map(e => e.after[0]), [0,1,1,1,1]);
+  assert.equal(pageRun.edges[0].after[1], 1);
+  compareWasm(pages, ...pageDrives);
+  const corrupt = (bytes, index, value) => {
+    const changed = Buffer.from(bytes);
+    changed[index] = value;
+    reject('check', file('malformed.fabc', changed));
+  };
+  corrupt(encoded, 3, 50); // FAB2 cannot carry 1,024 nodes.
+  corrupt(bytes, 3, 51);   // FAB3 is noncanonical on a small board.
+  corrupt(encoded, 8+44+7, 0x41); // high bits of unused register operand d
+  corrupt(encoded, 8+44+7, 0x05); // high bits of unused register operand b
+  corrupt(encoded, 5, 5);         // 1,280 signals
+  const justWide = file('257.fab', Array.from({length:257}, (_,i) =>
+    i ? 'n'+i+' 1 const 0' : 'n0 1 buf n256').join('\n'));
+  const firstWide = run('build', justWide);
+  assert.equal(firstWide.toString('ascii', 0, 4), 'FAB3');
+  assert.equal(firstWide[15], 1);
+  corrupt(firstWide, 11, 1); // n257 is out of range
+  corrupt(firstWide, 3, 49);
+
+  compareWasm('samples/life/board.fab', '--edges', 96, '--set', 32, 'pause', 1, '--set', 48, 'pause', 0,
+    '--set', 76, 'reset', 1, '--set', 77, 'reset', 0, '--framebuffer', 'screen', 16, 16);
 
   // Registered reads return the old word on collision. Switching banks
   // must preserve the previous contents even at the same address.
@@ -334,7 +380,7 @@ try {
   compareWasm(feedback);
 
   // Maximum node count, many independent banks. No implicit ROM or drivers.
-  const many = Array.from({length: 255}, (_, i) => 'bank'+i+' 1 ram x x x x');
+  const many = Array.from({length: 1023}, (_, i) => 'bank'+i+' 1 ram x x x x');
   compareWasm(file('many.fab', ['x 1 input', ...many].join('\n')),
     '--set', 0, 'x', 1, '--edges', 3);
   compareWasm(counter, '--set', 10, 'reset', 1, '--set', 11, 'reset', 0);
@@ -342,7 +388,7 @@ try {
   const shifts = [0, 1, 2, 3, 4, 31, 32, 33, 2**31, 2**32-1];
   compareWasm('tests/rtl/operators.fab', '--rom', ramp, '--set', 0, 'small', 7,
     '--set', 1, 'address', 255, ...shifts.flatMap((n, i) => ['--set', i, 'module', n]));
-  const wide = Array.from({length: 255}, (_,i) => 'n'+i+' 32 shl x x');
+  const wide = Array.from({length: 1023}, (_,i) => 'n'+i+' 32 shl x x');
   compareWasm(file('limit.fab', ['x 32 input', ...wide].join('\n')), '--set', 0, 'x', 8, '--edges', 2);
 
   reject('check', file('cycle.fab', 'a 1 buf a'));

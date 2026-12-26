@@ -98,7 +98,7 @@
   .block.focus .box {stroke:#56d9b2}
   .block:hover .box,.block:focus-visible .box {stroke:#f1fbff;stroke-width:2}
   .block:focus {outline:none}
-  .slot:hover rect {fill:#303c4a}
+  .slot:hover rect,.slot:focus-visible rect {fill:#303c4a}
   .wire:hover .path {stroke-width:3;filter:brightness(1.4)}
   .wire.selected .path {stroke-width:3.8}
   .hud {position:absolute;left:14px;right:14px;top:12px;display:flex;align-items:center;justify-content:space-between;gap:12px;pointer-events:none}
@@ -519,19 +519,24 @@ function circuit(bytes) {
   const reader=new Reader(bytes),version=reader.magic();
   const sizeBytes=reader.take(4);
   const count=new DataView(sizeBytes.buffer,sizeBytes.byteOffset,4).getUint32(0,true);
-  check((version==='FAB1'||version==='FAB2') && count>0 && count<=256 && bytes.length===8+44*count,
-    'Invalid FAB circuit header.');
+  const wide=count>256;
+  check(count>0 && count<=1024 && bytes.length===8+44*count &&
+    (wide ? version==='FAB3' : version==='FAB1'||version==='FAB2'),'Invalid FAB circuit header.');
   const operations=['','input','const','reg','rom','buf','not','and','or','xor','add','sub','shl','shr','eq','lt','mux','bit','ram'];
   const arity=[0,0,0,1,1,1,1,2,2,2,2,2,2,2,2,2,3,1,4];
   const nodes=[],names=new Set();
   for(let i=0;i<count;i++) {
     const row=reader.take(44),[size,kind,width]=row,op=operations[kind];
     const literal=new DataView(row.buffer,row.byteOffset+8,4).getUint32(0,true);
-    const args=Array.from(row.subarray(3,3+arity[kind]));
+    // FAB3 uses the formerly reserved byte for the two high bits of
+    // each operand, starting with operand A in bits 1:0. Unused bits stay zero.
+    const args=Array.from(row.subarray(3,3+arity[kind]),
+      (low,slot)=>low|(((row[7]>>>(2*slot))&3)<<8));
     const name=String.fromCharCode(...row.subarray(12,12+size));
     check(op && size<=32 && /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(name) && !names.has(name)
       && width>=1 && width<=32 && args.every(index=>index<count)
-      && !row.subarray(3+args.length,8).some(Boolean) && !row.subarray(12+size).some(Boolean)
+      && (row[7]>>>(wide?2*args.length:0))===0 && !row.subarray(3+args.length,7).some(Boolean)
+      && !row.subarray(12+size).some(Boolean)
       && (op==='bit'||(['reg','const'].includes(op)?literal<2**width:literal===0)),
       'Invalid circuit signal at index '+i+'.');
     names.add(name);
@@ -551,7 +556,7 @@ function circuit(bytes) {
     }
     if(node.op==='bit')check(node.literal<a && node.width===1,'Invalid bit index.');
   }
-  check((version==='FAB2')===(words>0) && words<=4096,'Invalid circuit memory layout.');
+  check((wide || (version==='FAB2')===(words>0)) && words<=4096,'Invalid circuit memory layout.');
   return {nodes,romBytes};
 }
 // The circuit is flat on the wire. Only dotted paths carry instance
@@ -712,7 +717,13 @@ function readTrace(raw,name) {
   screenHistory=null;
   cursor=openingEdge();
   phase='after';
-  const changing=i=>trace.edges.some(e=>e.after[i]!==trace.edges[0].after[i]);
+  // Scan in recording order once, even if several probe heuristics
+  // need the same signal's activity.
+  const first=trace.edges[0].after,changed=new Uint8Array(first.length);
+  for(const {after} of trace.edges) {
+    for(let i=0;i<first.length;i++)if(after[i]!==first[i])changed[i]=1;
+  }
+  const changing=i=>changed[i];
   const channels=groups.map(g=>g.nodes.filter(i=>trace.nodes[i].op!=='const' && changing(i)));
   // Prefer memory outputs over their addresses, which often mirror counters.
   const defaults=channels.map(row=>row.find(i=>trace.nodes[i].op==='rom')??row[0]).filter(i=>i!=null);
@@ -737,7 +748,7 @@ $('open').onclick=$('choose').onclick=openPicker;
 async function loadFile(file) {
   if(!file) return;
   const v=++loadVersion;
-  if (file.size>64*1024*1024) return notify('Choose a trace up to 64 MiB.');
+  if (file.size>100*1024*1024) return notify('Choose a trace up to 100 MiB.');
   try {
     const raw=new Uint8Array(await file.arrayBuffer());
     if(v===loadVersion) readTrace(raw,file.name);
@@ -772,9 +783,14 @@ async function enableEngine(raw,original) {
     const {instance}=await WebAssembly.instantiate(data.wasm);
     if(trace!==original)return;
     const {memory,init,step}=instance.exports;
-    const rom=new Uint8Array(memory.buffer,2048,original.romBytes);
+    // The compiled module reserves two equal signal regions, then ROM.
+    // Only expose the actual signal count so replay and live snapshots
+    // cannot accidentally include padding between regions.
+    const count=original.nodes.length,stride=count>256?1024:256;
+    const after=new Uint32Array(memory.buffer,0,count);
+    const before=new Uint32Array(memory.buffer,4*stride,count);
+    const rom=new Uint8Array(memory.buffer,8*stride,original.romBytes);
     const media={name:'',bytes:data.media};
-    const values=new Uint32Array(memory.buffer,0,512);
     const drives=new Map();
     for(const [at,i,v] of data.inputs) {
       if(!Number.isInteger(at)||at<original.edges[0].edge||at>original.edges.at(-1).edge||
@@ -782,7 +798,7 @@ async function enableEngine(raw,original) {
       if(!drives.has(at))drives.set(at,new Map());
       drives.get(at).set(i,v);
     }
-    const candidate={inputs,init,step,values,drives,original,rom,media,originalMedia:media,edits:new Map()};
+    const candidate={inputs,init,step,after,before,drives,original,rom,media,originalMedia:media,edits:new Map()};
     // A mismatched backend, ROM or drive schedule must leave playback intact.
     replay(candidate,candidate.edits,media,original.edges);
     engine=candidate;
@@ -797,16 +813,14 @@ async function enableEngine(raw,original) {
   }
 }
 function replay(machine,edits,media,verifyRows) {
-  const {init,step,values,drives,original}=machine;
-  const after=values.subarray(0,original.nodes.length);
-  const before=values.subarray(256,256+original.nodes.length);
+  const {init,step,after,before,drives,original}=machine;
   const edges=[];
   check(machine.rom.length===media.bytes.length);
   machine.rom.set(media.bytes);
   init();
   for(const row of verifyRows??original.edges) {
-    for(const [i,v] of drives.get(row.edge)||[])values[i]=v;
-    for(const [i,v] of edits.get(row.edge)||[])values[i]=v;
+    for(const [i,v] of drives.get(row.edge)||[])after[i]=v;
+    for(const [i,v] of edits.get(row.edge)||[])after[i]=v;
     step();
     if(verifyRows) {
       for(let i=0;i<after.length;i++) {
@@ -856,14 +870,14 @@ function exitLive() {
 }
 function advanceLive(count) {
   if(!live || !count)return;
-  const {inputs,step,values}=engine;
-  const size=trace.nodes.length,rows=[];
+  const {inputs,step,after,before}=engine;
+  const rows=[];
   const next=trace.edges.at(-1).edge+1;
   try {
-    for(const i of inputs)values[i]=live.levels[i];
+    for(const i of inputs)after[i]=live.levels[i];
     for(let j=0;j<count;j++) {
       step();
-      rows.push({edge:next+j,before:values.slice(256,256+size),after:values.slice(0,size)});
+      rows.push({edge:next+j,before:before.slice(),after:after.slice()});
     }
     appendLive(rows);
     cursor=trace.edges.length-1;
@@ -1049,6 +1063,7 @@ function setupLiveInputs() {
   }
 }
 
+let signalRows=[],shownValues=null,shownSelection=null;
 function buildSignals() {
   const row=i=>{
     const node=trace.nodes[i];
@@ -1072,6 +1087,12 @@ function buildSignals() {
   } else {
     $('signals').innerHTML=groups.map(g=>section(pretty(g.name),g.nodes.length,g.nodes.map(row).join(''))).join('');
   }
+  signalRows=trace.nodes.map((node,i)=>{
+    const row=$('signal'+i);
+    return {row,value:row.querySelector('output'),pin:row.querySelector('[data-pin]'),name:node.name.toLowerCase()};
+  });
+  shownValues=shownSelection=null;
+  $('search').placeholder=signalRows.length>256?'Filter by name or #index':'Filter signals';
   $('signals').scrollTop=0;
 }
 $('signals').onclick=e=>{
@@ -1083,8 +1104,8 @@ $('signals').onclick=e=>{
   else if(target?.select!=null) selectSignal(Number(target.select));
 };
 $('search').oninput=()=>{
-  const q=$('search').value.toLowerCase();
-  trace.nodes.forEach((n,i)=>$('signal'+i).hidden=!n.name.toLowerCase().includes(q));
+  const q=$('search').value.trim().toLowerCase();
+  signalRows.forEach(({row,name},i)=>row.hidden=q.startsWith('#')?q!=='#'+i:!name.includes(q));
   for(const el of $('signals').querySelectorAll('details')) {
     const count=el.querySelectorAll('.signal:not([hidden])').length;
     el.hidden=count===0;
@@ -1097,7 +1118,7 @@ function updateInspector() {
   $('probe').textContent=node.name;
   $('probe').title=node.name;
   if(trace.scopes)$('probeScope').title='Open '+(node.scope||'board');
-  $('bitWidth').textContent=node.width+' bit';
+  $('bitWidth').textContent=(signalRows.length>256?'#'+selected+' · ':'')+node.width+' bit';
   const bits=read(selected).toString(2).padStart(node.width,'0');
   $('bits').innerHTML=Array.from(bits,(b,k)=>`<span class="${b==='1'?'lit':''}" title="Bit ${bits.length-k-1}">${b}</span>`).join('');
   const args=node.args.map(i=>`<button data-select="${i}">${trace.nodes[i].name}</button>`);
@@ -1432,9 +1453,15 @@ function scopeLayout() {
     else logic.push(i);
   }
   add(0,'Inputs',inputs);
+  // A column of many repeated parts would shrink the board to unreadable
+  // sizes. Keep their outgoing signals together, with one shortcut per row.
+  const siblings=scope.children.filter(child=>child!==display && !child.nodes.includes(pixels));
+  const summarize=siblings.length>=8;
+  if(summarize)layout.push({col:display?2:1,name:siblings.length+' instances',
+    nodes:siblings.flatMap(child=>child.nodes),siblings});
   for(const child of scope.children) {
     if(child===display)add(3,child.name,[...child.nodes,pixels],child.path);
-    else add(display?2:1,child.name,child.nodes,child.path);
+    else if(!summarize || child.nodes.includes(pixels))add(display?2:1,child.name,child.nodes,child.path);
   }
   const romOnly=logic.every(i=>trace.nodes[i].op==='rom');
   add(romOnly&&trace.panel?.words?0:display?1:2,romOnly?'ROM':'Logic',logic);
@@ -1500,6 +1527,11 @@ function placeBoard() {
     const outputs=new Set(wires.map(w=>w.signal));
     for(const group of layout) {
       if(group.external)continue;
+      if(group.siblings) {
+        group.rows=group.siblings.slice(0,16).map(child=>
+          child.nodes.find(i=>outputs.has(i))??child.local[0]??child.nodes[0]);
+        continue;
+      }
       const priority=i=>{
         const node=trace.nodes[i];
         if(node.scope===group.path && ['reg','ram','rom'].includes(node.op))return 3;
@@ -1514,7 +1546,9 @@ function placeBoard() {
   let k=0;
   for(let x=0;x<cols;x++) {
     const len=columns?layout.filter(g=>g.col===columns[x]).length:Math.ceil((layout.length-k)/(cols-x));
-    const pitch=trace.panel?.words && layout.slice(k,k+len).some(g=>g.nodes.includes(trace.panel.signal))?274:rowPitch;
+    const column=layout.slice(k,k+len);
+    const pitch=column.some(g=>g.siblings)?430:
+      trace.panel?.words && column.some(g=>g.nodes.includes(trace.panel.signal))?274:rowPitch;
     for(let r=0;r<len;r++,k++) {
       const {name,nodes,path,external}=layout[k];
       const kinds=nodes.map(i=>trace.nodes[i].op);
@@ -1522,6 +1556,11 @@ function placeBoard() {
       const detail=flat||!!(columns&&path==null&&nodes.length===1&&!nodes.includes(trace.panel?.signal));
       const title=detail&&columns?trace.nodes[nodes[0]].leaf:flat||columns?name:pretty(name);
       const item=block(k,title,nodes,role,colPitch*x,(r-(len-1)/2)*pitch,detail);
+      if(layout[k].siblings) {
+        item.rows=layout[k].rows;
+        item.paths=layout[k].siblings.map(child=>child.path);
+        item.h=64+26*item.rows.length;
+      }
       item.path=path;
       item.external=external;
       item.prefix=columns?((path??scopePath)?(path??scopePath)+'.':''):name+'_';
@@ -1640,9 +1679,10 @@ function blockSvg(b) {
     const name=b.detail?'value':b.panel&&trace.panel.words?'Read data':
       n.name.startsWith(prefix)?n.name.slice(prefix.length):n.name;
     const y=slotY(b,k);
-    body+=`<g class="slot" data-signal="${i}" transform="translate(0 ${y})"><title>${n.name}</title>
+    const open=b.paths?`data-path="${b.paths[k]}" role="button" tabindex="0" aria-label="Open ${b.paths[k]}"`:'';
+    body+=`<g class="slot" data-signal="${i}" ${open} transform="translate(0 ${y})"><title>${n.name}</title>
       <rect x="6" width="202" height="25" rx="4" fill="transparent"/>
-      <text x="15" y="17" fill="#b4c2d2" font-size="13">${short(name,n.width>16?12:16)}</text>
+      <text x="15" y="17" fill="#b4c2d2" font-size="13">${short((b.paths?'› ':'')+name,n.width>16?12:16)}</text>
       <text x="199" y="17" text-anchor="end" font-size="14" class="value"></text></g>`;
   }
   return `<g class="block" tabindex="0" role="button" aria-label="${action}" data-group="${b.i}" ${route}
@@ -1699,20 +1739,26 @@ function showGroup(group,focused=false) {
 }
 function drawBoard() {
   const color=i=>trace.nodes[i].width>1?'#85baff':read(i)?highlight:'#536477';
+  const changed=i=>read(i)!==geometry.values?.[i] || (selected===i)!==(geometry.selected===i);
   geometry.links.forEach((link,k)=>{
     const i=wires[k].signal;
+    if(!changed(i))return;
     link.style.color=color(i);
     link.classList.toggle('selected',i===selected);
     link.querySelector('title').textContent=trace.nodes[i].name+'  '+val(i,read(i));
   });
-  geometry.blocks.forEach((el,k)=>el.classList.toggle('focus',blocks[k].ids.includes(selected)));
+  if(geometry.selected!==selected)
+    geometry.blocks.forEach((el,k)=>el.classList.toggle('focus',blocks[k].ids.includes(selected)));
   geometry.slots.forEach(el=>{
     const i=+el.dataset.signal;
+    if(!changed(i))return;
     const value=el.querySelector('.value');
     value.textContent=val(i,read(i));
     value.setAttribute('fill',read(i)||trace.nodes[i].width>1?color(i):muted);
     el.querySelector('rect').setAttribute('fill',i===selected?'#24403e':'transparent');
   });
+  geometry.selected=selected;
+  geometry.values=edge()[phase];
   geometry.frames.forEach(paintFrame);
   geometry.pixels.forEach((el,k)=>el.style.display=((panelValue()>>>(geometry.pixels.length-1-k))&1)?'':'none');
 }
@@ -1770,6 +1816,10 @@ function inspectBlock(block) {
   selectSignal(i);
   if(activeGroup==null)showGroup(i);
 }
+function inspectRow(row) {
+  selectSignal(+row.dataset.signal);
+  if(row.dataset.path)openScope(row.dataset.path);
+}
 $('board').onpointerup=e=>{
   if(!drag||drag.point!==e.pointerId)return;
   const {target,moved}=drag;
@@ -1777,12 +1827,13 @@ $('board').onpointerup=e=>{
   if(moved)return;
   if(target.matches('canvas[data-column]'))return inspectPixel(target,e);
   const row=target.closest('[data-signal]'),block=target.closest('[data-group]');
-  if(row)selectSignal(+row.dataset.signal);else if(block)inspectBlock(block);
+  if(row)inspectRow(row);else if(block)inspectBlock(block);
 };
 function endDrag(){drag=null;$('board').classList.remove('panning')}
 $('board').onpointercancel=endDrag;
 $('board').onkeydown=e=>{
   if(e.key==='Enter'&&e.target.hasAttribute('data-group')) inspectBlock(e.target);
+  if(e.key==='Enter'&&e.target.hasAttribute('data-signal')) inspectRow(e.target);
 };
 
 // Each column represents one edge. Only draw visible edges so the cost
@@ -1800,7 +1851,7 @@ function buildLabels() {
       <button class="icon" data-remove="${i}" title="Remove waveform" aria-label="Remove ${trace.nodes[i].name}">${icon('x',13)}</button>
     </div>`).join('');
   trace.nodes.forEach((n,i)=>{
-    const pin=$('signal'+i).querySelector('[data-pin]');
+    const {pin}=signalRows[i];
     pin.setAttribute('aria-pressed',pins.includes(i));
     pin.title=(pins.includes(i)?'Remove waveform for ':'Plot ')+n.name;
     pin.setAttribute('aria-label',pin.title);
@@ -1898,17 +1949,26 @@ function refresh() {
   $('wave').setAttribute('aria-valuemin',trace.edges[0].edge);
   $('wave').setAttribute('aria-valuemax',trace.edges.at(-1).edge);
   for(const p of ['after','before'])$(p).setAttribute('aria-pressed',p===phase);
-  trace.nodes.forEach((n,i)=>{
-    const row=$('signal'+i);
-    row.classList.toggle('selected',i===selected);
-    row.querySelector('output').textContent=val(i,read(i));
-  });
+  // Samples are immutable. Skip DOM work for unchanged rows, including
+  // when selecting a signal without changing the current edge.
+  const values=edge()[phase];
+  if(values!==shownValues) {
+    for(let i=0;i<signalRows.length;i++) {
+      if(shownValues?.[i]!==values[i])signalRows[i].value.textContent=val(i,values[i]);
+    }
+  }
+  if(shownSelection!==selected) {
+    signalRows[shownSelection]?.row.classList.remove('selected');
+    signalRows[selected].row.classList.add('selected');
+  }
+  if(shownSelection!==selected || shownValues?.[selected]!==values[selected])updateInspector();
+  shownSelection=selected;
+  shownValues=values;
   for(const label of $('labels').children) {
     const i=+label.dataset.label;
     label.classList.toggle('active',i===selected);
     label.querySelector('output').textContent=val(i,read(i));
   }
-  updateInspector();
   if(!$('memory').hidden)drawMemory();
   else if(activeGroup!=null&&activeGroup!==selected)showGroup(selected);
   else drawBoard();
