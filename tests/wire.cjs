@@ -90,15 +90,11 @@ function circuit(nodes) {
 function readTrace(bytes) {
   const r = new Reader(bytes, 'FTR1');
   const [fab, count, panel, width, height] = r.record('buuuu');
-  const size = fab.readUInt32LE(4), groups = [], edges = [];
+  const size = fab.readUInt32LE(4), edges = [];
   assert(size > 0 && size <= 256 && fab.length === 8 + 44 * size);
   const nodes = Array.from({length: size}, (_, i) => {
     const start = 8 + 44 * i, row = fab.subarray(start, start + 44);
     const name = row.toString('ascii', 12, 12 + row[0]);
-    const delimiter = name.indexOf('_');
-    const prefix = delimiter > 0 ? name.slice(0, delimiter) : 'signals';
-    if (prefix !== groups.at(-1)?.name) groups.push({name: prefix, nodes: []});
-    groups.at(-1).nodes.push(i);
     const args = [...row.subarray(3, 3 + arity[row[1]])];
     return {name, width: row[2], op: ops[row[1]], args, literal: row.readUInt32LE(8)};
   });
@@ -110,7 +106,7 @@ function readTrace(bytes) {
     edges.push({edge, before, after});
   }
   r.end();
-  const result = {nodes, groups, edges};
+  const result = {nodes, edges};
   if (panel) result.panel = {signal: panel - 1, width, height};
   else assert(!width && !height, 'dimensions without panel');
   return result;

@@ -1,3 +1,4 @@
+use design.omg;
 use {fabrica_circuit}/circuit.omg as ir;
 use {omega}/language/core/collections/slice.omg;
 use tokens.omg;
@@ -9,6 +10,8 @@ public data Diagnostic [copy] {
     line: u64;
 }
 
+// find() uses MAX_NODES for a missing name. Keep visibility errors distinct.
+const PRIVATE_SIGNAL: u64 = 257;
 const MALFORMED: u8 = 240u8;
 const BAD_NAME: u8 = 241u8;
 const BAD_WIDTH: u8 = 242u8;
@@ -30,11 +33,13 @@ public machine reason(
         code == BAD_LITERAL -> "expected an unsigned decimal literal in the 32-bit range",
         code == UNDECLARED -> "unknown signal",
         code == TOO_LARGE -> "too many signals",
-        _ -> |ir|::reason(code)
+        _ -> |design|::reason(code)
     }
 }
 
 data References [copy] {
+    prefix: |ir|::Name;
+    exported: bool8;
     line: u64;
     a: |tokens|::Span;
     b: |tokens|::Span;
@@ -42,8 +47,27 @@ data References [copy] {
     d: |tokens|::Span;
 }
 
-// Compile into caller-supplied scratch space. On error neither a partial
-// circuit nor an old plan is visible through the active counts.
+// Instance bodies reuse the same parsed definition and expand at their
+// declaration site. Ports become buffers in the child so their width
+// and wiring are checked by the same verifier as authored buffers.
+data Frame [copy] {
+    scope: u64;
+    cursor: u64;
+    prefix: |ir|::Name;
+    port: u64;
+    line: u64;
+}
+
+data Stack {
+    frames: [Frame; 17];
+    calls: [|tokens|::Line; 17];
+    depth: u64;
+    active: [bool8; 257];
+}
+
+// There are at most sixteen instance segments in a 32-byte path. A
+// component must export a local signal, so a valid expansion visits at
+// most 256 nonempty instances. The source walk uses a bounded worklist.
 public machine compile(
     source: @[u8],
     board: @mutable |ir|::Circuit,
@@ -51,62 +75,261 @@ public machine compile(
 ) -> Diagnostic {
     board.count = 0;
     $plan = |ir|::Plan { .. };
-    mutable refs: [References; 256];
-    let parsed: Diagnostic = declarations(source, board, @mutable refs[..], 0, 1);
-    let result: Diagnostic = match parsed.code != 0 {
-        true -> parsed,
-        false -> resolve(source, board, @refs[..], 0)
+    mutable doc: |design|::Design;
+    let parsed: |design|::Issue = |design|::collect(source, @mutable doc, 0, 1, 0);
+    mutable visited: [bool8; 257];
+    let result: Diagnostic = match parsed.code == 0u8 {
+        true -> roots(source, @doc, board, plan, @mutable visited[..], 0),
+        false -> Diagnostic { code: parsed.code, line: parsed.line }
     };
-    let checked: Diagnostic = match result.code != 0 {
-        true -> result,
-        false -> {
-            let issue: |ir|::Issue = |ir|::verify(board, plan);
-            let line: u64 = match issue.code != 0 && issue.index < board.count && issue.index < refs.length {
-                true -> refs[issue.index].line,
-                false -> 0
-            };
-            Diagnostic { code: issue.code, line: line }
-        }
-    };
-    match checked.code != 0 {
+    match result.code != 0u8 {
         true -> {
             board.count = 0;
             $plan = |ir|::Plan { .. };
         },
         false -> {}
     };
-    checked
+    result
 }
 
-machine declarations(
+// Check definitions outside the board as independent roots too. Unused
+// declarations cannot hide a malformed instruction or recursive instance.
+machine roots(
     source: @[u8],
+    doc: @|design|::Design,
     board: @mutable |ir|::Circuit,
-    refs: @mutable [References],
-    start: u64,
-    line_number: u64
+    plan: @mutable |ir|::Plan,
+    visited: @mutable [bool8],
+    root: u64
 ) -> Diagnostic
-    terminates by source.length -| start {
-    transition start >= source.length {
-        true -> Diagnostic { .. },
-        false -> {
-            mutable line: |tokens|::Line;
-            let next: u64 = |tokens|::read_line(source, start, @mutable line);
-            let slot: u64 = board.count;
-            let code: u8 = match {
-                next <= start -> MALFORMED,
-                line.count == 0 -> 0u8,
-                line.count < 3 -> MALFORMED,
-                slot >= refs.length || slot >= board.nodes.length -> TOO_LARGE,
-                _ -> {
-                    let error: u8 = parse(source, @line, @mutable board.nodes[slot], @mutable refs[slot]);
-                    refs[slot].line = line_number;
-                    board.count = slot + 1;
-                    error
+    terminates by visited.length -| root {
+    transition {
+        root > doc.count || root >= visited.length -> Diagnostic { .. },
+        visited[root] -> roots(source, doc, board, plan, visited, root + 1),
+        _ -> {
+            let result: Diagnostic = match root == 0 {
+                true -> elaborate(source, doc, board, plan, visited, root),
+                false -> {
+                    mutable scratch: |ir|::Circuit;
+                    mutable schedule: |ir|::Plan;
+                    elaborate(source, doc, @mutable scratch, @mutable schedule, visited, root)
                 }
             };
+            transition result.code == 0u8 {
+                true -> roots(source, doc, board, plan, visited, root + 1),
+                false -> result
+            }
+        }
+    }
+}
+
+machine elaborate(
+    source: @[u8],
+    doc: @|design|::Design,
+    board: @mutable |ir|::Circuit,
+    plan: @mutable |ir|::Plan,
+    visited: @mutable [bool8],
+    root: u64
+) -> Diagnostic {
+    mutable refs: [References; 256];
+    mutable stack: Stack;
+    transition root < doc.scopes.length && root < stack.active.length && root < visited.length {
+        false -> Diagnostic { code: 221u8, .. },
+        true -> {
+            stack.active[root] = true;
+            visited[root] = true;
+            stack.frames[0].scope = root;
+            stack.frames[0].cursor = doc.scopes[root].first;
+            let expanded: Diagnostic = expand(source, doc, board, @mutable refs[..], @mutable stack, visited, 2048);
+            let result: Diagnostic = match expanded.code == 0u8 {
+                true -> resolve(source, board, @refs[..], 0),
+                false -> expanded
+            };
+            transition result.code == 0u8 {
+                false -> result,
+                true -> {
+                    let issue: |ir|::Issue = |ir|::verify(board, plan);
+                    let line: u64 = match issue.code != 0u8 && issue.index < board.count && issue.index < refs.length {
+                        true -> refs[issue.index].line,
+                        false -> 0
+                    };
+                    Diagnostic { code: issue.code, line: line }
+                }
+            }
+        }
+    }
+}
+
+machine expand(
+    source: @[u8],
+    doc: @|design|::Design,
+    board: @mutable |ir|::Circuit,
+    refs: @mutable [References],
+    stack: @mutable Stack,
+    visited: @mutable [bool8],
+    fuel: u64
+) -> Diagnostic
+    terminates by fuel {
+    let depth: u64 = stack.depth;
+    transition {
+        fuel == 0 || depth >= stack.frames.length -> Diagnostic { code: TOO_LARGE, .. },
+        _ -> {
+            let frame: Frame = stack.frames[depth];
+            let cursor: u64 = frame.cursor;
+            let scope: u64 = frame.scope;
             transition {
-                code != 0 || next <= start -> Diagnostic { code: code, line: line_number },
-                _ -> declarations(source, board, refs, next, line_number +| 1)
+                cursor >= doc.rows.length || scope >= doc.scopes.length || scope >= stack.active.length -> Diagnostic { code: 221u8, .. },
+                cursor == 0 && depth == 0 -> Diagnostic { .. },
+                cursor == 0 -> {
+                    stack.active[scope] = false;
+                    stack.depth = depth - 1;
+                    expand(source, doc, board, refs, stack, visited, fuel - 1)
+                },
+                _ -> {
+                    let row: |design|::Row = doc.rows[cursor];
+                    stack.frames[depth].cursor = row.next;
+                    let code: u8 = match row.form {
+                        |design|::INSTANCE -> enter(source, doc, row, stack, visited),
+                        |design|::OUTPUT -> {
+                            let slot: u64 = |design|::find(source, doc, |tokens|::text(source, row.name), doc.scopes[scope].first, false);
+                            match slot > 0 && slot < doc.rows.length && doc.rows[slot].form == 0u8 {
+                                true -> 0u8,
+                                false -> 213u8
+                            }
+                        },
+                        _ -> emit(source, doc, row, board, refs, stack)
+                    };
+                    transition code == 0u8 {
+                        false -> Diagnostic { code: code, line: row.line },
+                        true -> expand(source, doc, board, refs, stack, visited, fuel - 1)
+                    }
+                }
+            }
+        }
+    }
+}
+
+machine enter(
+    source: @[u8],
+    doc: @|design|::Design,
+    row: |design|::Row,
+    stack: @mutable Stack,
+    visited: @mutable [bool8]
+) -> u8 {
+    mutable line: |tokens|::Line;
+    _ = |tokens|::read_line(source, row.offset, @mutable line);
+    let scope: u64 = |design|::lookup(source, doc, |tokens|::text(source, line.words[2]), 1);
+    let depth: u64 = stack.depth;
+    mutable prefix: |ir|::Name;
+    transition {
+        scope == 0 || scope >= doc.scopes.length || scope >= stack.active.length || scope >= visited.length -> 215u8,
+        stack.active[scope] -> 217u8,
+        doc.scopes[scope].inputs != line.count -| 3 -> 216u8,
+        depth >= stack.frames.length || depth + 1 >= stack.frames.length || depth + 1 >= stack.calls.length -> 218u8,
+        !join(stack.frames[depth].prefix, |tokens|::text(source, row.name), @mutable prefix) -> 218u8,
+        _ -> {
+            stack.depth = depth + 1;
+            stack.active[scope] = true;
+            visited[scope] = true;
+            stack.calls[depth + 1] = line;
+            stack.frames[depth + 1] = Frame {
+                scope: scope,
+                prefix: prefix,
+                cursor: doc.scopes[scope].first,
+                line: row.line,
+                ..
+            };
+            0u8
+        }
+    }
+}
+
+machine join(
+    prefix: |ir|::Name,
+    local: @[u8],
+    name: @mutable |ir|::Name
+) -> bool8 {
+    let n: u64 = prefix.length;
+    let start: u64 = match n == 0 {
+        true -> 0,
+        false -> n +| 1
+    };
+    transition {
+        n >= name.bytes.length || start > name.bytes.length || local.length > name.bytes.length - start -> false,
+        _ -> {
+            $name = prefix;
+            match n > 0 {
+                true -> {
+                    name.bytes[n] = 46u8;
+                },
+                false -> {}
+            };
+            name.length = start +| local.length;
+            |slice|::copy_range::<u8>(local, @mutable name.bytes[..], 0, start, local.length)
+        }
+    }
+}
+
+machine emit(
+    source: @[u8],
+    doc: @|design|::Design,
+    row: |design|::Row,
+    board: @mutable |ir|::Circuit,
+    refs: @mutable [References],
+    stack: @mutable Stack
+) -> u8 {
+    let depth: u64 = stack.depth;
+    let slot: u64 = board.count;
+    mutable line: |tokens|::Line;
+    _ = |tokens|::read_line(source, row.offset, @mutable line);
+    transition {
+        slot >= refs.length || slot >= board.nodes.length || depth >= stack.frames.length -> TOO_LARGE,
+        _ -> {
+            let frame: Frame = stack.frames[depth];
+            let local: @[u8] = |tokens|::text(source, row.name);
+            let code: u8 = parse(source, @line, @mutable board.nodes[slot], @mutable refs[slot]);
+            transition {
+                code != 0u8 -> code,
+                frame.scope >= doc.scopes.length -> 221u8,
+                !join(frame.prefix, local, @mutable board.nodes[slot].name) -> 218u8,
+                _ -> {
+                    board.count = slot + 1;
+                    refs[slot].prefix = frame.prefix;
+                    refs[slot].line = row.line;
+                    refs[slot].exported = |design|::find(source, doc, local, doc.scopes[frame.scope].first, true) != 0;
+                    transition board.nodes[slot].kind == |ir|::OP_INPUT && depth > 0 {
+                        false -> 0u8,
+                        true -> bind_input(stack, @mutable board.nodes[slot], @mutable refs[slot])
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Bind the input at its instance site. Its actual argument belongs to the
+// parent scope, and any resulting port error points to the instance line.
+machine bind_input(
+    stack: @mutable Stack,
+    node: @mutable |ir|::Node,
+    refs: @mutable References
+) -> u8 {
+    let depth: u64 = stack.depth;
+    transition {
+        depth == 0 || depth >= stack.calls.length || depth >= stack.frames.length -> 216u8,
+        _ -> {
+            let port: u64 = stack.frames[depth].port;
+            let arg: u64 = port +| 3;
+            transition arg < stack.calls[depth].count && arg < stack.calls[depth].words.length && depth - 1 < stack.frames.length {
+                false -> 216u8,
+                true -> {
+                    stack.frames[depth].port = port +| 1;
+                    node.kind = |ir|::OP_BUF;
+                    refs.a = stack.calls[depth].words[arg];
+                    refs.prefix = stack.frames[depth - 1].prefix;
+                    refs.line = stack.frames[depth].line;
+                    0u8
+                }
             }
         }
     }
@@ -130,7 +353,6 @@ machine parse(
     node: @mutable |ir|::Node,
     refs: @mutable References
 ) -> u8 {
-    let name: @[u8] = |tokens|::text(source, line.words[0]);
     let width: u64 = |tokens|::decimal(|tokens|::text(source, line.words[1]));
     let op: u8 = operation(|tokens|::text(source, line.words[2]), |ir|::OP_INPUT);
     let arity: u64 = |ir|::arity(op);
@@ -139,7 +361,6 @@ machine parse(
         false -> 0
     };
     transition {
-        !|ir|::name_is_valid(name) -> BAD_NAME,
         width == 0 || width > 32 -> BAD_WIDTH,
         op == 0 -> BAD_KIND,
         line.count != 3 +| arity +| literal_count -> BAD_ARITY,
@@ -149,19 +370,10 @@ machine parse(
                 literal_count == 1 -> |tokens|::decimal(|tokens|::text(source, line.words[3])),
                 _ -> 0
             };
-            mutable key: |ir|::Name;
             transition {
                 literal >= |tokens|::INVALID -> BAD_LITERAL,
-                !|slice|::copy_range::<u8>(name, @mutable key.bytes[..], 0, 0, name.length) -> BAD_NAME,
                 _ -> {
-                    key.length = name.length;
-                    $node = |ir|::Node {
-                        name: key,
-                        width: width as u32,
-                        kind: op,
-                        literal: literal,
-                        ..
-                    };
+                    $node = |ir|::Node { width: width as u32, kind: op, literal: literal, .. };
                     refs.a = match op == |ir|::OP_REG {
                         true -> line.words[4],
                         false -> line.words[3]
@@ -189,11 +401,12 @@ machine resolve(
         _ -> {
             let pending: References = refs[slot];
             let arity: u64 = |ir|::arity(board.nodes[slot].kind);
-            let a: u64 = operand(source, board, pending.a, arity >= 1);
-            let b: u64 = operand(source, board, pending.b, arity >= 2);
-            let c: u64 = operand(source, board, pending.c, arity >= 3);
-            let d: u64 = operand(source, board, pending.d, arity >= 4);
+            let a: u64 = operand(source, board, refs, pending.prefix, pending.a, arity >= 1);
+            let b: u64 = operand(source, board, refs, pending.prefix, pending.b, arity >= 2);
+            let c: u64 = operand(source, board, refs, pending.prefix, pending.c, arity >= 3);
+            let d: u64 = operand(source, board, refs, pending.prefix, pending.d, arity >= 4);
             transition {
+                a == PRIVATE_SIGNAL || b == PRIVATE_SIGNAL || c == PRIVATE_SIGNAL || d == PRIVATE_SIGNAL -> Diagnostic { code: 219u8, line: pending.line },
                 a >= board.count || b >= board.count || c >= board.count || d >= board.count -> Diagnostic { code: UNDECLARED, line: pending.line },
                 _ -> {
                     board.nodes[slot].a = a;
@@ -205,16 +418,49 @@ machine resolve(
             }
         }
     }
+}
 
-    machine operand(
-        source: @[u8],
-        board: @|ir|::Circuit,
-        span: |tokens|::Span,
-        required: bool8
-    ) -> u64 {
-        transition required {
-            true -> |ir|::find(board, |tokens|::text(source, span)),
-            false -> 0
+// A local reference names a sibling in this scope. One path separator
+// crosses a child boundary and requires a declared output on that child.
+machine dots(
+    name: @[u8],
+    i: u64,
+    count: u64
+) -> u64
+    requires i <= name.length
+    terminates by name.length - i {
+    transition {
+        i == name.length || count > 1 -> count,
+        name[i] == 46u8 -> dots(name, i + 1, count +| 1),
+        _ -> dots(name, i + 1, count)
+    }
+}
+
+machine operand(
+    source: @[u8],
+    board: @|ir|::Circuit,
+    refs: @[References],
+    prefix: |ir|::Name,
+    span: |tokens|::Span,
+    required: bool8
+) -> u64 {
+    let raw: @[u8] = |tokens|::text(source, span);
+    mutable name: |ir|::Name;
+    transition {
+        !required -> 0,
+        raw.length > 32 || !join(prefix, raw, @mutable name) -> |ir|::MAX_NODES,
+        _ -> {
+            let n: u64 = name.length;
+            let index: u64 = match n <= name.bytes.length {
+                true -> |ir|::find(board, @name.bytes[..n]),
+                false -> |ir|::MAX_NODES
+            };
+            let levels: u64 = dots(raw, 0, 0);
+            match {
+                levels == 0 -> index,
+                levels == 1 && index < refs.length && refs[index].exported -> index,
+                _ -> PRIVATE_SIGNAL
+            }
         }
     }
 }

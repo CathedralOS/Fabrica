@@ -38,7 +38,7 @@ Each record is one length-prefixed blob. Its body begins with era zero followed 
 | Engine | 1 | Blob | ROM bytes, empty when absent |
 | Engine | 2 | Packed | Ordered triples of edge, zero-based input index and value |
 
-Each phase contains one value per signal in declaration order. The viewer derives display groups from adjacent names with the same prefix before the first underscore. The circuit bytes remain the only source of signal definitions.
+Each phase contains one value per signal in declaration order. The viewer reconstructs [nested instances](components.md) from dotted paths. On flat boards it groups adjacent names with the same prefix before the first underscore. The circuit bytes remain the only source of signal definitions.
 
 For example, an edge numbered 0 with one signal changing from 127 to 128 encodes as `0A 00 00 00 01 01 7F 02 02 80 01` in hexadecimal. The initial `0A` is the ten-byte body length. The final two bytes encode 128.
 
