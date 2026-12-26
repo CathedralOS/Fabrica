@@ -66,6 +66,7 @@ test: all cartridges
 	node tests/cartridges.mjs build/cartridges/omega-program
 	node tests/cli.mjs $(FABRICA)
 	node tests/breakpoints.mjs $(FABRICA)
+	node tests/segments.mjs $(FABRICA)
 	node tests/sprite_unit.mjs $(FABRICA)
 	node tests/sprites.mjs $(FABRICA)
 	node tests/display_bus.mjs $(FABRICA)
@@ -84,6 +85,7 @@ test-viewer: demo
 	node tests/sprites.cjs build/sprites.html
 	node tests/scrolling.cjs build/scrolling.html
 	node tests/live.cjs $(FABRICA) build/handheld.html
+	node tests/save.cjs $(FABRICA) build/handheld.html
 
 compare-omega: all
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh $(SPRITES)/board.fab $(SPRITES)/program.rom

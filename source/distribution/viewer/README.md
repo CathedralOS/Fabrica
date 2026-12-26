@@ -2,7 +2,7 @@
 
 Open `index.html` in a browser and choose a binary `.ftrace` file, or drop it on the window. Files stay in the browser. A standalone HTML export opens its embedded trace immediately. When served over HTTP without an embedded trace, the viewer tries to load a sibling `example.ftrace` once.
 
-Imported recordings open in playback mode. Standalone exports can also include a compiled circuit for experimenting with inputs and ROM contents. All changes stay in memory.
+Imported recordings open in playback mode. Standalone exports can also include a compiled circuit for experimenting with inputs and ROM contents. Changes stay in memory until you save a recording.
 
 - **Board** shows signal groups and their connections. Each wire represents one signal reaching a group, even when several operations there read it. Hover for its name and value. Drag to pan, scroll to zoom, and press **F** to fit.
 - **Logic** shows the selected signal between its operands and consumers. Select a connected signal to follow it or press **Esc** to return to the board.
@@ -20,7 +20,7 @@ Open the [sprite board](../../../samples/sprites/README.md). At the first pictur
 ![The collision signal at edge 890 with both sprite masks and the next matching edge marked above the waveforms](breakpoint.png)
 
 - **Equals** checks the value at each edge. Use decimal, hexadecimal (`0x`) or binary (`0b`). Consecutive equal values each count as a match.
-- **Changes** compares consecutive samples of the same signal in the same phase. **Rises** and **Falls** restrict that comparison to 0 → 1 and 1 → 0 on a one-bit signal. The first sample in a recording has no previous value.
+- **Changes** compares consecutive samples of the same signal in the same phase. **Rises** and **Falls** restrict that comparison to 0 → 1 and 1 → 0 on a one-bit signal. Edge zero has no previous value. A saved segment includes the preceding sample for this comparison.
 - **Before edge** shows the settled values that drove the write or register update. **After edge** shows the result. Either way, the clock edge completes. For example, `collision` first rises after edge 889 and is still high before edge 890.
 
 The arrows beside the breakpoint search strictly earlier or later samples in the available history. They never wrap or advance the live clock. The waveform ruler marks matches even when the signal has no waveform slot.
@@ -43,13 +43,13 @@ Choose **RAM** to inspect a memory signal. Select a bank in the dropdown or choo
 
 Each bank shows the contents at the selected phase. The read address is sampled before the edge. **Data out** shows the recorded output at the selected phase. On an edge that reads and writes the same address, the output receives the old value while the stored word changes to the new value.
 
-Traces starting at edge 0 begin with zeroed memory. In later captures, **?** marks words whose values are unknown until a completed read or write establishes them. **Last write** only includes writes in the recording.
+Traces starting at edge 0 begin with zeroed memory. Saved segments include all memory contents before the first visible edge. **Last write** shows the most recent write in the file, including the preceding edge if it wrote to this bank. In older partial captures without a snapshot, **?** marks unknown words until a completed read or write establishes them.
 
 ## RAM framebuffers
 
 A framebuffer shows a monochrome image stored in RAM. For example, `--framebuffer screen 16 16` on the [handheld board](../../../samples/handheld/) displays the first 32 bytes of the `screen` RAM. Each row uses two bytes, with the most significant bit on the left. Choose **Display** to fit the image to the workspace. You can zoom, pan and click a pixel to inspect its word in **RAM**.
 
-The viewer opens on the first complete nonblank frame, once every visible word has been written. For an incomplete recording it falls back to the first lit image, or the first edge if the screen stays blank. The panel always reflects storage after the selected edge, including writes on that edge. The signal value and waveform show the RAM read port in the selected phase. In partial captures unknown words appear gray.
+Saved segments open at their first visible edge. For a full recording, the viewer opens on the first complete nonblank frame, once every visible word has been written. For an incomplete recording it falls back to the first lit image, or the first edge if the screen stays blank. The panel always reflects storage after the selected edge, including writes on that edge. The signal value and waveform show the RAM read port in the selected phase. In partial captures unknown words appear gray.
 
 A panel whose pixel count matches its signal width shows the signal directly. Larger panels require RAM. Each row must contain a whole number of words, and the image must fit in the bank starting at address zero. Words beyond the image remain available for other uses.
 
@@ -75,6 +75,16 @@ Select an edge and choose **Live mode**. The viewer replays the circuit through 
 - **Back to recording** discards the live run and restores the original position, ROM and input edits.
 
 Live mode retains up to 4,096 edges. Older waveform samples expire in batches. The viewer keeps the contents and last write of every RAM bank at the start of the retained window, so pixels and RAM values stay accurate. Live mode defaults to 512 Hz, or 8,192 Hz for framebuffers of at least 256 words. The [animation sample](../../../samples/animation/) writes 256 bytes per frame, so 8,192 edges per second supplies 32 frames per second. At higher clock rates the browser advances several consecutive edges per screen update. The rate is a target, and slower devices can run below it.
+
+## Saving a recording
+
+Choose **Save trace** or press **Ctrl+S** (**⌘S** on a Mac). The viewer pauses and downloads a file named for its inclusive edge range, such as `fabrica-1024-4607.ftrace`. The cursor position and selected phase do not limit the capture.
+
+- In playback, save the whole recording, including changes from input edits and ROM replacements.
+- In live mode, save the entire retained history, up to 4,096 edges. Save before choosing **Back to recording**. Once older edges drop out, the file includes the preceding sample and the contents of every RAM bank at the start of the window. You can still see pixels written much earlier.
+- Use **Open trace** or drop the file onto a viewer to inspect it. Opening a file replaces the current session. Reopen the standalone HTML to return to an executable board.
+
+The [Omega Wire recording](../../../wiki/design/trace.md#omega-wire-records) contains the circuit and both phases of every signal, including observed input levels and ROM reads. It omits the executable module, cartridge image, current breakpoint and viewer settings. Treat sampled data as part of what you share. Imported recordings support playback, inspection and breakpoint searches. They cannot resume execution.
 
 ## Embedding
 

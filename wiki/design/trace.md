@@ -12,6 +12,7 @@ build/omega-program trace samples/counter/counter.fab \
 | Option | Meaning |
 | --- | --- |
 | `--edges COUNT` | Simulate 1–10,000 edges, starting at edge zero. Default 32. |
+| `--from EDGE` | First visible edge, default 0. A positive value saves a [segment](#save-a-segment) to a raw file. |
 | `--until SIGNAL PHASE CONDITION` | Include the first [matching edge](#stop-at-a-signal) and stop, or record the full limit if there is no match. |
 | `--rom PATH` | Required for ROM circuits. Supply exactly `2^w` bytes for a `w`-bit address (1–16 bits). All ROM ports read the same image. |
 | `--set EDGE INPUT VALUE` | Drive before this edge. Decimal values must fit the named input. Up to 256 drives can be given in any order. The last one for the same input and edge wins. An undriven input starts at zero. |
@@ -45,6 +46,21 @@ A transition needs two samples. If nothing matches, the recording contains all r
 
 The CLI first measures the length with the [session breakpoint evaluator](../../source/platform/session/breakpoint.omg), then replays that prefix to write the exact header and sample count. A recording made with `--until` is byte-identical to a fixed-length capture of the same edges. It carries no saved condition or stop reason. Use the [viewer breakpoint controls](../../source/distribution/viewer/README.md#signal-breakpoints) to search or continue a live run.
 
+## Save a segment
+
+To see the first sprite collision through the frame update, save just edges 890–1023.
+
+```sh
+build/omega-program trace samples/sprites/board.fab \
+  --rom samples/sprites/program.rom --edges 1536 \
+  --set 256 right 1 --set 768 right 0 --framebuffer screen 64 32 \
+  --from 890 --until hit after rise > build/collision-890-1023.ftrace
+```
+
+Open this file in the [viewer](../../source/distribution/viewer/README.md#saving-a-recording) and choose **Display**. The image already includes pixel writes from earlier frames. Search backward from the end for `collision` rising **Before edge** to find edges 898 and 890. The comparison at edge 890 uses a saved sample of edge 889.
+
+`--edges` counts from zero, so `--from 890 --edges 1024` records the same 134 visible edges with these drives. The start must be less than the count. The simulator runs the skipped prefix once, applying drives at their original edge numbers. It starts checking `--until` at the first retained edge. A positive start requires raw output. Standalone HTML exports need a full prefix to verify execution from reset.
+
 ## Displaying RAM
 
 Choose at most one of `--panel` and `--framebuffer`. On a RAM signal, `--panel` shows the registered read output. Use `--framebuffer` to see the contents of memory after each write, independently of the read address.
@@ -66,7 +82,12 @@ To reconstruct the image at edge `k`, start with zeroed words and apply writes f
 
 The [numbered schemas](../../source/platform/trace/record.omg) use Omega's [CompactBinary codec](https://github.com/CathedralOS/Omega/blob/main/source/library/core/wire/compact_binary.omg). The [CLI](../../source/distribution/cli/trace.omg) streams the header once, then one edge at a time. The viewer retains both phases for every signal. The CLI accepts up to 65,536 bytes per source file, 262,144 bytes per [project](components.md#current-limits) and 131,072 bytes of HTML template.
 
-An observation file (`.ftrace`) starts with four ASCII bytes `FTR1`, then one header record and exactly the declared number of edge records. It contains the circuit and observations. The separately encoded `FEN1` companion holds the executable evaluator, original cartridge and timed drives for a trusted standalone HTML export.
+An observation file (`.ftrace`) starts with four ASCII bytes identifying one of two layouts. Both contain a checked circuit and observations.
+
+- `FTR1` carries a header followed by the declared number of edges. Complete runs start at edge zero. Older partial captures may start later with unknown initial RAM.
+- `FTR2` carries a header, one preceding edge, a RAM snapshot and then the declared number of visible edges. The preceding edge is always exactly one earlier than the first visible edge. It supplies both phases for transition checks and stays outside the visible count. A segment starting at edge 1 thus stores edge 0 as context.
+
+The separately encoded `FEN1` companion holds the executable evaluator, original cartridge and timed drives for a trusted standalone HTML export.
 
 Each record is one length-prefixed blob. Its body begins with era zero followed by every numbered field in ascending order. Each field starts with its field number. Scalars, lengths and field numbers use Omega Wire's canonical unsigned LEB128 encoding. A blob carries a byte count followed by that many bytes. A packed vector is a blob of consecutive encoded unsigned integers. The length counts **bytes**, including when a value needs several bytes. Readers must consume each frame exactly and reject trailing bytes, unknown eras, missing fields and malformed lengths.
 
@@ -79,9 +100,12 @@ Each record is one length-prefixed blob. Its body begins with era zero followed 
 | Edge | 0 | Scalar | Consecutive edge number, starting at zero for a complete run |
 | Edge | 1 | Packed | Settled input and signal values before sampling |
 | Edge | 2 | Packed | Settled values after the simultaneous state update |
+| Snapshot | 0 | Packed | Committed RAM after the preceding edge, in bank declaration order and ascending address order |
 | Engine | 0 | Blob | WebAssembly module |
 | Engine | 1 | Blob | ROM bytes, up to 65,536, empty when absent |
 | Engine | 2 | Packed | Ordered triples of edge, zero-based input index and value |
+
+The snapshot contains exactly the combined depth of all RAM banks, at most 4,096 words. Each value fits its bank's word width. A bank written on the preceding edge contains that write at the sampled address, even when its registered output still shows the old word. A circuit with no RAM uses an empty packed field. Apply visible writes starting with the first visible edge. Each absolute edge number fits an unsigned 32-bit integer.
 
 The header dimensions identify the display mode without extra fields. When a display is present, an area equal to the signal width selects the single-word panel. A larger area selects a [RAM framebuffer](#displaying-ram) and must satisfy its layout rules. Smaller areas are invalid. FTR1 stores the write operands as ordinary signal samples, so no extra snapshots are needed.
 
@@ -109,4 +133,4 @@ Each call to `init()` clears all RAM words and registered read outputs. Each `ra
 
 A host copies the exact ROM into memory and calls `init()` to clear inputs, seed registers and settle. Before each call to `step()`, write only declared inputs with values fitting their widths. The host owns timing and input validation. To swap a ROM, replace the bytes, call `init()` and replay from edge zero.
 
-The standalone viewer embeds this module alongside the ROM and input schedule. It replays the original run and compares every value in both phases before enabling edits or [live mode](../../source/distribution/viewer/README.md#live-mode). Each recording edit reruns the same bounded interval. Live execution replays through the selected edge and checks that prefix against the current recording, including any edits. The host then steps the same WebAssembly instance with user-controlled input levels. The live history stays in memory and leaves the embedded records unchanged. An ordinary FTR1 trace contains observations only. Imported files stay in playback mode.
+The standalone viewer embeds this module alongside the ROM and input schedule. It replays the original run and compares every value in both phases before enabling edits or [live mode](../../source/distribution/viewer/README.md#live-mode). Each recording edit reruns the same bounded interval. Live execution replays through the selected edge and checks that prefix against the current recording, including any edits. The host then steps the same WebAssembly instance with user-controlled input levels. Saving the retained history writes a separate file and leaves the embedded records unchanged. A live run uses FTR1 while it retains edge zero and FTR2 after the history rolls forward. Imported files stay in playback mode.
