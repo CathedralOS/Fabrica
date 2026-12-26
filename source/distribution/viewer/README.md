@@ -13,6 +13,22 @@ The phase switch changes signal values and waveforms. The panel always shows the
 
 For bus wiring, the inspector shows operands in source order. On a four-bit output, `SLICE data 3` selects bits 6 through 3 of `data`. Bit 0 is the least significant bit. **Logic** shows this as `[6:3]`. For `CONCAT hi lo`, the first operand supplies the high bits and the second supplies the low bits. Click either operand to inspect its source.
 
+## Signal breakpoints
+
+Open the [sprite board](../../../samples/sprites/README.md). At the first picture, press **B** or choose **Breakpoint** beside **Waveforms**. Enter `collision`, choose **Before edge** and **Rises**, then **Set breakpoint**. Press **]** to jump to edge 890. The ship and diamond masks overlap for one pixel. Press **]** again for edge 898 or **[** to go back.
+
+![The collision signal at edge 890 with both sprite masks and the next matching edge marked above the waveforms](breakpoint.png)
+
+- **Equals** checks the value at each edge. Use decimal, hexadecimal (`0x`) or binary (`0b`). Consecutive equal values each count as a match.
+- **Changes** compares consecutive samples of the same signal in the same phase. **Rises** and **Falls** restrict that comparison to 0 → 1 and 1 → 0 on a one-bit signal. The first sample in a recording has no previous value.
+- **Before edge** shows the settled values that drove the write or register update. **After edge** shows the result. Either way, the clock edge completes. For example, `collision` first rises after edge 889 and is still high before edge 890.
+
+The arrows beside the breakpoint search strictly earlier or later samples in the available history. They never wrap or advance the live clock. The waveform ruler marks matches even when the signal has no waveform slot.
+
+**Play** stops at the next match even if several edges pass between redraws. Starting playback from the end restarts at the first edge and checks it too. In **Live mode**, **Run** resumes from the newest simulated edge and pauses immediately after the next matching edge. The viewer selects the matching signal and phase. For example, start live mode at edge 255 with the breakpoint above, then hold **D** and choose **Run** to stop at edge 890.
+
+One condition is active at a time. Press **B** to change or clear it. Input edits, ROM swaps and switching live mode on or off retain the condition. Opening a different recording clears it. Breakpoints stay in the viewer session. The [CLI](../../../wiki/design/trace.md#stop-at-a-signal) can also end a capture at a condition.
+
 ## Exploring instances
 
 When names contain dots, **Signals** shows a tree. For example, `left.divider.phase` appears as `phase` under `left` → `divider`. Filtering uses the full name. Click an instance title on the board or the arrow beside its name in the tree to open it. Dashed blocks show signals connected across the boundary. Click a dashed block to visit the other scope.
