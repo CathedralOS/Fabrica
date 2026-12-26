@@ -1,0 +1,47 @@
+# Sessions and the workbench
+
+[Home](../../README.md) · [Repository architecture](../architecture/repository_layout.md) · [Simulation](simulation.md)
+
+A session owns one running instance of a checked circuit. The CLI, desktop and test runner use the same operations. Multiple views can observe the same instance. Running two revisions side by side requires two instances.
+
+## Session operations
+
+The following names describe responsibilities. They do not commit the project to a particular transport or API spelling.
+
+| Operation | Effect |
+| --- | --- |
+| Build | Resolve project dependencies and produce a checked circuit, diagnostics and an origin map. |
+| Open circuit | Verify an artifact or accept a checked build result. Confirm executor support before replacing the current session. |
+| Bind media | Attach identified byte contents to a declared socket. Check size and device constraints. |
+| Power on | Initialize the circuit and begin a run record. A missing required cartridge is a binding failure. |
+| Set input | Queue a pin change at a specified simulated time and record its order. |
+| Step or run until | Advance to a completed edge, breakpoint or requested limit and return a stop reason. |
+| Probe | Subscribe to specific signals, time intervals and sampling phases. |
+| Capture or restore | Save or recover a consistent state and input position. |
+
+A button press changes a modeled input. Rewiring a component produces a new circuit. Moving a symbol only edits the layout. The editor should identify the revision being simulated when a newer edit fails to compile.
+
+## Data ownership
+
+The session retains the immutable circuit, executor, current state, bound media, timed input log, probe subscriptions and checkpoints. Commands carry small requests and results. Store waveform changes and images separately in bounded blocks so a client can request a visible time range or a completed frame.
+
+The simulation publishes observations at defined boundaries. Readers hold immutable data for a documented lifetime. The window can skip intermediate redraws and present the last complete frame after a resize. A recorder must flag lost trace intervals. A viewer must never present a gap as an unchanged signal.
+
+## Schematic and display
+
+Keep the board, flattened schematic, internals, waveforms and register inspector linked by circuit identities. Show hierarchy only where the model supplies it. Expanding a behavioral processor block cannot reveal its transistor layout.
+
+Use a spatial index for visible components and wires. Cache static geometry and labels, then draw live signal overlays from observations. At low zoom, summarize activity over a time interval. A selected probe exposes exact recorded transitions. Reserve desktop widgets for panels and controls so large netlists can use batched software drawing.
+
+The guest LCD samples the modeled video interface. A host viewer converts the panel state into a pixel surface and submits it to the window provider. It cannot recover an image by reading guest video memory directly. A broken enable line should blank the panel while the bus analyzer continues to show reads.
+
+## Debugging a pixel
+
+Select a panel coordinate to find the time it was sampled. Inspect the pixel data and enable pins at that time. Follow the driver through the display controller to the memory transaction that supplied the pixel. The origin map takes the reader from a signal to its definition. Finding which earlier write supplied a value requires recorded history or an instrumented replay. When evidence is missing, identify the interval and offer to replay it.
+
+## Delivery order
+
+1. Run the [cartridge boot sample](../../samples/cartridge_boot/README.md) headlessly and save an exact trace.
+2. Display the recorded bus activity and panel state, then attach the same viewers to a live session.
+3. Add schematic selection, layout persistence and source-preserving connection edits.
+4. Add breakpoints, checkpoints and replay. Compare the compiled evaluator against the same observations when it becomes available.
