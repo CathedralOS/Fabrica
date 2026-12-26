@@ -12,6 +12,12 @@ The [Omega session](../../source/platform/session/breakpoint.omg) accepts a chec
 
 The [CLI](trace.md#stop-at-a-signal) uses this operation for bounded captures. The [viewer](../../source/distribution/viewer/README.md#signal-breakpoints) checks the same conditions against recorded samples or the WebAssembly evaluator. A live batch ends immediately on a match so RAM, registers and the final displayed sample agree.
 
+## Saving recent activity
+
+The [viewer](../../source/distribution/viewer/README.md#saving-a-recording) and [CLI](trace.md#save-a-segment) write the same Omega Wire records. The live viewer keeps a bounded history. When discarding a prefix it applies every discarded write to a RAM image and retains the last discarded edge. That context keeps the display, RAM inspector and transition searches accurate at the start of the saved interval. The CLI can construct the same context by simulating from reset.
+
+A recording describes observations. Restoring an executable session also requires trusted code, media and a compatible machine state. Opening a recording always switches to playback.
+
 ## Session operations
 
 The following names describe responsibilities. They do not commit the project to a particular transport or API spelling.

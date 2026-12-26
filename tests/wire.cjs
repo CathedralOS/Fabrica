@@ -90,7 +90,8 @@ function circuit(nodes) {
 }
 
 function readTrace(bytes) {
-  const r = new Reader(bytes, 'FTR1');
+  const segment = bytes.subarray(0, 4).equals(Buffer.from('FTR2'));
+  const r = new Reader(bytes, segment ? 'FTR2' : 'FTR1');
   const [fab, count, panel, width, height] = r.record('buuuu');
   const size = fab.readUInt32LE(4), edges = [];
   assert(size > 0 && size <= 1024 && fab.length === 8 + 44 * size);
@@ -102,24 +103,38 @@ function readTrace(bytes) {
     return {name, width: row[2], op: ops[row[1]], args, literal: row.readUInt32LE(8)};
   });
   assert.deepEqual(fab, circuit(nodes));
-  for (let i = 0; i < count; ++i) {
+  function readEdge() {
     const [edge, b, a] = r.record('ubb');
     const before = unpack(b), after = unpack(a);
     assert(before.length === size && after.length === size, 'wrong sample size');
-    edges.push({edge, before, after});
+    return {edge, before, after};
   }
-  r.end();
   const result = {nodes, edges};
+  if (segment) {
+    result.previous = readEdge();
+    result.words = unpack(r.record('b')[0]);
+    let offset = 0;
+    for (const node of nodes) {
+      if (node.op !== 'ram') continue;
+      const depth = 2 ** nodes[node.args[0]].width;
+      for (let i = 0; i < depth; i++) assert(result.words[offset++] < 2 ** node.width);
+    }
+    assert.equal(result.words.length, offset);
+  }
+  for (let i = 0; i < count; ++i) edges.push(readEdge());
+  if (segment) assert.equal(edges[0].edge, result.previous.edge + 1);
+  r.end();
   if (panel) result.panel = {signal: panel - 1, width, height};
   else assert(!width && !height, 'dimensions without panel');
   return result;
 }
 
-function encodeTrace({nodes, edges, panel}) {
+function encodeTrace({nodes, edges, panel, previous, words}) {
   const header = record(circuit(nodes), edges.length, panel ? panel.signal + 1 : 0,
     panel?.width ?? 0, panel?.height ?? 0);
-  return Buffer.concat([Buffer.from('FTR1'), header,
-    ...edges.map(({edge, before, after}) => record(edge, pack(before), pack(after)))]);
+  const sample = ({edge, before, after}) => record(edge, pack(before), pack(after));
+  return Buffer.concat([Buffer.from(previous ? 'FTR2' : 'FTR1'), header,
+    ...(previous ? [sample(previous), record(pack(words))] : []), ...edges.map(sample)]);
 }
 
 function readEngine(bytes) {

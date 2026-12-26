@@ -15,26 +15,28 @@ public data Panel [copy] {
     height: u64;
 }
 
-// The header precedes all samples. For a breakpoint, measure a separate
-// replay first so both stream formats include the matching edge.
+// Measure from the already settled predecessor, so the first retained
+// edge can match a transition without replaying the skipped prefix twice.
 public machine measure(
     board: @|ir|::Circuit,
     plan: @|ir|::Plan,
     media: @[u8],
     inputs: @|session|::Inputs,
+    start: @|sim|::State,
     condition: |bp|::Condition,
     limit: u64
 ) -> u64 {
-    mutable state: |sim|::State;
     transition {
         condition.kind == 0u8 -> limit,
-        !|sim|::initialize(board, plan, media, @mutable state) -> 0,
-        _ ->
-            match |bp|::run_until(board, plan, media, inputs, @mutable state, condition, limit) {
+        start.edge >= limit -> 0,
+        _ -> {
+            mutable state: |sim|::State = $start;
+            match |bp|::run_until(board, plan, media, inputs, @mutable state, condition, limit - start.edge) {
                 |bp|::MATCH -> state.edge,
                 |bp|::LIMIT -> limit,
                 _ -> 0
             }
+        }
     }
 }
 
@@ -43,20 +45,23 @@ public machine run(
     plan: @|ir|::Plan,
     media: @[u8],
     inputs: @|session|::Inputs,
+    state: @mutable |sim|::State,
     edges: u64,
     panel: Panel,
     embedded: bool8
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError {
-    mutable state: |sim|::State;
     mutable frame: |record|::Frame;
     mutable sample: |record|::Edge;
     sample.before.used = board.count;
     sample.after.used = board.count;
+    let first: u64 = state.edge;
     transition {
-        !|sim|::initialize(board, plan, media, @mutable state) -> |io|::fail("unable to initialize circuit"),
-        !header(board, @mutable frame, edges, panel, embedded) -> |io|::fail("cannot write trace header"),
-        !emit_edges(board, plan, media, inputs, @mutable state, @mutable frame, @mutable sample, edges, embedded) ->
+        first >= edges || (first > 0 && embedded) -> |io|::fail("invalid trace range"),
+        !header(board, @mutable frame, edges - first, panel, first > 0, embedded) -> |io|::fail("cannot write trace header"),
+        first > 0 && !write_edge(state, @mutable frame, @mutable sample, false) -> |io|::fail("cannot write predecessor"),
+        first > 0 && !snapshot(state, plan.ram_words, @mutable frame) -> |io|::fail("cannot write RAM snapshot"),
+        !emit_edges(board, plan, media, inputs, state, @mutable frame, @mutable sample, edges - first, embedded) ->
             |io|::fail("simulation or trace write failed"),
         _ -> 0i32
     }
@@ -67,6 +72,7 @@ machine header(
     frame: @mutable |record|::Frame,
     edges: u64,
     panel: Panel,
+    segment: bool8,
     embedded: bool8
 ) -> bool8
     reaches |process|::StandardOutput {
@@ -80,7 +86,57 @@ machine header(
     };
     value.width = panel.width;
     value.height = panel.height;
-    n > 0 && |record|::header(@value, frame) && |stream|::write("FTR1", embedded) && |stream|::send(frame, embedded)
+    let magic: @[u8] = match segment {
+        true -> "FTR2",
+        false -> "FTR1"
+    };
+    n > 0 && |record|::header(@value, frame) && |stream|::write(magic, embedded) && |stream|::send(frame, embedded)
+}
+
+// State RAM is already flattened in the plan's bank order. The snapshot
+// contains committed words, including writes made on the preceding edge.
+machine snapshot(
+    state: @|sim|::State,
+    count: u64,
+    frame: @mutable |record|::Frame
+) -> bool8
+    reaches |process|::StandardOutput {
+    mutable value: |record|::Snapshot;
+    value.words.used = count;
+    copy(@state.ram[..], @mutable value.words.items[..], count) && |record|::snapshot(@value, frame) && |stream|::send(frame, false)
+
+    machine copy(
+        words: @[u32],
+        out: @mutable [u64],
+        remaining: u64
+    ) -> bool8
+        terminates by remaining {
+        transition {
+            remaining == 0 -> true,
+            remaining > words.length || remaining > out.length -> false,
+            _ -> {
+                out[remaining - 1] = words[remaining - 1] as u64;
+                copy(words, out, remaining - 1)
+            }
+        }
+    }
+}
+
+machine write_edge(
+    state: @|sim|::State,
+    frame: @mutable |record|::Frame,
+    sample: @mutable |record|::Edge,
+    embedded: bool8
+) -> bool8
+    reaches |process|::StandardOutput {
+    sample.edge = state.edge -| 1;
+    |slice|::copy_range::<u64>(@state.before[..], @mutable sample.before.items[..], 0, 0, sample.before.used) && |slice|::copy_range::<u64>(
+        @state.values[..],
+        @mutable sample.after.items[..],
+        0,
+        0,
+        sample.after.used
+    ) && |record|::edge(sample, frame) && |stream|::send(frame, embedded)
 }
 
 machine emit_edges(
@@ -96,13 +152,10 @@ machine emit_edges(
 ) -> bool8
     reaches |process|::StandardOutput
     terminates by remaining {
-    sample.edge = state.edge;
     transition {
         remaining == 0 -> true,
         !|session|::advance(board, plan, media, inputs, state) -> false,
-        !|slice|::copy_range::<u64>(@state.before[..], @mutable sample.before.items[..], 0, 0, board.count) -> false,
-        !|slice|::copy_range::<u64>(@state.values[..], @mutable sample.after.items[..], 0, 0, board.count) -> false,
-        !|record|::edge(sample, frame) || !|stream|::send(frame, embedded) -> false,
+        !write_edge(state, frame, sample, embedded) -> false,
         _ -> emit_edges(board, plan, media, inputs, state, frame, sample, remaining - 1, embedded)
     }
 }
