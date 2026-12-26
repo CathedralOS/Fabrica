@@ -168,6 +168,13 @@ def main():
     parser.add_argument("fabrica")
     parser.add_argument("--verilator", default="verilator")
     tools = parser.parse_args()
+    # Two CPU register updates, the first night scan and a mid-frame reset.
+    scrolling = ROOT / "samples/scrolling"
+    compare(tools, scrolling / "board.fab", scrolling / "program.rom", 1040, [
+        (256, "left", 1), (256, "up", 1), (256, "action", 1),
+        (512, "left", 0), (512, "right", 1), (512, "up", 0),
+        (768, "action", 0), (1000, "reset", 1), (1002, "reset", 0),
+    ])
     # Exercise high signal indices and cross-row wiring in a FAB3 circuit.
     compare(tools, ROOT / "samples/life/board.fab", None, 96, [
         (32, "pause", 1), (48, "pause", 0),

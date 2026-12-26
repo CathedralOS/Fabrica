@@ -1,0 +1,41 @@
+# Cpu8 display bus
+
+[Processor](../processors/README.md) · [Bus circuit](display.fab) · [Display controller](../video/scan.fab) · [Working board](../../samples/scrolling/board.fab)
+
+`DisplayBus` connects an eight-bit data port to work RAM, buttons and display registers. The [scrolling example](../../samples/scrolling/README.md) uses it with a Cpu8. A different bus master can use the same port.
+
+## Connections
+
+Connect the six inputs in declaration order. The following lines come from the example.
+
+```text
+instance io bus.DisplayBus reset cpu.x cpu.a cpu.write buttons scan.boundary
+instance scan video.Scan64x32 reset io.page io.scroll_x io.scroll_y
+screen 8 ram scan.destination scan.destination scan.pixels scan.write
+```
+
+`address` and `data` each carry eight bits. `buttons` carries five. The other inputs are one bit each. Connect `io.read` to the processor's data input. The processor samples this byte on the second edge of a load.
+
+## Address map
+
+Addresses are hexadecimal. Every read takes one edge. Narrow registers read back with zeros in the upper bits. A write stores only the connected low bits.
+
+| Address | Read | Write |
+| --- | --- | --- |
+| `00–EF` | Work RAM, 240 accessible bytes | Store one byte |
+| `F0` | Horizontal offset, bits 5–0 | Set `scroll_x` |
+| `F1` | Vertical offset, bits 4–0 | Set `scroll_y` |
+| `F2` | Cartridge page, bits 7–0 | Set `page` |
+| `F3` | Buttons, bits 4–0 | Ignored |
+| `F4` | Frame pending, bit 0 | Acknowledge with any value |
+| `F5–FF` | Zero | Ignored |
+
+The RAM has 256 physical words. The top 16 addresses select the ports and cannot write the underlying RAM. The reader samples the address selection and the old port value on the same edge as the RAM read. This keeps `read` correct even when the address changes on every edge. Reading a register on a write edge returns its old value.
+
+Each high `boundary` sets `pending`. It stays high until acknowledged. If the two events coincide, the new frame wins. Multiple unacknowledged frames share one flag. A synchronous reset clears the flag and offsets, selects page 1, suppresses writes and preserves RAM. The read still samples the pre-edge value.
+
+## Scan timing
+
+`Scan64x32` writes one byte of the active picture per edge, in order from 0 to 255. The final write raises `boundary`. That edge samples all three display registers for the next scan. A CPU store on the same edge changes the register after sampling, so it first affects the scan after that one. This lets software update more than one setting during a frame.
+
+Reset suppresses the write and boundary, returns the destination to zero and selects page 1 with no offset. Display RAM retains its data. A full redraw takes 256 enabled edges.

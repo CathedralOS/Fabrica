@@ -52,6 +52,8 @@ Select an edge and choose **Live mode**. The viewer replays the circuit through 
 
 - Choose **Run** to continue at the selected rate. Choose **Pause** to stop. The clock also pauses when the browser tab is hidden.
 - Click a one-bit input to switch it between 0 and 1. With keyboard focus on the switch, press **Space** or **Enter** to toggle it. For wider inputs, type a decimal, binary or hexadecimal value. Press **Enter** or leave the field to apply it. **Esc** cancels the edit.
+- For one-bit board inputs named `left`, `right`, `up`, `down` or `action`, hold **A**, **D**, **W**, **S** or **X** respectively to drive the input high. Each available key appears on its button and in **?** help. You can hold several keys together, or hold a key and step with **→**.
+- Releasing a key restores the button’s latched level. Clicking during a hold changes that level for the release. Opening a dialog, entering an edit field or leaving the window releases held keys. Modified keystrokes and typing in fields do not drive the circuit.
 - Inputs hold until changed. Changes apply on the next simulated edge. While paused, use **→** at the latest edge to execute one step.
 - Scrub the waveform to pause and review recent history. **Home** and **End** go to the oldest and newest retained edges. **Run** always resumes the latest state. The controls show the levels for the next step, while the signal list shows the inspected edge.
 - **Back to recording** discards the live run and restores the original position, ROM and input edits.
