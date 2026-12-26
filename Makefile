@@ -18,6 +18,9 @@ HANDHELD_DRIVES = --edges 536 --rom $(HANDHELD)/program.rom --set 232 button 1 -
     --framebuffer screen 16 16
 ANIMATION = samples/animation
 ANIMATION_DRIVES = --edges 1024 --rom $(ANIMATION)/frames.rom --framebuffer screen 64 32
+LIFE = samples/life
+LIFE_DRIVES = --edges 96 --set 32 pause 1 --set 48 pause 0 --set 76 reset 1 --set 77 reset 0 \
+    --framebuffer screen 16 16
 PACKAGES = circuit compiler/source-to-circuit simulation platform/session platform/trace platform/projects \
     compiler/circuit-to-omega compiler/circuit-to-rtl compiler/circuit-to-wasm
 
@@ -39,7 +42,8 @@ demo: all
 	$(FABRICA) trace samples/stopwatch/board.fab $(STOPWATCH_DRIVES) --viewer source/distribution/viewer/index.html > build/stopwatch.html
 	$(FABRICA) trace $(HANDHELD)/board.fab $(HANDHELD_DRIVES) --viewer source/distribution/viewer/index.html > build/handheld.html
 	$(FABRICA) trace $(ANIMATION)/board.fab $(ANIMATION_DRIVES) --viewer source/distribution/viewer/index.html > build/animation.html
-	@echo "Open build/animation.html, build/handheld.html, build/cartridge_boot.html, build/ram.html, build/dual_timer.html or build/stopwatch.html in your browser."
+	$(FABRICA) trace $(LIFE)/board.fab $(LIFE_DRIVES) --viewer source/distribution/viewer/index.html > build/life.html
+	@echo "Open build/life.html, build/animation.html, build/handheld.html, build/cartridge_boot.html, build/ram.html, build/dual_timer.html or build/stopwatch.html in your browser."
 
 test: all cartridges
 	cmp $(ANIMATION)/frames.rom build/frames.rom
@@ -47,6 +51,7 @@ test: all cartridges
 	cmp $(HANDHELD)/rocket.rom build/rocket.rom
 	node tests/cartridges.mjs build/cartridges/omega-program
 	node tests/cli.mjs $(FABRICA)
+	node tests/life.mjs $(FABRICA)
 	node tests/projects.mjs $(FABRICA)
 	@set -e; for package in $(PACKAGES); do \
 	    echo "Testing $$package"; \
@@ -65,6 +70,7 @@ compare-omega: all
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh $(HANDHELD)/board.fab $(HANDHELD)/program.rom
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh $(ANIMATION)/board.fab $(ANIMATION)/frames.rom
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh tests/rtl/two_ports.fab $(ANIMATION)/frames.rom
+	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh $(LIFE)/board.fab
 
 compare-rtl: all
 	python3 tests/rtl/compare.py $(FABRICA) --verilator "$(VERILATOR)"

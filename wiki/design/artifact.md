@@ -2,7 +2,7 @@
 
 [Home](../../README.md) · [Circuit design](circuit.md) · [Clock edge rules](simulation.md#one-clock-edge) · [Counter example](../../samples/counter/)
 
-Each file stores a flat, single-clock digital circuit. A circuit with RAM uses FAB2. All other circuits use FAB1. Each node declares one named unsigned signal. The file contains all logic and register initial values. A circuit with a ROM requires the corresponding cartridge bytes when the session starts.
+Each file stores a flat, single-clock digital circuit. The node count and presence of RAM determine the file version. Each node declares one named unsigned signal. The file contains all logic and register initial values. A circuit with a ROM requires the corresponding cartridge bytes when the session starts.
 
 ## Source syntax
 
@@ -24,7 +24,7 @@ The compiler expands [component instances](components.md) into a flat circuit. A
 
 A path contains one or more identifiers separated by single dots. The **entire path fits in 32 ASCII bytes**, including dots. Empty segments and segments beginning with a digit are invalid. For example, `.count`, `left.`, `left..count` and `left.2count` all fail verification.
 
-Both FAB1 and FAB2 store the path directly in the existing name field. The dot is a literal byte (`0x2E`). The compiled file contains the expanded nodes and their connections. See the [dual timer sample](../../samples/dual_timer/README.md) for an example.
+All three versions store the path directly in the existing name field. The dot is a literal byte (`0x2E`). The compiled file contains the expanded nodes and their connections. See the [dual timer sample](../../samples/dual_timer/README.md) for an example.
 
 ## Operations
 
@@ -69,20 +69,30 @@ On each rising edge, `q` receives the previous byte at address `r`. If `enable` 
 
 ## Binary layout
 
-The first four bytes are ASCII `FAB1` (hex `46 41 42 31`) or `FAB2` (hex `46 41 42 32`). FAB1 forbids RAM nodes. FAB2 requires at least one RAM node, including when its enable signal has index zero. The next four bytes hold the little-endian unsigned node count `N`, from 1 to 256 inclusive. Exactly `N` records follow. The file length is `8 + 44 × N` bytes, at most 11,272. Record `i` begins at offset `8 + 44 × i`.
+The first four bytes are the ASCII version. The next four hold the little-endian unsigned node count `N`. Exactly `N` records follow. The file length is `8 + 44 × N` bytes, at most 45,064. Record `i` begins at offset `8 + 44 × i`.
+
+| Version | Node count | RAM | Operand indices |
+| --- | ---: | --- | --- |
+| `FAB1` | 1–256 | None | 8 bits |
+| `FAB2` | 1–256 | At least one bank | 8 bits |
+| `FAB3` | 257–1,024 | Optional | 10 bits |
+
+A board has exactly one canonical version. For example, a board with 257 constant signals uses FAB3 even though it has no operands. Existing small circuits keep their original encodings.
 
 | Byte offset in record | Size in bytes | Contents |
 | ---: | ---: | --- |
 | 0 | 1 | Full signal path length in bytes |
 | 1 | 1 | Operation tag |
 | 2 | 1 | Output width in bits |
-| 3 | 1 | Operand `a` |
-| 4 | 1 | Operand `b` |
-| 5 | 1 | Operand `c` |
-| 6 | 1 | Operand `d` for a FAB2 RAM record. Zero in every other record. |
-| 7 | 1 | Reserved, always zero |
+| 3 | 1 | Low byte of operand `a` |
+| 4 | 1 | Low byte of operand `b` |
+| 5 | 1 | Low byte of operand `c` |
+| 6 | 1 | Low byte of operand `d` for RAM. Zero in every other record. |
+| 7 | 1 | FAB3 high bits. Zero in FAB1 and FAB2 |
 | 8 | 4 | Unsigned little-endian literal `n` |
 | 12 | 32 | Signal path bytes followed by zero padding to 32 bytes |
+
+In FAB3, byte 7 holds bits 8 and 9 of each index. The pairs from least to most significant belong to `a`, `b`, `c` and `d`. For operands 255, 256, 513 and 1023, bytes 3–7 are `FF 00 01 FF E4`. Unused operands must be zero, including their high bits. Every operand must refer to an existing node.
 
 Canonical encoding depends on declaration order. Modifying comments or spacing leaves the bytes unchanged. Reordering declarations can change the bytes and indices. The file omits the derived evaluation order, RAM offsets, source lines, visual layout and active session state, including RAM contents.
 

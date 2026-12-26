@@ -24,8 +24,9 @@ For a shorter introduction, open **`build/cartridge_boot.html`** and follow the 
 2. At edge 20 the display changes to `0x5A`. Rewind to edge 6, press **I**, set `controls_button` to 0 and choose **Run**. The second frame now stays at `0xA5`.
 3. Choose **Reset run**, then try **Load ROM** with a different eight-byte [cartridge](samples/cartridge_boot/README.md#cartridge-contents).
 
-The same command builds four more examples.
+The same command builds five more examples.
 
+- **`build/life.html`** runs [Conway’s Game of Life](samples/life/README.md) on a 956-signal board. The 16 row circuits compute all 256 cells in parallel.
 - **`build/animation.html`** streams [256 frames from a 64 KiB cartridge](samples/animation/README.md). Choose **Display**, then **Live mode** and **Run**. Toggle **reverse** to change direction.
 - **`build/ram.html`** demonstrates [two RAM banks](samples/ram/README.md). Change an address and see what happens when the circuit reads and writes the same word on one edge.
 - **`build/dual_timer.html`** connects [two timer instances](samples/dual_timer/README.md) to a shared interrupt. Open either channel and follow its divider, counter and pending interrupt at the same edge.
@@ -48,7 +49,7 @@ Run `build/omega-program check library/timing/timer.fab` to check a library by i
 
 ## Run another circuit
 
-`make` builds the CLI at `build/omega-program`. Each command accepts [text source or a saved FAB1 or FAB2 circuit](wiki/design/artifact.md). Diagnostics go to standard error. Redirect standard output to save a result.
+`make` builds the CLI at `build/omega-program`. Each command accepts [text source or a saved FAB1, FAB2 or FAB3 circuit](wiki/design/artifact.md). Diagnostics go to standard error. Redirect standard output to save a result.
 
 ```sh
 fabrica=build/omega-program
@@ -61,7 +62,7 @@ $fabrica verilog build/counter.fabc > build/counter.sv
 $fabrica wasm build/counter.fabc > build/counter.wasm
 ```
 
-The compiler expands [nested components](wiki/design/components.md) into single-clock circuits with up to 256 named 1–32 bit signals, registers, combinational logic, up to 64 KiB of asynchronous ROM and up to 4,096 words of synchronous RAM. The browser can replay edits or continue executing a verified WebAssembly module with [live inputs](source/distribution/viewer/README.md#live-mode). The [cartridge example](samples/cartridge_boot/) is a small custom computer. Multiple clocks, component parameters, schematic editing and console-scale hardware remain open work.
+The compiler expands [nested components](wiki/design/components.md) into single-clock circuits with up to 1,024 named 1–32 bit signals, registers, combinational logic, up to 64 KiB of asynchronous ROM and up to 4,096 words of synchronous RAM. The browser can replay edits or continue executing a verified WebAssembly module with [live inputs](source/distribution/viewer/README.md#live-mode). The [cartridge example](samples/cartridge_boot/) is a small custom computer. Multiple clocks, component parameters, schematic editing and console-scale hardware remain open work.
 
 ## Verify a build
 
@@ -94,8 +95,8 @@ flowchart LR
 
 | Topic | Guide |
 | --- | --- |
-| Runnable hardware | [Cartridge animation](samples/animation/README.md) · [Handheld and framebuffer](samples/handheld/README.md) · [Cartridge timing and expected pixels](samples/cartridge_boot/README.md) |
-| Current formats | [Source, FAB1 and FAB2](wiki/design/artifact.md) · [Trace and WebAssembly](wiki/design/trace.md) |
+| Runnable hardware | [Game of Life](samples/life/README.md) · [Cartridge animation](samples/animation/README.md) · [Handheld and framebuffer](samples/handheld/README.md) · [Cartridge timing and expected pixels](samples/cartridge_boot/README.md) |
+| Current formats | [Source and circuit formats](wiki/design/artifact.md) · [Trace and WebAssembly](wiki/design/trace.md) |
 | Code generation | [Compiled Omega simulation](wiki/design/compiled_simulation.md) · [SystemVerilog](wiki/design/rtl.md) |
 | Package ownership | [Repository architecture](wiki/architecture/repository_layout.md) · [Precedents](wiki/architecture/precedents.md) |
 | Design direction | [Circuit language](wiki/design/circuit.md) · [Simulation](wiki/design/simulation.md) · [Workbench](wiki/design/workbench.md) |

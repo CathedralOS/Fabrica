@@ -2,7 +2,7 @@
 
 [Home](../../README.md) · [Circuit operations and file formats](artifact.md) · [Clock edge rules](simulation.md#one-clock-edge) · [Cartridge sample](../../samples/cartridge_boot/)
 
-Run `build/omega-program verilog FILE` to write a single SystemVerilog module to standard output. The [exporter](../../source/compiler/circuit-to-rtl/verilog.omg) accepts the same verified circuit as the simulator. Compiling a source file to FAB1 or FAB2 and exporting the saved file produces identical RTL.
+Run `build/omega-program verilog FILE` to write a single SystemVerilog module to standard output. The [exporter](../../source/compiler/circuit-to-rtl/verilog.omg) accepts the same verified circuit as the simulator. Compiling a source file to FAB1, FAB2 or FAB3 and exporting the saved file produces identical RTL.
 
 ## Port mapping
 
@@ -55,6 +55,6 @@ For a signal-by-signal comparison with the reference simulator, run the [compari
 python3 tests/rtl/compare.py build/omega-program
 ```
 
-The script accepts a path to the CLI and an optional `--verilator` executable path. It generates a testbench in a temporary directory, drives the same events in both engines and checks every signal before and after every edge. The [two-port circuit](../../tests/rtl/two_ports.fab) reads opposite ends of a 64 KiB image while writing RAM. The animation test runs 520 edges, drawing frames 0 and 255 before wrapping back to frame 0.
+The script accepts a path to the CLI and an optional `--verilator` executable path. It generates a testbench in a temporary directory, drives the same events in both engines and checks every signal before and after every edge. The [16 × 16 Game of Life board](../../samples/life/board.fab) exercises FAB3 signal indices across all sixteen rows over 96 edges, including pause and reset. The [two-port circuit](../../tests/rtl/two_ports.fab) reads opposite ends of a 64 KiB image while writing RAM. The animation test runs 520 edges, drawing frames 0 and 255 before wrapping back to frame 0.
 
 The script follows the [handheld](../../samples/handheld/README.md) for 536 edges through the boot, button press and framebuffer inversion. It also tests two timer channels, the stopwatch and eight edges on the [two-bank RAM sample](../../samples/ram/board.fab) with address collisions, separate writes and disabled writes. It runs 30 cartridge edges and 10 edges of the [operator circuit](../../tests/rtl/operators.fab), including simultaneous register swaps, 32-bit literals, shift boundaries and ROM byte 255. A mismatch reports the circuit, sampling phase, edge, signal and both values.

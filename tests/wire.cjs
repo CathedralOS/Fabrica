@@ -69,18 +69,20 @@ function record(...fields) {
   return blob(Buffer.concat(chunks));
 }
 
-// The header embeds the exact FAB1 or FAB2 circuit, with 44 bytes per node.
+// The header embeds the exact FAB1, FAB2 or FAB3 circuit, with 44 bytes per node.
 const ops = ' input const reg rom buf not and or xor add sub shl shr eq lt mux bit ram'.split(' ');
 const arity = [0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 1, 4];
 
 function circuit(nodes) {
   const bytes = Buffer.alloc(8 + 44 * nodes.length);
-  bytes.write(nodes.some(n => n.op === 'ram') ? 'FAB2' : 'FAB1');
+  bytes.write(nodes.length > 256 ? 'FAB3' : nodes.some(n => n.op === 'ram') ? 'FAB2' : 'FAB1');
   bytes.writeUInt32LE(nodes.length, 4);
   nodes.forEach(({name, op, width, args, literal}, i) => {
     const start = 8 + 44 * i, kind = ops.indexOf(op);
     assert(kind > 0 && args.length === arity[kind] && name.length <= 32);
-    bytes.set([name.length, kind, width, ...args], start);
+    assert(args.every(a => Number.isInteger(a) && a >= 0 && a < nodes.length));
+    bytes.set([name.length, kind, width, ...args.map(a => a & 255)], start);
+    bytes[start + 7] = args.reduce((high, a, k) => high | ((a >> 8) << (2*k)), 0);
     bytes.writeUInt32LE(literal, start + 8);
     bytes.write(name, start + 12, 'ascii');
   });
@@ -91,11 +93,12 @@ function readTrace(bytes) {
   const r = new Reader(bytes, 'FTR1');
   const [fab, count, panel, width, height] = r.record('buuuu');
   const size = fab.readUInt32LE(4), edges = [];
-  assert(size > 0 && size <= 256 && fab.length === 8 + 44 * size);
+  assert(size > 0 && size <= 1024 && fab.length === 8 + 44 * size);
   const nodes = Array.from({length: size}, (_, i) => {
     const start = 8 + 44 * i, row = fab.subarray(start, start + 44);
     const name = row.toString('ascii', 12, 12 + row[0]);
-    const args = [...row.subarray(3, 3 + arity[row[1]])];
+    const args = Array.from({length: arity[row[1]]}, (_, k) =>
+      row[3+k] | (((row[7] >> (2*k)) & 3) << 8));
     return {name, width: row[2], op: ops[row[1]], args, literal: row.readUInt32LE(8)};
   });
   assert.deepEqual(fab, circuit(nodes));

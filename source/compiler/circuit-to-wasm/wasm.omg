@@ -1,14 +1,36 @@
-// Import-free WebAssembly. Both memory layouts keep 256 little-endian i32
-// values at 0, a pre-edge copy at 1024 and the ROM starting at 2048.
+// Import-free WebAssembly. Current and pre-edge samples each use a
+// fixed number of i32 slots, followed by byte-addressed ROM and i32 RAM.
 use {fabrica_circuit}/circuit.omg as ir;
 
-// Preserve the one-page layout for boards with up to 256 ROM bytes.
-// Larger cartridges get a full 64 KiB window followed by writable words.
-const SMALL_RAM_START: u64 = 2304;
-const LARGE_RAM_START: u64 = 2048 + |ir|::MAX_ROM_BYTES;
+data Layout [copy] {
+    slots: u64;
+    ram_start: u64;
+    pages: u8;
+}
+
+// Preserve both layouts used by FAB1 and FAB2. Larger circuits reserve a
+// full cartridge window even when they use only a small ROM or no ROM.
+machine layout(
+    count: u64,
+    rom: u64
+) -> Layout {
+    match {
+        count > 256 -> Layout {
+                slots: 1024,
+                ram_start: 8192 + |ir|::MAX_ROM_BYTES,
+                pages: 2u8
+            },
+        rom > 256 -> Layout {
+                slots: 256,
+                ram_start: 2048 + |ir|::MAX_ROM_BYTES,
+                pages: 2u8
+            },
+        _ -> Layout { slots: 256, ram_start: 2304, pages: 1u8 }
+    }
+}
 
 public data Module {
-    bytes: [u8; 24576];
+    bytes: [u8; 98304];
     used: u64;
 }
 
@@ -60,7 +82,7 @@ machine finish(
     m: @mutable Module,
     pos: u64
 ) {
-    match pos < 24574 && pos + 2 < m.bytes.length && m.used >= pos + 3 {
+    match pos < m.bytes.length && pos + 2 < m.bytes.length && m.used >= pos + 3 {
         true -> {
             let size: u64 = m.used -% pos -% 3;
             m.bytes[pos] = (128 | (size & 127)) as u8;
@@ -125,6 +147,7 @@ machine store(
 
 machine operation(
     m: @mutable Module,
+    slots: u64,
     node: |ir|::Node
 ) {
     let k: u8 = node.kind;
@@ -132,11 +155,12 @@ machine operation(
         |ir|::OP_CONST -> immediate(m, node.literal),
         |ir|::OP_ROM -> {
             load(m, node.a);
-            // i32.load8_u align=1 offset=2048
+            // i32.load8_u offset = 8 * slots, encoded as two LEB128
+            // bytes. For both 2048 and 8192 the low seven bits are zero.
             byte(m, 0x2du8);
             byte(m, 0u8);
             byte(m, 0x80u8);
-            byte(m, 0x10u8);
+            byte(m, ((slots >> 4) & 127) as u8);
         },
         |ir|::OP_MUX -> {
             load(m, node.b);
@@ -199,6 +223,7 @@ machine settle(
     m: @mutable Module,
     board: @|ir|::Circuit,
     plan: @|ir|::Plan,
+    slots: u64,
     i: u64
 )
     requires i <= plan.order.length
@@ -212,7 +237,7 @@ machine settle(
                     match node.kind != |ir|::OP_REG && node.kind != |ir|::OP_INPUT && node.kind != |ir|::OP_RAM {
                         true -> {
                             immediate(m, index *% 4);
-                            operation(m, node);
+                            operation(m, slots, node);
                             store(m);
                         },
                         false -> {}
@@ -222,7 +247,7 @@ machine settle(
                     m.used = m.bytes.length +| 1;
                 }
             };
-            settle(m, board, plan, i + 1)
+            settle(m, board, plan, slots, i + 1)
         },
         false -> {}
     }
@@ -233,10 +258,11 @@ machine settle(
 machine address(
     m: @mutable Module,
     base: u64,
+    slots: u64,
     signal: u64
 ) {
     immediate(m, base);
-    load(m, 256 +% signal);
+    load(m, slots +% signal);
     immediate(m, 2);
     byte(m, 0x74u8);
     byte(m, 0x6au8);
@@ -246,45 +272,47 @@ machine commit_ram(
     m: @mutable Module,
     node: |ir|::Node,
     index: u64,
+    slots: u64,
     base: u64
 ) {
     // Read first so simultaneous access returns the old word.
     immediate(m, index *% 4);
-    address(m, base, node.a);
+    address(m, base, slots, node.a);
     byte(m, 0x28u8);
     byte(m, 2u8);
     byte(m, 0u8);
     store(m);
 
-    load(m, 256 +% node.d);
+    load(m, slots +% node.d);
     byte(m, 0x04u8);
     byte(m, 0x40u8);
-    address(m, base, node.b);
-    load(m, 256 +% node.c);
+    address(m, base, slots, node.b);
+    load(m, slots +% node.c);
     store(m);
     byte(m, 0x0bu8);
 }
 
 machine
-    registers(m: @mutable Module, board: @|ir|::Circuit, plan: @|ir|::Plan, ram_start: u64, initial: bool8, i: u64)
+    registers(m: @mutable Module, board: @|ir|::Circuit, plan: @|ir|::Plan, memory: Layout, initial: bool8, i: u64)
     requires i <= board.nodes.length
     terminates by board.nodes.length - i {
     transition i < board.count && i < board.nodes.length {
         true -> {
             let node: |ir|::Node = board.nodes[i];
             match {
-                node.kind == |ir|::OP_RAM && !initial && i < plan.ram_base.length -> commit_ram(m, node, i, ram_start +% (plan.ram_base[i] *% 4)),
+                node.kind == |ir|::OP_RAM && !initial && i < plan.ram_base.length ->
+                    commit_ram(m, node, i, memory.slots, memory.ram_start +% (plan.ram_base[i] *% 4)),
                 node.kind == |ir|::OP_REG || (initial && (node.kind == |ir|::OP_INPUT || node.kind == |ir|::OP_RAM)) -> {
                     immediate(m, i *% 4);
                     match initial {
                         true -> immediate(m, node.literal),
-                        false -> load(m, 256 +% node.a)
+                        false -> load(m, memory.slots +% node.a)
                     };
                     store(m);
                 },
                 _ -> {}
             };
-            registers(m, board, plan, ram_start, initial, i + 1)
+            registers(m, board, plan, memory, initial, i + 1)
         },
         false -> {}
     }
@@ -299,15 +327,7 @@ public machine emit(
     transition |ir|::verify(board, @mutable plan).code == 0u8 {
         false -> false,
         true -> {
-            let large: bool8 = |ir|::rom_size(board) > 256;
-            let pages: u8 = match large {
-                true -> 2u8,
-                false -> 1u8
-            };
-            let ram_start: u64 = match large {
-                true -> LARGE_RAM_START,
-                false -> SMALL_RAM_START
-            };
+            let memory: Layout = layout(board.count, |ir|::rom_size(board));
             // Version 1, one void signature, three functions and fixed memory
             // (minimum and maximum pages equal). Export memory, init and step.
             let header: [u8; 24] = [
@@ -318,15 +338,15 @@ public machine emit(
                 112u8, 0u8, 2u8, 10u8
             ];
             sequence(m, @header[..], 0);
-            byte(m, pages);
-            byte(m, pages);
+            byte(m, memory.pages);
+            byte(m, memory.pages);
             sequence(m, @exports[..], 0);
             let section: u64 = reserve(m);
             byte(m, 3u8);
 
             let evaluate: u64 = reserve(m);
             byte(m, 0u8);
-            settle(m, board, @plan, 0);
+            settle(m, board, @plan, memory.slots, 0);
             byte(m, 0x0bu8);
             finish(m, evaluate);
 
@@ -335,7 +355,7 @@ public machine emit(
             match plan.ram_words > 0 {
                 true -> {
                     // memory.fill on each replay, preserving cartridge bytes.
-                    immediate(m, ram_start);
+                    immediate(m, memory.ram_start);
                     immediate(m, 0);
                     immediate(m, plan.ram_words *% 4);
                     byte(m, 0xfcu8);
@@ -344,7 +364,7 @@ public machine emit(
                 },
                 false -> {}
             };
-            registers(m, board, @plan, ram_start, true, 0);
+            registers(m, board, @plan, memory, true, 0);
             byte(m, 0x10u8);
             byte(m, 0u8);
             byte(m, 0x0bu8);
@@ -355,14 +375,14 @@ public machine emit(
             byte(m, 0x10u8);
             byte(m, 0u8);
             // memory.copy the settled state before any register commits.
-            immediate(m, 1024);
+            immediate(m, memory.slots *% 4);
             immediate(m, 0);
             immediate(m, board.count *% 4);
             byte(m, 0xfcu8);
             byte(m, 10u8);
             byte(m, 0u8);
             byte(m, 0u8);
-            registers(m, board, @plan, ram_start, false, 0);
+            registers(m, board, @plan, memory, false, 0);
             byte(m, 0x10u8);
             byte(m, 0u8);
             byte(m, 0x0bu8);
