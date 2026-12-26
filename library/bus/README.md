@@ -18,7 +18,7 @@ screen 8 ram scan.destination scan.destination scan.pixels scan.write
 
 ## Address map
 
-Addresses are hexadecimal. Every read takes one edge. Narrow registers read back with zeros in the upper bits. A write stores only the connected low bits.
+Addresses are hexadecimal. Every read takes one edge. The table shows `DisplayBus`. Narrow registers read back with zeros in the upper bits. A write stores only the connected low bits.
 
 | Address | Read | Write |
 | --- | --- | --- |
@@ -33,6 +33,19 @@ Addresses are hexadecimal. Every read takes one edge. Narrow registers read back
 The RAM has 256 physical words. The top 16 addresses select the ports and cannot write the underlying RAM. The reader samples the address selection and the old port value on the same edge as the RAM read. This keeps `read` correct even when the address changes on every edge. Reading a register on a write edge returns its old value.
 
 Each high `boundary` sets `pending`. It stays high until acknowledged. If the two events coincide, the new frame wins. Multiple unacknowledged frames share one flag. A synchronous reset clears the flag and offsets, selects page 1, suppresses writes and preserves RAM. The read still samples the pre-edge value.
+
+## Eight-bit scroll offsets
+
+Use [`WideDisplayBus`](wide.fab) for a 256 × 256 pixel map. It takes the same six inputs in the same order. The outputs retain their names. Only `scroll_x` and `scroll_y` change width, both to eight bits.
+
+```text
+use ../../library/bus/wide.fab as bus
+instance io bus.WideDisplayBus reset cpu.x cpu.a cpu.write buttons scan.boundary
+```
+
+Addresses `F0` and `F1` store and return all eight bits. For example, writing `E1` to `F1` sets the vertical offset to 225. The write edge still reads the previous offset. A read of `F1` on the next edge returns `E1`.
+
+The wrapper keeps the low bits in `DisplayBus` and stores the two extra horizontal bits and three extra vertical bits alongside it. It samples the selected high bits on the same edge as the original port read, including on reset. Switching to another address immediately after a scroll access adds no delay. Work RAM, the page selector, buttons and frame acknowledgement keep the timing above.
 
 ## Scan timing
 

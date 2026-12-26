@@ -6,12 +6,27 @@ import {readFileSync} from 'node:fs';
 import {readTrace} from './wire.cjs';
 
 const cli = process.argv[2] || 'build/omega-program';
-const board = 'samples/scrolling/board.fab';
-const path = 'samples/scrolling/program.rom';
+const sample = process.argv[3] ?? 'scrolling';
+assert.ok(['scrolling', 'tiles'].includes(sample));
+const tiled = sample === 'tiles';
+const board = 'samples/' + sample + '/board.fab';
+const path = 'samples/' + sample + '/program.rom';
 const rom = readFileSync(path);
 assert.equal(rom.length, 65536);
-assert.notDeepEqual(rom.subarray(256, 512), rom.subarray(512, 768));
-assert.ok(rom.subarray(768).every(byte => byte === 0));
+if (tiled) {
+  // The same instructions and addresses drive both types of display.
+  const original = readFileSync('samples/scrolling/program.rom');
+  assert.deepEqual(rom.subarray(0, 256), original.subarray(0, 256));
+  const summer = rom.subarray(1024, 2048), winter = rom.subarray(2048, 3072);
+  assert.notDeepEqual(summer, winter);
+  for (const id of new Set([...summer, ...winter])) {
+    const start = 4096 + 8 * id;
+    assert.ok(rom.subarray(start, start + 8).some(Boolean), 'missing pattern for tile ' + id);
+  }
+} else {
+  assert.notDeepEqual(rom.subarray(256, 512), rom.subarray(512, 768));
+  assert.ok(rom.subarray(768).every(byte => byte === 0));
+}
 const module = new WebAssembly.Module(execFileSync(cli, ['wasm', board]));
 const {memory, init, step} = new WebAssembly.Instance(module).exports;
 const words = new Uint32Array(memory.buffer);
@@ -42,12 +57,20 @@ function run(count, events) {
 
 // The picture is an independent array of pixels, with the leftmost pixel
 // in the most significant bit. Reference motion uses whole frame coordinates.
+const width = tiled ? 256 : 64, height = tiled ? 256 : 32;
 function pixelByte(page, x, y, destination) {
-  const row = (Math.floor(destination / 8) + y) % 32;
+  const row = (Math.floor(destination / 8) + y) % height;
   let byte = 0;
   for (let i = 0; i < 8; ++i) {
-    const column = (destination * 8 + x + i) % 64;
-    const source = rom[256 * page + 8 * row + Math.floor(column / 8)];
+    const column = ((destination % 8) * 8 + x + i) % width;
+    const cell = Math.floor(column / 8);
+    let source;
+    if (tiled) {
+      const id = rom[1024 * page + 32 * Math.floor(row / 8) + cell];
+      source = rom[4096 + id * 8 + row % 8];
+    } else {
+      source = rom[256 * page + 8 * row + cell];
+    }
     byte = 2 * byte + ((source >> (7 - column % 8)) & 1);
   }
   return byte;
@@ -83,8 +106,8 @@ for (let frame = 0; frame < 34; ++frame) {
     if (!(mask & bit)) continue;
     const data = ((address === 0xf0 ? x : y) + delta) & 255;
     expected.push([address, data]);
-    if (address === 0xf0) x = data % 64;
-    else y = data % 32;
+    if (address === 0xf0) x = data % width;
+    else y = data % height;
   }
   page = mask & 16 ? 2 : 1;
   expected.push([0xf2, page]);
@@ -105,8 +128,8 @@ for (const reset of [false, true]) {
   if (reset) {
     assert.equal(rows[277].after[index['cpu.pc']], 0);
     assert.equal(rows[278].before[index['scan.destination']], 0);
-    assert.equal(rows[278].after[index['io.work']], 2);
+    assert.equal(rows[278].after[index[tiled ? 'io.core.work' : 'io.work']], 2);
     assert.equal(rows[533].after[index['io.pending']], 1);
   }
 }
-console.log('Passed Cpu8 bus transactions, all 32 button combinations, frame latching, reset and WebAssembly replay.');
+console.log('Passed ' + sample + ' Cpu8 bus transactions, all 32 button combinations, frame latching, reset and WebAssembly replay.');

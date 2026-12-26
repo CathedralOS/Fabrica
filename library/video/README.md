@@ -14,6 +14,21 @@ These components work with a 64 × 32 monochrome screen. Each scan writes 256 by
 
 [FrameReader](../../samples/animation/board.fab) advances automatically through 256 cartridge pages. [Scan64x32](../../samples/scrolling/board.fab) selects one page from an external register. Its active page starts at 1. It samples the next page and both scroll offsets together as the last byte is written. `boundary` is high on that edge. Reset returns to page 1, clears both offsets and suppresses writes.
 
+## Tile maps
+
+[TileMap256 and TileScan64x32](tiles.fab) share a 64 KiB cartridge. A 1 KiB map contains 32 × 32 tile IDs in row order. A 2 KiB pattern bank holds 256 monochrome 8 × 8 tiles. The [tile example](../../samples/tiles/README.md) shows how two maps can select different patterns from one bank.
+
+| Component | Inputs in order | Outputs |
+| --- | --- | --- |
+| `TileMap256` | `destination` (8), `scroll_x` (8), `scroll_y` (8), `map_bank` (6), `tile_bank` (5) | `pixels` (8) |
+| `TileScan64x32` | `reset` (1), `map_bank` (6), `tile_bank` (5), `scroll_x` (8), `scroll_y` (8) | `destination`, `pixels`, `write`, `boundary`, `active_map`, `active_tiles`, `active_x`, `active_y` |
+
+The combinational reader adds the scroll offsets to the viewport pixel coordinates. Both wrap independently at 256. For a world pixel at (x, y), the map byte is at `1024 × map_bank + 32 × floor(y / 8) + floor(x / 8)`. Its value selects a tile. Read the row at `2048 × tile_bank + 8 × id + (y mod 8)`. Bit 7 is the leftmost pixel.
+
+The reader performs two map lookups and two pattern lookups to span a tile boundary. It joins the two rows, shifts left by the low three bits of the horizontal offset and takes the high byte. At column 31 the next column is zero on the same row. These are asynchronous ROM ports. A physical implementation with fewer ports would need to schedule the reads over multiple cycles.
+
+The scanner writes one byte per edge and samples all four controls together on the write to address 255. Initial state and synchronous reset select map 1, pattern bank 2 and zero offsets. Reset suppresses writes and the boundary pulse, then restarts at address zero. The [overview board](../../samples/tiles/overview.fab) pairs two readers to draw a larger display.
+
 ## Position an 8 × 8 sprite
 
 [Sprite8x8](sprite.fab) reads one row of a sprite and aligns it with the current destination byte. Connect the inputs in declaration order.
