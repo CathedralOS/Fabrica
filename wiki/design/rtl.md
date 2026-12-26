@@ -1,27 +1,29 @@
 # SystemVerilog export
 
-[Home](../../README.md) · [Circuit operations and FAB1](artifact.md) · [Clock edge rules](simulation.md#one-clock-edge) · [Cartridge sample](../../samples/cartridge_boot/)
+[Home](../../README.md) · [Circuit operations and file formats](artifact.md) · [Clock edge rules](simulation.md#one-clock-edge) · [Cartridge sample](../../samples/cartridge_boot/)
 
-Run `build/omega-program verilog FILE` to write a single SystemVerilog module to standard output. The [exporter](../../source/compiler/circuit-to-rtl/verilog.omg) accepts the same verified circuit as the simulator. Compiling a source file to FAB1 and exporting the saved file produces identical RTL.
+Run `build/omega-program verilog FILE` to write a single SystemVerilog module to standard output. The [exporter](../../source/compiler/circuit-to-rtl/verilog.omg) accepts the same verified circuit as the simulator. Compiling a source file to FAB1 or FAB2 and exporting the saved file produces identical RTL.
 
 ## Port mapping
 
-The top module is `fabrica`. Index `i` is the zero-based declaration index in the source, the FAB1 record number and the position in a trace's `nodes` array. The exporter keeps signal names in comments. Generated identifiers stay valid even for signals named `module`, `clk` or `input`.
+The top module is `fabrica`. Index `i` is the zero-based declaration index in the source, the circuit record number and the position in a trace's `nodes` array. The exporter keeps signal names in comments. Generated identifiers stay valid even for signals named `module`, `clk` or `input`.
 
 | Port | Direction | Meaning |
 | --- | --- | --- |
-| `clk` | Input | The rising edge samples all registers. |
+| `clk` | Input | The rising edge samples all registers and RAM ports. |
 | `media` | Input | One packed byte array shared by all ROM ports. Omitted on boards without a ROM. |
 | `in_i` | Input | External value for an `input` node. Drive zero initially unless the test specifies another value. |
-| `n_i` | Output | Current value of node `i`. Every signal is observable, including inputs and registers. |
+| `n_i` | Output | Current value of node `i`. Every signal is observable, including inputs, registers and RAM read outputs. |
 
 Signal ports are unsigned packed vectors from `[width-1:0]` down to `[0:0]`. A ROM with an address width of `w` needs `2^w` bytes. Byte zero occupies `media[7:0]`. Each ROM returns `media[8*address +: 8]` combinationally. Supply stable media for the run. For example, the eight bytes in the cartridge sample give `64'h000380020001a500`.
 
 ## Behavior
 
-All 17 [operations](artifact.md#operations) use unsigned signals. Sized literals and equal-width arithmetic preserve wrapping. Shifts are logical and retain the entire shift count, so shifting by the operand width or more produces zero. Feedback passes through registers.
+All 18 [operations](artifact.md#operations) use unsigned signals. Sized literals and equal-width arithmetic preserve wrapping. Shifts are logical and retain the entire shift count, so shifting by the operand width or more produces zero. Feedback passes through registers or RAM.
 
 A register starts at its declared literal and takes its next value with a nonblocking assignment at the rising edge. This requires a synthesis target that supports register power-up initialization. Reset, if present, is ordinary circuit logic. The wrapper supplies clock, input levels and cartridge data. The exported module includes no file access, delays, clock generator or display logic beyond what the circuit describes.
+
+Each [RAM](artifact.md#synchronous-ram) becomes a separate unpacked array with a registered output. An initial loop clears every word. At the rising edge one nonblocking assignment samples the addressed word and another conditionally writes data. A simultaneous read and write to the same address produces the old value. Changing a read address between edges leaves the output unchanged. Check that the synthesis target supports memory initialization and preserves this read behavior.
 
 To compare against a trace, drive all events for an edge while the clock is low and wait for combinational signals to settle. Record `before`, raise the clock, then wait for register updates and combinational settling before recording `after`. Use known binary inputs throughout. Fabrica models two-state signals.
 
@@ -46,4 +48,4 @@ For a signal-by-signal comparison with the reference simulator, run the [compari
 python3 tests/rtl/compare.py build/omega-program
 ```
 
-The script accepts a path to the CLI and an optional `--verilator` executable path. It generates a testbench in a temporary directory, drives the same events in both engines and checks every signal before and after every edge. It runs 30 cartridge edges and 10 edges of the [operator circuit](../../tests/rtl/operators.fab), including simultaneous register swaps, 32-bit literals, shift boundaries and ROM byte 255. A mismatch reports the circuit, sampling phase, edge, signal and both values.
+The script accepts a path to the CLI and an optional `--verilator` executable path. It generates a testbench in a temporary directory, drives the same events in both engines and checks every signal before and after every edge. It runs eight edges on the [two-bank RAM sample](../../samples/ram/board.fab) with address collisions, separate writes and disabled writes. It also runs 30 cartridge edges and 10 edges of the [operator circuit](../../tests/rtl/operators.fab), including simultaneous register swaps, 32-bit literals, shift boundaries and ROM byte 255. A mismatch reports the circuit, sampling phase, edge, signal and both values.

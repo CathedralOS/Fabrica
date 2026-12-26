@@ -1,4 +1,5 @@
 // Run with Node.js 18+ from the repository root. No npm packages needed.
+import wire from './wire.cjs';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
@@ -27,7 +28,7 @@ function invoke(expected, ...argv) {
 }
 const run = (...argv) => invoke(0, ...argv);
 const reject = (...argv) => invoke(1, ...argv);
-const trace = (...argv) => JSON.parse(run('trace', ...argv));
+const trace = (...argv) => wire.readTrace(run('trace', ...argv));
 const file = (name, data) => {
   const path = join(dir, name);
   writeFileSync(path, data);
@@ -36,10 +37,14 @@ const file = (name, data) => {
 
 function compareWasm(source, ...options) {
   const html = run('trace', source, ...options, '--viewer', viewer).toString();
-  const data = id => JSON.parse(html.split('id="' + id + '">')[1].split('</script>')[0]);
-  const reference = trace(source, ...options);
-  assert.deepEqual(data('trace'), reference);
-  const {wasm, media, inputs} = data('engine');
+  const bytes = run('trace', source, ...options);
+  const reference = wire.readTrace(bytes);
+  assert.deepEqual(wire.embedded(html, 'trace'), bytes);
+  assert.deepEqual(wire.encodeTrace(reference), bytes);
+  const payload = wire.embedded(html, 'engine');
+  const engine = wire.readEngine(payload);
+  assert.deepEqual(wire.encodeEngine(engine), payload);
+  const {wasm, media, inputs} = engine;
   assert.deepEqual(Buffer.from(wasm), run('wasm', source));
   const {memory, init, step} = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(wasm))).exports;
   new Uint8Array(memory.buffer, 2048).set(media);
@@ -94,6 +99,48 @@ try {
   assert.equal(trace(counter).edges[15].after[1], 0);
 
   compareWasm(saved, ...args, ...press);
+  // Registered reads return the old word on collision. Switching banks
+  // must preserve the previous contents even at the same address.
+  const ram = 'samples/ram/board.fab';
+  const writes = ['--edges', 8, '--set', 0, 'bus_read', 3, '--set', 0, 'bus_write', 3,
+    '--set', 0, 'bus_data', 165, '--set', 0, 'bus_enable', 1, '--set', 1, 'bus_enable', 0,
+    '--set', 2, 'bus_bank', 1, '--set', 2, 'bus_data', 90, '--set', 2, 'bus_enable', 1,
+    '--set', 3, 'bus_enable', 0, '--set', 4, 'bus_bank', 0, '--panel', 'display_pixels', 4, 2];
+  const ramBytes = run('build', ram);
+  assert.equal(ramBytes.toString('ascii', 0, 4), 'FAB2');
+  assert.equal(bytes.toString('ascii', 0, 4), 'FAB1');
+  const ramFile = file('ram.fabc', ramBytes);
+  assert.deepEqual(run('build', ramFile), ramBytes);
+  const banks = trace(ramFile, ...writes);
+  assert.deepEqual(banks, trace(ram, ...writes));
+  assert.deepEqual(banks.edges.map(e => e.after[banks.panel.signal]), [0, 165, 0, 90, 165, 165, 165, 165]);
+  compareWasm(ramFile, ...writes);
+
+  // Exercise the last word of a full bank with a 32-bit data bus.
+  // The write address comes from a register updated on the very same edge.
+  const full = file('full.fab', [
+    'rd 12 input', 'wr 12 reg 4095 rd', 'data 32 input', 'enable 1 input',
+    'mem 32 ram rd wr data enable', 'prior 32 reg 0 mem'
+  ].join('\n'));
+  const changes = ['--edges', 6, '--set', 0, 'data', 4294967295, '--set', 0, 'enable', 1,
+    '--set', 1, 'rd', 4095, '--set', 1, 'data', 2147483648, '--set', 2, 'enable', 0, '--set', 2, 'rd', 0];
+  const words = trace(full, ...changes);
+  assert.deepEqual(words.edges.slice(0, 3).map(e => e.after[4]), [0, 4294967295, 2147483648]);
+  assert.equal(words.edges[2].after[5], 4294967295);
+  compareWasm(full, ...changes);
+
+  // A bank can feed its own data path through combinational logic.
+  const feedback = file('feedback.fab', [
+    'zero 1 const 0', 'yes 1 const 1', 'one 4 const 1',
+    'bank 4 ram zero zero next yes', 'next 4 add bank one'
+  ].join('\n'));
+  assert.deepEqual(trace(feedback, '--edges', 6).edges.map(e => e.after[3]), [0, 1, 1, 2, 2, 3]);
+  compareWasm(feedback);
+
+  // Maximum node count, many independent banks. No implicit ROM or drivers.
+  const many = Array.from({length: 255}, (_, i) => 'bank'+i+' 1 ram x x x x');
+  compareWasm(file('many.fab', ['x 1 input', ...many].join('\n')),
+    '--set', 0, 'x', 1, '--edges', 3);
   compareWasm(counter, '--set', 10, 'reset', 1, '--set', 11, 'reset', 0);
   const ramp = file('ramp.rom', Uint8Array.from({length: 256}, (_, i) => i));
   const shifts = [0, 1, 2, 3, 4, 31, 32, 33, 2**31, 2**32-1];

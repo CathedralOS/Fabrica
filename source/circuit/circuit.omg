@@ -18,13 +18,15 @@ public const OP_EQ: u8 = 14u8;
 public const OP_LT: u8 = 15u8;
 public const OP_MUX: u8 = 16u8;
 public const OP_BIT: u8 = 17u8;
+public const OP_RAM: u8 = 18u8;
+public const MAX_RAM_WORDS: u64 = 4096;
 
 public data Name [copy] {
     bytes: [u8; 32];
     length: u64;
 }
 
-// Operands are zero-based node indices. The register input crosses
+// Operands are zero-based node indices. Each register or RAM input crosses
 // an edge and therefore does not contribute to combinational ordering.
 public data Node [copy] {
     name: Name;
@@ -33,6 +35,7 @@ public data Node [copy] {
     a: u64;
     b: u64;
     c: u64;
+    d: u64;
     literal: u64;
 }
 
@@ -43,6 +46,9 @@ public data Circuit {
 
 public data Plan {
     order: [u64; 256];
+    // Base word per RAM node in declaration order, independent of scheduling.
+    ram_base: [u64; 256];
+    ram_words: u64;
     count: u64;
 }
 
@@ -72,6 +78,7 @@ public machine kind_name(
         kind == OP_LT -> "lt",
         kind == OP_MUX -> "mux",
         kind == OP_BIT -> "bit",
+        kind == OP_RAM -> "ram",
         _ -> ""
     }
 }
@@ -80,6 +87,7 @@ public machine arity(
     kind: u8
 ) -> u64 {
     match {
+        kind == OP_RAM -> 4,
         kind == OP_MUX -> 3,
         kind >= OP_AND && kind <= OP_LT -> 2,
         (kind >= OP_REG && kind <= OP_NOT) || kind == OP_BIT -> 1,
@@ -193,6 +201,22 @@ public machine rom_size(
     }
 }
 
+public machine ram_depth(
+    board: @Circuit,
+    node: Node
+) -> u64 {
+    transition node.kind == OP_RAM && node.a < board.count && node.a < board.nodes.length {
+        false -> 0,
+        true -> {
+            let width: u32 = board.nodes[node.a].width;
+            match width > 0u32 && width <= 12u32 {
+                true -> 1u64 << width,
+                false -> 0
+            }
+        }
+    }
+}
+
 public machine reason(
     code: u8
 ) -> @[u8] {
@@ -210,6 +234,8 @@ public machine reason(
         10u8 -> "invalid bit selection",
         11u8 -> "ROM requires 8-bit output and one common 1 to 8 bit address width",
         12u8 -> "combinational dependency cycle",
+        13u8 -> "RAM requires matching 1..12 bit addresses, word-width data and 1-bit enable",
+        14u8 -> "combined RAM capacity exceeds 4096 words",
         _ -> "invalid circuit"
     }
 }
@@ -220,19 +246,22 @@ public machine verify(
     board: @Circuit,
     plan: @mutable Plan
 ) -> Issue {
-    plan.count = 0;
+    $plan = Plan { .. };
     transition board.count == 0 || board.count > board.nodes.length {
         true -> Issue { code: 1u8, index: 0 },
         false -> {
-            let issue: Issue = check_nodes(board, 0, rom_size(board));
+            let issue: Issue = check_nodes(board, plan, 0, rom_size(board));
             transition issue.code != 0u8 {
-                true -> issue,
+                true -> {
+                    $plan = Plan { .. };
+                    issue
+                },
                 false -> {
                     mutable seen: [bool8; 256];
                     let scheduled: Issue = schedule(board, plan, @mutable seen[..], 0);
                     match scheduled.code != 0u8 {
                         true -> {
-                            plan.count = 0;
+                            $plan = Plan { .. };
                         },
                         false -> {}
                     };
@@ -245,6 +274,7 @@ public machine verify(
 
 machine check_nodes(
     board: @Circuit,
+    plan: @mutable Plan,
     i: u64,
     rom: u64
 ) -> Issue
@@ -256,7 +286,23 @@ machine check_nodes(
             let node: Node = board.nodes[i];
             let code: u8 = check_node(board, node, i, rom);
             transition code == 0u8 {
-                true -> check_nodes(board, i + 1, rom),
+                true -> {
+                    let depth: u64 = ram_depth(board, node);
+                    let base: u64 = plan.ram_words;
+                    transition {
+                        depth > MAX_RAM_WORDS || base > MAX_RAM_WORDS - depth || i >= plan.ram_base.length -> Issue { code: 14u8, index: i },
+                        _ -> {
+                            match depth > 0 {
+                                true -> {
+                                    plan.ram_base[i] = base;
+                                    plan.ram_words = base +| depth;
+                                },
+                                false -> {}
+                            };
+                            check_nodes(board, plan, i + 1, rom)
+                        }
+                    }
+                },
                 false -> Issue { code: code, index: i }
             }
         }
@@ -276,18 +322,23 @@ machine check_node(
     transition {
         key.length > key.bytes.length || !name_is_valid(@key.bytes[..key.length]) -> 2u8,
         find(board, @key.bytes[..key.length]) != i -> 3u8,
-        k < OP_INPUT || k > OP_BIT -> 4u8,
+        k < OP_INPUT || k > OP_RAM -> 4u8,
         w == 0u32 || w > 32u32 -> 5u8,
-        (n < 3 && node.c != 0) || (n < 2 && node.b != 0) || (n < 1 && node.a != 0) -> 7u8,
+        (n < 4 && node.d != 0) || (n < 3 && node.c != 0) || (n < 2 && node.b != 0) || (n < 1 && node.a != 0) -> 7u8,
         node.literal != 0 && k != OP_CONST && k != OP_REG && k != OP_BIT -> 7u8,
         k != OP_BIT && node.literal > mask(w) -> 8u8,
         n == 0 -> 0u8,
-        node.a >= board.count || node.b >= board.count || node.c >= board.count -> 6u8,
-        node.a >= board.nodes.length || node.b >= board.nodes.length || node.c >= board.nodes.length -> 6u8,
+        node.a >= board.count || node.b >= board.count || node.c >= board.count || node.d >= board.count -> 6u8,
+        node.a >= board.nodes.length || node.b >= board.nodes.length || node.c >= board.nodes.length || node.d >= board.nodes.length -> 6u8,
         _ -> {
             let left: u32 = board.nodes[node.a].width;
             let right: u32 = board.nodes[node.b].width;
             transition {
+                k == OP_RAM ->
+                    match left == right && ram_depth(board, node) > 0 && board.nodes[node.c].width == w && board.nodes[node.d].width == 1u32 {
+                        true -> 0u8,
+                        false -> 13u8
+                    },
                 k == OP_ROM ->
                     match {
                         w != 8u32 || left == 0u32 || left > 8u32 -> 11u8,
@@ -318,7 +369,7 @@ machine check_node(
 }
 
 // Prefer declaration order among ready nodes. Every pass schedules one
-// node or diagnoses a cycle. Registers break feedback at the clock edge.
+// node or diagnoses a cycle. Registers and RAM break feedback at the clock edge.
 machine schedule(
     board: @Circuit,
     plan: @mutable Plan,
@@ -378,6 +429,6 @@ machine ready(
     seen: @[bool8]
 ) -> bool8 {
     let n: u64 = arity(node.kind);
-    node.kind == OP_REG || ((n < 1 || (node.a < seen.length && seen[node.a])) && (n < 2 || (node.b < seen.length && seen[node.b])) && (n < 3 || (node.c < seen.length
-        && seen[node.c])))
+    node.kind == OP_REG || node.kind == OP_RAM || ((n < 1 || (node.a < seen.length && seen[node.a])) && (n < 2 || (node.b < seen.length && seen[node.b]))
+        && (n < 3 || (node.c < seen.length && seen[node.c])))
 }

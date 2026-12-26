@@ -1,11 +1,12 @@
 // A session holds one verified circuit, its plan and immutable ROM bytes.
-// The kernel owns only signal values and time. The caller sequences input
+// The kernel owns signal values, RAM words and time. The caller sequences input
 // changes and can inspect both sides of the most recent completed edge.
 use {fabrica_circuit}/circuit.omg as ir;
 
 public data State [copy] {
     values: [u64; 256];
     before: [u64; 256];
+    ram: [u32; 4096];
     edge: u64;
     count: u64;
 }
@@ -37,7 +38,33 @@ machine compatible(
     plan: @|ir|::Plan,
     media: @[u8]
 ) -> bool8 {
-    board.count > 0 && board.count <= board.nodes.length && plan.count == board.count && media.length == |ir|::rom_size(board)
+    board.count > 0 && board.count <= board.nodes.length && plan.count == board.count && media.length == |ir|::rom_size(board) && plan.ram_words <= |ir|::MAX_RAM_WORDS
+        && layout(board, plan, 0, 0)
+}
+
+// Validate the entire allocation before mutating any bank. A stale base
+// could otherwise redirect one write into another bank of the same board.
+machine layout(
+    board: @|ir|::Circuit,
+    plan: @|ir|::Plan,
+    i: u64,
+    next: u64
+) -> bool8
+    terminates by board.nodes.length -| i {
+    transition {
+        next > plan.ram_words -> false,
+        i == board.count -> next == plan.ram_words,
+        i >= board.nodes.length || i >= plan.ram_base.length -> false,
+        board.nodes[i].kind != |ir|::OP_RAM -> layout(board, plan, i + 1, next),
+        plan.ram_base[i] != next -> false,
+        _ -> {
+            let depth: u64 = |ir|::ram_depth(board, board.nodes[i]);
+            transition depth > 0 && depth <= plan.ram_words - next {
+                true -> layout(board, plan, i + 1, next + depth),
+                false -> false
+            }
+        }
+    }
 }
 
 machine seed(
@@ -95,10 +122,9 @@ public machine step(
         state.count != board.count || state.edge == 18446744073709551615u64 || !compatible(board, plan, media) -> false,
         !settle(board, plan, media, @mutable state.values[..], 0) -> false,
         _ -> {
-            // Every register samples the same settled values, including
-            // direct register-to-register connections and feedback.
+            // All register inputs and RAM ports sample this one snapshot.
             state.before = state.values;
-            transition commit(board, @state.before[..], @mutable state.values[..], 0) && settle(board, plan, media, @mutable state.values[..], 0) {
+            transition commit(board, plan, state, 0) && settle(board, plan, media, @mutable state.values[..], 0) {
                 true -> {
                     state.edge = state.edge +% 1;
                     true
@@ -111,22 +137,58 @@ public machine step(
 
 machine commit(
     board: @|ir|::Circuit,
-    before: @[u64],
-    values: @mutable [u64],
+    plan: @|ir|::Plan,
+    state: @mutable State,
     i: u64
 ) -> bool8
-    terminates by values.length -| i {
+    terminates by state.values.length -| i {
     transition {
         i == board.count -> true,
-        i >= board.nodes.length || i >= values.length -> false,
+        i >= board.nodes.length || i >= state.values.length || i >= plan.ram_base.length -> false,
         _ -> {
             let node: |ir|::Node = board.nodes[i];
             transition {
-                node.kind != |ir|::OP_REG -> commit(board, before, values, i + 1),
-                node.a >= before.length -> false,
-                _ -> {
-                    values[i] = before[node.a];
-                    commit(board, before, values, i + 1)
+                node.kind == |ir|::OP_REG && node.a >= state.before.length -> false,
+                node.kind == |ir|::OP_REG && node.a < state.before.length -> {
+                    state.values[i] = state.before[node.a];
+                    commit(board, plan, state, i + 1)
+                },
+                node.kind == |ir|::OP_RAM && !clock_ram(board, state, i, node, plan.ram_base[i]) -> false,
+                _ -> commit(board, plan, state, i + 1)
+            }
+        }
+    }
+}
+
+// Each bank owns a disjoint word range. Latch the old word first, even
+// when both addresses are identical and write enable is asserted.
+machine clock_ram(
+    board: @|ir|::Circuit,
+    state: @mutable State,
+    i: u64,
+    node: |ir|::Node,
+    base: u64
+) -> bool8 {
+    let depth: u64 = |ir|::ram_depth(board, node);
+    transition {
+        i >= state.values.length || node.a >= state.before.length || node.b >= state.before.length || node.c >= state.before.length || node.d >= state.before.length ->
+            false,
+        state.before[node.a] >= depth || state.before[node.b] >= depth -> false,
+        _ -> {
+            let read: u64 = base +% state.before[node.a];
+            let write: u64 = base +% state.before[node.b];
+            let word: u64 = state.before[node.c];
+            transition read < state.ram.length && write < state.ram.length && word <= 4294967295u64 {
+                false -> false,
+                true -> {
+                    state.values[i] = state.ram[read] as u64;
+                    match state.before[node.d] != 0 {
+                        true -> {
+                            state.ram[write] = word as u32;
+                        },
+                        false -> {}
+                    };
+                    true
                 }
             }
         }
@@ -163,7 +225,7 @@ machine evaluate(
 ) -> bool8
     requires slot < values.length {
     transition {
-        node.kind == |ir|::OP_INPUT || node.kind == |ir|::OP_REG -> true,
+        node.kind == |ir|::OP_INPUT || node.kind == |ir|::OP_REG || node.kind == |ir|::OP_RAM -> true,
         node.kind == |ir|::OP_CONST -> {
             values[slot] = node.literal;
             true

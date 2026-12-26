@@ -18,48 +18,50 @@ Open **`build/cartridge_boot.html`** in a current browser. The file contains the
 2. At edge 20 the display changes to `0x5A`. Rewind to edge 6, press **I**, set `controls_button` to 0 and choose **Run**. The second frame now stays at `0xA5`.
 3. Choose **Reset run**, then try **Load ROM** with a different eight-byte [cartridge](samples/cartridge_boot/README.md#cartridge-contents).
 
+The same command builds **`build/ram.html`**, a [two-bank memory example](samples/ram/README.md). Change an address and see what happens when the circuit reads and writes the same word on one edge.
+
 The [viewer guide](source/distribution/viewer/README.md) covers signal selection, logic inspection, waveform navigation and input editing.
 
 ## Run another circuit
 
-`make` builds the CLI at `build/omega-program`. Each command accepts [text source or a saved FAB1 circuit](wiki/design/artifact.md). Diagnostics go to standard error. Redirect standard output to save a result.
+`make` builds the CLI at `build/omega-program`. Each command accepts [text source or a saved FAB1 or FAB2 circuit](wiki/design/artifact.md). Diagnostics go to standard error. Redirect standard output to save a result.
 
 ```sh
 fabrica=build/omega-program
 $fabrica check samples/counter/counter.fab
 $fabrica build samples/counter/counter.fab > build/counter.fabc
-$fabrica trace build/counter.fabc --edges 32 --set 8 reset 1 --set 9 reset 0 > build/counter.json
+$fabrica trace build/counter.fabc --edges 32 --set 8 reset 1 --set 9 reset 0 > build/counter.ftrace
 $fabrica trace build/counter.fabc --viewer source/distribution/viewer/index.html > build/counter.html
 $fabrica omega build/counter.fabc > build/counter.omg
 $fabrica verilog build/counter.fabc > build/counter.sv
 $fabrica wasm build/counter.fabc > build/counter.wasm
 ```
 
-The first version handles flat, single-clock circuits with up to 256 named 1–32 bit signals, registers, combinational logic and optional asynchronous ROM. The browser runs a bounded recording again after each edit. The [cartridge example](samples/cartridge_boot/) is a small custom computer. RAM, multiple clocks, hierarchical designs, schematic editing and console-scale hardware remain open work.
+The first version handles flat, single-clock circuits with up to 256 named 1–32 bit signals, registers, combinational logic, asynchronous ROM and up to 4,096 words of synchronous RAM. The browser runs a bounded recording again after each edit. The [cartridge example](samples/cartridge_boot/) is a small custom computer. Multiple clocks, hierarchical designs, schematic editing and console-scale hardware remain open work.
 
 ## Verify a build
 
 | Command | Coverage | Additional tools |
 | --- | --- | --- |
-| `make test` | Native and Psi package tests, CLI diagnostics, artifact round trips, display timing and WebAssembly comparisons | Node.js 18+ |
+| `make test` | Native and Psi package tests, CLI diagnostics, artifact round trips, display timing, memory behavior and WebAssembly comparisons | Node.js 18+ |
 | `make compare-omega` | Compile the generated Omega evaluator and compare every signal with the reference simulator | Omega |
-| `make compare-rtl` | Compare both clock phases for the cartridge and operator fixtures | Python 3.10+, Verilator 5 and a C++ toolchain |
+| `make compare-rtl` | Compare both clock phases for the cartridge, memory and operator fixtures | Python 3.10+, Verilator 5 and a C++ toolchain |
 | `node tests/viewer.cjs` after `make demo` | Browser input edits, cartridge changes and playback checks | Playwright with Chromium, optionally set `CHROMIUM` to the browser path |
 
 ## Architecture
 
-The [source compiler](source/compiler/source-to-circuit/) and [binary loader](source/circuit/artifact.omg) share one verifier. A checked circuit feeds independent evaluators and exporters. The reference simulator owns the meaning of an edge. Session code schedules inputs. The CLI handles files and publishes traces. The viewer enables editing only after a full replay agrees with the recorded signals.
+The [source compiler](source/compiler/source-to-circuit/) and [binary loader](source/circuit/artifact.omg) share one verifier. A checked circuit feeds independent evaluators and exporters. The reference simulator owns the meaning of an edge. Session code schedules inputs. The CLI publishes [Omega Wire traces](source/platform/trace/record.omg) using the CompactBinary codec. The same bytes drive the standalone viewer and the headless checks. The viewer enables editing only after a full replay agrees with the recorded signals.
 
 ```mermaid
 flowchart LR
     T[.fab source] --> C[Checked circuit]
-    F[FAB1 file] <--> C
+    F[Saved circuit] <--> C
     C --> R[Reference simulator]
     C --> O[Omega evaluator]
     C --> H[SystemVerilog]
     C --> W[WebAssembly evaluator]
     R --> S[Session]
-    S --> J[JSON trace]
+    S --> J[Omega Wire trace]
     J --> V[Browser workbench]
     W --> V
 ```
@@ -67,7 +69,7 @@ flowchart LR
 | Topic | Guide |
 | --- | --- |
 | Runnable hardware | [Cartridge timing and expected pixels](samples/cartridge_boot/README.md) |
-| Current formats | [Source and FAB1](wiki/design/artifact.md) · [Trace and WebAssembly](wiki/design/trace.md) |
+| Current formats | [Source, FAB1 and FAB2](wiki/design/artifact.md) · [Trace and WebAssembly](wiki/design/trace.md) |
 | Code generation | [Compiled Omega simulation](wiki/design/compiled_simulation.md) · [SystemVerilog](wiki/design/rtl.md) |
 | Package ownership | [Repository architecture](wiki/architecture/repository_layout.md) · [Precedents](wiki/architecture/precedents.md) |
 | Design direction | [Circuit language](wiki/design/circuit.md) · [Simulation](wiki/design/simulation.md) · [Workbench](wiki/design/workbench.md) |

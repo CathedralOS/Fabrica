@@ -4,7 +4,7 @@
 
 A circuit describes a digital machine. It determines what can change at an edge and what the next state means. A simulator chooses how to compute that result. A project author can inspect the circuit independently of either the editor or the simulator.
 
-The implemented language is the [flat source format and FAB1 artifact](artifact.md). The sections below describe the longer-term design for structured components and editable projects.
+The implemented language is the [flat source format and FAB1/FAB2 artifacts](artifact.md). The sections below describe the longer-term design for structured components and editable projects.
 
 ## One editable design
 

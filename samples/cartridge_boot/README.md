@@ -11,7 +11,7 @@ build/omega-program trace samples/cartridge_boot/board.fab \
   --edges 30 --rom samples/cartridge_boot/program.rom \
   --set 0 controls_reset 1 --set 1 controls_reset 0 \
   --set 0 controls_enable 1 --set 6 controls_button 1 \
-  --panel lcd_pixels 4 2 > build/cartridge_boot.json
+  --panel lcd_pixels 4 2 > build/cartridge_boot.ftrace
 ```
 
 ## Hardware

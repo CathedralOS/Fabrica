@@ -1,8 +1,9 @@
 """Compare every exported signal with Fabrica's trace on both sides of each edge."""
 
 import argparse
-import json
+from io import BytesIO
 from pathlib import Path
+from struct import iter_unpack
 import subprocess
 import tempfile
 
@@ -10,19 +11,86 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def uint(stream):
+    value = 0
+    for shift in range(0, 64, 7):
+        byte = stream.read(1)
+        if not byte:
+            raise ValueError("truncated varuint")
+        value |= (byte[0] & 127) << shift
+        if byte[0] < 128:
+            if value >= 2**64 or (shift and byte[0] == 0):
+                break
+            return value
+    raise ValueError("invalid varuint")
+
+
+def blob(stream):
+    size = uint(stream)
+    if size > len(stream.getbuffer()) - stream.tell():
+        raise ValueError("truncated blob")
+    return stream.read(size)
+
+
+def record(stream, *fields):
+    """Read one framed CompactBinary record with the expected field order."""
+    body = BytesIO(blob(stream))
+    if uint(body) != 0:
+        raise ValueError("unsupported wire era")
+    result = []
+    for tag, read in enumerate(fields):
+        if uint(body) != tag:
+            raise ValueError(f"expected field {tag}")
+        result.append(read(body))
+    if body.read(1):
+        raise ValueError("trailing bytes in record")
+    return result
+
+
+def read_trace(data, count):
+    stream = BytesIO(data)
+    if stream.read(4) != b"FTR1":
+        raise ValueError("expected an FTR1 trace")
+    circuit, edges, _, _, _ = record(stream, blob, uint, uint, uint, uint)
+    if edges != count or circuit[:4] not in (b"FAB1", b"FAB2"):
+        raise ValueError("unexpected trace header")
+    size = int.from_bytes(circuit[4:8], "little")
+    if not 1 <= size <= 256 or len(circuit) != 8 + 44 * size:
+        raise ValueError("invalid circuit size")
+    # Both artifact versions share these fields. Only tag 1 is an input.
+    nodes = [
+        (name[:length].decode("ascii"), width, kind == 1)
+        for length, kind, width, name in iter_unpack("<BBB9x32s", circuit[8:])
+    ]
+    rows = []
+    for tick in range(count):
+        index, before, after = record(stream, uint, blob, blob)
+        if index != tick:
+            raise ValueError(f"expected edge {tick}, saw {index}")
+        for packed in (before, after):
+            values = BytesIO(packed)
+            rows.append([uint(values) for _ in nodes])
+            if values.read(1):
+                raise ValueError("too many signal values")
+    if stream.read(1):
+        raise ValueError("trailing trace data")
+    return nodes, rows
+
+
 def testbench(nodes, media, count, events):
     lines = [
         "module differential;",
         "  logic clk = 0;",
-        f"  logic [{8*len(media)-1}:0] media = {8*len(media)}'h{media[::-1].hex()};",
     ]
+    if media:
+        bits = 8 * len(media)
+        lines.append(f"  logic [{bits-1}:0] media = {bits}'h{media[::-1].hex()};")
     inputs = {}
-    for i, node in enumerate(nodes):
-        width = node["width"]
+    for i, (name, width, is_input) in enumerate(nodes):
         lines.append(f"  wire [{width-1}:0] n_{i};")
-        if node["op"] == "input":
+        if is_input:
             lines.append(f"  logic [{width-1}:0] in_{i} = 0;")
-            inputs[node["name"]] = (i, width)
+            inputs[name] = (i, width)
     lines += [
         "  fabrica board (.*);",
         "  initial begin",
@@ -40,35 +108,36 @@ def testbench(nodes, media, count, events):
 
 
 def compare(tools, source, rom, count, events):
-    args = [tools.fabrica, "trace", source, "--rom", rom, "--edges", str(count)]
+    case = source.relative_to(ROOT)
+    args = [tools.fabrica, "trace", source, "--edges", str(count)]
+    if rom is not None:
+        args.extend(["--rom", rom])
     for tick, name, value in events:
         args.extend(["--set", str(tick), name, str(value)])
-    trace = json.loads(subprocess.check_output(args))
-    nodes = trace["nodes"]
+    nodes, expected_rows = read_trace(subprocess.check_output(args), count)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         design = work / "fabrica.sv"
         bench = work / "differential.sv"
         design.write_bytes(subprocess.check_output([tools.fabrica, "verilog", source]))
-        bench.write_text(testbench(nodes, rom.read_bytes(), count, events))
+        bench.write_text(testbench(nodes, rom.read_bytes() if rom else b"", count, events))
         subprocess.run(
             [tools.verilator, "--binary", "--timing", "--top-module", "differential",
              design, bench], cwd=work, check=True, stdout=subprocess.DEVNULL,
         )
         result = subprocess.check_output([work / "obj_dir/Vdifferential"], text=True)
     rows = [line.split()[1:] for line in result.splitlines() if line.startswith("sample ")]
-    if len(trace["edges"]) != count or len(rows) != 2 * count:
-        raise SystemExit(f"{source.name} incomplete trace")
-    for tick, edge in enumerate(trace["edges"]):
-        for offset, phase in enumerate(("before", "after")):
-            actual = rows[2 * tick + offset]
-            for node, expected, value in zip(nodes, edge[phase], actual, strict=True):
-                if int(value) != expected:
-                    raise SystemExit(
-                        f"{source.name} {phase} edge {tick}, {node['name']} "
-                        f"expected {expected}, saw {value}"
-                    )
-    print(f"{source.name} matched {len(nodes)} signals before and after {count} edges")
+    if len(rows) != len(expected_rows):
+        raise SystemExit(f"{case} incomplete trace")
+    for i, expected in enumerate(expected_rows):
+        for (name, _, _), want, value in zip(nodes, expected, rows[i], strict=True):
+            if int(value) != want:
+                phase = "after" if i % 2 else "before"
+                raise SystemExit(
+                    f"{case} {phase} edge {i // 2}, {name} "
+                    f"expected {want}, saw {value}"
+                )
+    print(f"{case} matched {len(nodes)} signals before and after {count} edges")
 
 
 def main():
@@ -76,6 +145,19 @@ def main():
     parser.add_argument("fabrica")
     parser.add_argument("--verilator", default="verilator")
     tools = parser.parse_args()
+    # Collide at the highest address, overwrite bank B, then switch addresses
+    # and confirm that disabling writes leaves both independent banks intact.
+    compare(tools, ROOT / "samples/ram/board.fab", None, 8, [
+        (0, "bus_read", 15), (0, "bus_write", 15),
+        (0, "bus_data", 0xA5), (0, "bus_enable", 1),
+        (1, "bus_bank", 1), (1, "bus_data", 0x37),
+        (2, "bus_data", 0x5A),
+        (3, "bus_write", 0), (3, "bus_data", 0x42),
+        (4, "bus_bank", 0), (4, "bus_read", 0), (4, "bus_data", 0x81),
+        (5, "bus_enable", 0), (5, "bus_data", 0xFF),
+        (6, "bus_bank", 1), (6, "bus_read", 15),
+        (7, "bus_bank", 0), (7, "bus_read", 0),
+    ])
     sample = ROOT / "samples/cartridge_boot"
     compare(tools, sample / "board.fab", sample / "program.rom", 30, [
         (0, "controls_reset", 1), (0, "controls_enable", 1),
