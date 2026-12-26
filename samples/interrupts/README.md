@@ -27,6 +27,12 @@ Choose **Back to recording** and press **Home**. Press **B** and set a breakpoin
 
 Clock edges are decimal. Instruction bytes, vectors, port addresses and displayed coordinates are hexadecimal.
 
+## Inspect a scroll wrap
+
+Drop **build/late_scroll.ftrace** from `make demo` into the viewer. This [short recording of a long run](../../wiki/design/trace.md#record-part-of-a-long-run) opens at edge 65408 with half a frame already in display RAM. The cartridge has been moving right since the first frame interrupt.
+
+Press **B** and set `scan.active_x` **After edge**, **Equals** `255`. Press **]** to reach edge 65535. The scanner just latched `FF` for the next frame. Choose **Display** to see the completed frame at `FE`. Press **End** to reach edge 65791. The strip now reads `X:FF` and the scanner has wrapped to zero. The difference comes from sampling the next offset on the same edge that writes the last byte of the current frame.
+
 ## Change the timing
 
 The board has no row comparison in the pixel multiplexer. A store to the write-only port `F5` copies bit zero of A to `strip`. A high bit selects the text output. Reset or the final write of a frame clears it. The handler therefore determines the exact split. If you insert one `NOP` between `LDI` and `STORE` in [program.omg](program.omg) and move the following instructions two bytes later, the first text byte is written at address 193. The [timing test](../../tests/interrupts.mjs) tries that change and also removes the store entirely.

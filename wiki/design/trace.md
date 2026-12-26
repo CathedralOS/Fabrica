@@ -11,9 +11,11 @@ build/omega-program trace samples/counter/counter.fab \
 
 | Option | Meaning |
 | --- | --- |
-| `--edges COUNT` | Simulate 1–10,000 edges, starting at edge zero. Default 32. |
-| `--from EDGE` | First visible edge, default 0. A positive value saves a [segment](#save-a-segment) to a raw file. |
-| `--until SIGNAL PHASE CONDITION` | Include the first [matching edge](#stop-at-a-signal) and stop, or record the full limit if there is no match. |
+| `--edges COUNT` | Exclusive limit measured from edge zero, 1–4,294,967,295. Default 32. A file can contain up to 10,000 visible edges. |
+| `--from EDGE` | Earliest edge to test or retain, default 0. A positive value saves a [segment](#save-a-segment) to a raw file. |
+| `--until SIGNAL PHASE CONDITION` | Use the first [matching edge](#stop-at-a-signal) as the trigger. Without a match the run continues to the limit. |
+| `--last N` | Keep the last N edges (1–10,000) ending at the trigger or the last simulated edge. Requires raw output. See [long runs](#record-part-of-a-long-run). |
+| `--after M` | Save up to M more edges after a match, within the original limit. Requires `--until` and `--last`. M must be positive and N + M must fit in 10,000. |
 | `--rom PATH` | Required for ROM circuits. Supply exactly `2^w` bytes for a `w`-bit address (1–16 bits). All ROM ports read the same image. |
 | `--set EDGE INPUT VALUE` | Drive before this edge. Decimal values must fit the named input. Up to 256 drives can be given in any order. The last one for the same input and edge wins. An undriven input starts at zero. |
 | `--panel SIGNAL WIDTH HEIGHT` | Interpret the post-edge value as a monochrome bitmap. The dimensions must multiply to the signal width. The most significant bit is the upper left pixel. |
@@ -42,9 +44,9 @@ Use the signal's full name, including any instance path. Choose `before` for the
 | `rise` | A one-bit signal changed from 0 to 1. |
 | `fall` | A one-bit signal changed from 1 to 0. |
 
-A transition needs two samples. If nothing matches, the recording contains all requested edges. The default limit remains 32. All drives must be valid within the requested limit. An HTML export retains only the drives through the last recorded edge, in their original order.
+A transition needs two samples. If nothing matches, the simulator runs to the requested limit. The default limit remains 32. All drives must be valid within the requested limit. An HTML export retains only the drives through the last recorded edge, in their original order.
 
-The CLI first measures the length with the [session breakpoint evaluator](../../source/platform/session/breakpoint.omg), then replays that prefix to write the exact header and sample count. A recording made with `--until` is byte-identical to a fixed-length capture of the same edges. It carries no saved condition or stop reason. Use the [viewer breakpoint controls](../../source/distribution/viewer/README.md#signal-breakpoints) to search or continue a live run.
+The CLI first measures the length with the [session breakpoint evaluator](../../source/platform/session/breakpoint.omg), then replays the retained interval to write the exact header and sample count. A recording made with `--until` is byte-identical to a fixed-length capture of the same edges. It carries no saved condition or stop reason. Use the [viewer breakpoint controls](../../source/distribution/viewer/README.md#signal-breakpoints) to search or continue a live run.
 
 ## Save a segment
 
@@ -59,7 +61,24 @@ build/omega-program trace samples/sprites/board.fab \
 
 Open this file in the [viewer](../../source/distribution/viewer/README.md#saving-a-recording) and choose **Display**. The image already includes pixel writes from earlier frames. Search backward from the end for `collision` rising **Before edge** to find edges 898 and 890. The comparison at edge 890 uses a saved sample of edge 889.
 
-`--edges` counts from zero, so `--from 890 --edges 1024` records the same 134 visible edges with these drives. The start must be less than the count. The simulator runs the skipped prefix once, applying drives at their original edge numbers. It starts checking `--until` at the first retained edge. A positive start requires raw output. Standalone HTML exports need a full prefix to verify execution from reset.
+`--edges` counts from zero, so `--from 890 --edges 1024` records the same 134 visible edges with these drives. The start must be less than the count. The simulator runs the skipped prefix once, applying drives at their original edge numbers. It starts checking `--until` at `--from`, even if `--last` later discards that edge. A positive start requires raw output. Standalone HTML exports need a full prefix to verify execution from reset.
+
+## Record part of a long run
+
+To inspect the end of a million-edge run, use `--edges 1000000 --last 8`. To see a specific interval, use absolute bounds such as `--from 999992 --edges 1000000`. Both commands save edges 999992–999999. Without `--last`, the requested interval must fit in 10,000 edges even when a breakpoint might shorten it.
+
+When you know what to look for but don't know when it happens, keep some history on both sides of a trigger. This [interrupt board](../../samples/interrupts/README.md#inspect-a-scroll-wrap) pans right until the active offset reaches 255, then runs for another frame.
+
+```sh
+build/omega-program trace samples/interrupts/board.fab \
+  --rom samples/interrupts/program.rom --framebuffer screen 64 32 \
+  --edges 68000 --set 256 right 1 --until scan.active_x after eq 255 \
+  --last 128 --after 256 > build/late_scroll.ftrace
+```
+
+Edge 65535 triggers the capture. The file includes 127 earlier edges, the match and 256 subsequent edges, for a total of 384. The first visible edge can never precede `--from`. If the condition never matches, the file contains only the final 128 edges. The simulator still evaluates every skipped edge, so a larger budget can cost more time even with a small file.
+
+Open the raw file in any Fabrica viewer. The [recording](#omega-wire-records) includes the state needed for playback. To generate an executable HTML file with `--viewer`, omit `--last`, `--after` and any positive `--from`.
 
 ## Displaying RAM
 
@@ -94,7 +113,7 @@ Each record is one length-prefixed blob. Its body begins with era zero followed 
 | Record | Field | Encoding | Meaning |
 | --- | ---: | --- | --- |
 | Header | 0 | Blob | Exact [FAB1, FAB2 or FAB3 artifact](artifact.md#binary-layout), including its magic |
-| Header | 1 | Scalar | Edge count, 1–10,000 |
+| Header | 1 | Scalar | Visible edge count, 1–10,000 |
 | Header | 2 | Scalar | Display signal index plus one, or zero for no display |
 | Header | 3, 4 | Scalars | Display width and height in pixels, both zero when absent |
 | Edge | 0 | Scalar | Consecutive edge number, starting at zero for a complete run |

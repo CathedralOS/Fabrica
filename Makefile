@@ -68,6 +68,8 @@ demo: all
 	$(FABRICA) trace $(TILES)/board.fab $(TILE_DRIVES) --viewer source/distribution/viewer/index.html > build/tiles.html
 	$(FABRICA) trace $(TILES)/overview.fab $(OVERVIEW_DRIVES) --viewer source/distribution/viewer/index.html > build/tiles_overview.html
 	$(FABRICA) trace $(INTERRUPTS)/board.fab $(IRQ_DRIVES) --viewer source/distribution/viewer/index.html > build/interrupts.html
+	$(FABRICA) trace $(INTERRUPTS)/board.fab --edges 68000 --rom $(INTERRUPTS)/program.rom --framebuffer screen 64 32 --set 256 right 1 --until scan.active_x after eq 255 --last 128 --after 256 > build/late_scroll.ftrace
+	@echo "Drop build/late_scroll.ftrace into the viewer to inspect the scroll counter wrapping."
 	@echo "Open build/interrupts.html, build/tiles.html, build/tiles_overview.html, build/sprites.html, build/scrolling.html, build/life.html, build/animation.html, build/handheld.html, build/cartridge_boot.html, build/ram.html, build/dual_timer.html or build/stopwatch.html in your browser."
 
 test: all cartridges
@@ -82,6 +84,7 @@ test: all cartridges
 	node tests/cli.mjs $(FABRICA)
 	node tests/breakpoints.mjs $(FABRICA)
 	node tests/segments.mjs $(FABRICA)
+	node tests/windows.mjs $(FABRICA)
 	node tests/sprite_unit.mjs $(FABRICA)
 	node tests/sprites.mjs $(FABRICA)
 	node tests/display_bus.mjs $(FABRICA)
@@ -109,6 +112,7 @@ test-viewer: demo
 	node tests/tiles.cjs build/tiles.html build/tiles_overview.html
 	node tests/live.cjs $(FABRICA) build/handheld.html
 	node tests/save.cjs $(FABRICA) build/handheld.html
+	node tests/windows.cjs $(FABRICA)
 
 compare-omega: all
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh $(INTERRUPTS)/board.fab $(INTERRUPTS)/program.rom

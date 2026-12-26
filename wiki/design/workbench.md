@@ -14,7 +14,11 @@ The [CLI](trace.md#stop-at-a-signal) uses this operation for bounded captures. T
 
 ## Saving recent activity
 
-The [viewer](../../source/distribution/viewer/README.md#saving-a-recording) and [CLI](trace.md#save-a-segment) write the same Omega Wire records. The live viewer keeps a bounded history. When discarding a prefix it applies every discarded write to a RAM image and retains the last discarded edge. That context keeps the display, RAM inspector and transition searches accurate at the start of the saved interval. The CLI can construct the same context by simulating from reset.
+The [viewer](../../source/distribution/viewer/README.md#saving-a-recording) and [CLI](trace.md#save-a-segment) write the same Omega Wire records. The live viewer keeps a bounded history. When discarding a prefix it applies every discarded write to a RAM image and retains the last discarded edge. That context keeps the display, RAM inspector and transition searches accurate at the start of the saved interval. The CLI constructs the same context by simulating from reset.
+
+For a [long run](trace.md#record-part-of-a-long-run) with a known end, the CLI seeks straight to the start of the requested history. For a breakpoint, the [session](../../source/platform/session/window.omg) searches in blocks of at least 256 edges and at least as long as the requested history. It keeps the states at the starts of the current and previous blocks. A match on the very first edge of a block can therefore recover all requested earlier samples. Replay from the nearest applicable state covers less than one block before recording starts. Memory use stays independent of the run length.
+
+During an interval the simulator works on a private copy of the machine. It scans the input log on entry and whenever a drive is due. That scan applies simultaneous drives in insertion order and finds the next scheduled edge. Only a successful interval publishes its final state.
 
 A recording describes observations. Restoring an executable session also requires trusted code, media and a compatible machine state. Opening a recording always switches to playback.
 
