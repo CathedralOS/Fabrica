@@ -44,6 +44,7 @@ export FABRICA=build/omega-program OMEGA=omega
 compare=source/compiler/circuit-to-omega/check/compare.sh
 "$compare" samples/counter/counter.fab
 "$compare" samples/ram/board.fab
+"$compare" samples/handheld/board.fab samples/handheld/program.rom
 "$compare" samples/cartridge_boot/board.fab samples/cartridge_boot/program.rom
 ```
 
@@ -55,4 +56,4 @@ python3 -c 'import sys; sys.stdout.buffer.write(bytes(range(256)))' > build/ramp
 "$compare" tests/rtl/operators.fab build/ramp.rom
 ```
 
-The driver stages a temporary Omega project, compiles the emitted module and loads the corresponding circuit artifact into the reference simulator. The [comparison](../../source/compiler/circuit-to-omega/check/compare.omg) checks initialization and input rejection. Over 640 edges it compares every signal before and after the edge and every allocated RAM word after the edge. It holds patterns for 32 edges at a time so multi-edge transactions can finish, then applies walking bits and changing words. A difference stops the run with a nonzero exit status. These cases test representative input sequences. They do not prove equivalence for all possible traces.
+The driver stages a temporary Omega project, compiles the emitted module and loads the corresponding circuit artifact into the reference simulator. The [comparison](../../source/compiler/circuit-to-omega/check/compare.omg) checks initialization and input rejection. Over 1,176 edges it compares every signal before and after the edge and every allocated RAM word after the edge. The first 536 edges reproduce the [handheld](../../samples/handheld/README.md) boot with all inputs low except for a pulse on signal index 1 at edges 232–243 if that signal is an input. It then holds patterns for 32 edges at a time so multi-edge transactions can finish, then applies walking bits and changing words. A difference stops the run with a nonzero exit status. These cases test representative input sequences. They do not prove equivalence for all possible traces.

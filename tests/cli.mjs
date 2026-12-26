@@ -199,6 +199,76 @@ try {
   assert.equal(words.edges[2].after[5], 4294967295);
   compareWasm(full, ...changes);
 
+  // The panel describes the display mapping only. A framebuffer uses the
+  // same recorded writes as a RAM inspector, independent of the read port.
+  const handheld = 'samples/handheld/board.fab';
+  const game = 'samples/handheld/program.rom';
+  const config = ['--edges', 536, '--rom', game, '--set', 232, 'button', 1, '--set', 244, 'button', 0];
+  const display = ['--framebuffer', 'screen', 16, 16];
+  const built = file('handheld.fabc', run('build', handheld));
+  const draw = trace(built, ...config, ...display);
+  const signal = name => draw.nodes.findIndex(n => n.name === name);
+  assert.deepEqual(draw.panel, {signal: signal('screen'), width: 16, height: 16});
+  assert.deepEqual(draw.edges, trace(handheld, ...config).edges);
+  const [, address, data, enable] = draw.nodes[draw.panel.signal].args;
+  const bitmap = readFileSync(game).subarray(42, 74);
+  const stores = draw.edges.filter(e => e.before[enable]);
+  assert.equal(stores.length, 64);
+  for (let i = 0; i < 32; i++) {
+    const first = stores[i], second = stores[32+i];
+    assert.deepEqual([first.edge, first.before[address], first.before[data]], [2+7*i, i, bitmap[i]]);
+    assert.deepEqual([second.edge, second.before[address], second.before[data]], [237+9*i, i, bitmap[i]^255]);
+    assert.equal(second.after[signal('screen')], bitmap[i]); // read before write
+  }
+  const load = draw.edges.slice(252, 254);
+  assert.deepEqual(load.map(e => e.after[signal('cpu.waiting')]), [1, 0]);
+  assert.deepEqual(load.map(e => e.after[signal('cpu.pc')]), [22, 24]);
+  assert.equal(load[1].after[signal('cpu.a')], 0x1c);
+  compareWasm(built, ...config, ...display);
+  compareWasm(handheld, '--edges', 536, '--rom', 'samples/handheld/rocket.rom', ...display);
+
+  // Exercise remaining instructions, wraparound, branches and reset during
+  // a pending LOAD. Reset cancels the load and leaves RAM intact.
+  const code = Buffer.alloc(256);
+  code.set([1, 255, 3, 43, 5, 15, 15, 0, 8, 0, 2, 255, 6, 0, 11, 18,
+    1, 0, 0, 0, 255, 0, 2, 10, 7, 0, 9, 254]);
+  code.set([13, 246], 254); // ROM[10+246] wraps to ROM[0], PC wraps too
+  const probe = ['--edges', 16, '--rom', file('probe.rom', code)];
+  const states = trace(handheld, ...probe).edges;
+  const probeValue = (edge, name) => states[edge].after[signal(name)];
+  assert.equal(probeValue(1, 'cpu.a'), 42);
+  assert.equal(probeValue(2, 'cpu.a'), 10);
+  assert.equal(probeValue(3, 'cpu.x'), 10);
+  assert.equal(probeValue(6, 'cpu.x'), 0);
+  assert.equal(probeValue(7, 'cpu.pc'), 18);
+  assert.equal(probeValue(9, 'cpu.a'), 10);
+  assert.equal(probeValue(12, 'cpu.a'), 10);
+  assert.equal(probeValue(14, 'cpu.pc'), 0);
+  assert.equal(probeValue(14, 'cpu.a'), 1);
+  const interrupted = trace(handheld, ...probe, '--set', 12, 'reset', 1);
+  assert.deepEqual(['cpu.pc', 'cpu.a', 'cpu.x', 'cpu.waiting', 'screen'].map(
+    name => interrupted.edges[12].after[signal(name)]), [0, 0, 0, 0, 10]);
+  // The next boot reads the preserved byte before overwriting it.
+  const restart = trace(handheld, ...probe.slice(2), '--edges', 18, '--set', 12, 'reset', 1,
+    '--set', 13, 'reset', 0);
+  assert.equal(restart.edges[17].after[signal('screen')], 10);
+  const suppressed = trace(handheld, ...probe, '--set', 4, 'reset', 1);
+  assert.equal(suppressed.edges[4].before[enable], 0);
+  compareWasm(handheld, ...probe);
+
+  const frame = (...args) => ['trace', handheld, '--rom', game, ...args];
+  for (const [name, w, h] of [['screen', 8, 1], ['screen', 4, 8], ['screen', 17, 1],
+    ['screen', 0, 4], ['screen', 8, 0], ['screen', 16, 129], ['screen', 2**32, 2**32],
+    ['cpu.a', 16, 16], ['missing', 16, 16]]) reject(...frame('--framebuffer', name, w, h));
+  const single = ['--panel', 'screen', 4, 2];
+  assert.equal(trace(handheld, '--rom', game, ...single).panel.width, 4);
+  reject(...frame('--panel', 'screen', 16, 16));
+  reject(...frame(...single, ...display));
+  reject(...frame(...display, ...single));
+  reject(...frame(...display, ...display));
+  assert.equal(trace(full, '--framebuffer', 'mem', 1024, 128).panel.height, 128);
+  reject('trace', full, '--framebuffer', 'mem', 1024, 129);
+
   // A bank can feed its own data path through combinational logic.
   const feedback = file('feedback.fab', [
     'zero 1 const 0', 'yes 1 const 1', 'one 4 const 1',

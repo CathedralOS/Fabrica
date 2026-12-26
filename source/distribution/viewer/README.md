@@ -7,9 +7,9 @@ Imported recordings open in playback mode. Standalone exports can also include a
 - **Board** shows signal groups and their connections. Each wire represents one signal reaching a group, even when several operations there read it. Hover for its name and value. Drag to pan, scroll to zoom, and press **F** to fit.
 - **Logic** shows the selected signal between its operands and consumers. Select a connected signal to follow it or press **Esc** to return to the board.
 - **Signals** lists every node, including those omitted from the board summaries. Press **/** to filter by name. Select a row to inspect its bits, operation and operands. Use the waveform icon to add or remove a signal from the six waveform slots.
-- **Waveforms** shows one column per recorded edge. Click or drag across the plot to seek. Use the arrow keys to step, **Home** to rewind, **End** to jump to the last edge and **Space** to play or pause. Playback speed is measured in recorded edges per second.
+- **Waveforms** shows one column per recorded edge. Click or drag across the plot to seek. Use the arrow keys to step, **Home** to rewind, **End** to jump to the last edge and **Space** to play or pause. Playback speed ranges from 1 to 64 recorded edges per second.
 
-The phase switch changes signal values and waveforms. The panel always shows the recorded bitmap **after** the edge, with the most significant bit at the top left. A trace with a panel opens on its first nonzero image if one exists. Rewind to see the entire startup sequence.
+The phase switch changes signal values and waveforms. The panel always shows the recorded bitmap **after** the edge, with the most significant bit at the top left. A single-word panel opens on its first nonzero image if one exists. Rewind to see the entire startup sequence.
 
 ## Exploring instances
 
@@ -24,6 +24,14 @@ Choose **RAM** to inspect a memory signal. Select a bank in the dropdown or choo
 Each bank shows the contents at the selected phase. The read address is sampled before the edge. **Data out** shows the recorded output at the selected phase. On an edge that reads and writes the same address, the output receives the old value while the stored word changes to the new value.
 
 Traces starting at edge 0 begin with zeroed memory. In later captures, **?** marks words whose values are unknown until a completed read or write establishes them. **Last write** only includes writes in the recording.
+
+## RAM framebuffers
+
+A framebuffer shows a monochrome image stored in RAM. For example, `--framebuffer screen 16 16` on the [handheld board](../../../samples/handheld/) displays the first 32 bytes of the `screen` RAM. Each row uses two bytes, with the most significant bit on the left. Click a pixel to inspect its word in **RAM**.
+
+The viewer opens on the first complete nonblank frame, once every visible word has been written. For an incomplete recording it falls back to the first lit image, or the first edge if the screen stays blank. The panel always reflects storage after the selected edge, including writes on that edge. The signal value and waveform show the RAM read port in the selected phase. In partial captures unknown words appear gray.
+
+A panel whose pixel count matches its signal width shows the signal directly. Larger panels require RAM. Each row must contain a whole number of words, and the image must fit in the bank starting at address zero. Words beyond the image remain available for other uses.
 
 ## Running a compiled circuit
 

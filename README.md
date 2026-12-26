@@ -2,7 +2,7 @@
 
 Fabrica is a digital hardware workbench written in [Omega](https://github.com/CathedralOS/Omega). Describe a circuit, simulate it one edge at a time, and inspect the results in a browser. Change an input or swap a ROM to see which signals and pixels change.
 
-![A cartridge connected to the CPU, display controller and 4 × 2 LCD, with the waveform cursor at edge 11](samples/cartridge_boot/board.png)
+![A programmable handheld with a cartridge, CPU and 16 × 16 display. The CPU has just finished drawing a heart.](samples/handheld/board.png)
 
 ## Run the samples
 
@@ -12,7 +12,11 @@ On **x86-64 Linux**, install [Omega](https://github.com/CathedralOS/Omega/blob/m
 make demo
 ```
 
-Open **`build/cartridge_boot.html`** in a current browser. The file contains the circuit evaluator, cartridge and recorded signals. It works offline. It opens on the first complete frame. Press **Home** and **Space** to watch it boot.
+Open **`build/handheld.html`** in a current browser. The file contains the circuit evaluator, cartridge and recorded signals. It works offline. Choose **64 Hz**, then press **Home** and **Space** to watch the CPU draw a heart and invert it after a button press. Click a pixel to find the byte that controls it.
+
+Use **Load ROM** with [rocket.rom](samples/handheld/rocket.rom) or [draw your own cartridge](samples/handheld/README.md#draw-another-cartridge). The [Cpu8 processor](library/processors/README.md) has 16 instructions, three cartridge read ports and a synchronous RAM interface.
+
+For a shorter introduction, open **`build/cartridge_boot.html`** and follow the display controller through a 30-edge boot.
 
 1. Step to edge 11. The LCD reads `0xA5`. Switch to **Before edge** and inspect `display_ready` to see why the next CPU write has to wait.
 2. At edge 20 the display changes to `0x5A`. Rewind to edge 6, press **I**, set `controls_button` to 0 and choose **Run**. The second frame now stays at `0xA5`.
@@ -60,9 +64,9 @@ The compiler expands [nested components](wiki/design/components.md) into single-
 
 | Command | Coverage | Additional tools |
 | --- | --- | --- |
-| `make test` | Native and Psi package tests, CLI diagnostics, library imports, artifact round trips, display timing, memory behavior and WebAssembly comparisons | Node.js 18+ |
+| `make test` | Native and Psi package tests, cartridge builds, CLI diagnostics, library imports, artifact round trips, display timing, memory behavior and WebAssembly comparisons | Node.js 18+ |
 | `make compare-omega` | Compile the generated Omega evaluator and compare every signal with the reference simulator | Omega |
-| `make compare-rtl` | Compare both clock phases for the cartridge, memory, timer, stopwatch and operator fixtures | Python 3.10+, Verilator 5 and a C++ toolchain |
+| `make compare-rtl` | Compare both clock phases for the handheld, cartridge, memory, timer, stopwatch and operator fixtures | Python 3.10+, Verilator 5 and a C++ toolchain |
 | `node tests/viewer.cjs` after `make demo` | Browser navigation, input edits, cartridge changes and playback checks | Playwright with Chromium, optionally set `CHROMIUM` to the browser path |
 
 ## Architecture
@@ -87,7 +91,7 @@ flowchart LR
 
 | Topic | Guide |
 | --- | --- |
-| Runnable hardware | [Cartridge timing and expected pixels](samples/cartridge_boot/README.md) |
+| Runnable hardware | [Handheld and framebuffer](samples/handheld/README.md) · [Cartridge timing and expected pixels](samples/cartridge_boot/README.md) |
 | Current formats | [Source, FAB1 and FAB2](wiki/design/artifact.md) · [Trace and WebAssembly](wiki/design/trace.md) |
 | Code generation | [Compiled Omega simulation](wiki/design/compiled_simulation.md) · [SystemVerilog](wiki/design/rtl.md) |
 | Package ownership | [Repository architecture](wiki/architecture/repository_layout.md) · [Precedents](wiki/architecture/precedents.md) |

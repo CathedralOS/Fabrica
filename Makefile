@@ -13,21 +13,33 @@ TIMER_DRIVES = --edges 26 --set 0 left_enable 1 --set 3 right_enable 1 \
     --set 16 right_reset 1 --set 17 right_reset 0 --set 18 ack 1 --set 20 ack 0
 STOPWATCH_DRIVES = --edges 30 --set 0 start 1 --set 1 start 0 --set 7 pause 1 --set 8 pause 0 \
     --set 11 start 1 --set 12 start 0 --set 27 reset 1 --set 28 reset 0 --panel display_pixels 3 5
+HANDHELD = samples/handheld
+HANDHELD_DRIVES = --edges 536 --rom $(HANDHELD)/program.rom --set 232 button 1 --set 244 button 0 \
+    --framebuffer screen 16 16
 PACKAGES = circuit compiler/source-to-circuit simulation platform/session platform/trace platform/projects \
     compiler/circuit-to-omega compiler/circuit-to-rtl compiler/circuit-to-wasm
 
-.PHONY: all demo test compare-omega compare-rtl
+.PHONY: all cartridges demo test compare-omega compare-rtl
 all:
 	"$(OMEGA)" build --target linux_x86_64 --build-dir build build.omg
+
+cartridges:
+	"$(OMEGA)" build --target linux_x86_64 --build-dir build/cartridges $(HANDHELD)/build.omg
+	build/cartridges/omega-program < $(HANDHELD)/heart.txt > build/heart.rom
+	build/cartridges/omega-program < $(HANDHELD)/rocket.txt > build/rocket.rom
 
 demo: all
 	$(FABRICA) trace $(SAMPLE)/board.fab $(DRIVES) --viewer source/distribution/viewer/index.html > build/cartridge_boot.html
 	$(FABRICA) trace samples/ram/board.fab $(RAM_DRIVES) --viewer source/distribution/viewer/index.html > build/ram.html
 	$(FABRICA) trace samples/dual_timer/board.fab $(TIMER_DRIVES) --viewer source/distribution/viewer/index.html > build/dual_timer.html
 	$(FABRICA) trace samples/stopwatch/board.fab $(STOPWATCH_DRIVES) --viewer source/distribution/viewer/index.html > build/stopwatch.html
-	@echo "Open build/cartridge_boot.html, build/ram.html, build/dual_timer.html or build/stopwatch.html in your browser."
+	$(FABRICA) trace $(HANDHELD)/board.fab $(HANDHELD_DRIVES) --viewer source/distribution/viewer/index.html > build/handheld.html
+	@echo "Open build/handheld.html, build/cartridge_boot.html, build/ram.html, build/dual_timer.html or build/stopwatch.html in your browser."
 
-test: all
+test: all cartridges
+	cmp $(HANDHELD)/program.rom build/heart.rom
+	cmp $(HANDHELD)/rocket.rom build/rocket.rom
+	node tests/cartridges.mjs build/cartridges/omega-program
 	node tests/cli.mjs $(FABRICA)
 	node tests/projects.mjs $(FABRICA)
 	@set -e; for package in $(PACKAGES); do \
@@ -40,6 +52,7 @@ compare-omega: all
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh samples/ram/board.fab
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh samples/dual_timer/board.fab
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh samples/stopwatch/board.fab
+	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh $(HANDHELD)/board.fab $(HANDHELD)/program.rom
 
 compare-rtl: all
 	python3 tests/rtl/compare.py $(FABRICA) --verilator "$(VERILATOR)"
