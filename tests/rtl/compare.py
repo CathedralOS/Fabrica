@@ -145,6 +145,11 @@ def main():
     parser.add_argument("fabrica")
     parser.add_argument("--verilator", default="verilator")
     tools = parser.parse_args()
+    # Draw a cartridge image, then invert it through synchronous RAM loads.
+    handheld = ROOT / "samples/handheld"
+    compare(tools, handheld / "board.fab", handheld / "program.rom", 536, [
+        (232, "button", 1), (244, "button", 0),
+    ])
     # Pause one divider mid-cycle, reset the other and acknowledge a new
     # interrupt on the same edge that sets it.
     compare(tools, ROOT / "samples/dual_timer/board.fab", None, 26, [

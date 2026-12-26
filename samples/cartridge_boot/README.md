@@ -4,6 +4,8 @@
 
 This sample tests the path from a cartridge read to a displayed pixel. It uses a four-instruction loop and a 4 × 2 monochrome panel so the entire trace can be checked by hand. Run `make demo` in the repository root, then open `build/cartridge_boot.html`. The [board](board.fab) and [cartridge](program.rom) are separate inputs.
 
+![The cartridge, CPU, display controller and 4 × 2 LCD at edge 11](board.png)
+
 For a headless run, use the same options without the viewer template.
 
 ```sh

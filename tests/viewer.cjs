@@ -262,6 +262,112 @@ async function checkStopwatch(browser, file) {
   console.log('Passed stopwatch scopes, pause, resume, rollover, reset and panel checks.');
 }
 
+async function checkHandheld(browser, file) {
+  const html = readFileSync(file, 'utf8');
+  const trace = readTrace(embedded(html, 'trace'));
+  const {media} = readEngine(embedded(html, 'engine'));
+  const heart = media.slice(42, 74);
+  const inverted = bytes => bytes.map(byte => byte ^ 255);
+  const page = await browser.newPage({viewport: {width: 1440, height: 900}});
+  const errors = [];
+  page.on('pageerror', error => errors.push(error));
+  page.setDefaultTimeout(5000);
+  await page.setContent(html);
+  await page.waitForSelector('#editInputs');
+  const click = id => page.click('#' + id);
+  const cursor = async () => Number(await page.textContent('#cursor'));
+  // Read the actual canvas in row order, independently of the RAM inspector.
+  const frame = () => page.locator('#framebuffer').evaluate(canvas => {
+    const pixels = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+    const bytes = [];
+    for (let p = 0; p < pixels.length; p += 32) {
+      let byte = 0;
+      for (let bit = 0; bit < 8; ++bit) byte = byte * 2 + Number(pixels[p + bit * 4 + 1] > 128);
+      bytes.push(byte);
+    }
+    return bytes;
+  });
+  const seek = async edge => {
+    const [start, end] = (await page.textContent('#range')).split('–').map(Number);
+    const wave = await page.locator('#wave').boundingBox();
+    await page.mouse.click(wave.x + wave.width * (edge - start + 0.5) / (end - start + 1), wave.y + 8);
+    assert.equal(await cursor(), edge);
+  };
+  assert.equal(await cursor(), 219);
+  assert.deepEqual(await frame(), heart);
+  await seek(232);
+  await click('editInputs');
+  const button = trace.nodes.findIndex(n => n.name === 'button');
+  await page.selectOption('[data-input="' + button + '"]', '0');
+  await click('applyInputs');
+  await click('last');
+  assert.deepEqual(await frame(), heart);
+  await click('restore');
+  assert.deepEqual(await frame(), inverted(heart));
+  await seek(516);
+  assert.deepEqual(await frame(), inverted(heart));
+  await click('back');
+  assert.deepEqual(await frame(), [...inverted(heart.slice(0, 31)), heart[31]]);
+  // Replay from the end, then seek the first nonzero word. The panel
+  // always shows the committed value, even while probing before the edge.
+  await click('last');
+  await page.selectOption('#rate', '1');
+  await click('play');
+  await click('play');
+  assert.ok(await cursor() < 16);
+  assert.deepEqual(await frame(), Array(32).fill(0));
+  await seek(16);
+  await click('before');
+  assert.deepEqual(await frame(), [0, 0, heart[2], ...Array(29).fill(0)]);
+  const lcd = await page.locator('#framebuffer').boundingBox();
+  await page.mouse.click(lcd.x + lcd.width * 0.25, lcd.y + lcd.height * 1.5 / 16);
+  assert.equal(await page.textContent('.word.target output'), '0x00');
+  await click('after');
+  assert.equal(await page.textContent('.word.target output'), '0x1C');
+  await click('overview');
+
+  const rocket = readFileSync(require('node:path').join(__dirname, '../samples/handheld/rocket.rom'));
+  await page.setInputFiles('#romFile', {name: 'rocket.rom', mimeType: 'application/octet-stream', buffer: rocket});
+  await page.waitForSelector('#restore');
+  await click('last');
+  assert.deepEqual(await frame(), inverted([...rocket.subarray(42, 74)]));
+
+  // An incomplete capture opens at the first lit edge. Bad dimensions or
+  // a non-RAM signal must be rejected without replacing the current view.
+  const partial = {...trace, edges: trace.edges.slice(0, 20)};
+  for (const panel of [
+    {...trace.panel, width: 15}, {...trace.panel, height: 129},
+    {...trace.panel, height: 0}, {...trace.panel, signal: button}
+  ]) {
+    await upload(page, encodeTrace(partial));
+    await page.waitForSelector('#notice', {state: 'hidden'});
+    await page.waitForSelector('#runControls', {state: 'hidden'});
+    assert.equal(await cursor(), 16);
+    await upload(page, encodeTrace({...partial, panel}));
+    await page.waitForSelector('#notice');
+    assert.equal(await cursor(), 16);
+    assert.deepEqual(await frame(), [0, 0, heart[2], ...Array(29).fill(0)]);
+  }
+  // A full 4096-word bank can have more columns than one canvas supports.
+  const levels = [0, 4095, 0x80000001, 1, 0];
+  const wide = {
+    nodes: [12, 12, 32, 1].map((width, i) => ({name: 'input' + i, op: 'input', width, args: [], literal: 0})),
+    edges: [{edge: 0, before: levels, after: levels}],
+    panel: {signal: 4, width: 131072, height: 1}
+  };
+  wide.nodes.push({name: 'screen', op: 'ram', width: 32, args: [0, 1, 2, 3], literal: 0});
+  await upload(page, encodeTrace(wide));
+  await page.waitForSelector('#framebuffer[height="1"]');
+  const finalWord = await page.locator('#scene canvas').evaluateAll(tiles => {
+    const last = tiles.at(-1);
+    const pixels = last.getContext('2d').getImageData(last.width - 32, 0, 32, 1).data;
+    return Array.from({length: 32}, (_, i) => Number(pixels[i * 4 + 1] > 128)).join('');
+  });
+  assert.equal(finalWord, levels[2].toString(2));
+  assert.deepEqual(errors, []);
+  console.log('Passed framebuffer history, seek, replay, input, cartridge and dimension checks.');
+}
+
 async function check() {
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM});
   try {
@@ -340,6 +446,8 @@ async function check() {
     if (timers) await checkTimers(browser, timers);
     const stopwatch = process.argv[5] || (!process.argv[2] && 'build/stopwatch.html');
     if (stopwatch) await checkStopwatch(browser, stopwatch);
+    const handheld = process.argv[6] || (!process.argv[2] && 'build/handheld.html');
+    if (handheld) await checkHandheld(browser, handheld);
   } finally {
     await browser.close();
   }

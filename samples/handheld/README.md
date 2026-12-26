@@ -1,0 +1,49 @@
+# Programmable handheld
+
+[Home](../../README.md) · [Board](board.fab) · [Cpu8 instructions](../../library/processors/README.md) · [Cartridge source](cartridge.omg) · [RAM framebuffers](../../wiki/design/trace.md)
+
+A 256-byte cartridge contains a program and a picture. The processor copies the picture into the first 32 bytes of RAM, then waits for a button press. Pressing the button makes it read, invert and rewrite each byte. The viewer reconstructs the 16 × 16 display from the writes. The CPU and cartridge have no knowledge of the viewer.
+
+![Cpu8 draws a heart in display RAM. The timeline shows the upcoming button press.](board.png)
+
+## Watch the program run
+
+From the repository root, run `make demo` and open **build/handheld.html**. The viewer opens on the first complete picture. Choose **64 Hz**, press **Home**, then **Space** to watch the board start from zeroed memory.
+
+| Edge | What to look for |
+| ---: | --- |
+| 2 | The first store writes zero to byte 0. |
+| 16 | Byte 2 lights the first three pixels in the second row. Click one of them to inspect that byte in RAM. |
+| 219 | The last byte of the heart reaches the display. |
+| 232 | The button goes high. The processor branches to byte address 20. |
+| 237 | The first inverted byte reaches RAM. The button goes low at edge 244. |
+| 252–255 | A two-edge load, an XOR and a store turn byte 2 from `0x1C` into `0xE3`. |
+| 516 | The last inverted byte reaches RAM. The program waits for another press. |
+
+To suppress the press, click edge 232 in the waveform, open **Inputs**, set `button` to 0 and choose **Run**. Press **End**. The heart keeps its original colors. **Reset run** restores the recording. Try **Load ROM** with [rocket.rom](rocket.rom) to replace the picture.
+
+The display shows committed storage after the selected edge. The `screen` signal is the synchronous RAM **read port**. At edge 255 the store changes the pixels immediately while the read port still shows the previous byte.
+
+## Draw another cartridge
+
+Copy [heart.txt](heart.txt) or [rocket.txt](rocket.txt) and edit the 16 rows of 16 pixels. Use `#` for a lit pixel and `.` for a dark one. The [Omega program](cartridge.omg) reads a drawing on standard input and writes a complete ROM to standard output.
+
+```sh
+make cartridges
+cp samples/handheld/heart.txt build/drawing.txt
+# Edit build/drawing.txt, then run the following command.
+build/cartridges/omega-program < build/drawing.txt > build/drawing.rom
+```
+
+Load `build/drawing.rom` in the viewer. The cartridge contains 21 two-byte instructions, then 32 picture bytes starting at byte 42, then zero padding. Each row is two bytes with the leftmost pixel in bit 7 of the first byte. To change the program, edit the calls to `emit` in [cartridge.omg](cartridge.omg) and run `make cartridges` again. This produces `build/heart.rom` and `build/rocket.rom` and leaves the checked-in cartridges untouched.
+
+## Record the board
+
+```sh
+build/omega-program trace samples/handheld/board.fab \\
+  --rom samples/handheld/program.rom --edges 536 \\
+  --set 232 button 1 --set 244 button 0 \\
+  --framebuffer screen 16 16 > build/handheld.ftrace
+```
+
+The [board](board.fab) connects three asynchronous cartridge ports to the [Cpu8 component](../../library/processors/cpu8.fab). Instruction fetch, operand fetch and indexed data lookup can happen on the same edge. The RAM holds 256 bytes. Addresses 32 through 255 are available as working memory. A processor reset preserves RAM and restarts the copy loop. The display has no scan timing or separate refresh clock.

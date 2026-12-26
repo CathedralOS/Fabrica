@@ -241,7 +241,7 @@
       <button class="icon" id="next" title="Next edge (→)" aria-label="Next edge" data-icon="next"></button>
       <button class="icon" id="last" title="Last edge (End)" aria-label="Last edge" data-icon="last"></button>
       <select id="rate" title="Playback speed in edges per second" aria-label="Playback speed in edges per second">
-        <option value="1">1 Hz</option><option value="2">2 Hz</option><option value="4" selected>4 Hz</option><option value="8">8 Hz</option><option value="16">16 Hz</option>
+        <option value="1">1 Hz</option><option value="2">2 Hz</option><option value="4" selected>4 Hz</option><option value="8">8 Hz</option><option value="16">16 Hz</option><option value="32">32 Hz</option><option value="64">64 Hz</option>
       </select>
     </div>
     <div class="row">
@@ -543,10 +543,16 @@ function decodeTrace(bytes) {
   const count=header.number(1),signal=header.number(2)-1,width=header.number(3),height=header.number(4);
   header.end();
   check(count>=1 && count<=10000,'A recording must contain 1–10,000 edges.');
-  check(signal<0 ? width===0 && height===0 :
-    signal<nodes.length && width>=1 && height>=1 && width*height===nodes[signal].width,
-    'Invalid panel signal or dimensions.');
   const panel=signal<0?null:{signal,width,height};
+  check(panel ? signal<nodes.length && width>0 && height>0 : width===0 && height===0,
+    'Invalid panel signal or dimensions.');
+  if(panel && width*height!==nodes[signal].width) {
+    const node=nodes[signal];
+    const words=width/node.width*height;
+    check(node.op==='ram' && width%node.width===0 && words>1 &&
+      words<=2**nodes[node.args[0]].width,'Invalid framebuffer dimensions or RAM signal.');
+    panel.words=words;
+  }
   const samples=bytes=>{
     const packed=new Reader(bytes);
     const values=new Uint32Array(nodes.length);
@@ -643,8 +649,8 @@ function readTrace(raw,name) {
     registers.sort((a,b)=>depth(a)-depth(b));
   }
   selected=trace.panel?.signal??banks[0]??registers[0]??0;
-  // Start on the first non-blank panel image. Play always replays a finished trace.
-  cursor=trace.panel ? Math.max(0,trace.edges.findIndex(e=>e.after[selected]!==0)) : 0;
+  screenHistory=null;
+  cursor=openingEdge();
   phase='after';
   const live=i=>trace.edges.some(e=>e.after[i]!==trace.edges[0].after[i]);
   const channels=groups.map(g=>g.nodes.filter(i=>trace.nodes[i].op!=='const' && live(i)));
@@ -658,7 +664,8 @@ function readTrace(raw,name) {
   }
   const choices=[selected,...banks.slice(0,2),...probes,...defaults,...channels.flat(),...signals.filter(i=>trace.nodes[i].op!=='const'),...signals];
   pins=[...new Set(choices)].slice(0,colors.length);
-  viewStart=0;
+  // Center the first complete image so nearby drives are reachable.
+  viewStart=trace.panel?.words?Math.max(0,cursor-Math.floor($('wave').clientWidth/66)):0;
   $('wave').setAttribute('aria-valuemin',trace.edges[0].edge);
   $('wave').setAttribute('aria-valuemax',trace.edges.at(-1).edge);
   buildSignals();
@@ -923,8 +930,8 @@ function indexMemory(i) {
   });
   return {i,r,w,d,depth,writes,last,firstRead,trace,start:0};
 }
-function wordAt(address,end) {
-  const {writes,firstRead,d,i}=memory;
+function wordAt(address,end,bank=memory) {
+  const {writes,firstRead,d,i,trace}=bank;
   const history=writes[address];
   let low=0,high=history.length;
   while(low<high) {
@@ -938,12 +945,97 @@ function wordAt(address,end) {
   const k=firstRead[address];
   return k>=0 && k<end ? trace.edges[k].after[i] : null;
 }
+// The display always uses post-edge storage, independent of which phase
+// is being probed. Re-index after edits, resets and cartridge replacements.
+let screenHistory=null;
+function framebufferBank() {
+  if(screenHistory?.trace!==trace)screenHistory=indexMemory(trace.panel.signal);
+  return screenHistory;
+}
+function openingEdge() {
+  if(!trace.panel)return 0;
+  const {signal,words}=trace.panel;
+  if(!words)return Math.max(0,trace.edges.findIndex(e=>e.after[signal]!==0));
+  const bank=framebufferBank();
+  let complete=0,lit=Infinity;
+  for(let a=0;a<words;a++) {
+    const history=bank.writes[a];
+    complete=Math.max(complete,history[0]??Infinity);
+    const firstWrite=history.find(k=>trace.edges[k].before[bank.d]!==0);
+    lit=Math.min(lit,firstWrite??Infinity);
+    const firstRead=bank.firstRead[a];
+    if(firstRead>=0 && wordAt(a,firstRead+1,bank)>0)lit=Math.min(lit,firstRead);
+  }
+  // Prefer a completed image to a half-drawn boot screen.
+  if(Number.isFinite(complete)) {
+    for(let a=0;a<words;a++)if(wordAt(a,complete+1,bank)>0)return complete;
+  }
+  return Number.isFinite(lit)?lit:0;
+}
+function framebufferSvg() {
+  const {width,height}=trace.panel;
+  const scale=Math.min(176/width,176/height),w=Math.max(1,width*scale),h=Math.max(1,height*scale);
+  const x=107-w/2,y=142-h/2;
+  let grid='';
+  if(scale>=5) {
+    for(let col=1;col<width;col++)grid+=`M${x+col*scale} ${y}v${h}`;
+    for(let row=1;row<height;row++)grid+=`M${x} ${y+row*scale}h${w}`;
+  }
+  // Very wide single-row images can exceed a browser's canvas limit.
+  // Tile on word boundaries so each RAM word belongs to exactly one tile.
+  const bits=trace.nodes[trace.panel.signal].width;
+  const stride=Math.floor(8192/bits)*bits;
+  let tiles='';
+  for(let col=0;col<width;col+=stride) {
+    const n=Math.min(stride,width-col);
+    tiles+=`<foreignObject x="${x+col*w/width}" y="${y}" width="${n*w/width}" height="${h}">
+      <canvas xmlns="http://www.w3.org/1999/xhtml" ${col?'':'id="framebuffer"'} data-column="${col}" width="${n}" height="${height}"
+        style="display:block;width:100%;height:100%;image-rendering:pixelated" title="Inspect this pixel in RAM"></canvas>
+    </foreignObject>`;
+  }
+  return `<rect x="13" y="49" width="188" height="187" rx="6" fill="#090f11" stroke="#314439"/>
+    ${tiles}
+    <path d="${grid}" stroke="#0b1217" stroke-opacity=".65" stroke-width="1" pointer-events="none"/>
+    <text x="15" y="254" fill="${muted}" font-size="12">${width} × ${height} · after edge</text>`;
+}
+function paintFrame(canvas) {
+  const bank=framebufferBank(),bits=trace.nodes[bank.i].width;
+  const ctx=canvas.getContext('2d');
+  if(!ctx || ctx.isContextLost?.()) {
+    if(!canvas.dataset.unavailable)notify('Display unavailable. Inspect the recorded words in RAM.');
+    canvas.dataset.unavailable='true';
+    return;
+  }
+  const frame=ctx.createImageData(canvas.width,canvas.height);
+  const off=[23,51,47,255],on=[117,255,197,255],unknown=[83,100,119,255];
+  let offset=0;
+  for(let y=0;y<canvas.height;y++) {
+    const start=(y*trace.panel.width+Number(canvas.dataset.column))/bits;
+    for(let i=0;i<canvas.width/bits;i++) {
+      const word=wordAt(start+i,cursor+1,bank);
+      for(let bit=bits-1;bit>=0;bit--) {
+        frame.data.set(word==null?unknown:((word>>>bit)&1)?on:off,offset);
+        offset+=4;
+      }
+    }
+  }
+  ctx.putImageData(frame,0,0);
+}
+function inspectPixel(canvas,e) {
+  const rect=canvas.getBoundingClientRect();
+  const x=clamp(Math.floor((e.clientX-rect.left)*canvas.width/rect.width),0,canvas.width-1);
+  const y=clamp(Math.floor((e.clientY-rect.top)*canvas.height/rect.height),0,canvas.height-1);
+  const signal=trace.panel.signal;
+  selectSignal(signal);
+  $('ram').click();
+  jumpAddress(Math.floor((y*trace.panel.width+Number(canvas.dataset.column)+x)/trace.nodes[signal].width));
+}
 function drawMemory() {
   const bank=Number($('bank').value);
   if(memory?.trace!==trace || memory.i!==bank) {
     const sameBank=memory?.i===bank;
     const previous=memory?.start;
-    memory=indexMemory(bank);
+    memory=trace.panel?.words && trace.panel.signal===bank ? {...framebufferBank()} : indexMemory(bank);
     memory.start=sameBank?previous:Math.floor(edge().before[memory.r]/wordCount)*wordCount;
     $('address').value='';
     $('address').setCustomValidity('');
@@ -1015,7 +1107,7 @@ function block(i,name,ids,role,x,y,detail=false) {
   const panel=ids.includes(trace.panel?.signal);
   const visible=ids.filter(id=>trace.nodes[id].op!=='const');
   const rows=panel&&!detail?[trace.panel.signal]:(visible.length?visible:ids).slice(0,5);
-  const h=detail?108:panel?225:64+rows.length*26;
+  const h=detail?108:panel?(trace.panel.words?293:225):64+rows.length*26;
   return {i,name,ids,role,x,y,h,rows,panel,detail};
 }
 // At each level collapse child instances, but keep both ends of every
@@ -1056,7 +1148,7 @@ function scopeLayout() {
     ?scope.children.find(child=>child.nodes.includes(alias.args[0])):null;
   const inputs=[],state=[],logic=[];
   for(const i of scope.local) {
-    if(display && i===pixels)continue;
+    if((display||trace.panel?.words) && i===pixels)continue;
     const op=trace.nodes[i].op;
     if(op==='input')inputs.push(i);
     else if(op==='reg'||op==='ram')state.push(i);
@@ -1067,8 +1159,10 @@ function scopeLayout() {
     if(child===display)add(3,child.name,[...child.nodes,pixels],child.path);
     else add(display?2:1,child.name,child.nodes,child.path);
   }
-  add(display?1:2,'Logic',logic);
+  const romOnly=logic.every(i=>trace.nodes[i].op==='rom');
+  add(romOnly&&trace.panel?.words?0:display?1:2,romOnly?'ROM':'Logic',logic);
   add(display?2:3,'State',state);
+  if(trace.panel?.words && scope.local.includes(pixels))add(3,pretty(alias.leaf),[pixels]);
   neighbors(to,false);
   return layout.sort((a,b)=>a.col-b.col);
 }
@@ -1143,13 +1237,14 @@ function placeBoard() {
   let k=0;
   for(let x=0;x<cols;x++) {
     const len=columns?layout.filter(g=>g.col===columns[x]).length:Math.ceil((layout.length-k)/(cols-x));
+    const pitch=trace.panel?.words && layout.slice(k,k+len).some(g=>g.nodes.includes(trace.panel.signal))?274:rowPitch;
     for(let r=0;r<len;r++,k++) {
       const {name,nodes,path,external}=layout[k];
       const kinds=nodes.map(i=>trace.nodes[i].op);
       const role=kinds.includes('ram')?'ram':kinds.includes('rom')?'rom':kinds.every(op=>op==='input')?'input':'chip';
       const detail=flat||!!(columns&&path==null&&nodes.length===1&&!nodes.includes(trace.panel?.signal));
       const title=detail&&columns?trace.nodes[nodes[0]].leaf:flat||columns?name:pretty(name);
-      const item=block(k,title,nodes,role,colPitch*x,(r-(len-1)/2)*rowPitch,detail);
+      const item=block(k,title,nodes,role,colPitch*x,(r-(len-1)/2)*pitch,detail);
       item.path=path;
       item.external=external;
       item.prefix=columns?((path??scopePath)?(path??scopePath)+'.':''):name+'_';
@@ -1238,14 +1333,15 @@ function linkSvg(w) {
     <path d="M${w.u} ${w.v} l${-8*w.arrow} -4 v8 Z" fill="currentColor"/>
   </g>`;
 }
-function slotY(b,row) {return b.panel&&!b.detail ? 192 : 48+row*26}
+function slotY(b,row) {return b.panel&&!b.detail ? b.h-33 : 48+row*26}
 function blockSvg(b) {
   const color=b.panel?'#9df8cd':['rom','ram'].includes(b.role)?'#c5afff':b.role==='input'?'#ffc06f':'#89bfff';
   const prefix=b.prefix||'';
   const action=b.path!=null?'Open '+(b.path||'board'):'Inspect '+b.name;
   const route=b.path!=null?`data-path="${b.path}"`:'';
   let body='';
-  if(b.panel&&!b.detail) {
+  if(b.panel&&!b.detail&&trace.panel.words)body=framebufferSvg();
+  else if(b.panel&&!b.detail) {
     const {width,height}=trace.panel;
     const size=Math.min(176/width,108/height);
     body='<rect x="13" y="49" width="188" height="119" rx="6" fill="#090f11" stroke="#314439"/>';
@@ -1264,7 +1360,8 @@ function blockSvg(b) {
   }
   for(let k=0;k<b.rows.length;k++) {
     const i=b.rows[k],n=trace.nodes[i];
-    const name=b.detail?'value':n.name.startsWith(prefix)?n.name.slice(prefix.length):n.name;
+    const name=b.detail?'value':b.panel&&trace.panel.words?'Read data':
+      n.name.startsWith(prefix)?n.name.slice(prefix.length):n.name;
     const y=slotY(b,k);
     body+=`<g class="slot" data-signal="${i}" transform="translate(0 ${y})"><title>${n.name}</title>
       <rect x="6" width="202" height="25" rx="4" fill="transparent"/>
@@ -1305,6 +1402,7 @@ function showGroup(group) {
     }
   }
   geometry={links:[...$('scene').querySelectorAll('.wire')],blocks:[...$('scene').querySelectorAll('.block')],
+    frames:[...$('scene').querySelectorAll('canvas[data-column]')],
     pixels:[...$('scene').querySelectorAll('.pixel>g')],slots:[...$('scene').querySelectorAll('.slot')]};
   $('legend').hidden=false;
   $('legend').innerHTML=['High','Low','Bus'].map((label,i)=>`<span><i class="dot" style="color:${[highlight,'#536477','#85baff'][i]}"></i>${label}</span>`).join('');
@@ -1327,6 +1425,7 @@ function drawBoard() {
     value.setAttribute('fill',read(i)||trace.nodes[i].width>1?color(i):muted);
     el.querySelector('rect').setAttribute('fill',i===selected?'#24403e':'transparent');
   });
+  geometry.frames.forEach(paintFrame);
   geometry.pixels.forEach((el,k)=>el.style.display=((panelValue()>>>(geometry.pixels.length-1-k))&1)?'':'none');
 }
 function paintTransform() {
@@ -1387,6 +1486,7 @@ $('board').onpointerup=e=>{
   const {target,moved}=drag;
   endDrag();
   if(moved)return;
+  if(target.matches('canvas[data-column]'))return inspectPixel(target,e);
   const row=target.closest('[data-signal]'),block=target.closest('[data-group]');
   if(row)selectSignal(+row.dataset.signal);else if(block)inspectBlock(block);
 };
@@ -1425,7 +1525,7 @@ $('labels').onclick=e=>{
 function scope() {
   const canvas=$('wave'),ctx=canvas.getContext('2d'),dpr=window.devicePixelRatio||1;
   const w=canvas.clientWidth,h=canvas.clientHeight;
-  if(!w||!h)return;
+  if(!w||!h||!ctx)return;
   if(canvas.width!==Math.round(w*dpr)||canvas.height!==Math.round(h*dpr)){
     canvas.width=Math.round(w*dpr);canvas.height=Math.round(h*dpr);
   }
@@ -1534,11 +1634,17 @@ function play() {
   if(trace.edges.length===1)return;
   if(cursor===trace.edges.length-1)seek(0);
   $('play').innerHTML=icon('pause')+'Pause';
+  // Do not slow a recording down when a redraw takes longer than one
+  // edge. Framebuffer history includes every write between displayed edges.
+  const rate=Number($('rate').value),start=cursor,epoch=performance.now();
   playback=setInterval(()=>{
-    cursor++;
+    const elapsed=Math.round((performance.now()-epoch)*rate/1000);
+    const next=Math.min(start+elapsed,trace.edges.length-1);
+    if(next===cursor)return;
+    cursor=next;
     refresh();
     if(cursor===trace.edges.length-1)stop();
-  },1000/Number($('rate').value));
+  },1000/rate);
 }
 $('play').onclick=play;
 $('rate').onchange=()=>{if(playback){stop();play()}};

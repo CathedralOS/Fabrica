@@ -15,7 +15,25 @@ build/omega-program trace samples/counter/counter.fab \
 | `--rom PATH` | Required for ROM circuits. Supply exactly 2 raised to the address width bytes. All ROM ports read the same image. |
 | `--set EDGE INPUT VALUE` | Drive before this edge. Decimal values must fit the named input. Up to 256 drives can be given in any order. The last one for the same input and edge wins. An undriven input starts at zero. |
 | `--panel SIGNAL WIDTH HEIGHT` | Interpret the post-edge value as a monochrome bitmap. The dimensions must multiply to the signal width. The most significant bit is the upper left pixel. |
+| `--framebuffer SIGNAL WIDTH HEIGHT` | Display two or more consecutive words of a RAM, starting at address zero. Each row must contain a whole number of words. |
 | `--viewer PATH` | Embed the recording and executable circuit in the [HTML template](../../source/distribution/viewer/index.html). This output contains the complete ROM. Share only media you intend to distribute. |
+
+## Displaying RAM
+
+Choose at most one of `--panel` and `--framebuffer`. On a RAM signal, `--panel` shows the registered read output. Use `--framebuffer` to see the contents of memory after each write, independently of the read address.
+
+This example writes 165 and 60 to addresses 0 and 1 of the first [RAM bank](../../samples/ram/README.md). The first row reads `#.#..#.#..####..` after edge 1. The remaining seven rows are blank.
+
+```sh
+build/omega-program trace samples/ram/board.fab --edges 3 \
+  --set 0 bus_enable 1 --set 0 bus_data 165 \
+  --set 1 bus_write 1 --set 1 bus_data 60 --set 2 bus_enable 0 \
+  --framebuffer memory_a 16 8 > build/ram.ftrace
+```
+
+For a RAM with `B` bits per word, the framebuffer width must be a positive multiple of `B` and the height must be positive. The number of displayed words is `(width / B) × height`, from 2 through the depth of that bank. Words occupy consecutive addresses in row-major order. The most significant bit of each word is its leftmost pixel. A set bit lights the pixel.
+
+To reconstruct the image at edge `k`, start with zeroed words and apply writes from edge 0 through edge `k`, inclusive. Take write enable, write address and data from the RAM's fourth, second and third operands in each **before** sample. An enabled write to a displayed address replaces that word immediately for the selected image. Writes outside the displayed range leave the image unchanged. When a read and a write share an address, the panel can show the old read value while the framebuffer already contains the new word.
 
 ## Omega Wire records
 
@@ -29,14 +47,16 @@ Each record is one length-prefixed blob. Its body begins with era zero followed 
 | --- | ---: | --- | --- |
 | Header | 0 | Blob | Exact [FAB1 or FAB2 artifact](artifact.md#binary-layout), including its magic |
 | Header | 1 | Scalar | Edge count, 1–10,000 |
-| Header | 2 | Scalar | Panel signal index plus one, or zero for no panel |
-| Header | 3, 4 | Scalars | Panel width and height, both zero when absent |
+| Header | 2 | Scalar | Display signal index plus one, or zero for no display |
+| Header | 3, 4 | Scalars | Display width and height in pixels, both zero when absent |
 | Edge | 0 | Scalar | Consecutive edge number, starting at zero for a complete run |
 | Edge | 1 | Packed | Settled input and signal values before sampling |
 | Edge | 2 | Packed | Settled values after the simultaneous state update |
 | Engine | 0 | Blob | WebAssembly module |
 | Engine | 1 | Blob | ROM bytes, empty when absent |
 | Engine | 2 | Packed | Ordered triples of edge, zero-based input index and value |
+
+The header dimensions identify the display mode without extra fields. When a display is present, an area equal to the signal width selects the single-word panel. A larger area selects a [RAM framebuffer](#displaying-ram) and must satisfy its layout rules. Smaller areas are invalid. FTR1 stores the write operands as ordinary signal samples, so no extra snapshots are needed.
 
 Each phase contains one value per signal in declaration order. The viewer reconstructs [nested instances](components.md) from dotted paths. On flat boards it groups adjacent names with the same prefix before the first underscore. The circuit bytes remain the only source of signal definitions.
 
@@ -46,7 +66,7 @@ For HTML transport the CLI base64-encodes the magic and each complete framed rec
 
 ## Running the same circuit offline
 
-`build/omega-program wasm FILE` emits an import-free WebAssembly module with one fixed memory page. The [generator](../../source/compiler/circuit-to-wasm/wasm.omg) verifies the circuit and lowers its combinational schedule into straight-line instructions. Only the register commit reads from the pre-edge copy. Integer operations use 32-bit words, mask narrow outputs and explicitly handle oversized shifts. The browser needs WebAssembly bulk memory support.
+`build/omega-program wasm FILE` emits an import-free WebAssembly module with one fixed memory page. The [generator](../../source/compiler/circuit-to-wasm/wasm.omg) verifies the circuit and lowers its combinational schedule into straight-line instructions. Register and RAM updates sample the pre-edge values. Integer operations use 32-bit words, mask narrow outputs and explicitly handle oversized shifts. The browser needs WebAssembly bulk memory support.
 
 | Byte offset in exported `memory` | Contents |
 | ---: | --- |

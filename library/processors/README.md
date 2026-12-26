@@ -1,0 +1,61 @@
+# Cpu8 instruction set
+
+[Home](../../README.md) · [Processor source](cpu8.fab) · [Handheld board](../../samples/handheld/board.fab) · [Clock edges](../../wiki/design/simulation.md#one-clock-edge)
+
+`Cpu8` is a small accumulator processor with a 256-byte cartridge and 256 bytes of separate data RAM. The cartridge holds both instructions and lookup tables. The board supplies the memories and decides which writes reach peripherals.
+
+## State and timing
+
+The processor has three unsigned 8-bit registers and a one-bit `waiting` register. The program counter (`pc`) addresses bytes. The accumulator (`a`) holds arithmetic results. The index (`x`) addresses RAM and indexes cartridge data.
+
+Each instruction occupies two consecutive bytes. The first byte selects the operation. The second is the operand `n`, even when the operation ignores it. Fill unused operands with zero. Execution starts at address 0. Instructions advance `pc` by 2 unless a branch is taken. All additions wrap modulo 256, including the addresses for fetch and table lookup.
+
+All instructions complete in one rising edge except `LOAD`, which takes two. Synchronous `reset` has priority on either edge. It sets all four registers to zero, cancels a pending load and suppresses writes. Resetting the processor preserves RAM.
+
+## Opcodes
+
+The first column uses hexadecimal. Branches use absolute byte addresses. Conditions test the registers or button sampled at the edge. There are no stored flags.
+
+| Byte | Instruction | Effect |
+| --- | --- | --- |
+| `00` | `NOP` | Advance to the next instruction. |
+| `01` | `LDI n` | Set A to `n`. |
+| `02` | `LDX n` | Set X to `n`. |
+| `03` | `ADD n` | Add `n` to A. |
+| `04` | `XOR n` | Replace A with `A XOR n`. |
+| `05` | `AND n` | Replace A with `A AND n`. |
+| `06` | `INX` | Increment X. |
+| `07` | `LOAD` | Read RAM at X and load the result into A on the second edge. |
+| `08` | `STORE` | Write A to RAM at X. |
+| `09` | `JMP n` | Jump to `n`. |
+| `0A` | `JZ n` | Jump to `n` if A is zero. |
+| `0B` | `JXZ n` | Jump to `n` if X is zero. |
+| `0C` | `JB n` | Jump to `n` if the button is high. |
+| `0D` | `ROM n` | Load A from cartridge byte `(X + n) mod 256`. |
+| `0E` | `TXA` | Copy X into A. |
+| `0F` | `TAX` | Copy A into X. |
+
+Unassigned bytes `10` through `FF` execute as `NOP`. The instruction names above describe the byte encoding. The [handheld cartridge builder](../../samples/handheld/cartridge.omg) writes the program and appends its bitmap.
+
+## Connect the component
+
+The [handheld](../../samples/handheld/) connects six inputs in declaration order. The first two are one bit wide. The other four carry bytes.
+
+```text
+instance cpu processors.Cpu8 reset button opcode operand rom_data screen
+opcode 8 rom cpu.pc
+operand 8 rom cpu.operand_address
+rom_data 8 rom cpu.rom_address
+screen 8 ram cpu.x cpu.x cpu.a cpu.write
+```
+
+The three combinational ROM ports read the same image at `pc`, `pc + 1` and `x + operand`. RAM samples the read address every edge. On a store, `write` is high before the edge and the RAM samples `x` and `a` together. A read at the same address returns the previous byte.
+
+On the first edge of a load, `pc` holds and `waiting` becomes 1. On the next edge the processor captures the registered RAM output, clears `waiting` and advances `pc`. For example, in the [handheld recording](../../samples/handheld/), the processor inverts byte 2 of the first bitmap. The table shows register and memory values in hexadecimal.
+
+| Edge | Instruction sampled | State after the edge |
+| ---: | --- | --- |
+| 252 | `LOAD` | X is `02`, PC holds at `16` and `waiting` is 1. |
+| 253 | `LOAD` completes | A receives `1C` and PC advances to `18`. |
+| 254 | `XOR FF` | A becomes `E3`. The next instruction asserts `write`. |
+| 255 | `STORE` | RAM byte 2 becomes `E3`. The RAM output still shows `1C`. |
