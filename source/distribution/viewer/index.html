@@ -421,6 +421,7 @@
         <option value="512" selected>512 Hz</option>
         <option value="2048">2,048 Hz</option>
         <option value="8192">8,192 Hz</option>
+        <option value="0">Fast</option>
       </select>
     </div>
     <div id="liveInputs" role="group" aria-label="Input levels"></div>
@@ -736,7 +737,7 @@ function decodeTrace(bytes) {
       }
       if(before[en]) {
         check(words[before[w]]===before[d],'Snapshot disagrees with the preceding RAM write.');
-        bank.last=data.previous;
+        bank.last=writeInfo(bank,data.previous);
       }
     }
     packed.end();
@@ -1059,9 +1060,9 @@ function startLive() {
   const prefix=trace.edges.slice(0,cursor+1);
   try {
     replay(engine,engine.edits,engine.media,prefix);
-    live={recording:trace,cursor,viewStart,phase,levels:edge().after.slice(),shortcuts:new Map(),held:new Map()};
-    trace={...trace,edges:[]};
-    appendLive(prefix);
+    live={recording:trace,cursor,viewStart,phase,pool:[],levels:edge().after.slice(),shortcuts:new Map(),held:new Map()};
+    trace={...trace,edges:prefix};
+    trimLiveHistory();
     cursor=trace.edges.length-1;
     phase='after';
     setupLiveInputs();
@@ -1184,11 +1185,22 @@ function findBreakpoint(direction) {
 $('bpPrev').onclick=()=>findBreakpoint(-1);
 $('bpNext').onclick=()=>findBreakpoint(1);
 
-function advanceLive(count) {
+// Keep one slot for each retained edge, the preceding sample and a
+// complete incoming batch. Never reuse a slot while an edge still needs it.
+const liveLimit=4096,liveBatch=512;
+function liveSample(number,before,after) {
+  const slot=number%(liveLimit+1+liveBatch);
+  const row=live.pool[slot]??={before:new Uint32Array(before.length),after:new Uint32Array(after.length)};
+  row.edge=number;
+  row.before.set(before);
+  row.after.set(after);
+  return row;
+}
+function advanceLive(count,deadline=Infinity) {
   if(!live || !count)return;
   const {inputs,step,after,before}=engine;
-  const rows=[];
-  const next=trace.edges.at(-1).edge+1;
+  let previous=trace.edges.at(-1);
+  const next=previous.edge+1;
   count=Math.min(count,2**32-next);
   if(!count) {
     stop();
@@ -1196,16 +1208,25 @@ function advanceLive(count) {
   }
   try {
     for(const i of inputs)after[i]=live.levels[i];
-    let hit=false;
-    for(let j=0;j<count;j++) {
-      step();
-      const row={edge:next+j,before:before.slice(),after:after.slice()};
-      hit=matchesBreakpoint(row,rows.at(-1)??trace.edges.at(-1));
-      rows.push(row);
-      // Never step beyond a match. The engine must resume from this state.
-      if(hit)break;
+    let hit=false,removed=0;
+    for(let j=0;j<count;) {
+      const end=Math.min(j+liveBatch,count);
+      while(j<end) {
+        step();
+        const row=liveSample(next+j,before,after);
+        trace.edges.push(row);
+        j++;
+        // Commit the first match and leave the machine on that edge.
+        hit=matchesBreakpoint(row,previous);
+        if(hit)break;
+        previous=row;
+      }
+      removed+=trimLiveHistory();
+      if(hit||performance.now()>=deadline)break;
     }
-    appendLive(rows);
+    // Only the final retained window needs an index for display and RAM.
+    if(screenHistory?.trace===trace)updateMemory(screenHistory,removed);
+    if(memory?.trace===trace && memory.writes!==screenHistory?.writes)updateMemory(memory,removed);
     cursor=trace.edges.length-1;
     if(hit)stopAtBreakpoint(cursor);
     else refresh();
@@ -1224,14 +1245,17 @@ function runLive() {
   $('play').innerHTML=icon('pause')+'Pause';
   playback=setInterval(()=>{
     const now=performance.now();
+    // Fast mode still checks every breakpoint and yields between batches
+    // of work so users can change inputs or pause.
+    if(rate===0)return advanceLive(65536,now+8);
     pending+=(now-last)*rate/1000;
     last=now;
     // Limit work per draw on slow devices. Slow the clock while keeping
     // every edge consecutive. Sample input levels once per batch.
     const due=Math.floor(pending);
     pending-=due;
-    advanceLive(Math.min(due,512));
-  },Math.max(16,1000/rate));
+    advanceLive(Math.min(due,liveBatch));
+  },rate===0?16:Math.max(16,1000/rate));
 }
 $('startLive').onclick=startLive;
 $('exitLive').onclick=exitLive;
@@ -1545,31 +1569,34 @@ function createAnchors(data) {
   return anchors;
 }
 
-function appendLive(rows) {
+function writeInfo(bank,row) {
+  return {edge:row.edge,address:row.before[bank.w],data:row.before[bank.d]};
+}
+function trimLiveHistory() {
   const {edges}=trace;
-  for(const row of rows)edges.push(row);
-  const removed=edges.length>4096?edges.length-3584:0;
+  const removed=edges.length>liveLimit?edges.length-(liveLimit-liveBatch):0;
   if(removed) {
     // Include unopened banks too. The user can switch to any of them
     // after the only write to a particular address has left the window.
     const anchors=ramAnchors.get(trace)??createAnchors(trace);
     for(const bank of anchors.values()) {
       const {w,d,en,words}=bank;
+      let last;
       for(let k=0;k<removed;k++) {
         const row=edges[k];
         if(row.before[en]) {
           words[row.before[w]]=row.before[d];
-          bank.last=row;
+          last=row;
         }
       }
+      // A sparse writer may have gone idle many wraps ago. Its final
+      // write must remain readable after the sample pool reuses its row.
+      if(last)bank.last=writeInfo(bank,last);
     }
     // Keep the predecessor of the oldest visible sample for transitions.
     trace.previous=edges[removed-1];
     edges.splice(0,removed);
   }
-  // The RAM inspector can share the display's arrays via a shallow copy.
-  if(screenHistory?.trace===trace)updateMemory(screenHistory,removed);
-  if(memory?.trace===trace && memory.writes!==screenHistory?.writes)updateMemory(memory,removed);
   return removed;
 }
 
@@ -1719,17 +1746,17 @@ function drawMemory() {
     $('address').setCustomValidity('');
     $('memory').scrollTop=0;
   }
-  const {i,r,w,d,depth,last,start}=memory;
+  const {i,r,d,depth,last,start}=memory;
   const end=cursor+(phase==='after'?1:0);
-  const write=end>0 && last[end-1]>=0 ? trace.edges[last[end-1]] : ramAnchors.get(trace)?.get(i)?.last;
-  const readAddr=edge().before[r],writeAddr=write?.before[w];
+  const write=end>0 && last[end-1]>=0 ? writeInfo(memory,trace.edges[last[end-1]]) : ramAnchors.get(trace)?.get(i)?.last;
+  const readAddr=edge().before[r],writeAddr=write?.address;
   const addr=n=>'0x'+n.toString(16).toUpperCase().padStart(Math.ceil(trace.nodes[r].width/4),'0');
   $('memSize').textContent=depth+' × '+trace.nodes[i].width+' bit';
   $('memPhase').textContent=(phase==='after'?'After':'Before')+' edge '+edge().edge;
   $('readAddress').textContent=addr(readAddr);
   $('readData').textContent=val(i,read(i));
   $('seekRead').onclick=()=>jumpAddress(readAddr);
-  $('lastWrite').textContent=write ? addr(writeAddr)+' ← '+val(d,write.before[d])+' · edge '+write.edge : 'None recorded';
+  $('lastWrite').textContent=write ? addr(writeAddr)+' ← '+val(d,write.data)+' · edge '+write.edge : 'None recorded';
   $('seekWrite').disabled=!write;
   $('seekWrite').onclick=()=>jumpAddress(writeAddr);
   $('partial').hidden=trace.edges[0].edge===0 || ramAnchors.has(trace);
@@ -2122,6 +2149,12 @@ function showGroup(group,focused=false) {
   drawBoard();
   fit();
 }
+// The board and signal list can redraw independently. Each cache needs
+// a stable copy when a fast run can recycle a sample between two draws.
+function displayedValues() {
+  const values=edge()[phase];
+  return live?values.slice():values;
+}
 function drawBoard() {
   const color=i=>trace.nodes[i].width>1?'#85baff':read(i)?highlight:'#536477';
   const changed=i=>read(i)!==geometry.values?.[i] || (selected===i)!==(geometry.selected===i);
@@ -2143,7 +2176,7 @@ function drawBoard() {
     el.querySelector('rect').setAttribute('fill',i===selected?'#24403e':'transparent');
   });
   geometry.selected=selected;
-  geometry.values=edge()[phase];
+  geometry.values=displayedValues();
   geometry.frames.forEach(paintFrame);
   geometry.pixels.forEach((el,k)=>el.style.display=((panelValue()>>>(geometry.pixels.length-1-k))&1)?'':'none');
 }
@@ -2342,9 +2375,8 @@ function refresh() {
   $('wave').setAttribute('aria-valuemin',trace.edges[0].edge);
   $('wave').setAttribute('aria-valuemax',trace.edges.at(-1).edge);
   for(const p of ['after','before'])$(p).setAttribute('aria-pressed',p===phase);
-  // Samples are immutable. Skip DOM work for unchanged rows, including
-  // when selecting a signal without changing the current edge.
-  const values=edge()[phase];
+  // Skip DOM work for unchanged rows.
+  const values=displayedValues();
   if(values!==shownValues) {
     for(let i=0;i<signalRows.length;i++) {
       if(shownValues?.[i]!==values[i])signalRows[i].value.textContent=val(i,values[i]);

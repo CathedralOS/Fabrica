@@ -178,6 +178,60 @@ async function checkBanks(page) {
   await save(page, bytes, 2, 4);
 }
 
+// A writes exactly once in live mode. Its last write must survive even
+// after B has reused that sample's slot many times in a single update.
+async function checkFastHistory(page) {
+  const args = ['trace', join(samples, 'ram/board.fab'), '--framebuffer', 'memory_b', '8', '16',
+    '--set', '0', 'bus_write', '3', '--set', '0', 'bus_data', '165'];
+  const viewer = join(samples, '../source/distribution/viewer/index.html');
+  const source = execFileSync(binary, [...args, '--edges', '1', '--viewer', viewer], {encoding: 'utf8'});
+  const nodes = readTrace(embedded(source, 'trace')).nodes;
+  await page.goto('about:blank');
+  await page.setContent(source);
+  await page.click('#startLive');
+  async function drive(edge, name, value) {
+    args.push('--set', String(edge), name, String(value));
+    const i = nodes.findIndex(n => n.name === name);
+    const control = page.locator('[data-live-input="' + i + '"]');
+    if (nodes[i].width > 1) {
+      await control.fill(String(value));
+      await control.press('Enter');
+    } else await control.click();
+  }
+  async function checkWindow(end) {
+    const expected = execFileSync(binary, [...args, '--edges', String(end), '--last', '4096']);
+    return readTrace(await save(page, expected, end - 4096, end - 1));
+  }
+  await page.evaluate(() => advanceLive(1022));
+  await drive(1023, 'bus_enable', 1);
+  await page.evaluate(() => advanceLive(1));
+  await drive(1024, 'bus_bank', 1);
+  await drive(1024, 'bus_write', 7);
+  await drive(1024, 'bus_data', 90);
+  await page.click('#ram');
+  await page.selectOption('#bank', {label: 'memory_a'});
+  await page.evaluate(() => advanceLive(65536));
+  assert.equal(await page.textContent('#lastWrite'), '0x3 ← 0xA5 · edge 1023');
+  assert.equal(await page.textContent('[data-address="3"] output'), '0xA5');
+  await checkWindow(66560);
+
+  // The next change lands exactly on the first retained edge. The words
+  // before it and the preceding sample must still describe B's old data.
+  await page.selectOption('#bank', {label: 'memory_b'});
+  await drive(66560, 'bus_data', 36);
+  await page.evaluate(() => advanceLive(4096));
+  const segment = await checkWindow(70656);
+  assert.equal(segment.previous.edge, 66559);
+  assert.equal(segment.words[3], 165);
+  assert.equal(segment.words[16 + 7], 90);
+  await page.click('#first');
+  await page.click('#before');
+  assert.equal(await page.textContent('#lastWrite'), '0x7 ← 0x5A · edge 66559');
+  assert.equal(await page.textContent('[data-address="7"] output'), '0x5A');
+  await page.click('#after');
+  assert.equal(await page.textContent('[data-address="7"] output'), '0x24');
+}
+
 // A RAM-free segment still has an empty snapshot. Cross an output batch
 // with maximum-width signals and absolute edges beyond the CLI time limit.
 async function checkWideSegment(page) {
@@ -208,6 +262,7 @@ async function main() {
     await checkImport(page, bytes);
     await checkBanks(page);
     await checkWideSegment(page);
+    await checkFastHistory(page);
     assert.deepEqual(errors, []);
     console.log('Passed trace downloads, input edits, live windows, RAM snapshots, first transitions and re-import.');
   } finally {

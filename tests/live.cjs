@@ -200,6 +200,15 @@ async function checkOscillator(browser) {
     await page.keyboard.press('ArrowRight');
     assert.equal(await page.textContent('#signal0 output'), '1');
     assert.equal(await page.textContent('#cursor'), '2');
+    // One pool rotation in a single refresh reuses the displayed row.
+    // The odd step count toggles the oscillator on every rotation.
+    await page.click('#signal0');
+    for (const bit of ['0', '1']) {
+      await page.evaluate(() => advanceLive(4096 + 512 + 1));
+      assert.equal(await page.textContent('#signal0 output'), bit);
+      assert.equal(await page.textContent('#bits'), bit);
+      assert.equal(await page.textContent('.slot[data-signal="0"] .value'), bit);
+    }
     await page.click('#exitLive');
     assert(await page.isDisabled('#play'));
     assert.equal(await page.textContent('#cursor'), '0');

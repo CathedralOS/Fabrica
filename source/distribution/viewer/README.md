@@ -76,6 +76,12 @@ Select an edge and choose **Live mode**. The viewer replays the circuit through 
 
 Live mode retains up to 4,096 edges. Older waveform samples expire in batches. The viewer keeps the contents and last write of every RAM bank at the start of the retained window, so pixels and RAM values stay accurate. Live mode defaults to 512 Hz, or 8,192 Hz for framebuffers of at least 256 words. The [animation sample](../../../samples/animation/) writes 256 bytes per frame, so 8,192 edges per second supplies 32 frames per second. At higher clock rates the browser advances several consecutive edges per screen update. The rate is a target, and slower devices can run below it.
 
+### Fast clock
+
+Choose **Fast** in the live clock menu to run without a fixed frequency. You can switch speeds during a run. The viewer advances the circuit in short bursts and checks for a breakpoint on every clock. It stops on the first match, even when that signal is high for only one clock. For example, try the [live GBA LCD board](../../../samples/gba_lcd/README.md#draw-the-test-card-live) and break on `lcd.frame` rising **Before edge** to advance one complete picture at a time.
+
+The number of edges per redraw depends on the device and the circuit. Choose a fixed rate to watch a short sequence in detail. At **Fast**, a single redraw can cover more than the retained history, so set a breakpoint before running if you need to inspect a particular event. **Pause**, inputs, and **Save trace** take effect between bursts.
+
 ## Saving a recording
 
 Choose **Save trace** or press **Ctrl+S** (**⌘S** on a Mac). The viewer pauses and downloads a file named for its inclusive edge range, such as `fabrica-1024-4607.ftrace`. The cursor position and selected phase do not limit the capture.

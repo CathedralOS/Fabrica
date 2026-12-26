@@ -22,8 +22,7 @@ SCROLLING = samples/scrolling
 TILES = samples/tiles
 INTERRUPTS = samples/interrupts
 LCD = samples/gba_lcd
-LCD_DRIVES = --rom $(LCD)/chart.rom --set 0 invert 1 --framebuffer screen 240 160 \
-    --edges 282128 --from 279664
+LCD_DRIVES = --rom $(LCD)/chart.rom --set 0 invert 1 --framebuffer screen 240 160
 PAN_DRIVES = --edges 1792 --set 256 right 1 --set 512 action 1 \
     --set 768 down 1 --set 1024 right 0 --set 1280 action 0 --set 1280 down 0 --framebuffer screen 64 32
 SCROLLING_DRIVES = --rom $(SCROLLING)/program.rom $(PAN_DRIVES)
@@ -74,7 +73,9 @@ demo: all
 	$(FABRICA) trace $(TILES)/overview.fab $(OVERVIEW_DRIVES) --viewer source/distribution/viewer/index.html > build/tiles_overview.html
 	$(FABRICA) trace $(INTERRUPTS)/board.fab $(IRQ_DRIVES) --viewer source/distribution/viewer/index.html > build/interrupts.html
 	$(FABRICA) trace $(INTERRUPTS)/board.fab --edges 68000 --rom $(INTERRUPTS)/program.rom --framebuffer screen 64 32 --set 256 right 1 --until scan.active_x after eq 255 --last 128 --after 256 > build/late_scroll.ftrace
-	$(FABRICA) trace $(LCD)/board.fab $(LCD_DRIVES) --playback source/distribution/viewer/index.html > build/gba_lcd.html
+	$(FABRICA) trace $(LCD)/board.fab $(LCD_DRIVES) --edges 282128 --from 279664 --playback source/distribution/viewer/index.html > build/gba_lcd.html
+	$(FABRICA) trace $(LCD)/board.fab $(LCD_DRIVES) --edges 1232 --viewer source/distribution/viewer/index.html > build/gba_lcd_live.html
+	@echo "Open build/gba_lcd_live.html and choose Display, Live mode, Fast and Run to draw the test card."
 	@echo "Open build/gba_lcd.html to inspect the GBA display timing across two scanlines."
 	@echo "Drop build/late_scroll.ftrace into the viewer to inspect the scroll counter wrapping."
 	@echo "Open build/interrupts.html, build/tiles.html, build/tiles_overview.html, build/sprites.html, build/scrolling.html, build/life.html, build/animation.html, build/handheld.html, build/cartridge_boot.html, build/ram.html, build/dual_timer.html or build/stopwatch.html in your browser."
@@ -123,6 +124,7 @@ test-viewer: demo
 	node tests/save.cjs $(FABRICA) build/handheld.html
 	node tests/windows.cjs $(FABRICA)
 	node tests/gba_lcd.cjs build/gba_lcd.html
+	node tests/gba_lcd_live.cjs build/gba_lcd_live.html
 
 compare-omega: all
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh --unforced 282128 $(LCD)/board.fab $(LCD)/chart.rom
