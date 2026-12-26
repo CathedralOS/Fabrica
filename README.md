@@ -30,8 +30,9 @@ For a shorter introduction, open **`build/cartridge_boot.html`** and follow the 
 2. At edge 20 the display changes to `0x5A`. Rewind to edge 6, press **I**, set `controls_button` to 0 and choose **Run**. The second frame now stays at `0xA5`.
 3. Choose **Reset run**, then try **Load ROM** with a different eight-byte [cartridge](samples/cartridge_boot/README.md#cartridge-contents).
 
-The same command builds six more examples.
+The same command also builds these examples.
 
+- **`build/tiles.html`** scrolls through a [256 × 256 village](samples/tiles/README.md) one pixel at a time. Choose **Display**, **Live mode** and **Run**. Use **WASD** to move and hold **X** for winter. Open **`build/tiles_overview.html`** to inspect the entire map.
 - **`build/scrolling.html`** runs [CPU-controlled scrolling](samples/scrolling/README.md). Choose **Display**, **Live mode** and **Run**. Hold **WASD** to pan and **X** for the night scene. The CPU reads the buttons and writes the [display registers](library/bus/README.md) once per frame.
 - **`build/life.html`** runs [Conway’s Game of Life](samples/life/README.md) on a 956-signal board. The 16 row circuits compute all 256 cells in parallel.
 - **`build/animation.html`** streams [256 frames from a 64 KiB cartridge](samples/animation/README.md). Choose **Display**, then **Live mode** and **Run**. Toggle **reverse** to change direction. Set **scroll_x** to 13 and press **Enter** to shift the scene left by 13 pixels.

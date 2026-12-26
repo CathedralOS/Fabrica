@@ -19,8 +19,12 @@ HANDHELD_DRIVES = --edges 536 --rom $(HANDHELD)/program.rom --set 232 button 1 -
 ANIMATION = samples/animation
 ANIMATION_DRIVES = --edges 1024 --rom $(ANIMATION)/frames.rom --framebuffer screen 64 32
 SCROLLING = samples/scrolling
-SCROLLING_DRIVES = --edges 1792 --rom $(SCROLLING)/program.rom --set 256 right 1 --set 512 action 1 \
+TILES = samples/tiles
+PAN_DRIVES = --edges 1792 --set 256 right 1 --set 512 action 1 \
     --set 768 down 1 --set 1024 right 0 --set 1280 action 0 --set 1280 down 0 --framebuffer screen 64 32
+SCROLLING_DRIVES = --rom $(SCROLLING)/program.rom $(PAN_DRIVES)
+TILE_DRIVES = --rom $(TILES)/program.rom $(PAN_DRIVES)
+OVERVIEW_DRIVES = --rom $(TILES)/program.rom --edges 8192 --set 4095 action 1 --framebuffer screen 256 256
 SPRITES = samples/sprites
 SPRITES_DRIVES = --edges 1536 --rom $(SPRITES)/program.rom --set 256 right 1 --set 768 right 0 \
     --framebuffer screen 64 32
@@ -44,6 +48,8 @@ cartridges:
 	build/scrolling/omega-program > build/scrolling.rom
 	"$(OMEGA)" build --target linux_x86_64 --build-dir build/sprites $(SPRITES)/build.omg
 	build/sprites/omega-program > build/sprites.rom
+	"$(OMEGA)" build --target linux_x86_64 --build-dir build/tiles $(TILES)/build.omg
+	build/tiles/omega-program > build/tiles.rom
 
 demo: all
 	$(FABRICA) trace $(SAMPLE)/board.fab $(DRIVES) --viewer source/distribution/viewer/index.html > build/cartridge_boot.html
@@ -55,9 +61,12 @@ demo: all
 	$(FABRICA) trace $(LIFE)/board.fab $(LIFE_DRIVES) --viewer source/distribution/viewer/index.html > build/life.html
 	$(FABRICA) trace $(SCROLLING)/board.fab $(SCROLLING_DRIVES) --viewer source/distribution/viewer/index.html > build/scrolling.html
 	$(FABRICA) trace $(SPRITES)/board.fab $(SPRITES_DRIVES) --viewer source/distribution/viewer/index.html > build/sprites.html
-	@echo "Open build/sprites.html, build/scrolling.html, build/life.html, build/animation.html, build/handheld.html, build/cartridge_boot.html, build/ram.html, build/dual_timer.html or build/stopwatch.html in your browser."
+	$(FABRICA) trace $(TILES)/board.fab $(TILE_DRIVES) --viewer source/distribution/viewer/index.html > build/tiles.html
+	$(FABRICA) trace $(TILES)/overview.fab $(OVERVIEW_DRIVES) --viewer source/distribution/viewer/index.html > build/tiles_overview.html
+	@echo "Open build/tiles.html, build/tiles_overview.html, build/sprites.html, build/scrolling.html, build/life.html, build/animation.html, build/handheld.html, build/cartridge_boot.html, build/ram.html, build/dual_timer.html or build/stopwatch.html in your browser."
 
 test: all cartridges
+	cmp $(TILES)/program.rom build/tiles.rom
 	cmp $(SPRITES)/program.rom build/sprites.rom
 	cmp $(SCROLLING)/program.rom build/scrolling.rom
 	cmp $(ANIMATION)/frames.rom build/frames.rom
@@ -70,7 +79,10 @@ test: all cartridges
 	node tests/sprite_unit.mjs $(FABRICA)
 	node tests/sprites.mjs $(FABRICA)
 	node tests/display_bus.mjs $(FABRICA)
+	node tests/wide_bus.mjs $(FABRICA)
+	node tests/tiles_unit.mjs $(FABRICA)
 	node tests/scrolling.mjs $(FABRICA)
+	node tests/scrolling.mjs $(FABRICA) tiles
 	node tests/scroll.mjs $(FABRICA)
 	node tests/life.mjs $(FABRICA)
 	node tests/projects.mjs $(FABRICA)
@@ -84,10 +96,13 @@ test-viewer: demo
 	node tests/breakpoints.cjs build/sprites.html $(FABRICA)
 	node tests/sprites.cjs build/sprites.html
 	node tests/scrolling.cjs build/scrolling.html
+	node tests/tiles.cjs build/tiles.html build/tiles_overview.html
 	node tests/live.cjs $(FABRICA) build/handheld.html
 	node tests/save.cjs $(FABRICA) build/handheld.html
 
 compare-omega: all
+	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh $(TILES)/overview.fab $(TILES)/program.rom
+	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh $(TILES)/board.fab $(TILES)/program.rom
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh $(SPRITES)/board.fab $(SPRITES)/program.rom
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh $(SCROLLING)/board.fab $(SCROLLING)/program.rom
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh $(SAMPLE)/board.fab $(SAMPLE)/program.rom

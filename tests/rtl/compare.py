@@ -174,6 +174,15 @@ def main():
     compare(tools, sprites / "board.fab", sprites / "program.rom", 1536, [
         (256, "right", 1), (768, "right", 0),
     ])
+    # Cross both map seams, show winter and sample a reset during scanout.
+    tiles = ROOT / "samples/tiles"
+    compare(tools, tiles / "board.fab", tiles / "program.rom", 1290, [
+        (256, "left", 1), (256, "up", 1), (256, "action", 1),
+        (512, "up", 0), (512, "action", 0), (768, "left", 0),
+        (1010, "reset", 1), (1011, "reset", 0),
+    ])
+    # Both full maps, including the last 16-bit word of display RAM.
+    compare(tools, tiles / "overview.fab", tiles / "program.rom", 8192, [(4095, "action", 1)])
     # Two CPU register updates, the first night scan and a mid-frame reset.
     scrolling = ROOT / "samples/scrolling"
     compare(tools, scrolling / "board.fab", scrolling / "program.rom", 1040, [
