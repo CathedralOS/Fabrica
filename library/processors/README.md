@@ -2,7 +2,7 @@
 
 [Home](../../README.md) · [Processor source](cpu8.fab) · [Handheld board](../../samples/handheld/board.fab) · [Clock edges](../../wiki/design/simulation.md#one-clock-edge)
 
-`Cpu8` is a small accumulator processor with a 256-byte cartridge and 256 bytes of separate data RAM. The cartridge holds both instructions and lookup tables. The board supplies the memories and decides which writes reach peripherals.
+`Cpu8` is a small accumulator processor with a 256-byte cartridge address space and a separate 256-byte data address space. The cartridge holds both instructions and lookup tables. The [scrolling board](../../samples/scrolling/README.md) maps the first page of a larger cartridge here and uses [memory-mapped registers](../bus/README.md) in the upper data addresses. The board supplies the memories and decides which writes reach peripherals.
 
 ## State and timing
 
@@ -25,8 +25,8 @@ The first column uses hexadecimal. Branches use absolute byte addresses. Conditi
 | `04` | `XOR n` | Replace A with `A XOR n`. |
 | `05` | `AND n` | Replace A with `A AND n`. |
 | `06` | `INX` | Increment X. |
-| `07` | `LOAD` | Read RAM at X and load the result into A on the second edge. |
-| `08` | `STORE` | Write A to RAM at X. |
+| `07` | `LOAD` | Read the data bus at X and load the result into A on the second edge. |
+| `08` | `STORE` | Write A to the data bus at X. |
 | `09` | `JMP n` | Jump to `n`. |
 | `0A` | `JZ n` | Jump to `n` if A is zero. |
 | `0B` | `JXZ n` | Jump to `n` if X is zero. |

@@ -244,6 +244,110 @@ async function checkBusWiring(browser) {
   }
 }
 
+// Letter keys raise a level temporarily. The on-screen latch must survive
+// chords, repeats, missing keyups and changes of focus or session.
+async function checkLiveKeys(browser) {
+  const directory = mkdtempSync(join(tmpdir(), 'fabrica-'));
+  try {
+    const source = join(directory, 'keys.fab');
+    const names = ['left', 'right', 'up', 'down', 'action', 'pad_left'];
+    writeFileSync(source, [...names.map(name => name + ' 1 input'),
+      'value 8 input', 'stored 1 reg 0 action', ''].join('\n'));
+    const template = join(__dirname, '../source/distribution/viewer/index.html');
+    const demo = execFileSync(binary, ['trace', source, '--edges', '2', '--viewer', template]).toString();
+    const page = await browser.newPage();
+    const errors = [];
+    page.on('pageerror', error => errors.push(error));
+    page.setDefaultTimeout(5000);
+    await page.setContent(demo);
+    await page.waitForSelector('#startLive');
+    const keys = page.keyboard;
+    const click = id => page.click('#' + id);
+    const bit = n => '[data-live-input="' + n + '"]';
+    const levels = async expected => {
+      const actual = await page.locator('#liveInputs button').evaluateAll(buttons =>
+        buttons.map(b => b.getAttribute('aria-pressed') === 'true' ? '1' : '0').join(''));
+      assert.equal(actual, expected);
+    };
+    await click('startLive');
+    assert.deepEqual(await page.locator('#liveInputs kbd').allTextContents(), ['A', 'D', 'W', 'S', 'X']);
+    for (const key of 'adwsx') await keys.down(key);
+    await keys.down('a');
+    await levels('111110');
+    await keys.press('ArrowRight');
+    assert.equal(await page.textContent('#signal7 output'), '1');
+    for (const key of 'adwsx') await keys.up(key);
+    await levels('000000');
+    await click('next');
+    assert.equal(await page.textContent('#signal7 output'), '0');
+
+    await page.click(bit(0));
+    await keys.press('a');
+    await levels('100000');
+    await keys.down('a');
+    await page.click(bit(0));
+    await levels('100000');
+    await keys.up('a');
+    await levels('000000');
+    await keys.press('Space');
+    await levels('100000');
+    assert.equal(await page.evaluate(() => playback), 0);
+    await page.click(bit(0));
+
+    for (const flag of ['altKey', 'ctrlKey', 'metaKey', 'shiftKey', 'isComposing']) {
+      await page.dispatchEvent('#play', 'keydown', {key: 'w', code: 'KeyW', [flag]: true});
+      await levels('000000');
+    }
+    await keys.down('d');
+    await keys.down('Shift');
+    await keys.up('d');
+    await keys.up('Shift');
+    await levels('000000');
+    for (const selector of ['#search', bit(6), '#liveRate']) {
+      await page.focus('#play');
+      await keys.down('d');
+      await levels('010000');
+      await page.focus(selector);
+      await keys.down('x');
+      await levels('000000');
+      await keys.up('d');
+      await keys.up('x');
+      await keys.press('Escape');
+    }
+
+    await keys.down('w');
+    await click('help');
+    assert.equal(await page.locator('#liveShortcuts kbd').count(), 5);
+    await keys.down('a');
+    await levels('000000');
+    await keys.up('a');
+    await keys.up('w');
+    await click('dismiss');
+    await keys.down('s');
+    await levels('000100');
+    await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+    await keys.down('s'); // Repeated keydown after blur cannot restart the hold.
+    await levels('000000');
+    await keys.up('s');
+    await keys.down('x');
+    await click('exitLive');
+    assert.equal(await page.locator('#liveShortcuts kbd').count(), 0);
+    await click('startLive');
+    await keys.up('x');
+    await levels('000000');
+    await keys.down('x');
+    await levels('000010');
+    await page.setInputFiles('#file', {name: 'keys.ftrace', mimeType: 'application/octet-stream',
+      buffer: embedded(demo, 'trace')});
+    await page.waitForSelector('#liveControls', {state: 'hidden'});
+    await keys.up('x');
+    assert.equal(await page.isVisible('#startLive'), false);
+    assert.deepEqual(errors, []);
+  } finally {
+    rmSync(directory, {recursive: true, force: true});
+  }
+}
+
 async function main() {
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM});
   try {
@@ -258,7 +362,8 @@ async function main() {
     assert.deepEqual(errors, []);
     await checkOscillator(browser);
     await checkBusWiring(browser);
-    console.log('Passed handheld live replay, rolling RAM and display, bus wiring, edits and recording restoration.');
+    await checkLiveKeys(browser);
+    console.log('Passed handheld live replay, rolling RAM and display, bus wiring, momentary keys, edits and recording restoration.');
   } finally {
     await browser.close();
   }
