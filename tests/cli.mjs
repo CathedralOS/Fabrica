@@ -99,6 +99,59 @@ try {
   assert.equal(trace(counter).edges[15].after[1], 0);
 
   compareWasm(saved, ...args, ...press);
+  // Two independently clock-enabled timers use the same nested prescaler.
+  const timers = 'samples/dual_timer/board.fab';
+  const ticks = ['--edges', 26, '--set', 0, 'left_enable', 1, '--set', 3, 'right_enable', 1,
+    '--set', 8, 'ack', 1, '--set', 9, 'ack', 0, '--set', 11, 'left_enable', 0,
+    '--set', 14, 'left_enable', 1, '--set', 16, 'right_reset', 1, '--set', 17, 'right_reset', 0,
+    '--set', 18, 'ack', 1, '--set', 20, 'ack', 0];
+  const savedTimers = file('dual_timer.fabc', run('build', timers));
+  const timing = trace(timers, ...ticks);
+  assert.deepEqual(trace(savedTimers, ...ticks), timing);
+  assert.equal(timing.nodes.length, 58);
+  const at = name => timing.nodes.findIndex(n => n.name === name);
+  const highs = name => timing.edges.filter(e => e.after[at(name)]).map(e => e.edge);
+  assert.deepEqual(highs('left.pulse'), [7, 18]);
+  assert.deepEqual(highs('right.pulse'), [10, 24]);
+  assert.deepEqual(highs('irq'), [7, 10, 11, 12, 13, 14, 15, 18, 24, 25]);
+  assert.deepEqual(timing.edges.slice(11, 15).map(e => e.after[at('left.count')]), [1, 1, 1, 2]);
+  assert.equal(trace(timers, '--panel', 'left.divider.phase', 1, 1).panel.signal, at('left.divider.phase'));
+  reject('trace', timers, '--set', 0, 'left.enable', 1);
+  compareWasm(savedTimers, ...ticks);
+  for (const backend of ['omega', 'wasm', 'verilog'])
+    assert.deepEqual(run(backend, timers), run(backend, savedTimers));
+
+  // RAM inside an instance belongs to that instance. Both read address 0,
+  // but only the first receives an enabled write.
+  const banksSource = file('banks.fab', [
+    'component Bank', 'we 1 input', 'addr 1 const 0', 'word 8 const 165',
+    'out 8 ram addr addr word we', 'output out', 'end',
+    'on 1 const 1', 'off 1 const 0', 'instance a Bank on', 'instance b Bank off'
+  ].join('\n'));
+  const both = trace(banksSource, '--edges', 2);
+  const outputs = both.nodes.flatMap((n, i) => n.op === 'ram' ? [both.edges[1].after[i]] : []);
+  assert.deepEqual(outputs, [165, 0]);
+  compareWasm(banksSource);
+
+  // All 16 arguments fit the instance line. Setting just the final input
+  // verifies that the output port maps to the final positional argument.
+  const ports = n => {
+    const names = Array.from({length:n}, (_, i) => 'p' + i);
+    return ['component Select', ...names.map(k => k+' 1 input'), 'output '+names.at(-1), 'end',
+      'zero 1 const 0', 'one 1 const 1', 'instance select Select '+[...names.slice(1).map(()=>'zero'), 'one'].join(' '),
+      'result 1 buf select.'+names.at(-1)].join('\n');
+  };
+  assert.equal(trace(file('ports.fab', ports(16)), '--edges', 1).edges[0].after.at(-1), 1);
+  reject('check', file('excess-ports.fab', ports(17)));
+
+  // A short source can expand to the entire signal budget.
+  const unit = 'component Unit\nx 1 const 1\noutput x\nend\n';
+  const instances = Array.from({length: 256}, (_, i) => 'instance u'+i+' Unit').join('\n');
+  const max = file('max.fab', unit + instances);
+  assert.equal(trace(max, '--edges', 1).nodes[255].name, 'u255.x');
+  reject('check', file('too-many.fab', unit + instances + '\ninstance extra Unit'));
+
+
   // Registered reads return the old word on collision. Switching banks
   // must preserve the previous contents even at the same address.
   const ram = 'samples/ram/board.fab';

@@ -8,6 +8,66 @@ function upload(page, buffer) {
   return page.setInputFiles('#file', {name: 'playback.ftrace', mimeType: 'application/octet-stream', buffer});
 }
 
+// Give both RAMs the same local names and interleave their declarations.
+// The original compiled circuit still drives these exact signal indices.
+async function checkHierarchy(browser, html, trace) {
+  const model = structuredClone(trace);
+  const index = name => trace.nodes.findIndex(n => n.name === name);
+  const names = {
+    decode_low: 'left.low', decode_a: 'left.enable', decode_b: 'right.enable',
+    memory_a: 'left.storage.value', memory_b: 'right.storage.value'
+  };
+  for (const [name, path] of Object.entries(names)) model.nodes[index(name)].name = path;
+  const page = await browser.newPage({viewport: {width: 1280, height: 720}});
+  const errors = [];
+  page.on('pageerror', error => errors.push(error));
+  page.setDefaultTimeout(5000);
+  const replacement = base64(encodeTrace(model));
+  await page.setContent(html.replace(/(id="trace">)[^<]*/, (_, prefix) => prefix + replacement));
+  await page.waitForSelector('#editInputs');
+  const click = selector => page.locator(selector).click();
+  const path = name => '[data-path="' + name + '"]';
+  const text = selector => page.locator(selector).textContent();
+  assert.equal(await page.locator('[data-instance="left"]').count(), 1);
+  await click('#first');
+  await click('#editInputs');
+  await page.fill('[data-input="' + index('bus_data') + '"]', '0xC3');
+  await click('#applyInputs');
+  await click('#next');
+  await click('#before');
+  await click('.block' + path('left') + ' .title');
+  await click('.block' + path('left.storage') + ' .title');
+  assert.equal(await text('#probe'), 'left.storage.value');
+  assert.equal(await text('#cursor'), '1');
+  assert.equal(await page.locator('#before').getAttribute('aria-pressed'), 'true');
+  assert.ok(await page.locator('.wire[data-signal="' + index('decode_a') + '"]').isVisible());
+  await click('#ram');
+  assert.equal(await text('[data-address="3"] output'), '0xC3');
+  await page.keyboard.press('Escape');
+  assert.ok(await page.locator('#scopeTrail ' + path('left.storage')).isVisible());
+  await click('#scopeTrail ' + path('left'));
+  await click('#overview');
+  await page.fill('#search', 'right.storage.value');
+  assert.equal(await page.locator('.signal:visible').count(), 1);
+  await click('[data-instance="right.storage"]');
+  assert.equal(await text('#probe'), 'right.storage.value');
+  await click('#ram');
+  assert.equal(await text('[data-address="3"] output'), '0x00');
+  await click('#overview');
+  await click('#after');
+  assert.equal(await text('[data-label="' + index('memory_a') + '"] output'), '0xC3');
+  await click('#restore');
+  assert.equal(await text('[data-label="' + index('memory_a') + '"] output'), '0xA5');
+
+  // A path is made of nonempty identifiers, each with a valid first byte.
+  model.nodes[index('decode_a')].name = 'left..enable';
+  await upload(page, encodeTrace(model));
+  await page.waitForSelector('#notice');
+  assert.ok(await page.locator('#editInputs').isVisible());
+  assert.deepEqual(errors, []);
+  console.log('Passed instance tree, nested RAM, cross-instance, navigation and invalid name checks.');
+}
+
 async function checkRam(browser, file) {
   const page = await browser.newPage({viewport: {width: 1280, height: 720}});
   const errors = [];
@@ -96,6 +156,48 @@ async function checkRam(browser, file) {
   assert.equal(await page.locator('#board').isVisible(), true);
   assert.deepEqual(errors, []);
   console.log('Passed RAM phase, collision, bank, rerun, partial capture and paging checks.');
+  await checkHierarchy(browser, html, trace);
+}
+
+async function checkTimers(browser, file) {
+  const page = await browser.newPage({viewport: {width: 1440, height: 900}});
+  const html = readFileSync(file, 'utf8');
+  const trace = readTrace(embedded(html, 'trace'));
+  const index = name => trace.nodes.findIndex(n => n.name === name);
+  const value = name => page.textContent('#signal' + index(name) + ' output');
+  const errors = [];
+  page.on('pageerror', error => errors.push(error));
+  page.setDefaultTimeout(5000);
+  await page.setContent(html);
+  await page.waitForSelector('#editInputs');
+  for (let i = 0; i < 7; ++i) await page.keyboard.press('ArrowRight');
+  assert.equal(await value('left.pulse'), '1');
+  assert.equal(await value('right.pulse'), '0');
+  assert.equal(await value('irq'), '1');
+  await page.click('.block[data-path="left"] .title');
+  await page.click('.block[data-path="left.divider"] .title');
+  assert.equal(await page.textContent('#probe'), 'left.divider.phase');
+  assert.equal(await page.textContent('#cursor'), '7');
+  // Pin the internal phase and follow it back to the containing instance.
+  await page.click('[data-remove="' + index('left.pending') + '"]');
+  const id = index('left.divider.phase');
+  await page.click('[data-pin="' + id + '"]');
+  await page.click('#overview');
+  await page.click('[data-label="' + id + '"] [data-select]');
+  await page.click('#probeScope');
+  assert.ok(await page.locator('#scopeTrail [data-path="left.divider"]').isVisible());
+  for (let i = 0; i < 3; ++i) await page.keyboard.press('ArrowRight');
+  assert.equal(await value('right.pulse'), '1');
+  assert.equal(await value('left.pulse'), '0');
+  assert.equal(await page.textContent('[data-label="' + id + '"] output'), await value('left.divider.phase'));
+  await page.selectOption('#rate', '1');
+  await page.click('#play');
+  await page.keyboard.press('Escape');
+  assert.equal(await page.textContent('#play'), 'Pause');
+  assert.equal(await page.textContent('#scopeTrail button:last-child'), 'left');
+  await page.click('#play');
+  assert.deepEqual(errors, []);
+  console.log('Passed dual timer pulses, navigation, internal waveform and playback checks.');
 }
 
 async function check() {
@@ -172,6 +274,8 @@ async function check() {
     console.log('Passed browser input, ROM, reset and playback-only checks.');
     const ram = process.argv[3] || (!process.argv[2] && 'build/ram.html');
     if (ram) await checkRam(browser, ram);
+    const timers = process.argv[4] || (!process.argv[2] && 'build/dual_timer.html');
+    if (timers) await checkTimers(browser, timers);
   } finally {
     await browser.close();
   }

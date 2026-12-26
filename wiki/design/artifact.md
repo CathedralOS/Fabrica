@@ -6,7 +6,7 @@ Each file stores a flat, single-clock digital circuit. A circuit with RAM uses F
 
 ## Source syntax
 
-A `.fab` file contains one declaration per line. For example, this three-node counter increments at every rising edge and wraps from 15 to 0.
+A flat `.fab` circuit contains one signal declaration per line. For example, this three-node counter increments at every rising edge and wraps from 15 to 0.
 
 ```text
 count 4 reg 0 increment
@@ -14,9 +14,17 @@ one 4 const 1
 increment 4 add count one
 ```
 
-Each declaration starts with `name width operation`, followed by the operands in the table below. The compiler preserves declaration order and permits forward references. Here `increment` has index 2 even though `count` uses it on line 1. Operation names are lowercase. A name is a case-sensitive ASCII identifier of 1–32 bytes matching `[A-Za-z_][A-Za-z0-9_]*`. Each name has a single definition.
+Each declaration starts with `name width operation`, followed by the operands in the table below. The compiler preserves declaration order and permits forward references. Here `increment` has index 2 even though `count` uses it on line 1. Operation names are lowercase. Each local name is a case-sensitive ASCII identifier of 1–32 bytes matching `[A-Za-z_][A-Za-z0-9_]*`. Each name has a single definition within its scope.
 
 Spaces and tabs separate words. LF, CRLF and CR terminate lines. The last line may end at the end of the file. Blank lines are ignored. A `#` starts a comment through the end of the line. Widths and literals are unsigned decimal numbers. Widths are 1–32 bits. The compiler rejects values outside the declared width.
+
+## Signal paths
+
+The compiler expands [component instances](components.md) into a flat circuit. An expanded signal keeps its path through the instances. For example, `left.divider.tick` and `right.divider.tick` identify two distinct signals. Lookup and duplicate checks use the full, case-sensitive path. A top-level signal such as `count` keeps its original name.
+
+A path contains one or more identifiers separated by single dots. The **entire path fits in 32 ASCII bytes**, including dots. Empty segments and segments beginning with a digit are invalid. For example, `.count`, `left.`, `left..count` and `left.2count` all fail verification.
+
+Both FAB1 and FAB2 store the path directly in the existing name field. The dot is a literal byte (`0x2E`). The compiled file contains the expanded nodes and their connections. See the [dual timer sample](../../samples/dual_timer/README.md) for an example.
 
 ## Operations
 
@@ -65,7 +73,7 @@ The first four bytes are ASCII `FAB1` (hex `46 41 42 31`) or `FAB2` (hex `46 41 
 
 | Byte offset in record | Size in bytes | Contents |
 | ---: | ---: | --- |
-| 0 | 1 | Name length in bytes |
+| 0 | 1 | Full signal path length in bytes |
 | 1 | 1 | Operation tag |
 | 2 | 1 | Output width in bits |
 | 3 | 1 | Operand `a` |
@@ -74,7 +82,7 @@ The first four bytes are ASCII `FAB1` (hex `46 41 42 31`) or `FAB2` (hex `46 41 
 | 6 | 1 | Operand `d` for a FAB2 RAM record. Zero in every other record. |
 | 7 | 1 | Reserved, always zero |
 | 8 | 4 | Unsigned little-endian literal `n` |
-| 12 | 32 | Name bytes followed by zero padding to 32 bytes |
+| 12 | 32 | Signal path bytes followed by zero padding to 32 bytes |
 
 Canonical encoding depends on declaration order. Modifying comments or spacing leaves the bytes unchanged. Reordering declarations can change the bytes and indices. The file omits the derived evaluation order, RAM offsets, source lines, visual layout and active session state, including RAM contents.
 

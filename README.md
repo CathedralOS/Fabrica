@@ -4,7 +4,7 @@ Fabrica is a digital hardware workbench written in [Omega](https://github.com/Ca
 
 ![A cartridge connected to the CPU, display controller and 4 × 2 LCD, with the waveform cursor at edge 11](samples/cartridge_boot/board.png)
 
-## Run the cartridge sample
+## Run the samples
 
 On **x86-64 Linux**, install [Omega](https://github.com/CathedralOS/Omega/blob/main/wiki/installation.md) and Make. If you built Omega from source, export `OMEGA_LIBRARY_ROOT` pointing to its `source/library` directory and put the compiler on your path. You can also pass `OMEGA=/path/to/omega` to Make.
 
@@ -18,7 +18,10 @@ Open **`build/cartridge_boot.html`** in a current browser. The file contains the
 2. At edge 20 the display changes to `0x5A`. Rewind to edge 6, press **I**, set `controls_button` to 0 and choose **Run**. The second frame now stays at `0xA5`.
 3. Choose **Reset run**, then try **Load ROM** with a different eight-byte [cartridge](samples/cartridge_boot/README.md#cartridge-contents).
 
-The same command builds **`build/ram.html`**, a [two-bank memory example](samples/ram/README.md). Change an address and see what happens when the circuit reads and writes the same word on one edge.
+The same command builds two more examples.
+
+- **`build/ram.html`** demonstrates [two RAM banks](samples/ram/README.md). Change an address and see what happens when the circuit reads and writes the same word on one edge.
+- **`build/dual_timer.html`** connects [two timer instances](samples/dual_timer/README.md) to a shared interrupt. Open either channel and follow its divider, counter and pending interrupt at the same edge.
 
 The [viewer guide](source/distribution/viewer/README.md) covers signal selection, logic inspection, waveform navigation and input editing.
 
@@ -37,7 +40,7 @@ $fabrica verilog build/counter.fabc > build/counter.sv
 $fabrica wasm build/counter.fabc > build/counter.wasm
 ```
 
-The first version handles flat, single-clock circuits with up to 256 named 1–32 bit signals, registers, combinational logic, asynchronous ROM and up to 4,096 words of synchronous RAM. The browser runs a bounded recording again after each edit. The [cartridge example](samples/cartridge_boot/) is a small custom computer. Multiple clocks, hierarchical designs, schematic editing and console-scale hardware remain open work.
+The compiler expands [nested components](wiki/design/components.md) into single-clock circuits with up to 256 named 1–32 bit signals, registers, combinational logic, asynchronous ROM and up to 4,096 words of synchronous RAM. The browser runs a bounded recording again after each edit. The [cartridge example](samples/cartridge_boot/) is a small custom computer. Multiple clocks, component parameters, schematic editing and console-scale hardware remain open work.
 
 ## Verify a build
 
@@ -45,8 +48,8 @@ The first version handles flat, single-clock circuits with up to 256 named 1–3
 | --- | --- | --- |
 | `make test` | Native and Psi package tests, CLI diagnostics, artifact round trips, display timing, memory behavior and WebAssembly comparisons | Node.js 18+ |
 | `make compare-omega` | Compile the generated Omega evaluator and compare every signal with the reference simulator | Omega |
-| `make compare-rtl` | Compare both clock phases for the cartridge, memory and operator fixtures | Python 3.10+, Verilator 5 and a C++ toolchain |
-| `node tests/viewer.cjs` after `make demo` | Browser input edits, cartridge changes and playback checks | Playwright with Chromium, optionally set `CHROMIUM` to the browser path |
+| `make compare-rtl` | Compare both clock phases for the cartridge, memory, timer and operator fixtures | Python 3.10+, Verilator 5 and a C++ toolchain |
+| `node tests/viewer.cjs` after `make demo` | Browser navigation, input edits, cartridge changes and playback checks | Playwright with Chromium, optionally set `CHROMIUM` to the browser path |
 
 ## Architecture
 

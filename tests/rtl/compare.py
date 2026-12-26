@@ -145,6 +145,15 @@ def main():
     parser.add_argument("fabrica")
     parser.add_argument("--verilator", default="verilator")
     tools = parser.parse_args()
+    # Pause one divider mid-cycle, reset the other and acknowledge a new
+    # interrupt on the same edge that sets it.
+    compare(tools, ROOT / "samples/dual_timer/board.fab", None, 26, [
+        (0, "left_enable", 1), (3, "right_enable", 1),
+        (8, "ack", 1), (9, "ack", 0),
+        (11, "left_enable", 0), (14, "left_enable", 1),
+        (16, "right_reset", 1), (17, "right_reset", 0),
+        (18, "ack", 1), (20, "ack", 0),
+    ])
     # Collide at the highest address, overwrite bank B, then switch addresses
     # and confirm that disabling writes leaves both independent banks intact.
     compare(tools, ROOT / "samples/ram/board.fab", None, 8, [

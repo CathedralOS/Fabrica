@@ -11,6 +11,12 @@ Imported recordings open in playback mode. Standalone exports can also include a
 
 The phase switch changes signal values and waveforms. The panel always shows the recorded bitmap **after** the edge, with the most significant bit at the top left. A trace with a panel opens on its first nonzero image if one exists. Rewind to see the entire startup sequence.
 
+## Exploring instances
+
+When names contain dots, **Signals** shows a tree. For example, `left.divider.phase` appears as `phase` under `left` → `divider`. Filtering uses the full name. Click an instance title on the board or the arrow beside its name in the tree to open it. Dashed blocks show signals connected across the boundary. Click a dashed block to visit the other scope.
+
+Use the path above the diagram to jump to a parent. **Esc** backs out one level and **Board** returns to the root. The arrow beside the selected signal opens its containing instance, including from **Logic** and **RAM**. Navigation keeps the current edge, phase, waveform selection and input edits. Playback continues while you move between scopes.
+
 ## Inspecting RAM
 
 Choose **RAM** to inspect a memory signal. Select a bank in the dropdown or choose a RAM signal in the sidebar. Click **Read address** or **Last write** to jump to that word. Larger memories also accept a decimal or hexadecimal address.
