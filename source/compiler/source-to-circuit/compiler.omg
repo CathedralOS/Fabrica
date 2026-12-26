@@ -1,0 +1,216 @@
+use {fabrica_circuit}/circuit.omg as ir;
+use {omega}/language/core/collections/slice.omg;
+use tokens.omg;
+
+// Verifier diagnostics keep their original reason code. The source compiler
+// adds the physical line, or zero when there is no corresponding declaration.
+public data Diagnostic [copy] {
+    code: u8;
+    line: u64;
+}
+
+const MALFORMED: u8 = 240u8;
+const BAD_NAME: u8 = 241u8;
+const BAD_WIDTH: u8 = 242u8;
+const BAD_KIND: u8 = 243u8;
+const BAD_ARITY: u8 = 244u8;
+const BAD_LITERAL: u8 = 245u8;
+const UNDECLARED: u8 = 246u8;
+const TOO_LARGE: u8 = 247u8;
+
+public machine reason(
+    code: u8
+) -> @[u8] {
+    match {
+        code == MALFORMED -> "expected name, width and operation",
+        code == BAD_NAME -> "invalid signal name",
+        code == BAD_WIDTH -> "expected a width from 1 to 32",
+        code == BAD_KIND -> "unknown operation",
+        code == BAD_ARITY -> "wrong number of operands",
+        code == BAD_LITERAL -> "expected an unsigned decimal literal in the 32-bit range",
+        code == UNDECLARED -> "unknown signal",
+        code == TOO_LARGE -> "too many signals",
+        _ -> |ir|::reason(code)
+    }
+}
+
+data References [copy] {
+    line: u64;
+    a: |tokens|::Span;
+    b: |tokens|::Span;
+    c: |tokens|::Span;
+}
+
+// Compile into caller-supplied scratch space. On error neither a partial
+// circuit nor an old plan is visible through the active counts.
+public machine compile(
+    source: @[u8],
+    board: @mutable |ir|::Circuit,
+    plan: @mutable |ir|::Plan
+) -> Diagnostic {
+    board.count = 0;
+    plan.count = 0;
+    mutable refs: [References; 256];
+    let parsed: Diagnostic = declarations(source, board, @mutable refs[..], 0, 1);
+    let result: Diagnostic = match parsed.code != 0 {
+        true -> parsed,
+        false -> resolve(source, board, @refs[..], 0)
+    };
+    let checked: Diagnostic = match result.code != 0 {
+        true -> result,
+        false -> {
+            let issue: |ir|::Issue = |ir|::verify(board, plan);
+            let line: u64 = match issue.code != 0 && issue.index < board.count && issue.index < refs.length {
+                true -> refs[issue.index].line,
+                false -> 0
+            };
+            Diagnostic { code: issue.code, line: line }
+        }
+    };
+    match checked.code != 0 {
+        true -> {
+            board.count = 0;
+            plan.count = 0;
+        },
+        false -> {}
+    };
+    checked
+}
+
+machine declarations(
+    source: @[u8],
+    board: @mutable |ir|::Circuit,
+    refs: @mutable [References],
+    start: u64,
+    line_number: u64
+) -> Diagnostic
+    terminates by source.length -| start {
+    transition start >= source.length {
+        true -> Diagnostic { .. },
+        false -> {
+            mutable line: |tokens|::Line;
+            let next: u64 = |tokens|::read_line(source, start, @mutable line);
+            let slot: u64 = board.count;
+            let code: u8 = match {
+                next <= start -> MALFORMED,
+                line.count == 0 -> 0u8,
+                line.count < 3 -> MALFORMED,
+                slot >= refs.length || slot >= board.nodes.length -> TOO_LARGE,
+                _ -> {
+                    let error: u8 = parse(source, @line, @mutable board.nodes[slot], @mutable refs[slot]);
+                    refs[slot].line = line_number;
+                    board.count = slot + 1;
+                    error
+                }
+            };
+            transition {
+                code != 0 || next <= start -> Diagnostic { code: code, line: line_number },
+                _ -> declarations(source, board, refs, next, line_number +| 1)
+            }
+        }
+    }
+}
+
+machine operation(
+    name: @[u8],
+    kind: u8
+) -> u8
+    terminates by |ir|::OP_BIT -| kind {
+    transition {
+        |ir|::equal(name, |ir|::kind_name(kind)) -> kind,
+        kind >= |ir|::OP_BIT -> 0u8,
+        _ -> operation(name, kind + 1u8)
+    }
+}
+
+machine parse(
+    source: @[u8],
+    line: @|tokens|::Line,
+    node: @mutable |ir|::Node,
+    refs: @mutable References
+) -> u8 {
+    let name: @[u8] = |tokens|::text(source, line.words[0]);
+    let width: u64 = |tokens|::decimal(|tokens|::text(source, line.words[1]));
+    let op: u8 = operation(|tokens|::text(source, line.words[2]), |ir|::OP_INPUT);
+    let arity: u64 = |ir|::arity(op);
+    let literal_count: u64 = match op == |ir|::OP_CONST || op == |ir|::OP_REG || op == |ir|::OP_BIT {
+        true -> 1,
+        false -> 0
+    };
+    transition {
+        !|ir|::name_is_valid(name) -> BAD_NAME,
+        width == 0 || width > 32 -> BAD_WIDTH,
+        op == 0 -> BAD_KIND,
+        line.count != 3 +| arity +| literal_count -> BAD_ARITY,
+        _ -> {
+            let literal: u64 = match {
+                op == |ir|::OP_BIT -> |tokens|::decimal(|tokens|::text(source, line.words[4])),
+                literal_count == 1 -> |tokens|::decimal(|tokens|::text(source, line.words[3])),
+                _ -> 0
+            };
+            mutable key: |ir|::Name;
+            transition {
+                literal >= |tokens|::INVALID -> BAD_LITERAL,
+                !|slice|::copy_range::<u8>(name, @mutable key.bytes[..], 0, 0, name.length) -> BAD_NAME,
+                _ -> {
+                    key.length = name.length;
+                    $node = |ir|::Node {
+                        name: key,
+                        width: width as u32,
+                        kind: op,
+                        literal: literal,
+                        ..
+                    };
+                    refs.a = match op == |ir|::OP_REG {
+                        true -> line.words[4],
+                        false -> line.words[3]
+                    };
+                    refs.b = line.words[4];
+                    refs.c = line.words[5];
+                    0u8
+                }
+            }
+        }
+    }
+}
+
+machine resolve(
+    source: @[u8],
+    board: @mutable |ir|::Circuit,
+    refs: @[References],
+    slot: u64
+) -> Diagnostic
+    requires slot <= refs.length
+    terminates by refs.length - slot {
+    transition {
+        slot >= board.count || slot >= refs.length || slot >= board.nodes.length -> Diagnostic { .. },
+        _ -> {
+            let pending: References = refs[slot];
+            let arity: u64 = |ir|::arity(board.nodes[slot].kind);
+            let a: u64 = operand(source, board, pending.a, arity >= 1);
+            let b: u64 = operand(source, board, pending.b, arity >= 2);
+            let c: u64 = operand(source, board, pending.c, arity >= 3);
+            transition {
+                a >= board.count || b >= board.count || c >= board.count -> Diagnostic { code: UNDECLARED, line: pending.line },
+                _ -> {
+                    board.nodes[slot].a = a;
+                    board.nodes[slot].b = b;
+                    board.nodes[slot].c = c;
+                    resolve(source, board, refs, slot + 1)
+                }
+            }
+        }
+    }
+
+    machine operand(
+        source: @[u8],
+        board: @|ir|::Circuit,
+        span: |tokens|::Span,
+        required: bool8
+    ) -> u64 {
+        transition required {
+            true -> |ir|::find(board, |tokens|::text(source, span)),
+            false -> 0
+        }
+    }
+}

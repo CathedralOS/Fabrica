@@ -1,0 +1,305 @@
+// Import-free WebAssembly. A single page contains 256 little-endian
+// i32 values at 0, a pre-edge copy at 1024 and up to 256 ROM bytes at 2048.
+use {fabrica_circuit}/circuit.omg as ir;
+
+public data Module {
+    bytes: [u8; 16384];
+    used: u64;
+}
+
+machine byte(
+    m: @mutable Module,
+    v: u8
+) {
+    let i: u64 = m.used;
+    match i < m.bytes.length {
+        true -> {
+            m.bytes[i] = v;
+            m.used = i + 1;
+        },
+        false -> {
+            m.used = 16385;
+        }
+    }
+}
+
+machine sequence(
+    m: @mutable Module,
+    bytes: @[u8],
+    i: u64
+)
+    requires i <= bytes.length
+    terminates by bytes.length - i {
+    transition i < bytes.length {
+        true -> {
+            byte(m, bytes[i]);
+            sequence(m, bytes, i + 1)
+        },
+        false -> {}
+    }
+}
+
+// Reserve three bytes for a section or function size. Wasm permits
+// padded LEB128, so writing the length never moves the body.
+machine reserve(
+    m: @mutable Module
+) -> u64 {
+    let pos: u64 = m.used;
+    byte(m, 0u8);
+    byte(m, 0u8);
+    byte(m, 0u8);
+    pos
+}
+
+machine finish(
+    m: @mutable Module,
+    pos: u64
+) {
+    match pos < 16382 && pos + 2 < m.bytes.length && m.used >= pos + 3 {
+        true -> {
+            let size: u64 = m.used -% pos -% 3;
+            m.bytes[pos] = (128 | (size & 127)) as u8;
+            m.bytes[pos + 1] = (128 | ((size >> 7) & 127)) as u8;
+            m.bytes[pos + 2] = ((size >> 14) & 127) as u8;
+        },
+        false -> {
+            m.used = 16385;
+        }
+    }
+}
+
+// Signed LEB128 for i32.const. Extend bit 31 through the final group.
+machine immediate(
+    m: @mutable Module,
+    v: u64
+) {
+    byte(m, 0x41u8);
+    groups(m, v, 4)
+
+    machine groups(
+        m: @mutable Module,
+        n: u64,
+        left: u64
+    )
+        terminates by left {
+        transition {
+            left == 0 ->
+                byte(
+                    m,
+                    match (n & 8) != 0 {
+                        true -> (112 | (n & 15)) as u8,
+                        false -> (n & 15) as u8
+                    }
+                ),
+            n < 64 -> byte(m, n as u8),
+            _ -> {
+                byte(m, (128 | (n & 127)) as u8);
+                groups(m, n >> 7, left - 1)
+            }
+        }
+    }
+}
+
+machine load(
+    m: @mutable Module,
+    index: u64
+) {
+    immediate(m, index *% 4);
+    byte(m, 0x28u8);
+    byte(m, 2u8);
+    byte(m, 0u8);
+}
+
+machine store(
+    m: @mutable Module
+) {
+    byte(m, 0x36u8);
+    byte(m, 2u8);
+    byte(m, 0u8);
+}
+
+machine operation(
+    m: @mutable Module,
+    node: |ir|::Node
+) {
+    let k: u8 = node.kind;
+    match k {
+        |ir|::OP_CONST -> immediate(m, node.literal),
+        |ir|::OP_ROM -> {
+            load(m, node.a);
+            // i32.load8_u align=1 offset=2048
+            byte(m, 0x2du8);
+            byte(m, 0u8);
+            byte(m, 0x80u8);
+            byte(m, 0x10u8);
+        },
+        |ir|::OP_MUX -> {
+            load(m, node.b);
+            load(m, node.c);
+            load(m, node.a);
+            byte(m, 0x1bu8);
+        },
+        |ir|::OP_BIT -> {
+            load(m, node.a);
+            immediate(m, node.literal);
+            byte(m, 0x76u8);
+        },
+        |ir|::OP_BUF -> load(m, node.a),
+        |ir|::OP_NOT -> {
+            load(m, node.a);
+            immediate(m, |ir|::mask(node.width));
+            byte(m, 0x73u8);
+        },
+        _ -> {
+            load(m, node.a);
+            load(m, node.b);
+            byte(
+                m,
+                match k {
+                    |ir|::OP_ADD -> 0x6au8,
+                    |ir|::OP_SUB -> 0x6bu8,
+                    |ir|::OP_AND -> 0x71u8,
+                    |ir|::OP_OR -> 0x72u8,
+                    |ir|::OP_XOR -> 0x73u8,
+                    |ir|::OP_SHL -> 0x74u8,
+                    |ir|::OP_SHR -> 0x76u8,
+                    |ir|::OP_EQ -> 0x46u8,
+                    |ir|::OP_LT -> 0x49u8,
+                    _ -> 0u8
+                }
+            );
+            // Wasm masks the shift count. Fabrica shifts out every bit.
+            match k == |ir|::OP_SHL || k == |ir|::OP_SHR {
+                true -> {
+                    immediate(m, 0);
+                    load(m, node.b);
+                    immediate(m, node.width as u64);
+                    byte(m, 0x49u8);
+                    byte(m, 0x1bu8);
+                },
+                false -> {}
+            }
+        }
+    };
+    match node.width < 32u32 {
+        true -> {
+            immediate(m, |ir|::mask(node.width));
+            byte(m, 0x71u8);
+        },
+        false -> {}
+    }
+}
+
+machine settle(
+    m: @mutable Module,
+    board: @|ir|::Circuit,
+    plan: @|ir|::Plan,
+    i: u64
+)
+    requires i <= plan.order.length
+    terminates by plan.order.length - i {
+    transition i < plan.count && i < plan.order.length {
+        true -> {
+            let index: u64 = plan.order[i];
+            match index < board.nodes.length {
+                true -> {
+                    let node: |ir|::Node = board.nodes[index];
+                    match node.kind != |ir|::OP_REG && node.kind != |ir|::OP_INPUT {
+                        true -> {
+                            immediate(m, index *% 4);
+                            operation(m, node);
+                            store(m);
+                        },
+                        false -> {}
+                    }
+                },
+                false -> {
+                    m.used = 16385;
+                }
+            };
+            settle(m, board, plan, i + 1)
+        },
+        false -> {}
+    }
+}
+
+machine
+    registers(m: @mutable Module, board: @|ir|::Circuit, initial: bool8, i: u64)
+    requires i <= board.nodes.length
+    terminates by board.nodes.length - i {
+    transition i < board.count && i < board.nodes.length {
+        true -> {
+            let node: |ir|::Node = board.nodes[i];
+            match node.kind == |ir|::OP_REG || (initial && node.kind == |ir|::OP_INPUT) {
+                true -> {
+                    immediate(m, i *% 4);
+                    match initial {
+                        true -> immediate(m, node.literal),
+                        false -> load(m, 256 +% node.a)
+                    };
+                    store(m);
+                },
+                false -> {}
+            };
+            registers(m, board, initial, i + 1)
+        },
+        false -> {}
+    }
+}
+
+public machine emit(
+    board: @|ir|::Circuit,
+    m: @mutable Module
+) -> bool8 {
+    m.used = 0;
+    mutable plan: |ir|::Plan;
+    transition |ir|::verify(board, @mutable plan).code == 0u8 {
+        false -> false,
+        true -> {
+            // Version 1, one void signature, three functions, one fixed
+            // memory page. Export memory, init (1), step (2). Start code.
+            let header: [u8; 53] = [
+                0u8, 97u8, 115u8, 109u8, 1u8, 0u8, 0u8, 0u8, 1u8, 4u8, 1u8, 96u8, 0u8, 0u8, 3u8, 4u8, 3u8, 0u8, 0u8, 0u8, 5u8, 4u8, 1u8, 1u8, 1u8, 1u8, 7u8,
+                24u8, 3u8, 6u8, 109u8, 101u8, 109u8, 111u8, 114u8, 121u8, 2u8, 0u8, 4u8, 105u8, 110u8, 105u8, 116u8, 0u8, 1u8, 4u8, 115u8, 116u8, 101u8, 112u8,
+                0u8, 2u8, 10u8
+            ];
+            sequence(m, @header[..], 0);
+            let section: u64 = reserve(m);
+            byte(m, 3u8);
+
+            let evaluate: u64 = reserve(m);
+            byte(m, 0u8);
+            settle(m, board, @plan, 0);
+            byte(m, 0x0bu8);
+            finish(m, evaluate);
+
+            let initialize: u64 = reserve(m);
+            byte(m, 0u8);
+            registers(m, board, true, 0);
+            byte(m, 0x10u8);
+            byte(m, 0u8);
+            byte(m, 0x0bu8);
+            finish(m, initialize);
+
+            let step: u64 = reserve(m);
+            byte(m, 0u8);
+            byte(m, 0x10u8);
+            byte(m, 0u8);
+            // memory.copy the settled state before any register commits.
+            immediate(m, 1024);
+            immediate(m, 0);
+            immediate(m, board.count *% 4);
+            byte(m, 0xfcu8);
+            byte(m, 10u8);
+            byte(m, 0u8);
+            byte(m, 0u8);
+            registers(m, board, false, 0);
+            byte(m, 0x10u8);
+            byte(m, 0u8);
+            byte(m, 0x0bu8);
+            finish(m, step);
+            finish(m, section);
+            m.used <= m.bytes.length
+        }
+    }
+}

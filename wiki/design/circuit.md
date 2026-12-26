@@ -4,6 +4,8 @@
 
 A circuit describes a digital machine. It determines what can change at an edge and what the next state means. A simulator chooses how to compute that result. A project author can inspect the circuit independently of either the editor or the simulator.
 
+The implemented language is the [flat source format and FAB1 artifact](artifact.md). The sections below describe the longer-term design for structured components and editable projects.
+
 ## One editable design
 
 Start with a textual hardware language implemented in Omega. Support named components, explicitly sized ports, parameters, instances, wires, combinational expressions, registers, memories and clocked updates. Define bit ordering, signedness, extension, truncation, overflow and reset priority explicitly. The following is illustrative pseudocode. Concrete syntax is open.

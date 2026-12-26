@@ -6,6 +6,12 @@ Two decisions have different owners. **Which machine did we build?** The board a
 
 For example, the cartridge defines bus timing. A host provider opens a file and supplies its bytes. A slow disk can delay the start of a session, but it cannot add a simulated wait state.
 
+## Implemented packages
+
+The [circuit package](../../source/circuit/) currently keeps the IR, verification, scheduling and artifact codec together. [Compiler packages](../../source/compiler/) turn flat source into that IR or lower it to Omega, WebAssembly and SystemVerilog. The [simulation package](../../source/simulation/) owns register updates and in-memory checkpoints. The [session package](../../source/platform/session/) owns the timed drive log and replay. The [CLI](../../source/distribution/cli/) binds operating system services. The [browser viewer](../../source/distribution/viewer/) draws observations and runs the generated WebAssembly module.
+
+The tree below describes the longer-term split as project editing, execution providers and desktop views grow.
+
 ## Proposed tree
 
 These directories describe where code will live as capabilities arrive. Begin with ordinary Omega packages in one process. Each package owns its build plan and tests. Split deployment when an actual consumer needs isolation or remote access.
