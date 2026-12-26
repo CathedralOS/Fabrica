@@ -4,6 +4,8 @@
 
 A session owns one running instance of a checked circuit. The CLI, desktop and test runner use the same operations. Multiple views can observe the same instance. Running two revisions side by side requires two instances.
 
+The current [browser workbench](../../source/distribution/viewer/) can inspect traces and rerun a compiled circuit with different inputs or media. The [CLI](trace.md) builds those files. Persistent project editing and the full session interface below remain design goals.
+
 ## Session operations
 
 The following names describe responsibilities. They do not commit the project to a particular transport or API spelling.

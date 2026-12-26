@@ -1,0 +1,67 @@
+# Circuit source and the FAB1 file format
+
+[Home](../../README.md) · [Circuit design](circuit.md) · [Clock edge rules](simulation.md#one-clock-edge) · [Counter example](../../samples/counter/)
+
+FAB1 stores a flat, single-clock digital circuit. Each node declares one named unsigned signal. The file contains all logic and register initial values. A circuit with a ROM requires the corresponding cartridge bytes when the session starts.
+
+## Source syntax
+
+A `.fab` file contains one declaration per line. For example, this three-node counter increments at every rising edge and wraps from 15 to 0.
+
+```text
+count 4 reg 0 increment
+one 4 const 1
+increment 4 add count one
+```
+
+Each declaration starts with `name width operation`, followed by the operands in the table below. The compiler preserves declaration order and permits forward references. Here `increment` has index 2 even though `count` uses it on line 1. Operation names are lowercase. A name is a case-sensitive ASCII identifier of 1–32 bytes matching `[A-Za-z_][A-Za-z0-9_]*`. Each name has a single definition.
+
+Spaces and tabs separate words. LF, CRLF and CR terminate lines. The last line may end at the end of the file. Blank lines are ignored. A `#` starts a comment through the end of the line. Widths and literals are unsigned decimal numbers. Widths are 1–32 bits. The compiler rejects values outside the declared width.
+
+## Operations
+
+`a`, `b` and `c` are source names encoded as zero-based node indices. `n` is the literal field. An omitted field must be zero. Index zero is a valid reference when the operation uses that field.
+
+| Tag | Operation and operands | Meaning and width rules |
+| ---: | --- | --- |
+| 1 | `input` | External input. Starts at zero and holds its driven level. |
+| 2 | `const n` | Constant value. |
+| 3 | `reg n a` | Initially `n`. Samples `a` at the active edge. Both signals have the same width. |
+| 4 | `rom a` | Combinational byte lookup. Output is 8 bits. Address width is 1–8 bits. |
+| 5 | `buf a` | Copy `a` at the same width. |
+| 6 | `not a` | Bitwise complement at the same width. |
+| 7 | `and a b` | Bitwise AND. Both operands match the output width. |
+| 8 | `or a b` | Bitwise OR with matching widths. |
+| 9 | `xor a b` | Bitwise exclusive OR with matching widths. |
+| 10 | `add a b` | Sum with matching widths, wrapping at the output width. |
+| 11 | `sub a b` | Difference with matching widths, wrapping at the output width. |
+| 12 | `shl a b` | Logical left shift. Output width matches `a`. Any count width is allowed. |
+| 13 | `shr a b` | Logical right shift with the same width rules. |
+| 14 | `eq a b` | One bit indicating equality of equal-width operands. |
+| 15 | `lt a b` | One bit indicating unsigned `a < b` for equal-width operands. |
+| 16 | `mux a b c` | Selector `a` is one bit. Choose `b` when set, otherwise `c`. Both choices match the output width. |
+| 17 | `bit a n` | One bit from `a`. Zero selects the least significant bit. The index must be below the width of `a`. |
+
+Shifts discard bits outside the output width. A shift count at or above that width yields zero. Registers break feedback paths. A cycle entirely through combinational nodes is invalid. Every ROM reads the same supplied byte array. All addresses therefore have the same width `w`, and the supplied array must contain exactly `2^w` bytes.
+
+## Binary layout
+
+The first four bytes are ASCII `FAB1` (hex `46 41 42 31`). The next four bytes hold the little-endian unsigned node count `N`, from 1 to 256 inclusive. Exactly `N` records follow. The file length is `8 + 44 × N` bytes, at most 11,272. Record `i` begins at offset `8 + 44 × i`.
+
+| Byte offset in record | Size in bytes | Contents |
+| ---: | ---: | --- |
+| 0 | 1 | Name length in bytes |
+| 1 | 1 | Operation tag |
+| 2 | 1 | Output width in bits |
+| 3 | 1 | Operand `a` |
+| 4 | 1 | Operand `b` |
+| 5 | 1 | Operand `c` |
+| 6 | 2 | Reserved, both zero |
+| 8 | 4 | Unsigned little-endian literal `n` |
+| 12 | 32 | Name bytes followed by zero padding to 32 bytes |
+
+Canonical encoding depends on declaration order. Modifying comments or spacing leaves the bytes unchanged. Reordering declarations can change the bytes and indices. The derived evaluation order, source lines, visual layout and active session state are absent.
+
+The [codec](../../source/circuit/artifact.omg) rejects an unknown version, invalid size, trailing data and nonzero padding. It runs the same [circuit verifier](../../source/circuit/circuit.omg) as the [source compiler](../../source/compiler/source-to-circuit/compiler.omg), including name, width, operand and cycle checks. A rejected load leaves the circuit and plan counts at zero. Use scratch storage if a failed load should preserve a running session.
+
+See [binary format tests](../../source/circuit/artifact_test.omg) and [compiler tests](../../source/compiler/source-to-circuit/compiler_test.omg) for accepted and rejected examples.

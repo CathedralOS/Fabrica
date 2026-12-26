@@ -2,7 +2,17 @@
 
 [Home](../../README.md) · [Clock edge rules](../../wiki/design/simulation.md#one-clock-edge) · [Workbench](../../wiki/design/workbench.md)
 
-This proposed sample tests the path from a cartridge read to a displayed pixel. It uses a four-instruction loop and a 4 × 2 monochrome panel so the entire trace can be checked by hand. There is no executable sample yet.
+This sample tests the path from a cartridge read to a displayed pixel. It uses a four-instruction loop and a 4 × 2 monochrome panel so the entire trace can be checked by hand. Run `make demo` in the repository root, then open `build/cartridge_boot.html`. The [board](board.fab) and [cartridge](program.rom) are separate inputs.
+
+For a headless run, use the same options without the viewer template.
+
+```sh
+build/omega-program trace samples/cartridge_boot/board.fab \
+  --edges 30 --rom samples/cartridge_boot/program.rom \
+  --set 0 controls_reset 1 --set 1 controls_reset 0 \
+  --set 0 controls_enable 1 --set 6 controls_button 1 \
+  --panel lcd_pixels 4 2 > build/cartridge_boot.json
+```
 
 ## Hardware
 
@@ -23,14 +33,20 @@ The processor fetches one instruction from a combinational cartridge ROM per edg
 
 ## Cartridge contents
 
-These are instruction meanings. The binary encoding is still open.
+Each instruction occupies two bytes, opcode first. The 3-bit program counter selects a byte address. The second read port selects the following byte. All jumps in this circuit go to zero.
 
-| ROM address | Instruction |
-| --- | --- |
-| 0 | Load the accumulator with `0xA5`. |
-| 1 | If the button is high, invert all eight accumulator bits. |
-| 2 | Write the accumulator to `0x80`. Advance only when ready. |
-| 3 | Jump to ROM address 0. |
+| Byte address | Bytes (hex) | Action |
+| --- | --- | --- |
+| 0 | `00 A5` | Load the operand into the accumulator. |
+| 2 | `01 00` | If the button is high, invert all eight accumulator bits. |
+| 4 | `02 80` | Write the accumulator to display port `0x80`. Advance only when ready. |
+| 6 | `03 00` | Jump to byte address 0. |
+
+Try a different image with **Load ROM**. The following command makes a cartridge that shows a lit top row followed by a lit bottom row.
+
+```sh
+printf '\000\360\001\000\002\200\003\000' > build/rows.rom
+```
 
 After accepting a write, the controller presents one valid bit on each of the next eight edges, most significant bit first. The panel samples a bit on each valid edge, left to right across the top row and then the bottom row. The eighth bit completes the frame. A low panel enable forces the displayed output to black and leaves the controller running.
 
@@ -62,6 +78,8 @@ edge 11    edge 20
 The controller is still busy when edge 11 is sampled. Its final bit and the next CPU write cannot both be accepted at that edge. A write accepted one edge early exposes a state update order bug even when both images look correct.
 
 ## Acceptance checks
+
+The [CLI tests](../../tests/cli.mjs) and [browser checks](../../tests/viewer.cjs) cover the runnable sample. These broader checks also describe planned desktop and schematic workflows.
 
 - Compare the exact transaction and pixel traces in a headless run and a live desktop run. Repainting while paused must leave the edge counter unchanged.
 - Move the panel and expand the CPU in the schematic. Circuit identity and both frames must stay the same.

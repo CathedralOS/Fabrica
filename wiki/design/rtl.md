@@ -1,0 +1,49 @@
+# SystemVerilog export
+
+[Home](../../README.md) · [Circuit operations and FAB1](artifact.md) · [Clock edge rules](simulation.md#one-clock-edge) · [Cartridge sample](../../samples/cartridge_boot/)
+
+Run `build/omega-program verilog FILE` to write a single SystemVerilog module to standard output. The [exporter](../../source/compiler/circuit-to-rtl/verilog.omg) accepts the same verified circuit as the simulator. Compiling a source file to FAB1 and exporting the saved file produces identical RTL.
+
+## Port mapping
+
+The top module is `fabrica`. Index `i` is the zero-based declaration index in the source, the FAB1 record number and the position in a trace's `nodes` array. The exporter keeps signal names in comments. Generated identifiers stay valid even for signals named `module`, `clk` or `input`.
+
+| Port | Direction | Meaning |
+| --- | --- | --- |
+| `clk` | Input | The rising edge samples all registers. |
+| `media` | Input | One packed byte array shared by all ROM ports. Omitted on boards without a ROM. |
+| `in_i` | Input | External value for an `input` node. Drive zero initially unless the test specifies another value. |
+| `n_i` | Output | Current value of node `i`. Every signal is observable, including inputs and registers. |
+
+Signal ports are unsigned packed vectors from `[width-1:0]` down to `[0:0]`. A ROM with an address width of `w` needs `2^w` bytes. Byte zero occupies `media[7:0]`. Each ROM returns `media[8*address +: 8]` combinationally. Supply stable media for the run. For example, the eight bytes in the cartridge sample give `64'h000380020001a500`.
+
+## Behavior
+
+All 17 [operations](artifact.md#operations) use unsigned signals. Sized literals and equal-width arithmetic preserve wrapping. Shifts are logical and retain the entire shift count, so shifting by the operand width or more produces zero. Feedback passes through registers.
+
+A register starts at its declared literal and takes its next value with a nonblocking assignment at the rising edge. This requires a synthesis target that supports register power-up initialization. Reset, if present, is ordinary circuit logic. The wrapper supplies clock, input levels and cartridge data. The exported module includes no file access, delays, clock generator or display logic beyond what the circuit describes.
+
+To compare against a trace, drive all events for an edge while the clock is low and wait for combinational signals to settle. Record `before`, raise the clock, then wait for register updates and combinational settling before recording `after`. Use known binary inputs throughout. Fabrica models two-state signals.
+
+## Run the cartridge test
+
+These commands use Verilator 5 and the CLI built by `make`. Run them from the repository root.
+
+```sh
+mkdir -p build/rtl
+build/omega-program verilog samples/cartridge_boot/board.fab > build/rtl/fabrica.sv
+verilator --lint-only build/rtl/fabrica.sv
+verilator --binary --timing -Wno-PINMISSING --top-module cartridge_boot_tb \
+  --Mdir build/rtl/obj build/rtl/fabrica.sv tests/rtl/cartridge_boot_tb.sv
+build/rtl/obj/Vcartridge_boot_tb
+```
+
+The [testbench](../../tests/rtl/cartridge_boot_tb.sv) reads the sample ROM and connects just the outputs it checks, hence `-Wno-PINMISSING`. It checks accepted writes at edges 3 and 12, CPU stalls, completed frames at edges 11 and 20, and panel blanking without changing the stored frame.
+
+For a signal-by-signal comparison with the reference simulator, run the [comparison script](../../tests/rtl/compare.py) using Python 3.10 or later and Verilator.
+
+```sh
+python3 tests/rtl/compare.py build/omega-program
+```
+
+The script accepts a path to the CLI and an optional `--verilator` executable path. It generates a testbench in a temporary directory, drives the same events in both engines and checks every signal before and after every edge. It runs 30 cartridge edges and 10 edges of the [operator circuit](../../tests/rtl/operators.fab), including simultaneous register swaps, 32-bit literals, shift boundaries and ROM byte 255. A mismatch reports the circuit, sampling phase, edge, signal and both values.

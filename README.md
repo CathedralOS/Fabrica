@@ -1,44 +1,73 @@
 # Fabrica
 
-Fabrica is a proposed digital hardware workbench written in [Omega](https://github.com/CathedralOS/Omega). Build a computer from components, insert a cartridge, switch on the power, and watch the panel light up. Pause on a pixel and follow the signals that produced it.
+Fabrica is a digital hardware workbench written in [Omega](https://github.com/CathedralOS/Omega). Describe a circuit, simulate it one edge at a time, and inspect the results in a browser. Change an input or swap a ROM to see which signals and pixels change.
 
-**Project status — design.** This repository describes the architecture and the first machine we intend to build. There is no runnable simulator yet.
+![A cartridge connected to the CPU, display controller and 4 × 2 LCD, with the waveform cursor at edge 11](samples/cartridge_boot/board.png)
 
-## One machine, several views
+## Run the cartridge sample
 
-A board can run headlessly or in a live schematic. Expand the processor to inspect its registers, open a waveform for the cartridge bus, and keep the assembled handheld visible beside them. All three views observe the same running circuit.
+On **x86-64 Linux**, install [Omega](https://github.com/CathedralOS/Omega/blob/main/wiki/installation.md) and Make. If you built Omega from source, export `OMEGA_LIBRARY_ROOT` pointing to its `source/library` directory and put the compiler on your path. You can also pass `OMEGA=/path/to/omega` to Make.
 
-Moving the LCD across the canvas changes a drawing. Connecting its enable pin to ground changes the machine. The processor can keep fetching instructions while the panel stays blank.
+```sh
+make demo
+```
+
+Open **`build/cartridge_boot.html`** in a current browser. The file contains the circuit evaluator, cartridge and recorded signals. It works offline. It opens on the first complete frame. Press **Home** and **Space** to watch it boot.
+
+1. Step to edge 11. The LCD reads `0xA5`. Switch to **Before edge** and inspect `display_ready` to see why the next CPU write has to wait.
+2. At edge 20 the display changes to `0x5A`. Rewind to edge 6, press **I**, set `controls_button` to 0 and choose **Run**. The second frame now stays at `0xA5`.
+3. Choose **Reset run**, then try **Load ROM** with a different eight-byte [cartridge](samples/cartridge_boot/README.md#cartridge-contents).
+
+The [viewer guide](source/distribution/viewer/README.md) covers signal selection, logic inspection, waveform navigation and input editing.
+
+## Run another circuit
+
+`make` builds the CLI at `build/omega-program`. Each command accepts [text source or a saved FAB1 circuit](wiki/design/artifact.md). Diagnostics go to standard error. Redirect standard output to save a result.
+
+```sh
+fabrica=build/omega-program
+$fabrica check samples/counter/counter.fab
+$fabrica build samples/counter/counter.fab > build/counter.fabc
+$fabrica trace build/counter.fabc --edges 32 --set 8 reset 1 --set 9 reset 0 > build/counter.json
+$fabrica trace build/counter.fabc --viewer source/distribution/viewer/index.html > build/counter.html
+$fabrica omega build/counter.fabc > build/counter.omg
+$fabrica verilog build/counter.fabc > build/counter.sv
+$fabrica wasm build/counter.fabc > build/counter.wasm
+```
+
+The first version handles flat, single-clock circuits with up to 256 named 1–32 bit signals, registers, combinational logic and optional asynchronous ROM. The browser runs a bounded recording again after each edit. The [cartridge example](samples/cartridge_boot/) is a small custom computer. RAM, multiple clocks, hierarchical designs, schematic editing and console-scale hardware remain open work.
+
+## Verify a build
+
+| Command | Coverage | Additional tools |
+| --- | --- | --- |
+| `make test` | Native and Psi package tests, CLI diagnostics, artifact round trips, display timing and WebAssembly comparisons | Node.js 18+ |
+| `make compare-omega` | Compile the generated Omega evaluator and compare every signal with the reference simulator | Omega |
+| `make compare-rtl` | Compare both clock phases for the cartridge and operator fixtures | Python 3.10+, Verilator 5 and a C++ toolchain |
+| `node tests/viewer.cjs` after `make demo` | Browser input edits, cartridge changes and playback checks | Playwright with Chromium, optionally set `CHROMIUM` to the browser path |
+
+## Architecture
+
+The [source compiler](source/compiler/source-to-circuit/) and [binary loader](source/circuit/artifact.omg) share one verifier. A checked circuit feeds independent evaluators and exporters. The reference simulator owns the meaning of an edge. Session code schedules inputs. The CLI handles files and publishes traces. The viewer enables editing only after a full replay agrees with the recorded signals.
 
 ```mermaid
 flowchart LR
-    T[Text editor] --> D[Hardware design]
-    V[Schematic editor] --> D
-    D --> C[Checked circuit]
+    T[.fab source] --> C[Checked circuit]
+    F[FAB1 file] <--> C
     C --> R[Reference simulator]
-    C --> O[Compiled Omega evaluator]
-    C --> H[SystemVerilog export]
+    C --> O[Omega evaluator]
+    C --> H[SystemVerilog]
+    C --> W[WebAssembly evaluator]
     R --> S[Session]
-    O --> S
-    S --> B[Board and instruments]
-    S --> A[Headless checks]
+    S --> J[JSON trace]
+    J --> V[Browser workbench]
+    W --> V
 ```
 
-The reference simulator comes first. Compiled simulation and export to a synthesizable subset are later goals.
-
-## Design guide
-
-| If you want to understand… | Start with |
+| Topic | Guide |
 | --- | --- |
-| How to test the whole system | [Boot from a cartridge and draw to an LCD](samples/cartridge_boot/README.md) |
-| Who owns each decision and which imports are legal | [Repository architecture](wiki/architecture/repository_layout.md) |
-| How text and drawings become a portable machine | [Circuit language, representations and wire format](wiki/design/circuit.md) |
-| What happens on a clock edge | [Simulation and conformance](wiki/design/simulation.md) |
-| How the desktop, debugger and CLI share a run | [Sessions and the workbench](wiki/design/workbench.md) |
-| Which ideas came from Cathedral, Omega and Squalr-Omega | [Architectural precedents](wiki/architecture/precedents.md) |
-
-## Cartridge boot sample
-
-The sample models a small computer. Its cartridge program writes a pattern to a display and changes it in response to a button. The headless runner and desktop must agree on bus transactions, pixels and timing. A saved circuit must still boot after the authoring project is removed, given the same media.
-
-Longer term, a Game Boy Advance project would exercise bus contention and scanline timing. An N64 project would add multiple clock domains and competing processors. Each machine belongs in a hardware project. The core tools should work unchanged for a board nobody has built before.
+| Runnable hardware | [Cartridge timing and expected pixels](samples/cartridge_boot/README.md) |
+| Current formats | [Source and FAB1](wiki/design/artifact.md) · [Trace and WebAssembly](wiki/design/trace.md) |
+| Code generation | [Compiled Omega simulation](wiki/design/compiled_simulation.md) · [SystemVerilog](wiki/design/rtl.md) |
+| Package ownership | [Repository architecture](wiki/architecture/repository_layout.md) · [Precedents](wiki/architecture/precedents.md) |
+| Design direction | [Circuit language](wiki/design/circuit.md) · [Simulation](wiki/design/simulation.md) · [Workbench](wiki/design/workbench.md) |

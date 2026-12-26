@@ -1,0 +1,190 @@
+// FAB1 uses fixed-width records. A file's exact length is known as soon as
+// the header has been checked. The derived schedule never crosses this boundary.
+use circuit.omg as ir;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+
+const HEADER: u64 = 8;
+const RECORD: u64 = 44;
+public const MAX_BYTES: u64 = 11272;
+
+const BAD_HEADER: u8 = 200u8;
+const BAD_VERSION: u8 = 201u8;
+const BAD_SIZE: u8 = 202u8;
+const BAD_PADDING: u8 = 203u8;
+
+public machine reason(
+    code: u8
+) -> @[u8] {
+    match {
+        code == BAD_HEADER -> "expected FAB circuit header",
+        code == BAD_VERSION -> "unsupported circuit version",
+        code == BAD_SIZE -> "invalid circuit size or node count",
+        code == BAD_PADDING -> "nonzero reserved byte or name padding",
+        _ -> |ir|::reason(code)
+    }
+}
+
+// On success the caller may publish output[..result]. A zero result means
+// that the circuit failed verification or the buffer was too small.
+public machine encode(
+    board: @|ir|::Circuit,
+    output: @mutable [u8]
+) -> u64
+    ensures result <= output.length {
+    let length: u64 = HEADER +| RECORD *| board.count;
+    mutable plan: |ir|::Plan;
+    transition {
+        board.count == 0 || board.count > 256 || length > output.length || output.length < HEADER -> 0,
+        |ir|::verify(board, @mutable plan).code != 0 -> 0,
+        _ -> {
+            output[0] = 70u8;
+            output[1] = 65u8;
+            output[2] = 66u8;
+            output[3] = 49u8;
+            |bytes|::store_u32_le(output, 4, board.count as u32);
+            transition write_rows(board, output, 0, HEADER) {
+                true -> length,
+                false -> 0
+            }
+        }
+    }
+}
+
+machine write_rows(
+    board: @|ir|::Circuit,
+    output: @mutable [u8],
+    index: u64,
+    start: u64
+) -> bool8
+    requires index <= board.nodes.length
+    terminates by board.nodes.length - index {
+    transition {
+        index == board.count -> true,
+        index >= board.nodes.length || start > output.length || output.length - start < RECORD -> false,
+        !write_node(board.nodes[index], @mutable output[start..start + RECORD]) -> false,
+        _ -> write_rows(board, output, index + 1, start + RECORD)
+    }
+}
+
+machine write_node(
+    node: |ir|::Node,
+    row: @mutable [u8]
+) -> bool8 {
+    transition {
+        row.length != RECORD || node.name.length > 32 || node.width > 32u32 -> false,
+        node.a > 255 || node.b > 255 || node.c > 255 || node.literal > 4294967295 -> false,
+        _ -> {
+            row[0] = node.name.length as u8;
+            row[1] = node.kind;
+            row[2] = node.width as u8;
+            row[3] = node.a as u8;
+            row[4] = node.b as u8;
+            row[5] = node.c as u8;
+            row[6] = 0u8;
+            row[7] = 0u8;
+            |bytes|::store_u32_le(row, 8, node.literal as u32);
+            // The caller's unused name bytes are never part of a published circuit.
+            mutable name: [u8; 32];
+            |slice|::copy_range::<u8>(@node.name.bytes[..], @mutable name[..], 0, 0, node.name.length) && |slice|::copy_range::<u8>(@name[..], row, 0, 12, 32)
+        }
+    }
+}
+
+public machine decode(
+    bytes: @[u8],
+    board: @mutable |ir|::Circuit,
+    plan: @mutable |ir|::Plan
+) -> |ir|::Issue {
+    board.count = 0;
+    plan.count = 0;
+    transition {
+        bytes.length < HEADER || bytes[0] != 70u8 || bytes[1] != 65u8 || bytes[2] != 66u8 -> |ir|::Issue { code: BAD_HEADER, .. },
+        bytes[3] != 49u8 -> |ir|::Issue { code: BAD_VERSION, .. },
+        _ -> {
+            let count: u64 = |bytes|::load_u32_le(bytes, 4) as u64;
+            transition count == 0 || count > board.nodes.length || bytes.length != HEADER +| RECORD *| count {
+                true -> |ir|::Issue { code: BAD_SIZE, .. },
+                false -> {
+                    let read: |ir|::Issue = read_rows(bytes, board, 0, HEADER, count);
+                    transition read.code != 0 {
+                        true -> read,
+                        false -> {
+                            board.count = count;
+                            let checked: |ir|::Issue = |ir|::verify(board, plan);
+                            match checked.code != 0 {
+                                true -> {
+                                    board.count = 0;
+                                },
+                                false -> {}
+                            };
+                            checked
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+machine read_rows(
+    bytes: @[u8],
+    board: @mutable |ir|::Circuit,
+    index: u64,
+    start: u64,
+    count: u64
+) -> |ir|::Issue
+    requires index <= board.nodes.length
+    terminates by board.nodes.length - index {
+    transition {
+        index == count -> |ir|::Issue { .. },
+        index >= board.nodes.length || start > bytes.length || bytes.length - start < RECORD -> |ir|::Issue { code: BAD_SIZE, index: index },
+        _ -> {
+            let code: u8 = read_node(@bytes[start..start + RECORD], @mutable board.nodes[index]);
+            transition code != 0 {
+                true -> |ir|::Issue { code: code, index: index },
+                false -> read_rows(bytes, board, index + 1, start + RECORD, count)
+            }
+        }
+    }
+}
+
+machine read_node(
+    row: @[u8],
+    node: @mutable |ir|::Node
+) -> u8 {
+    transition {
+        row.length != RECORD -> BAD_SIZE,
+        row[6] != 0u8 || row[7] != 0u8 -> BAD_PADDING,
+        _ -> {
+            let size: u64 = row[0] as u64;
+            transition {
+                size > 32 -> BAD_SIZE,
+                !zero_tail(@row[12..], size) -> BAD_PADDING,
+                !|slice|::copy_range::<u8>(row, @mutable node.name.bytes[..], 12, 0, 32) -> BAD_SIZE,
+                _ -> {
+                    node.name.length = size;
+                    node.kind = row[1];
+                    node.width = row[2] as u32;
+                    node.a = row[3] as u64;
+                    node.b = row[4] as u64;
+                    node.c = row[5] as u64;
+                    node.literal = |bytes|::load_u32_le(row, 8) as u64;
+                    0u8
+                }
+            }
+        }
+    }
+
+    machine zero_tail(
+        name: @[u8],
+        index: u64
+    ) -> bool8
+        terminates by name.length -| index {
+        transition {
+            index >= name.length -> true,
+            name[index] != 0u8 -> false,
+            _ -> zero_tail(name, index + 1)
+        }
+    }
+}

@@ -4,6 +4,8 @@
 
 The reference simulator defines the expected behavior of a checked circuit for a given sequence of inputs. Faster executors must reproduce that behavior at the agreed observation points.
 
+The current [reference implementation](../../source/simulation/) supports registers and combinational ROM. Build synchronous resets and enables with multiplexers on register inputs. Writable memory and additional clock domains remain design goals.
+
 ## Initial scope
 
 Start with a single rising-edge clock, explicitly initialized state, fixed-width binary values, one driver per net, and acyclic combinational logic between state elements. Support synchronous reset with declared priority over the normal update. A register holds its old value when its enable is low and reset is inactive.

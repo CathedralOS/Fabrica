@@ -1,0 +1,149 @@
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {fabrica_circuit}/circuit.omg as ir;
+use {fabrica_circuit}/artifact.omg;
+use {fabrica_simulation}/simulation.omg as sim;
+use source/distribution/cli/io.omg;
+use source/distribution/cli/output.omg as out;
+use generated.omg as gen;
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation {
+    let status: i32 = blocks? run();
+    |exit|::ProcessExit::exit_process(status);
+}
+
+machine run(
+) -> i32
+    blocks?
+    reaches |process|::ProcessArguments + |process|::StandardOutput + |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation {
+    mutable bytes: [u8; 11273];
+    mutable path: [u8; 4096];
+    mutable rom: [u8; 257];
+    let size: u64 = blocks? |io|::file_arg(1, @mutable bytes[..]);
+    let length: u64 = match |io|::arg(2, @mutable path[..]) == 0 {
+        true -> 0,
+        false -> blocks? |io|::file_arg(2, @mutable rom[..])
+    };
+    transition {
+        size > bytes.length -> |io|::fail("cannot read FAB1 artifact"),
+        length > rom.length || length != |gen|::ROM_BYTES -> |io|::fail("expected matching ROM image"),
+        _ -> {
+            mutable board: |ir|::Circuit;
+            mutable plan: |ir|::Plan;
+            let issue: |ir|::Issue = |artifact|::decode(@bytes[..size], @mutable board, @mutable plan);
+            transition {
+                issue.code != 0u8 -> |io|::fail(|artifact|::reason(issue.code)),
+                board.count != |gen|::SIGNAL_COUNT -> |io|::fail("signal count mismatch"),
+                _ -> compare(@board, @plan, @rom[..length])
+            }
+        }
+    }
+}
+
+machine compare(
+    board: @|ir|::Circuit,
+    plan: @|ir|::Plan,
+    media: @[u8]
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError {
+    mutable expected: |sim|::State;
+    mutable actual: |gen|::State;
+    transition {
+        |gen|::step(media, @mutable actual) -> |io|::fail("accepted uninitialized state"),
+        !|sim|::initialize(board, plan, media, @mutable expected) || !|gen|::initialize(media, @mutable actual) -> |io|::fail("initialization failed"),
+        |gen|::drive(@mutable actual, board.count, 0) -> |io|::fail("accepted invalid input index"),
+        _ -> check(board, plan, media, @mutable expected, @mutable actual, 640)
+    }
+}
+
+machine check(
+    board: @|ir|::Circuit,
+    plan: @|ir|::Plan,
+    media: @[u8],
+    expected: @mutable |sim|::State,
+    actual: @mutable |gen|::State,
+    remaining: u64
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError
+    terminates by remaining {
+    let edge: u64 = expected.edge;
+    let slot: u64 = mismatch(expected, actual, 0);
+    transition {
+        edge != actual.edge -> |io|::fail("edge count mismatch"),
+        slot != board.count -> {
+            _ = |out|::error_at("after completed edges", edge, "trace differs");
+            |out|::error_at("signal", slot, "check before and values")
+        },
+        remaining == 0 ->
+            match |io|::write("ok: initial state and 640 edges agree\n") {
+                true -> 0i32,
+                false -> 1i32
+            },
+        !drive(board, expected, actual, 0) -> |out|::error_at("edge", edge, "input acceptance mismatch"),
+        !|sim|::step(board, plan, media, expected) || !|gen|::step(media, actual) -> |out|::error_at("edge", edge, "step failed"),
+        _ -> check(board, plan, media, expected, actual, remaining - 1)
+    }
+}
+
+machine mismatch(
+    expected: @|sim|::State,
+    actual: @|gen|::State,
+    i: u64
+) -> u64
+    terminates by expected.values.length -| i {
+    transition {
+        i >= expected.count || i >= expected.values.length || i >= actual.values.length || i >= expected.before.length || i >= actual.before.length -> i,
+        expected.before[i] != actual.before[i] || expected.values[i] != actual.values[i] -> i,
+        _ -> mismatch(expected, actual, i + 1)
+    }
+}
+
+machine drive(
+    board: @|ir|::Circuit,
+    expected: @mutable |sim|::State,
+    actual: @mutable |gen|::State,
+    i: u64
+) -> bool8
+    terminates by board.nodes.length -| i {
+    transition {
+        i == board.count -> true,
+        i >= board.nodes.length -> false,
+        board.nodes[i].kind != |ir|::OP_INPUT -> {
+            transition |gen|::drive(actual, i, 0) {
+                true -> false,
+                false -> drive(board, expected, actual, i + 1)
+            }
+        },
+        _ -> {
+            let mask: u64 = |ir|::mask(board.nodes[i].width);
+            let value: u64 = stimulus(expected.edge, i, mask);
+            transition {
+                |gen|::drive(actual, i, mask +% 1) -> false,
+                !|sim|::drive(board, expected, i, value) || !|gen|::drive(actual, i, value) -> false,
+                _ -> drive(board, expected, actual, i + 1)
+            }
+        }
+    }
+}
+
+// Hold combinations of low and high inputs long enough for a multi-edge
+// transaction. Then exercise individual bits, overshifts and changing words.
+machine stimulus(
+    edge: u64,
+    slot: u64,
+    mask: u64
+) -> u64 {
+    transition {
+        edge < 512 ->
+            match (((edge / 32) >>% (slot % 4)) & 1) == 1 {
+                true -> mask,
+                false -> 0
+            },
+        edge < 544 -> (1u64 <<% (edge % 32)) & mask,
+        _ -> (edge *% 2654435761u64 +% slot *% 2246822519u64) & mask
+    }
+}
