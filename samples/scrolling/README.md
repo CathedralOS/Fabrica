@@ -37,7 +37,7 @@ Button bits 0 through 4 are left, right, up, down and action. The CPU reads a si
 
 ## Change the cartridge
 
-The 64 KiB cartridge has 256 pages of 256 bytes. Page 0 holds code. Pages 1 and 2 hold 64 × 32 pictures. The remaining pages are zero. Edit the `#` and `.` pixels in [art.omg](art.omg) or the instructions in [program.omg](program.omg). Run `make cartridges`, then use **Load ROM** in recording mode to select **build/scrolling.rom**.
+The 64 KiB cartridge has 256 pages of 256 bytes. Page 0 holds code, including the [controller routine](../common/controller.omg) shared with the [sprite board](../sprites/README.md). Pages 1 and 2 hold 64 × 32 pictures. The remaining pages are zero. Edit the `#` and `.` pixels in [art.omg](art.omg) or the instructions in [program.omg](program.omg). Run `make cartridges`, then use **Load ROM** in recording mode to select **build/scrolling.rom**.
 
 To capture the first complete night picture with no movement, hold action from the start.
 
