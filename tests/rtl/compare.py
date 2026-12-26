@@ -47,14 +47,14 @@ def record(stream, *fields):
     return result
 
 
-def read_trace(data, count):
+def read_trace(data, count, first=0):
     stream = BytesIO(data)
-    if stream.read(4) != b"FTR1":
-        raise ValueError("expected an FTR1 trace")
+    if stream.read(4) != (b"FTR2" if first else b"FTR1"):
+        raise ValueError("unexpected trace version")
     circuit, edges, _, _, _ = record(stream, blob, uint, uint, uint, uint)
     size = int.from_bytes(circuit[4:8], "little")
     versions = (b"FAB1", b"FAB2") if size <= 256 else (b"FAB3",)
-    if edges != count or circuit[:4] not in versions:
+    if edges != count - first or circuit[:4] not in versions:
         raise ValueError("unexpected trace header")
     if not 1 <= size <= 1024 or len(circuit) != 8 + 44 * size:
         raise ValueError("invalid circuit size")
@@ -63,8 +63,15 @@ def read_trace(data, count):
         (name[:length].decode("ascii"), width, kind == 1)
         for length, kind, width, name in iter_unpack("<BBB9x32s", circuit[8:])
     ]
+    if first:
+        # The RTL clocks the whole prefix itself. Consume the FTR2
+        # predecessor and RAM snapshot without loading them into the DUT.
+        previous, _, _ = record(stream, uint, blob, blob)
+        if previous != first - 1:
+            raise ValueError("wrong trace predecessor")
+        record(stream, blob)
     rows = []
-    for tick in range(count):
+    for tick in range(first, count):
         index, before, after = record(stream, uint, blob, blob)
         if index != tick:
             raise ValueError(f"expected edge {tick}, saw {index}")
@@ -78,7 +85,7 @@ def read_trace(data, count):
     return nodes, rows
 
 
-def testbench(nodes, media, count, events):
+def testbench(nodes, media, count, events, first=0):
     lines = [
         "module differential;",
         "  logic clk = 0;",
@@ -102,26 +109,30 @@ def testbench(nodes, media, count, events):
         i, width = inputs[name]
         lines.append(f"      if (tick == {tick}) in_{i} = {width}'d{value};")
     # Bound each formatted write independently of the board's signal count.
-    sample = ['      #1; $write("sample");']
+    # Suppress only the printout. The delays and clock transitions also
+    # apply to all edges before the comparison window.
+    sample = ["      #1;", f"      if (tick >= {first}) begin", '        $write("sample");']
     for start in range(0, len(nodes), 64):
         ports = range(start, min(start + 64, len(nodes)))
         fmt = " %0d" * len(ports)
         nets = ", ".join(f"n_{i}" for i in ports)
-        sample.append(f'      $write("{fmt}", {nets});')
-    sample.append('      $display("");')
+        sample.append(f'        $write("{fmt}", {nets});')
+    sample += ['        $display("");', "      end"]
     lines += sample + ["      clk = 1;"] + sample
     lines += ["      clk = 0;", "    end", "    $finish;", "  end", "endmodule"]
     return "\n".join(lines) + "\n"
 
 
-def compare(tools, source, rom, count, events):
+def compare(tools, source, rom, count, events, *, first=0):
     case = source.relative_to(ROOT)
     args = [tools.fabrica, "trace", source, "--edges", str(count)]
+    if first:
+        args.extend(["--from", str(first)])
     if rom is not None:
         args.extend(["--rom", rom])
     for tick, name, value in events:
         args.extend(["--set", str(tick), name, str(value)])
-    nodes, expected_rows = read_trace(subprocess.check_output(args), count)
+    nodes, expected_rows = read_trace(subprocess.check_output(args), count, first)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         design = work / "fabrica.sv"
@@ -130,7 +141,7 @@ def compare(tools, source, rom, count, events):
         media = rom.read_bytes() if rom else b""
         if len(media) > 256:
             (work / "media.hex").write_text(media.hex("\n") + "\n")
-        bench.write_text(testbench(nodes, media, count, events))
+        bench.write_text(testbench(nodes, media, count, events, first))
         subprocess.run(
             [tools.verilator, "--binary", "--timing", "--top-module", "differential",
              design, bench], cwd=work, check=True, stdout=subprocess.DEVNULL,
@@ -144,10 +155,10 @@ def compare(tools, source, rom, count, events):
             if int(value) != want:
                 phase = "after" if i % 2 else "before"
                 raise SystemExit(
-                    f"{case} {phase} edge {i // 2}, {name} "
+                    f"{case} {phase} edge {first + i // 2}, {name} "
                     f"expected {want}, saw {value}"
                 )
-    print(f"{case} matched {len(nodes)} signals before and after {count} edges")
+    print(f"{case} matched {len(nodes)} signals before and after edges {first}..{count - 1}")
 
 
 def large_cartridge(tools):
@@ -168,6 +179,10 @@ def main():
     parser.add_argument("fabrica")
     parser.add_argument("--verilator", default="verilator")
     tools = parser.parse_args()
+    # Run one full GBA frame plus a line with all inputs held low.
+    # Compare the last hidden scanline and the next frame's first visible one.
+    lcd = ROOT / "samples/gba_lcd"
+    compare(tools, lcd / "board.fab", lcd / "chart.rom", 282128, [], first=279664)
     # A raster interrupt, two frame handlers, one suppressed request,
     # and reset during the return sequence of the next raster handler.
     interrupts = ROOT / "samples/interrupts"
