@@ -51,6 +51,7 @@ test: all cartridges
 	cmp $(HANDHELD)/rocket.rom build/rocket.rom
 	node tests/cartridges.mjs build/cartridges/omega-program
 	node tests/cli.mjs $(FABRICA)
+	node tests/scroll.mjs $(FABRICA)
 	node tests/life.mjs $(FABRICA)
 	node tests/projects.mjs $(FABRICA)
 	@set -e; for package in $(PACKAGES); do \
@@ -70,6 +71,7 @@ compare-omega: all
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh $(HANDHELD)/board.fab $(HANDHELD)/program.rom
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh $(ANIMATION)/board.fab $(ANIMATION)/frames.rom
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh tests/rtl/two_ports.fab $(ANIMATION)/frames.rom
+	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh tests/rtl/operators.fab $(HANDHELD)/program.rom
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh $(LIFE)/board.fab
 
 compare-rtl: all

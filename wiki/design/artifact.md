@@ -16,7 +16,7 @@ increment 4 add count one
 
 Each declaration starts with `name width operation`, followed by the operands in the table below. The compiler preserves declaration order and permits forward references. Here `increment` has index 2 even though `count` uses it on line 1. Operation names are lowercase. Each local name is a case-sensitive ASCII identifier of 1–32 bytes matching `[A-Za-z_][A-Za-z0-9_]*`. Each name has a single definition within its scope.
 
-Spaces and tabs separate words. LF, CRLF and CR terminate lines. The last line may end at the end of the file. Blank lines are ignored. A `#` starts a comment through the end of the line. Widths and literals are unsigned decimal numbers. Widths are 1–32 bits. The compiler rejects values outside the declared width.
+Spaces and tabs separate words. LF, CRLF and CR terminate lines. The last line may end at the end of the file. Blank lines are ignored. A `#` starts a comment through the end of the line. Widths and literals are unsigned decimal numbers. Widths are 1–32 bits. Constants and initial register values must fit the declared width. Bit and slice offsets count from the least significant bit of the source.
 
 ## Signal paths
 
@@ -50,8 +50,25 @@ All three versions store the path directly in the existing name field. The dot i
 | 16 | `mux a b c` | Selector `a` is one bit. Choose `b` when set, otherwise `c`. Both choices match the output width. |
 | 17 | `bit a n` | One bit from `a`. Zero selects the least significant bit. The index must be below the width of `a`. |
 | 18 | `ram a b c d` | Synchronous memory. Read address `a` and write address `b` have equal widths of 1–12 bits. Data `c` matches the output width and write enable `d` is one bit. |
+| 19 | `slice a n` | Copy the declared number of bits from `a`, starting at bit `n`. The entire field must fit inside `a`. |
+| 20 | `concat a b` | Join `a` above `b`. The result width must equal the sum of their widths, at most 32. |
 
 Shifts discard bits outside the output width. A shift count at or above that width yields zero. Registers and RAM break feedback paths. A cycle entirely through combinational nodes is invalid. Every ROM reads the same supplied byte array. All ROM addresses therefore have the same width `w`, and the supplied array must contain exactly `2^w` bytes, up to 65,536. The [animation sample](../../samples/animation/README.md) reads the full range of a 16-bit address.
+
+## Split and join a bus
+
+The [frame reader](../../library/video/frame_reader.fab) needs a frame number and a destination byte from one cartridge address. For an address of `0xFE03`, the following circuit gives `frame = 0xFE`, `destination = 0x03` and `swapped = 0x03FE`.
+
+```text
+address 16 input
+frame 8 slice address 8
+destination 8 slice address 0
+swapped 16 concat destination frame
+```
+
+The result width gives the length of a slice. For example, `row 5 slice address 3` reads bits 7 through 3, inclusive. For a one-bit field, `flag 1 slice address 15` and `flag 1 bit address 15` have the same value. The two operations retain distinct tags in the saved circuit.
+
+Concatenation preserves the declared width of each operand, including leading zeros. Both operations are combinational and use the existing record layout in all three file versions. Earlier readers reject the new tags.
 
 ## Synchronous RAM
 

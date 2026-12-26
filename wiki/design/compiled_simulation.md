@@ -49,12 +49,10 @@ compare=source/compiler/circuit-to-omega/check/compare.sh
 "$compare" samples/cartridge_boot/board.fab samples/cartridge_boot/program.rom
 ```
 
-To cover all 18 operations, also run the [operator fixture](../../tests/rtl/operators.fab) with a 256-byte ROM. This example uses Python 3 solely to create the ROM.
+Together with the [operator fixture](../../tests/rtl/operators.fab), these circuits cover all 20 operations. The fixture uses a 256-byte ROM and checks field extraction and concatenation at both ends of a 32-bit word.
 
 ```sh
-mkdir -p build
-python3 -c 'import sys; sys.stdout.buffer.write(bytes(range(256)))' > build/ramp.rom
-"$compare" tests/rtl/operators.fab build/ramp.rom
+"$compare" tests/rtl/operators.fab samples/handheld/program.rom
 ```
 
 The driver stages a temporary Omega project, compiles the emitted module and loads the corresponding circuit artifact into the reference simulator. The [comparison](../../source/compiler/circuit-to-omega/check/compare.omg) checks initialization and input rejection. Over 1,176 edges it compares every signal before and after the edge and every allocated RAM word after the edge. The first 536 edges reproduce the [handheld](../../samples/handheld/README.md) boot with all inputs low except for a pulse on signal index 1 at edges 232–243 if that signal is an input. It then holds patterns for 32 edges at a time so multi-edge transactions can finish, then applies walking bits and changing words. A difference stops the run with a nonzero exit status. These cases test representative input sequences. They do not prove equivalence for all possible traces.
