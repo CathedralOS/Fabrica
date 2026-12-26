@@ -24,6 +24,12 @@ To suppress the press, click edge 232 in the waveform, open **Inputs**, set `but
 
 The display shows committed storage after the selected edge. The `screen` signal is the synchronous RAM **read port**. At edge 255 the store changes the pixels immediately while the read port still shows the previous byte.
 
+## Control the board
+
+At edge 219 choose **Live mode**, then **Run**. The CPU waits in its polling loop until you toggle **button**. At 512 Hz the inversion takes a little over half a second. Leave the input high to see the CPU wait for release at byte address 38. Toggle it low and high again to restore the picture.
+
+To watch a restart, set **reset** high. The CPU returns to address 0 and the display retains its pixels. Set **reset** low to redraw the original image from ROM. Pause and use the arrow keys to inspect each clock edge. **Back to recording** returns to the point where you entered [live mode](../../source/distribution/viewer/README.md#live-mode).
+
 ## Draw another cartridge
 
 Copy [heart.txt](heart.txt) or [rocket.txt](rocket.txt) and edit the 16 rows of 16 pixels. Use `#` for a lit pixel and `.` for a dark one. The [Omega program](cartridge.omg) reads a drawing on standard input and writes a complete ROM to standard output.

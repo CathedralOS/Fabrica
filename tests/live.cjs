@@ -1,0 +1,229 @@
+// After make demo, run node tests/live.cjs [CLI binary] [handheld HTML].
+const assert = require('node:assert/strict');
+const {execFileSync} = require('node:child_process');
+const {mkdtempSync, readFileSync, rmSync, writeFileSync} = require('node:fs');
+const {tmpdir} = require('node:os');
+const {join} = require('node:path');
+const {chromium} = require('playwright');
+const {readTrace, embedded} = require('./wire.cjs');
+
+const binary = process.argv[2] || 'build/omega-program';
+const html = readFileSync(process.argv[3] || 'build/handheld.html', 'utf8');
+const sample = join(__dirname, '../samples/handheld');
+const recording = readTrace(embedded(html, 'trace'));
+const button = recording.nodes.findIndex(node => node.name === 'button');
+const toggle = '[data-live-input="' + button + '"]';
+
+function reference(rom, edges, drives) {
+  const args = ['trace', join(sample, 'board.fab'), '--rom', join(sample, rom),
+    '--edges', String(edges), '--framebuffer', 'screen', '16', '16'];
+  for (const [edge, value] of drives) args.push('--set', String(edge), 'button', String(value));
+  const run = readTrace(execFileSync(binary, args, {maxBuffer: 16 * 1024 * 1024}));
+  assert.deepEqual(run.nodes, recording.nodes);
+  return run.edges;
+}
+
+// Compare each batch before any later step can evict it. Check the expected
+// absolute edge numbers too, so a repeat or skip cannot hide in an idle loop.
+async function checkRows(page, expected, first, end) {
+  // Group values by phase to keep the Playwright transfer small.
+  const {size, rows} = await page.evaluate(count => ({
+    size: trace.edges.length,
+    rows: trace.edges.slice(-count).map(row => ({
+      edge: row.edge, before: row.before.join(' '), after: row.after.join(' ')
+    }))
+  }), end - first);
+  if (!first) assert.equal(size, end);
+  assert(size <= 4096);
+  assert.equal(rows.length, end - first);
+  for (const [i, row] of rows.entries()) {
+    const tick = first + i;
+    assert.equal(row.edge, tick);
+    for (const phase of ['before', 'after']) {
+      assert.equal(row[phase], expected[tick][phase].join(' '), phase + ' edge ' + tick);
+    }
+  }
+}
+
+// Drive simulated edges without depending on the speed of the host clock.
+async function advance(page, expected, end) {
+  let first = await page.evaluate(() => trace.edges.at(-1).edge + 1);
+  assert(first < end);
+  while (first < end) {
+    const count = Math.min(256, end - first);
+    await page.evaluate(n => advanceLive(n), count);
+    await checkRows(page, expected, first, first + count);
+    first += count;
+  }
+  assert.equal(await page.textContent('#cursor'), String(end - 1));
+}
+
+// Read the pixels actually painted on the canvas, independently of the inspector.
+async function frame(page) {
+  return page.locator('#framebuffer').evaluate(canvas => {
+    const pixels = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+    const bytes = [];
+    for (let i = 0; i < pixels.length; i += 32) {
+      let byte = 0;
+      for (let bit = 0; bit < 8; ++bit) byte = 2 * byte + Number(pixels[i + 4 * bit + 1] > 128);
+      bytes.push(byte);
+    }
+    return bytes;
+  });
+}
+
+async function checkStorage(page, image, lastWrite) {
+  assert.deepEqual(await frame(page), image);
+  await page.click('#ram');
+  await page.fill('#address', '0');
+  await page.press('#address', 'Enter');
+  const values = await page.locator('#words output').allTextContents();
+  assert.deepEqual(values.map(Number), image);
+  assert.equal(await page.isVisible('#partial'), false);
+  assert.match(await page.textContent('#lastWrite'), new RegExp('edge ' + lastWrite + '$'));
+  await page.click('#overview');
+}
+
+async function checkRolling(page) {
+  const heart = [...readFileSync(join(sample, 'program.rom')).subarray(42, 74)];
+  const inverted = heart.map(byte => byte ^ 255);
+  const run = reference('program.rom', 5400, [[260, 1], [272, 0], [5100, 1], [5112, 0]]);
+  assert.equal(await page.textContent('#cursor'), '219');
+  await page.click('#startLive');
+  assert(await page.isVisible('#liveControls'));
+  assert(await page.isVisible('#liveRate'));
+  assert(!await page.isVisible('#rate'));
+  assert.equal(await page.evaluate(() => playback), 0);
+  await checkRows(page, run, 0, 220);
+  await page.click('#next');
+  await checkRows(page, run, 220, 221);
+  // The original recording drives button at 232. Live mode must ignore it.
+  await advance(page, run, 260);
+  await page.click(toggle);
+  await advance(page, run, 272);
+  await page.click(toggle);
+  await advance(page, run, 545);
+  assert.deepEqual(await frame(page), inverted);
+
+  await advance(page, run, 4096);
+  assert.equal(await page.evaluate(() => trace.edges.length), 4096);
+  await advance(page, run, 4097);
+  assert.equal(await page.evaluate(() => trace.edges.length), 3584);
+
+  // All writes have fallen out of history before the inspector is first opened.
+  await advance(page, run, 5100);
+  const [first, length] = await page.evaluate(() => [trace.edges[0].edge, trace.edges.length]);
+  assert(first > 544 && length >= 3584 && length <= 4096);
+  assert.equal(first + length, 5100);
+  await checkStorage(page, inverted, 544);
+  await page.click(toggle);
+  await advance(page, run, 5112);
+  await page.click(toggle);
+  await advance(page, run, run.length);
+  await checkStorage(page, heart, 5385);
+
+  // Later writes must leave the retained starting image intact. Running
+  // from review returns to the tip. Pause synchronously before a timer fires.
+  await page.click('#first');
+  assert.equal(await page.textContent('#cursor'), await page.getAttribute('#wave', 'aria-valuemin'));
+  await checkStorage(page, inverted, 544);
+  await page.click('#next');
+  assert.equal(await page.evaluate(() => trace.edges.at(-1).edge), 5399);
+  const playing = await page.locator('#play').evaluate(control => {
+    control.click();
+    const running = !!playback;
+    control.click();
+    return running && !playback;
+  });
+  assert(playing);
+  assert.equal(await page.textContent('#cursor'), '5399');
+  assert.deepEqual(await frame(page), heart);
+  await page.click('#exitLive');
+  assert(!await page.isVisible('#liveControls'));
+  assert(await page.isVisible('#rate'));
+  assert.equal(await page.textContent('#cursor'), '219');
+  await checkRows(page, recording.edges, 0, recording.edges.length);
+}
+
+async function checkEditedBranch(page) {
+  const rocket = readFileSync(join(sample, 'rocket.rom'));
+  await page.setInputFiles('#romFile', {name: 'rocket.rom', mimeType: 'application/octet-stream', buffer: rocket});
+  await page.waitForSelector('#restore');
+  await page.click('#editInputs');
+  await page.selectOption('[data-input="' + button + '"]', '1');
+  await page.click('#applyInputs');
+  await page.click('#before');
+  const edited = reference('rocket.rom', recording.edges.length, [[219, 1], [232, 1], [244, 0]]);
+  await checkRows(page, edited, 0, edited.length);
+
+  // The branch inherits the selected level and ROM, then releases the button
+  // later than the recording did. Leaving it must restore the original edit.
+  const branch = reference('rocket.rom', 536, [[219, 1], [256, 0]]);
+  await page.click('#startLive');
+  assert.equal(await page.evaluate(i => live.levels[i], button), 1);
+  await checkRows(page, branch, 0, 220);
+  await advance(page, branch, 256);
+  await page.click(toggle);
+  await advance(page, branch, branch.length);
+  assert.deepEqual(await frame(page), [...rocket.subarray(42, 74)].map(byte => byte ^ 255));
+  await page.click('#exitLive');
+  assert.equal(await page.textContent('#cursor'), '219');
+  assert.equal(await page.getAttribute('#before', 'aria-pressed'), 'true');
+  assert.equal(await page.textContent('#romName'), 'rocket.rom');
+  assert.deepEqual(await frame(page), [...rocket.subarray(42, 74)]);
+  await checkRows(page, edited, 0, edited.length);
+  await page.click('#editInputs');
+  assert(await page.isVisible('#undoEdge'));
+  await page.click('#cancelEdit');
+  await page.click('#restore');
+  await checkRows(page, recording.edges, 0, recording.edges.length);
+}
+
+// A one-edge recording with no inputs or media can still drive a live clock.
+async function checkOscillator(browser) {
+  const directory = mkdtempSync(join(tmpdir(), 'fabrica-'));
+  try {
+    const source = join(directory, 'oscillator.fab');
+    writeFileSync(source, 'state 1 reg 0 next\nnext 1 not state\n');
+    const template = join(__dirname, '../source/distribution/viewer/index.html');
+    const demo = execFileSync(binary, ['trace', source, '--edges', '1', '--viewer', template]);
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    await page.setContent(demo.toString());
+    await page.waitForSelector('#startLive');
+    assert(await page.isDisabled('#play'));
+    assert(!await page.isVisible('#editInputs'));
+    await page.click('#startLive');
+    assert(await page.isEnabled('#play'));
+    await page.click('#next');
+    assert.equal(await page.textContent('#signal0 output'), '0');
+    await page.keyboard.press('ArrowRight');
+    assert.equal(await page.textContent('#signal0 output'), '1');
+    assert.equal(await page.textContent('#cursor'), '2');
+    await page.click('#exitLive');
+    assert(await page.isDisabled('#play'));
+    assert.equal(await page.textContent('#cursor'), '0');
+  } finally {
+    rmSync(directory, {recursive: true, force: true});
+  }
+}
+
+async function main() {
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM});
+  try {
+    const page = await browser.newPage({viewport: {width: 1440, height: 900}});
+    const errors = [];
+    page.on('pageerror', error => errors.push(error));
+    page.setDefaultTimeout(5000);
+    await page.setContent(html);
+    await page.waitForSelector('#startLive');
+    await checkRolling(page);
+    await checkEditedBranch(page);
+    assert.deepEqual(errors, []);
+    await checkOscillator(browser);
+    console.log('Passed handheld live replay, rolling RAM and display, edits and recording restoration.');
+  } finally {
+    await browser.close();
+  }
+}
+main().catch(error => { console.error(error); process.exitCode = 1; });

@@ -4,7 +4,7 @@
 
 A session owns one running instance of a checked circuit. The CLI, desktop and test runner use the same operations. Multiple views can observe the same instance. Running two revisions side by side requires two instances.
 
-The current [browser workbench](../../source/distribution/viewer/) can inspect traces and rerun a compiled circuit with different inputs or media. The [CLI](trace.md) builds those files. Persistent project editing and the full session interface below remain design goals.
+The current [browser workbench](../../source/distribution/viewer/) can inspect traces, rerun a compiled circuit with different inputs or media and [run it continuously](../../source/distribution/viewer/README.md#live-mode) with interactive controls. The [CLI](trace.md) builds those files. Persistent project editing and the full session interface below remain design goals.
 
 ## Session operations
 
@@ -46,4 +46,4 @@ Select a panel coordinate to find the time it was sampled. Inspect the pixel dat
 1. Run the [cartridge boot sample](../../samples/cartridge_boot/README.md) headlessly and save an exact trace.
 2. Display the recorded bus activity and panel state, then attach the same viewers to a live session.
 3. Add schematic selection, layout persistence and source-preserving connection edits.
-4. Add breakpoints, checkpoints and replay. Compare the compiled evaluator against the same observations when it becomes available.
+4. Add breakpoints, checkpoints and replay. Keep comparing the compiled evaluator against the same observations.

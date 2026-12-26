@@ -19,7 +19,7 @@ HANDHELD_DRIVES = --edges 536 --rom $(HANDHELD)/program.rom --set 232 button 1 -
 PACKAGES = circuit compiler/source-to-circuit simulation platform/session platform/trace platform/projects \
     compiler/circuit-to-omega compiler/circuit-to-rtl compiler/circuit-to-wasm
 
-.PHONY: all cartridges demo test compare-omega compare-rtl
+.PHONY: all cartridges demo test test-viewer compare-omega compare-rtl
 all:
 	"$(OMEGA)" build --target linux_x86_64 --build-dir build build.omg
 
@@ -46,6 +46,10 @@ test: all cartridges
 	    echo "Testing $$package"; \
 	    "$(OMEGA)" build --compare-tests --target linux_x86_64 --build-dir "build/tests/$$package" "source/$$package/build.omg"; \
 	done
+
+test-viewer: demo
+	node tests/viewer.cjs
+	node tests/live.cjs $(FABRICA) build/handheld.html
 
 compare-omega: all
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh $(SAMPLE)/board.fab $(SAMPLE)/program.rom

@@ -14,6 +14,8 @@ make demo
 
 Open **`build/handheld.html`** in a current browser. The file contains the circuit evaluator, cartridge and recorded signals. It works offline. Choose **64 Hz**, then press **Home** and **Space** to watch the CPU draw a heart and invert it after a button press. Click a pixel to find the byte that controls it.
 
+To control the board yourself, choose **Live mode** at the first complete picture and press **Run**. Toggle **button** to invert the display. Toggle it off and on again for another inversion. The CPU keeps executing past the end of the recording. Pause to inspect any recent edge, then choose **Back to recording** to return.
+
 Use **Load ROM** with [rocket.rom](samples/handheld/rocket.rom) or [draw your own cartridge](samples/handheld/README.md#draw-another-cartridge). The [Cpu8 processor](library/processors/README.md) has 16 instructions, three cartridge read ports and a synchronous RAM interface.
 
 For a shorter introduction, open **`build/cartridge_boot.html`** and follow the display controller through a 30-edge boot.
@@ -58,7 +60,7 @@ $fabrica verilog build/counter.fabc > build/counter.sv
 $fabrica wasm build/counter.fabc > build/counter.wasm
 ```
 
-The compiler expands [nested components](wiki/design/components.md) into single-clock circuits with up to 256 named 1–32 bit signals, registers, combinational logic, asynchronous ROM and up to 4,096 words of synchronous RAM. The browser runs a bounded recording again after each edit. The [cartridge example](samples/cartridge_boot/) is a small custom computer. Multiple clocks, component parameters, schematic editing and console-scale hardware remain open work.
+The compiler expands [nested components](wiki/design/components.md) into single-clock circuits with up to 256 named 1–32 bit signals, registers, combinational logic, asynchronous ROM and up to 4,096 words of synchronous RAM. The browser can replay edits or continue executing a verified WebAssembly module with [live inputs](source/distribution/viewer/README.md#live-mode). The [cartridge example](samples/cartridge_boot/) is a small custom computer. Multiple clocks, component parameters, schematic editing and console-scale hardware remain open work.
 
 ## Verify a build
 
@@ -67,7 +69,7 @@ The compiler expands [nested components](wiki/design/components.md) into single-
 | `make test` | Native and Psi package tests, cartridge builds, CLI diagnostics, library imports, artifact round trips, display timing, memory behavior and WebAssembly comparisons | Node.js 18+ |
 | `make compare-omega` | Compile the generated Omega evaluator and compare every signal with the reference simulator | Omega |
 | `make compare-rtl` | Compare both clock phases for the handheld, cartridge, memory, timer, stopwatch and operator fixtures | Python 3.10+, Verilator 5 and a C++ toolchain |
-| `node tests/viewer.cjs` after `make demo` | Browser navigation, input edits, cartridge changes and playback checks | Playwright with Chromium, optionally set `CHROMIUM` to the browser path |
+| `make test-viewer` | Browser navigation, input edits, cartridge changes, playback and live simulation against the CLI | Node.js and Playwright with Chromium, optionally set `CHROMIUM` to the browser path |
 
 ## Architecture
 
