@@ -121,6 +121,53 @@ async function checkRam(browser, file) {
   assert.equal(await word(3), '0xA5');
   assert.equal(await text('readData'), '0xA5');
 
+  // Live starts after the selected edge and ignores the later bus drives.
+  await click('last');
+  await click('startLive');
+  await page.waitForSelector('#liveControls');
+  const field = name => page.locator('[data-live-input="' + index(name) + '"]');
+  const data = field('bus_data'), enable = field('bus_enable');
+  await data.fill('0x100');
+  await data.press('Enter');
+  assert.equal(await data.evaluate(el => el.validity.valid), false);
+  await data.press('Escape');
+  assert.equal(await data.inputValue(), '0x5A');
+  await data.fill('0b11011110');
+  await data.press('Enter');
+  assert.equal(await data.inputValue(), '0xDE');
+  await enable.press('Space');
+  assert.equal(await enable.getAttribute('aria-pressed'), 'true');
+  await click('next');
+  assert.equal(await text('cursor'), '8');
+  assert.equal(await word(3), '0xDE');
+  await click('before');
+  assert.equal(await word(3), '0xA5');
+  await click('after');
+  await enable.click();
+  // Let both bank writes roll out of the history. The unseen bank still
+  // has its original contents even before the first retained edge.
+  await page.selectOption('#liveRate', '8192');
+  await click('play');
+  await page.waitForFunction(() => Number(document.querySelector('#cursor').textContent) > 10000);
+  await click('play');
+  const tip = Number(await text('cursor'));
+  await click('first');
+  assert.ok(Number(await text('cursor')) >= tip - 4095);
+  await click('before');
+  assert.equal(await word(3), '0xDE');
+  assert.equal(await text('lastWrite'), '0x3 ← 0xDE · edge 8');
+  await bank('memory_b');
+  assert.equal(await word(3), '0x5A');
+  assert.equal(await text('lastWrite'), '0x3 ← 0x5A · edge 2');
+  assert.equal(await page.isVisible('#partial'), false);
+  // Run from the latest state, even after reviewing an older sample.
+  await click('play');
+  await page.waitForFunction(n => Number(document.querySelector('#cursor').textContent) > n, tip);
+  await click('exitLive');
+  assert.equal(await text('cursor'), '7');
+  await bank('memory_a');
+  assert.equal(await word(3), '0xA5');
+
   // A partial capture must not invent initial zeroes or reveal a future read.
   await page.setViewportSize({width: 390, height: 844});
   await load({...trace, edges: trace.edges.slice(1)});
@@ -418,8 +465,16 @@ async function check() {
     await click('restore');
     assert.equal(await lcd.textContent(), '0x5A');
 
-    // Imported recordings are always playback only.
+    // A valid import during live execution stops the clock and drops
+    // the executable companion. A malformed file leaves the session alone.
+    await click('startLive');
+    await page.waitForSelector('#liveControls');
+    await upload(page, Buffer.from('FTR1'));
+    await page.waitForSelector('#notice');
+    assert.equal(await page.isVisible('#liveControls'), true);
+    await click('play');
     await upload(page, recording);
+    await page.waitForSelector('#liveControls', {state: 'hidden'});
     await page.waitForSelector('#runControls', {state: 'hidden'});
     await page.keyboard.press('i');
     assert.equal(await page.locator('#editor').isVisible(), false);
@@ -438,6 +493,8 @@ async function check() {
     await mismatch.waitForSelector('#notice', {timeout: 5000});
     assert.equal(await mismatch.locator('#runControls').isVisible(), false);
     assert.equal(await mismatch.locator('#cursor').textContent(), '11');
+    assert.equal(await mismatch.isVisible('#startLive'), false);
+    assert.equal(await mismatch.isVisible('#liveControls'), false);
     assert.deepEqual(errors, []);
     console.log('Passed browser input, ROM, reset and playback-only checks.');
     const ram = process.argv[3] || (!process.argv[2] && 'build/ram.html');
