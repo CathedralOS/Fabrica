@@ -1,0 +1,199 @@
+// Discover dependencies in source order. The host supplies one file at a
+// time, so this package owns identity and graph rules without filesystem access.
+use {omega}/language/core/collections/slice.omg;
+use {fabrica_compiler}/sources.omg;
+use {fabrica_compiler}/compiler.omg;
+use paths.omg;
+
+public data Project {
+    input: |sources|::Files;
+    paths: [|paths|::Path; 64];
+    via: [|sources|::Link; 64];
+    reachable: [u64; 64];
+    loaded: u64;
+    total: u64;
+}
+
+public data Issue [copy] {
+    code: u8;
+    file: u64;
+    line: u64;
+}
+
+const BAD_PATH: u8 = 200u8;
+const MANY_FILES: u8 = 201u8;
+const MANY_LINKS: u8 = 202u8;
+const CYCLE: u8 = 203u8;
+const CAPACITY: u8 = 204u8;
+const BAD_INDEX: u8 = 205u8;
+
+public machine reason(
+    code: u8
+) -> @[u8] {
+    match {
+        code == BAD_PATH -> "expected a relative library path (maximum resolved length 4096 bytes)",
+        code == MANY_FILES -> "project exceeds 64 source files",
+        code == MANY_LINKS -> "project exceeds 256 imports",
+        code == CYCLE -> "cyclic library import",
+        code == CAPACITY -> "project exceeds 262144 source bytes",
+        code == BAD_INDEX -> "invalid project input",
+        _ -> |compiler|::reason(code)
+    }
+}
+
+public machine begin(
+    project: @mutable Project,
+    root: @[u8]
+) -> bool8 {
+    project.loaded = 0;
+    project.total = 0;
+    project.input.count = 0;
+    project.input.used = 0;
+    transition |paths|::root(@mutable project.paths[0], root) {
+        false -> false,
+        true -> {
+            project.input.count = 1;
+            project.reachable[0] = 0;
+            true
+        }
+    }
+}
+
+public machine path(
+    project: @Project,
+    file: u64
+) -> @[u8] {
+    transition file < project.input.count && file < project.paths.length {
+        true -> |paths|::text(@project.paths[file]),
+        false -> ""
+    }
+}
+
+// Supply the contents of path(project,project.loaded), then fetch any
+// dependencies appended to the queue. Discard the project on failure.
+public machine supply(
+    project: @mutable Project,
+    bytes: @[u8]
+) -> Issue {
+    let file: u64 = project.loaded;
+    let start: u64 = project.total;
+    transition {
+        file >= project.input.count || file >= project.input.files.length -> Issue { code: BAD_INDEX, .. },
+        start > 262144 || bytes.length > 262144 - start -> Issue { code: CAPACITY, file: file, .. },
+        _ -> {
+            let end: u64 = start +| bytes.length;
+            project.input.files[file] = |sources|::File { start: start, end: end };
+            project.total = end;
+            project.loaded = file + 1;
+            imports(project, file, bytes, 0, 1)
+        }
+    }
+}
+
+machine imports(
+    project: @mutable Project,
+    owner: u64,
+    bytes: @[u8],
+    offset: u64,
+    line: u64
+) -> Issue
+    terminates by bytes.length -| offset {
+    let item: |sources|::Import = |sources|::next_import(bytes, offset, line);
+    transition {
+        item.code != 0u8 -> Issue { code: item.code, file: owner, line: item.line },
+        item.end == 0 -> Issue { .. },
+        item.start >= item.end || item.end > bytes.length || item.next <= offset || item.next > bytes.length ->
+            Issue { code: BAD_INDEX, file: owner, line: line },
+        _ -> {
+            let code: u8 = connect(project, owner, item.line, @bytes[item.start..item.end]);
+            transition code == 0u8 {
+                true -> imports(project, owner, bytes, item.next, item.line +| 1),
+                false -> Issue { code: code, file: owner, line: item.line }
+            }
+        }
+    }
+}
+
+machine locate(
+    project: @Project,
+    name: @[u8],
+    i: u64
+) -> u64
+    terminates by project.paths.length -| i {
+    transition {
+        i >= project.input.count || i >= project.paths.length -> i,
+        |slice|::bytes_equal(path(project, i), name) -> i,
+        _ -> locate(project, name, i + 1)
+    }
+}
+
+machine connect(
+    project: @mutable Project,
+    owner: u64,
+    line: u64,
+    requested: @[u8]
+) -> u8 {
+    mutable resolved: |paths|::Path;
+    let pos: u64 = project.input.used;
+    transition {
+        pos >= project.input.links.length -> MANY_LINKS,
+        owner >= project.paths.length || owner >= 64 -> BAD_INDEX,
+        !|paths|::relative(@mutable resolved, @project.paths[owner], requested) -> BAD_PATH,
+        _ -> {
+            let target: u64 = locate(project, |paths|::text(@resolved), 0);
+            transition {
+                target >= project.paths.length || target >= project.via.length || target >= project.reachable.length || target >= 64 -> MANY_FILES,
+                target == owner -> CYCLE,
+                _ -> {
+                    let link: |sources|::Link = |sources|::Link { owner: owner, line: line, target: target };
+                    match target == project.input.count {
+                        true -> {
+                            project.paths[target] = resolved;
+                            project.via[target] = link;
+                            project.input.count = target + 1;
+                            project.reachable[target] = 0;
+                        },
+                        false -> {}
+                    };
+                    let owner_bit: u64 = 1u64 <<% owner;
+                    let descendants: u64 = project.reachable[target] | (1u64 <<% target);
+                    transition (descendants & owner_bit) != 0 {
+                        true -> CYCLE,
+                        false -> {
+                            project.input.links[pos] = link;
+                            project.input.used = pos + 1;
+                            propagate(@mutable project.reachable[..], project.input.count, owner, owner_bit, descendants, 0);
+                            0u8
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// One bit per source file. For each new link, all ancestors of its owner
+// gain its target and every file already reachable from that target.
+// A shared dependency is legal even while another file is awaiting a read.
+machine propagate(
+    reachable: @mutable [u64],
+    count: u64,
+    owner: u64,
+    owner_bit: u64,
+    descendants: u64,
+    i: u64
+)
+    terminates by reachable.length -| i {
+    transition i < count && i < reachable.length {
+        false -> {},
+        true -> {
+            match i == owner || (reachable[i] & owner_bit) != 0 {
+                true -> {
+                    reachable[i] = reachable[i] | descendants;
+                },
+                false -> {}
+            };
+            propagate(reachable, count, owner, owner_bit, descendants, i + 1)
+        }
+    }
+}

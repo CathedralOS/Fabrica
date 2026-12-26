@@ -18,12 +18,26 @@ Open **`build/cartridge_boot.html`** in a current browser. The file contains the
 2. At edge 20 the display changes to `0x5A`. Rewind to edge 6, press **I**, set `controls_button` to 0 and choose **Run**. The second frame now stays at `0xA5`.
 3. Choose **Reset run**, then try **Load ROM** with a different eight-byte [cartridge](samples/cartridge_boot/README.md#cartridge-contents).
 
-The same command builds two more examples.
+The same command builds three more examples.
 
 - **`build/ram.html`** demonstrates [two RAM banks](samples/ram/README.md). Change an address and see what happens when the circuit reads and writes the same word on one edge.
 - **`build/dual_timer.html`** connects [two timer instances](samples/dual_timer/README.md) to a shared interrupt. Open either channel and follow its divider, counter and pending interrupt at the same edge.
+- **`build/stopwatch.html`** runs a [single-digit stopwatch](samples/stopwatch/README.md) using the same [timing library](library/timing/). Change the pause input at edge 7 to see the display advance from 3 to 4.
 
 The [viewer guide](source/distribution/viewer/README.md) covers signal selection, logic inspection, waveform navigation and input editing.
+
+## Reuse a component
+
+A `.fab` file can import components relative to its own directory. The [dual timer](samples/dual_timer/board.fab) imports the timer once and creates two independent channels.
+
+```text
+use ../../library/timing/timer.fab as timing
+
+instance left timing.Timer left_enable left_reset ack
+instance right timing.Timer right_enable right_reset ack
+```
+
+Run `build/omega-program check library/timing/timer.fab` to check a library by itself. See the [import guide](wiki/design/components.md#share-components-across-files) for a complete board. Saved circuits and browser demos run without source files.
 
 ## Run another circuit
 
@@ -46,9 +60,9 @@ The compiler expands [nested components](wiki/design/components.md) into single-
 
 | Command | Coverage | Additional tools |
 | --- | --- | --- |
-| `make test` | Native and Psi package tests, CLI diagnostics, artifact round trips, display timing, memory behavior and WebAssembly comparisons | Node.js 18+ |
+| `make test` | Native and Psi package tests, CLI diagnostics, library imports, artifact round trips, display timing, memory behavior and WebAssembly comparisons | Node.js 18+ |
 | `make compare-omega` | Compile the generated Omega evaluator and compare every signal with the reference simulator | Omega |
-| `make compare-rtl` | Compare both clock phases for the cartridge, memory, timer and operator fixtures | Python 3.10+, Verilator 5 and a C++ toolchain |
+| `make compare-rtl` | Compare both clock phases for the cartridge, memory, timer, stopwatch and operator fixtures | Python 3.10+, Verilator 5 and a C++ toolchain |
 | `node tests/viewer.cjs` after `make demo` | Browser navigation, input edits, cartridge changes and playback checks | Playwright with Chromium, optionally set `CHROMIUM` to the browser path |
 
 ## Architecture
@@ -57,7 +71,9 @@ The [source compiler](source/compiler/source-to-circuit/) and [binary loader](so
 
 ```mermaid
 flowchart LR
-    T[.fab source] --> C[Checked circuit]
+    T[Board source] --> P[Project]
+    L[Component libraries] --> P
+    P --> C[Checked circuit]
     F[Saved circuit] <--> C
     C --> R[Reference simulator]
     C --> O[Omega evaluator]

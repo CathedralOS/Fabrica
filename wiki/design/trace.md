@@ -19,7 +19,7 @@ build/omega-program trace samples/counter/counter.fab \
 
 ## Omega Wire records
 
-The [numbered schemas](../../source/platform/trace/record.omg) use Omega's [CompactBinary codec](https://github.com/CathedralOS/Omega/blob/main/source/library/core/wire/compact_binary.omg). The [CLI](../../source/distribution/cli/trace.omg) streams the header once, then one edge at a time. The viewer retains both phases for every signal. The CLI accepts up to 65,536 bytes of circuit input and 131,072 bytes of HTML template.
+The [numbered schemas](../../source/platform/trace/record.omg) use Omega's [CompactBinary codec](https://github.com/CathedralOS/Omega/blob/main/source/library/core/wire/compact_binary.omg). The [CLI](../../source/distribution/cli/trace.omg) streams the header once, then one edge at a time. The viewer retains both phases for every signal. The CLI accepts up to 65,536 bytes per source file, 262,144 bytes per [project](components.md#current-limits) and 131,072 bytes of HTML template.
 
 An observation file (`.ftrace`) starts with four ASCII bytes `FTR1`, then one header record and exactly the declared number of edge records. It contains the circuit and observations. The separately encoded `FEN1` companion holds the executable evaluator, original cartridge and timed drives for a trusted standalone HTML export.
 
