@@ -2,7 +2,22 @@
 
 [Home](../../README.md) · [Source format](../../wiki/design/artifact.md) · [Display registers](../bus/README.md)
 
-These components work with a 64 × 32 monochrome screen. Each scan writes 256 bytes in row order. In each byte bit 7 is the leftmost pixel. The destination address is `8 × row + byte_column`.
+## Game Boy Advance LCD timing
+
+[GbaLcdTiming](gba_lcd.fab) takes a one-bit synchronous `reset` and an eight-bit `compare` line number. One edge represents one CPU clock. Use its outputs to drive your own pixel source or try the [240 × 160 test card](../../samples/gba_lcd/README.md).
+
+| Outputs | Meaning before the edge |
+| --- | --- |
+| `clock`, `dot`, `line` | Clock 0–1231 within a line, dot 0–307 and line 0–227. Each dot lasts four clocks. |
+| `visible`, `pixel` | Visible region and one pulse on the last clock of each visible dot. |
+| `hblank`, `vblank`, `match` | Status flags for clocks 1006–1231, lines 160–226 and equality with `compare`. |
+| `frame` | One pulse on the final clock of line 227. |
+
+Reset suppresses `visible`, `pixel` and `frame` immediately. It returns both counters to zero on the edge. The three status flags always follow the current counters.
+
+## Monochrome screens
+
+The following components work with a 64 × 32 monochrome screen. Each scan writes 256 bytes in row order. In each byte bit 7 is the leftmost pixel. The destination address is `8 × row + byte_column`.
 
 ## Background and timing
 

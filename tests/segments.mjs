@@ -4,11 +4,12 @@ import {spawnSync} from 'node:child_process';
 import {mkdtempSync, writeFileSync, rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {readTrace, encodeTrace} from './wire.cjs';
+import {readTrace, encodeTrace, embedded} from './wire.cjs';
 
 const cli = process.argv[2] || 'build/omega-program';
 const counter = 'samples/counter/counter.fab';
 const viewer = ['--viewer', 'source/distribution/viewer/index.html'];
+const playback = ['--playback', viewer[1]];
 function trace(args, ok = true) {
   const result = spawnSync(cli, ['trace', ...args.map(String)], {maxBuffer: 8 * 1024 * 1024});
   if (result.error) throw result.error;
@@ -84,6 +85,20 @@ segment(cart, 2, 3, 'button before eq 1');
 const html = [...cart, ...viewer, '--until', 'button', 'after', 'eq', 1];
 assert.deepEqual(trace([...html, '--from', 0]), trace(html));
 
+// The embedded recording is exactly the same Wire stream without a
+// companion. Exercise both complete and segmented captures.
+function checkPlayback(args) {
+  const page = trace([...args, ...playback]);
+  assert.deepEqual(embedded(page, 'trace'), trace(args));
+  assert.ok(page.includes('id="engine">null</script>'));
+}
+checkPlayback([counter]);
+checkPlayback([...cart, '--from', 1, '--last', 1, '--until', 'button', 'after', 'eq', 1, '--after', 2]);
+for (const options of [
+  [...playback, ...viewer], [...viewer, ...playback], [...playback, ...playback],
+  ['--playback'], ['--playback', counter]
+]) trace([counter, ...options], false);
+
 // Fill every word with a five-byte varuint, including the final address.
 const dir = mkdtempSync(join(tmpdir(), 'fabrica-segment-'));
 try {
@@ -94,6 +109,7 @@ try {
     'bank 32 ram address address data enable'
   ].join('\n'));
   const full = segment([file, '--edges', 4097], 4096, 4097);
+  checkPlayback([file, '--edges', 4097, '--from', 4096]);
   assert.deepEqual(full.words, Array(4096).fill(4294967295));
 } finally {
   rmSync(dir, {recursive: true, force: true});
