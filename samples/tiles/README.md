@@ -1,6 +1,6 @@
 # Scrolling tile maps
 
-[Home](../../README.md) · [Board](board.fab) · [Whole map](overview.fab) · [Cartridge](program.omg) · [Tiles](art.omg) · [Video components](../../library/video/README.md#tile-maps)
+[Home](../../README.md) · [Board](board.fab) · [Whole map](overview.fab) · [Cartridge](program.omg) · [Tiles](../common/village.omg) · [Video components](../../library/video/README.md#tile-maps)
 
 Run `make demo` from the repository root and open **build/tiles.html**. Choose **Display**, **Live mode** and **Run**. Hold **WASD** to move the 64 × 32 window around a 256 × 256 village. Hold **X** for winter. Release it to return to summer. Both axes wrap, so moving up and left at the starting point crosses both seams.
 
@@ -42,6 +42,6 @@ The cartridge has 65,536 bytes. Addresses below are hexadecimal.
 | `0800–0BFF` | Winter map, same dimensions |
 | `1000–17FF` | Shared patterns, 256 slots of eight bytes each |
 
-In [art.omg](art.omg), `village` gives each row as 32 characters. Each character's ASCII code is its tile ID. For example, replace a dot with `T` to plant a tree. The `winter` function maps that tree to `Y`. To change all copies of a tile, edit its 16 hexadecimal digits in `pattern`. Each pair encodes one row from the top down, with bit 7 on the left.
+In [village.omg](../common/village.omg), `village` gives each row as 32 characters. Each character's ASCII code is its tile ID. For example, replace a dot with `T` to plant a tree. The `winter` function maps that tree to `Y`. To change all copies of a tile, edit its 16 hexadecimal digits in `pattern`. Each pair encodes one row from the top down, with bit 7 on the left.
 
 Run `make cartridges` and use **Load ROM** in either viewer to open `build/tiles.rom`. The same image works in both boards. To change the cartridge used by `make demo`, copy the rebuilt image to `samples/tiles/program.rom` and rebuild the demos.

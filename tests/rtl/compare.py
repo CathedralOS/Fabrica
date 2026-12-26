@@ -168,6 +168,14 @@ def main():
     parser.add_argument("fabrica")
     parser.add_argument("--verilator", default="verilator")
     tools = parser.parse_args()
+    # A raster interrupt, two frame handlers, one suppressed request,
+    # and reset during the return sequence of the next raster handler.
+    interrupts = ROOT / "samples/interrupts"
+    compare(tools, interrupts / "board.fab", interrupts / "program.rom", 1024, [
+        (256, "left", 1), (256, "action", 1),
+        (443, "hide", 1), (444, "hide", 0),
+        (512, "up", 1), (705, "reset", 1), (706, "reset", 0),
+    ])
     # Move two pixels. The same two opaque rows overlap on consecutive
     # scans, but the CPU must advance the cartridge page exactly once.
     sprites = ROOT / "samples/sprites"
