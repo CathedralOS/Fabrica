@@ -59,3 +59,27 @@ On the first edge of a load, `pc` holds and `waiting` becomes 1. On the next edg
 | 253 | `LOAD` completes | A receives `1C` and PC advances to `18`. |
 | 254 | `XOR FF` | A becomes `E3`. The next instruction asserts `write`. |
 | 255 | `STORE` | RAM byte 2 becomes `E3`. The RAM output still shows `1C`. |
+
+## Optional interrupts
+
+[Cpu8Irq](irq.fab) wraps `Cpu8` with one saved context. It adds a one-bit `irq` level and an eight-bit `vector` byte address after the six ordinary inputs. It exposes the same seven outputs as `Cpu8` plus the interrupt signals below. The base processor still treats the four extension opcodes as `NOP`.
+
+```text
+use ../../library/processors/irq.fab as processors
+instance cpu processors.Cpu8Irq reset button opcode operand rom_data ram_data irq vector
+```
+
+| Byte | Instruction | Foreground | Handler |
+| --- | --- | --- | --- |
+| `10` | `EI` | Enable interrupts after this instruction. | No effect. |
+| `11` | `DI` | Disable interrupts after this instruction. | No effect. |
+| `12` | `RETI` | No effect. | Restore A, X and PC over three edges. |
+| `13` | `WAIT` | Advance PC, then sleep if enabled. | No effect. |
+
+Hold `irq` high until `accept` is high at an edge. The CPU does not remember a withdrawn request. It samples `vector` only on the acceptance edge, so the controller can change priorities or masks while the request is pending. A request arriving between the two halves of `LOAD` must wait until the load has completed.
+
+With `enabled` high, the foreground accepts a request **before** issuing the next instruction. On that edge, `saved_pc`, `saved_a` and `saved_x` capture the current registers, and a jump to the selected vector replaces the instruction. An interrupted `STORE` therefore issues only after return. With `sleeping` high, the processor jumps to its current PC on each idle edge. Acceptance wakes it and saves the address following `WAIT`.
+
+The `handling` bit blocks nested interrupts while preserving `enabled`. On the `RETI` edge the wrapper injects `LDI saved_a`. The next two edges have `restoring` high and inject `LDX saved_x` and `JMP saved_pc`. Those fetched handler bytes have no effect. The final jump clears `handling`, so a request still high can be accepted on the next edge. The saved registers remain readable until another acceptance or reset.
+
+Synchronous reset has priority even during return. It clears the CPU, saved registers and all interrupt state, disables interrupts and suppresses writes.

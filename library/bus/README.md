@@ -52,3 +52,23 @@ The wrapper keeps the low bits in `DisplayBus` and stores the two extra horizont
 `Scan64x32` writes one byte of the active picture per edge, in order from 0 to 255. The final write raises `boundary`. That edge samples all three display registers for the next scan. A CPU store on the same edge changes the register after sampling, so it first affects the scan after that one. This lets software update more than one setting during a frame.
 
 Reset suppresses the write and boundary, returns the destination to zero and selects page 1 with no offset. Display RAM retains its data. A full redraw takes 256 enabled edges.
+
+## Two-source interrupt controller
+
+[`Interrupts2`](interrupts.fab) latches two independent requests and presents one interrupt to the processor. It can run alongside either display bus. The [interrupt example](../../samples/interrupts/board.fab) gives the raster interrupt priority over the frame boundary.
+
+```text
+use ../../library/bus/interrupts.fab as bus_irq
+
+high 1 const 1
+raster_vector 8 const 112
+frame_vector 8 const 128
+instance irq bus_irq.Interrupts2 reset raster scan.boundary high high raster_vector frame_vector cpu.accept
+```
+
+The inputs in order are `reset`, `request0`, `request1`, `enable0`, `enable1`, `vector0`, `vector1` and `accept`. Each vector is an eight-bit address. All other inputs are one bit.
+
+- A high request sets its `pending0` or `pending1` flag on the clock edge. Each flag remembers one or more requests even while its enable is low.
+- `irq` is high when at least one enabled source is pending. Source 0 wins a tie. The eight-bit `vector` follows the selected source's current address and reads zero when idle. A selected source can also have address zero, so use `irq` to detect an interrupt.
+- The processor can derive `accept` from `irq` and `vector`. When it accepts an interrupt, only the selected source sees `ack0` or `ack1` high. Its pending flag clears on the edge unless another request for the same source is high.
+- Reset immediately forces `irq`, `vector` and both acknowledgements to zero. The reset edge clears both pending flags even if requests are high.

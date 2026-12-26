@@ -32,6 +32,7 @@ For a shorter introduction, open **`build/cartridge_boot.html`** and follow the 
 
 The same command also builds these examples.
 
+- **`build/interrupts.html`** runs an [interrupt-driven display](samples/interrupts/README.md). Choose **Display**, **Live mode** and **Run**. Pan with **WASD** and toggle **hide** to suppress the interrupt that draws the coordinates.
 - **`build/tiles.html`** scrolls through a [256 × 256 village](samples/tiles/README.md) one pixel at a time. Choose **Display**, **Live mode** and **Run**. Use **WASD** to move and hold **X** for winter. Open **`build/tiles_overview.html`** to inspect the entire map.
 - **`build/scrolling.html`** runs [CPU-controlled scrolling](samples/scrolling/README.md). Choose **Display**, **Live mode** and **Run**. Hold **WASD** to pan and **X** for the night scene. The CPU reads the buttons and writes the [display registers](library/bus/README.md) once per frame.
 - **`build/life.html`** runs [Conway’s Game of Life](samples/life/README.md) on a 956-signal board. The 16 row circuits compute all 256 cells in parallel.

@@ -29,6 +29,12 @@ The reader performs two map lookups and two pattern lookups to span a tile bound
 
 The scanner writes one byte per edge and samples all four controls together on the write to address 255. Initial state and synchronous reset select map 1, pattern bank 2 and zero offsets. Reset suppresses writes and the boundary pulse, then restarts at address zero. The [overview board](../../samples/tiles/overview.fab) pairs two readers to draw a larger display.
 
+## Display hexadecimal coordinates
+
+[Coordinates](coordinates.fab) draws one byte of an eight-character strip. Connect the eight-bit destination, eight-bit X and Y values, and five-bit font bank in that order. The low three destination bits select the column. Bits 5–3 select a row within the glyph. The outputs are the ASCII `character` and the corresponding byte of `pixels` from the cartridge.
+
+For example, X = 10 and Y = 255 give `X:0AY:FF`. The font uses the same eight-byte layout as a tile bank. An external multiplexer chooses when the strip appears. The [interrupt board](../../samples/interrupts/README.md) makes that choice with a CPU store.
+
 ## Position an 8 × 8 sprite
 
 [Sprite8x8](sprite.fab) reads one row of a sprite and aligns it with the current destination byte. Connect the inputs in declaration order.
