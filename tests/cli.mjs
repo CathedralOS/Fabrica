@@ -47,7 +47,9 @@ function compareWasm(source, ...options) {
   const {wasm, media, inputs} = engine;
   assert.deepEqual(Buffer.from(wasm), run('wasm', source));
   const {memory, init, step} = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(wasm))).exports;
-  new Uint8Array(memory.buffer, 2048).set(media);
+  assert.equal(memory.buffer.byteLength, media.length <= 256 ? 65536 : 131072);
+  const cartridge = new Uint8Array(memory.buffer, 2048, media.length);
+  cartridge.set(media);
   const values = new Uint32Array(memory.buffer);
   // A fresh replay also has to clear input drives from the previous run.
   for (let replay = 0; replay < 2; ++replay) {
@@ -60,6 +62,7 @@ function compareWasm(source, ...options) {
           [source, edge.edge, phase, reference.nodes[i].name].join(' ')));
       }
     }
+    assert.deepEqual([...cartridge], media, 'ROM bytes changed during replay');
   }
 }
 
@@ -268,6 +271,59 @@ try {
   reject(...frame(...display, ...display));
   assert.equal(trace(full, '--framebuffer', 'mem', 1024, 128).panel.height, 128);
   reject('trace', full, '--framebuffer', 'mem', 1024, 129);
+
+  // Large cartridges share the same FEN1 layout. Check every supported
+  // address width, including the first width above the old 256-byte limit.
+  for (let width = 1; width <= 16; ++width) {
+    const size = 2 ** width;
+    const source = file('lookup.fab', ['address '+width+' input', 'data 8 rom address',
+      'zero 12 const 0', 'last 12 const 4095', 'on 1 const 1', 'word 8 ram last last data on'].join('\n'));
+    const image = Buffer.alloc(size);
+    image[size-1] = 165;
+    image[0] = 17;
+    const changes = ['--rom', file('lookup.rom', image), '--edges', 3, '--set', 1, 'address', size-1];
+    const lookup = trace(source, ...changes);
+    assert.deepEqual(lookup.edges.map(e => e.after[1]), [17, 165, 165]);
+    assert.deepEqual(lookup.edges.map(e => e.after[5]), [0, 17, 165]);
+    compareWasm(source, ...changes);
+  }
+
+  const animation = 'samples/animation/board.fab';
+  const frames = 'samples/animation/frames.rom';
+  const scene = readFileSync(frames);
+  assert.equal(scene.length, 65536);
+  const clip = ['--rom', frames, '--framebuffer', 'screen', 64, 32, '--edges', 520,
+    '--set', 0, 'reverse', 1, '--set', 256, 'reverse', 0];
+  const reel = trace(animation, ...clip);
+  const nodeIndex = name => reel.nodes.findIndex(n => n.name === name);
+  const savedAnimation = file('animation.fabc', run('build', animation));
+  assert.deepEqual(trace(savedAnimation, ...clip), reel);
+  assert.equal(reel.panel.signal, nodeIndex('screen'));
+  const ramImage = Buffer.alloc(256);
+  for (const {edge, before, after} of reel.edges) {
+    const addr = edge < 256 ? edge : edge < 512 ? 65280+edge-256 : edge-512;
+    const dst = edge % 256;
+    assert.equal(before[nodeIndex('reader.address')], addr);
+    assert.equal(before[nodeIndex('reader.destination')], dst);
+    assert.equal(before[nodeIndex('pixels')], scene[addr]);
+    assert.equal(before[nodeIndex('reader.write')], 1);
+    assert.equal(after[reel.panel.signal], ramImage[dst]);
+    ramImage[dst] = scene[addr];
+  }
+  compareWasm(savedAnimation, ...clip);
+  const held = trace(animation, '--edges', 9, '--rom', frames,
+    '--set', 2, 'pause', 1, '--set', 5, 'pause', 0, '--set', 6, 'restart', 1, '--set', 7, 'restart', 0);
+  assert.deepEqual(held.edges.map(e => e.before[nodeIndex('reader.write')]), [1,1,0,0,0,1,0,1,1]);
+  assert.deepEqual(held.edges.map(e => e.after[nodeIndex('reader.address')]), [1,2,2,2,2,3,0,1,2]);
+  const dual = 'tests/rtl/two_ports.fab';
+  compareWasm(dual, '--rom', frames, '--edges', 5, '--set', 0, 'enable', 1,
+    '--set', 1, 'address', 0xFFFF, '--set', 2, 'address', 0x8000, '--set', 3, 'address', 0x100);
+  for (const length of [256, 65535, 65537])
+    reject('trace', animation, '--rom', file('size.rom', Buffer.alloc(length)), '--viewer', viewer);
+  reject('check', file('too-wide.fab', 'index 17 input\ndata 8 rom index'));
+  reject('check', file('mixed.fab', 'x 9 input\ny 16 input\na 8 rom x\nb 8 rom y'));
+  reject('trace', animation, '--rom', frames, '--set', 0, 'reverse', 2);
+  reject('trace', dual, '--rom', frames, '--set', 0, 'address', 65536);
 
   // A bank can feed its own data path through combinational logic.
   const feedback = file('feedback.fab', [

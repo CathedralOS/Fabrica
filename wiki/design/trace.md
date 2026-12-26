@@ -12,7 +12,7 @@ build/omega-program trace samples/counter/counter.fab \
 | Option | Meaning |
 | --- | --- |
 | `--edges COUNT` | Simulate 1–10,000 edges, starting at edge zero. Default 32. |
-| `--rom PATH` | Required for ROM circuits. Supply exactly 2 raised to the address width bytes. All ROM ports read the same image. |
+| `--rom PATH` | Required for ROM circuits. Supply exactly `2^w` bytes for a `w`-bit address (1–16 bits). All ROM ports read the same image. |
 | `--set EDGE INPUT VALUE` | Drive before this edge. Decimal values must fit the named input. Up to 256 drives can be given in any order. The last one for the same input and edge wins. An undriven input starts at zero. |
 | `--panel SIGNAL WIDTH HEIGHT` | Interpret the post-edge value as a monochrome bitmap. The dimensions must multiply to the signal width. The most significant bit is the upper left pixel. |
 | `--framebuffer SIGNAL WIDTH HEIGHT` | Display two or more consecutive words of a RAM, starting at address zero. Each row must contain a whole number of words. |
@@ -53,7 +53,7 @@ Each record is one length-prefixed blob. Its body begins with era zero followed 
 | Edge | 1 | Packed | Settled input and signal values before sampling |
 | Edge | 2 | Packed | Settled values after the simultaneous state update |
 | Engine | 0 | Blob | WebAssembly module |
-| Engine | 1 | Blob | ROM bytes, empty when absent |
+| Engine | 1 | Blob | ROM bytes, up to 65,536, empty when absent |
 | Engine | 2 | Packed | Ordered triples of edge, zero-based input index and value |
 
 The header dimensions identify the display mode without extra fields. When a display is present, an area equal to the signal width selects the single-word panel. A larger area selects a [RAM framebuffer](#displaying-ram) and must satisfy its layout rules. Smaller areas are invalid. FTR1 stores the write operands as ordinary signal samples, so no extra snapshots are needed.
@@ -66,14 +66,17 @@ For HTML transport the CLI base64-encodes the magic and each complete framed rec
 
 ## Running the same circuit offline
 
-`build/omega-program wasm FILE` emits an import-free WebAssembly module with one fixed memory page. The [generator](../../source/compiler/circuit-to-wasm/wasm.omg) verifies the circuit and lowers its combinational schedule into straight-line instructions. Register and RAM updates sample the pre-edge values. Integer operations use 32-bit words, mask narrow outputs and explicitly handle oversized shifts. The browser needs WebAssembly bulk memory support.
+`build/omega-program wasm FILE` emits an import-free WebAssembly module with fixed memory. A board with up to 256 ROM bytes, including boards without ROM, uses one 64 KiB page. Larger cartridges use two pages. The [generator](../../source/compiler/circuit-to-wasm/wasm.omg) verifies the circuit and lowers its combinational schedule into straight-line instructions. Register and RAM updates sample the pre-edge values. Integer operations use 32-bit words, mask narrow outputs and explicitly handle oversized shifts. The browser needs WebAssembly bulk memory support.
 
 | Byte offset in exported `memory` | Contents |
 | ---: | --- |
 | 0 | Current signal values in declaration order, little-endian unsigned 32-bit words |
 | 1024 | Pre-edge values in the same order, valid after `step()` |
-| 2048 | Raw ROM bytes, up to 256 bytes |
-| 2304 | Writable RAM, one little-endian 32-bit word per address. Banks are packed in declaration order. |
+| 2048 | Raw ROM bytes, up to 65,536 bytes |
+| 2304 | Start of writable RAM in one-page modules |
+| 67584 | Start of writable RAM in two-page modules |
+
+Banks are packed in declaration order with one little-endian 32-bit word per address. The larger layout reserves the full ROM range through offset 67583 even if the actual cartridge is smaller. Both layouts leave the ROM in place when resetting RAM.
 
 Each call to `init()` clears all RAM words and registered read outputs. Each `ram` node exposes its registered output in the trace. Its four operands are read address, write address, data and enable. A write uses the **before** values. The output after that edge is the old contents of the sampled read address. [The RAM example](../../samples/ram/README.md) shows how these observations differ.
 

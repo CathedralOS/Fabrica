@@ -82,7 +82,9 @@ def testbench(nodes, media, count, events):
         "module differential;",
         "  logic clk = 0;",
     ]
-    if media:
+    if len(media) > 256:
+        lines.append(f"  logic [7:0] media [0:{len(media)-1}];")
+    elif media:
         bits = 8 * len(media)
         lines.append(f"  logic [{bits-1}:0] media = {bits}'h{media[::-1].hex()};")
     inputs = {}
@@ -91,11 +93,10 @@ def testbench(nodes, media, count, events):
         if is_input:
             lines.append(f"  logic [{width-1}:0] in_{i} = 0;")
             inputs[name] = (i, width)
-    lines += [
-        "  fabrica board (.*);",
-        "  initial begin",
-        f"    for (int tick = 0; tick < {count}; ++tick) begin",
-    ]
+    lines += ["  fabrica board (.*);", "  initial begin"]
+    if len(media) > 256:
+        lines.append('    $readmemh("media.hex", media);')
+    lines.append(f"    for (int tick = 0; tick < {count}; ++tick) begin")
     for tick, name, value in events:
         i, width = inputs[name]
         lines.append(f"      if (tick == {tick}) in_{i} = {width}'d{value};")
@@ -120,12 +121,15 @@ def compare(tools, source, rom, count, events):
         design = work / "fabrica.sv"
         bench = work / "differential.sv"
         design.write_bytes(subprocess.check_output([tools.fabrica, "verilog", source]))
-        bench.write_text(testbench(nodes, rom.read_bytes() if rom else b"", count, events))
+        media = rom.read_bytes() if rom else b""
+        if len(media) > 256:
+            (work / "media.hex").write_text(media.hex("\n") + "\n")
+        bench.write_text(testbench(nodes, media, count, events))
         subprocess.run(
             [tools.verilator, "--binary", "--timing", "--top-module", "differential",
              design, bench], cwd=work, check=True, stdout=subprocess.DEVNULL,
         )
-        result = subprocess.check_output([work / "obj_dir/Vdifferential"], text=True)
+        result = subprocess.check_output([work / "obj_dir/Vdifferential"], cwd=work, text=True)
     rows = [line.split()[1:] for line in result.splitlines() if line.startswith("sample ")]
     if len(rows) != len(expected_rows):
         raise SystemExit(f"{case} incomplete trace")
@@ -140,11 +144,30 @@ def compare(tools, source, rom, count, events):
     print(f"{case} matched {len(nodes)} signals before and after {count} edges")
 
 
+def large_cartridge(tools):
+    # Both bytes of the address influence the data, exposing address truncation.
+    with tempfile.TemporaryDirectory() as tmp:
+        source = ROOT / "tests/rtl/two_ports.fab"
+        rom = Path(tmp) / "large.rom"
+        rom.write_bytes(bytes((i + 37 * (i >> 8)) & 255 for i in range(65536)))
+        addresses = [0, 256, 65535, 256, 32768, 255, 0, 65535]
+        events = [(0, "enable", 1), (2, "slot", 1), (3, "slot", 0),
+                  (4, "enable", 0), (5, "slot", 1)]
+        events.extend((tick, "address", value) for tick, value in enumerate(addresses))
+        compare(tools, source, rom, len(addresses), events)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fabrica")
     parser.add_argument("--verilator", default="verilator")
     tools = parser.parse_args()
+    large_cartridge(tools)
+    # Draw frames 0, 255 and the start of 0 across the cartridge boundary.
+    animation = ROOT / "samples/animation"
+    compare(tools, animation / "board.fab", animation / "frames.rom", 520, [
+        (0, "reverse", 1), (256, "reverse", 0),
+    ])
     # Draw a cartridge image, then invert it through synchronous RAM loads.
     handheld = ROOT / "samples/handheld"
     compare(tools, handheld / "board.fab", handheld / "program.rom", 536, [

@@ -24,8 +24,9 @@ For a shorter introduction, open **`build/cartridge_boot.html`** and follow the 
 2. At edge 20 the display changes to `0x5A`. Rewind to edge 6, press **I**, set `controls_button` to 0 and choose **Run**. The second frame now stays at `0xA5`.
 3. Choose **Reset run**, then try **Load ROM** with a different eight-byte [cartridge](samples/cartridge_boot/README.md#cartridge-contents).
 
-The same command builds three more examples.
+The same command builds four more examples.
 
+- **`build/animation.html`** streams [256 frames from a 64 KiB cartridge](samples/animation/README.md). Choose **Display**, then **Live mode** and **Run**. Toggle **reverse** to change direction.
 - **`build/ram.html`** demonstrates [two RAM banks](samples/ram/README.md). Change an address and see what happens when the circuit reads and writes the same word on one edge.
 - **`build/dual_timer.html`** connects [two timer instances](samples/dual_timer/README.md) to a shared interrupt. Open either channel and follow its divider, counter and pending interrupt at the same edge.
 - **`build/stopwatch.html`** runs a [single-digit stopwatch](samples/stopwatch/README.md) using the same [timing library](library/timing/). Change the pause input at edge 7 to see the display advance from 3 to 4.
@@ -60,7 +61,7 @@ $fabrica verilog build/counter.fabc > build/counter.sv
 $fabrica wasm build/counter.fabc > build/counter.wasm
 ```
 
-The compiler expands [nested components](wiki/design/components.md) into single-clock circuits with up to 256 named 1–32 bit signals, registers, combinational logic, asynchronous ROM and up to 4,096 words of synchronous RAM. The browser can replay edits or continue executing a verified WebAssembly module with [live inputs](source/distribution/viewer/README.md#live-mode). The [cartridge example](samples/cartridge_boot/) is a small custom computer. Multiple clocks, component parameters, schematic editing and console-scale hardware remain open work.
+The compiler expands [nested components](wiki/design/components.md) into single-clock circuits with up to 256 named 1–32 bit signals, registers, combinational logic, up to 64 KiB of asynchronous ROM and up to 4,096 words of synchronous RAM. The browser can replay edits or continue executing a verified WebAssembly module with [live inputs](source/distribution/viewer/README.md#live-mode). The [cartridge example](samples/cartridge_boot/) is a small custom computer. Multiple clocks, component parameters, schematic editing and console-scale hardware remain open work.
 
 ## Verify a build
 
@@ -68,7 +69,7 @@ The compiler expands [nested components](wiki/design/components.md) into single-
 | --- | --- | --- |
 | `make test` | Native and Psi package tests, cartridge builds, CLI diagnostics, library imports, artifact round trips, display timing, memory behavior and WebAssembly comparisons | Node.js 18+ |
 | `make compare-omega` | Compile the generated Omega evaluator and compare every signal with the reference simulator | Omega |
-| `make compare-rtl` | Compare both clock phases for the handheld, cartridge, memory, timer, stopwatch and operator fixtures | Python 3.10+, Verilator 5 and a C++ toolchain |
+| `make compare-rtl` | Compare both clock phases for the sample boards, two ROM ports and operator fixtures | Python 3.10+, Verilator 5 and a C++ toolchain |
 | `make test-viewer` | Browser navigation, input edits, cartridge changes, playback and live simulation against the CLI | Node.js and Playwright with Chromium, optionally set `CHROMIUM` to the browser path |
 
 ## Architecture
@@ -93,7 +94,7 @@ flowchart LR
 
 | Topic | Guide |
 | --- | --- |
-| Runnable hardware | [Handheld and framebuffer](samples/handheld/README.md) · [Cartridge timing and expected pixels](samples/cartridge_boot/README.md) |
+| Runnable hardware | [Cartridge animation](samples/animation/README.md) · [Handheld and framebuffer](samples/handheld/README.md) · [Cartridge timing and expected pixels](samples/cartridge_boot/README.md) |
 | Current formats | [Source, FAB1 and FAB2](wiki/design/artifact.md) · [Trace and WebAssembly](wiki/design/trace.md) |
 | Code generation | [Compiled Omega simulation](wiki/design/compiled_simulation.md) · [SystemVerilog](wiki/design/rtl.md) |
 | Package ownership | [Repository architecture](wiki/architecture/repository_layout.md) · [Precedents](wiki/architecture/precedents.md) |

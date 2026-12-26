@@ -16,6 +16,8 @@ STOPWATCH_DRIVES = --edges 30 --set 0 start 1 --set 1 start 0 --set 7 pause 1 --
 HANDHELD = samples/handheld
 HANDHELD_DRIVES = --edges 536 --rom $(HANDHELD)/program.rom --set 232 button 1 --set 244 button 0 \
     --framebuffer screen 16 16
+ANIMATION = samples/animation
+ANIMATION_DRIVES = --edges 1024 --rom $(ANIMATION)/frames.rom --framebuffer screen 64 32
 PACKAGES = circuit compiler/source-to-circuit simulation platform/session platform/trace platform/projects \
     compiler/circuit-to-omega compiler/circuit-to-rtl compiler/circuit-to-wasm
 
@@ -27,6 +29,8 @@ cartridges:
 	"$(OMEGA)" build --target linux_x86_64 --build-dir build/cartridges $(HANDHELD)/build.omg
 	build/cartridges/omega-program < $(HANDHELD)/heart.txt > build/heart.rom
 	build/cartridges/omega-program < $(HANDHELD)/rocket.txt > build/rocket.rom
+	"$(OMEGA)" build --target linux_x86_64 --build-dir build/animation $(ANIMATION)/build.omg
+	build/animation/omega-program > build/frames.rom
 
 demo: all
 	$(FABRICA) trace $(SAMPLE)/board.fab $(DRIVES) --viewer source/distribution/viewer/index.html > build/cartridge_boot.html
@@ -34,9 +38,11 @@ demo: all
 	$(FABRICA) trace samples/dual_timer/board.fab $(TIMER_DRIVES) --viewer source/distribution/viewer/index.html > build/dual_timer.html
 	$(FABRICA) trace samples/stopwatch/board.fab $(STOPWATCH_DRIVES) --viewer source/distribution/viewer/index.html > build/stopwatch.html
 	$(FABRICA) trace $(HANDHELD)/board.fab $(HANDHELD_DRIVES) --viewer source/distribution/viewer/index.html > build/handheld.html
-	@echo "Open build/handheld.html, build/cartridge_boot.html, build/ram.html, build/dual_timer.html or build/stopwatch.html in your browser."
+	$(FABRICA) trace $(ANIMATION)/board.fab $(ANIMATION_DRIVES) --viewer source/distribution/viewer/index.html > build/animation.html
+	@echo "Open build/animation.html, build/handheld.html, build/cartridge_boot.html, build/ram.html, build/dual_timer.html or build/stopwatch.html in your browser."
 
 test: all cartridges
+	cmp $(ANIMATION)/frames.rom build/frames.rom
 	cmp $(HANDHELD)/program.rom build/heart.rom
 	cmp $(HANDHELD)/rocket.rom build/rocket.rom
 	node tests/cartridges.mjs build/cartridges/omega-program
@@ -57,6 +63,8 @@ compare-omega: all
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh samples/dual_timer/board.fab
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh samples/stopwatch/board.fab
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh $(HANDHELD)/board.fab $(HANDHELD)/program.rom
+	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh $(ANIMATION)/board.fab $(ANIMATION)/frames.rom
+	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh tests/rtl/two_ports.fab $(ANIMATION)/frames.rom
 
 compare-rtl: all
 	python3 tests/rtl/compare.py $(FABRICA) --verilator "$(VERILATOR)"

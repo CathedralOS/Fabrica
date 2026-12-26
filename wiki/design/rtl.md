@@ -11,11 +11,18 @@ The top module is `fabrica`. Index `i` is the zero-based declaration index in th
 | Port | Direction | Meaning |
 | --- | --- | --- |
 | `clk` | Input | The rising edge samples all registers and RAM ports. |
-| `media` | Input | One packed byte array shared by all ROM ports. Omitted on boards without a ROM. |
+| `media` | Input | One cartridge shared by all ROM ports. Omitted on boards without a ROM. |
 | `in_i` | Input | External value for an `input` node. Drive zero initially unless the test specifies another value. |
 | `n_i` | Output | Current value of node `i`. Every signal is observable, including inputs, registers and RAM read outputs. |
 
-Signal ports are unsigned packed vectors from `[width-1:0]` down to `[0:0]`. A ROM with an address width of `w` needs `2^w` bytes. Byte zero occupies `media[7:0]`. Each ROM returns `media[8*address +: 8]` combinationally. Supply stable media for the run. For example, the eight bytes in the cartridge sample give `64'h000380020001a500`.
+Signal ports are unsigned packed vectors from `[width-1:0]` down to `[0:0]`. A ROM with a `w`-bit address needs exactly `2^w` bytes. Each read is combinational. All ports use the same address width and share the same cartridge. Supply stable media for the run.
+
+| Address width | Cartridge size | SystemVerilog port and byte order |
+| --- | --- | --- |
+| 1–8 bits | 2–256 bytes | Packed vector. Byte zero occupies `media[7:0]`. Byte `a` is `media[8*a +: 8]`. |
+| 9–16 bits | 512–65,536 bytes | Unpacked array of unsigned bytes in increasing address order. Byte `a` is `media[a]`. |
+
+For example, the eight bytes in the cartridge boot sample give `64'h000380020001a500`. The [animation board](../../samples/animation/board.fab) uses `input wire [7:0] media [0:65535]`. For these larger images the [testbench generator](../../tests/rtl/compare.py) writes one hexadecimal byte per line into a temporary file, then loads the array with `$readmemh`. This keeps large literals out of the design and the testbench.
 
 ## Behavior
 
@@ -48,4 +55,6 @@ For a signal-by-signal comparison with the reference simulator, run the [compari
 python3 tests/rtl/compare.py build/omega-program
 ```
 
-The script accepts a path to the CLI and an optional `--verilator` executable path. It generates a testbench in a temporary directory, drives the same events in both engines and checks every signal before and after every edge. It follows the [handheld](../../samples/handheld/README.md) for 536 edges through the boot, button press and framebuffer inversion. It also tests two timer channels, the stopwatch and eight edges on the [two-bank RAM sample](../../samples/ram/board.fab) with address collisions, separate writes and disabled writes. It runs 30 cartridge edges and 10 edges of the [operator circuit](../../tests/rtl/operators.fab), including simultaneous register swaps, 32-bit literals, shift boundaries and ROM byte 255. A mismatch reports the circuit, sampling phase, edge, signal and both values.
+The script accepts a path to the CLI and an optional `--verilator` executable path. It generates a testbench in a temporary directory, drives the same events in both engines and checks every signal before and after every edge. The [two-port circuit](../../tests/rtl/two_ports.fab) reads opposite ends of a 64 KiB image while writing RAM. The animation test runs 520 edges, drawing frames 0 and 255 before wrapping back to frame 0.
+
+The script follows the [handheld](../../samples/handheld/README.md) for 536 edges through the boot, button press and framebuffer inversion. It also tests two timer channels, the stopwatch and eight edges on the [two-bank RAM sample](../../samples/ram/board.fab) with address collisions, separate writes and disabled writes. It runs 30 cartridge edges and 10 edges of the [operator circuit](../../tests/rtl/operators.fab), including simultaneous register swaps, 32-bit literals, shift boundaries and ROM byte 255. A mismatch reports the circuit, sampling phase, edge, signal and both values.

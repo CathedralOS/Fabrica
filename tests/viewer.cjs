@@ -309,6 +309,20 @@ async function checkStopwatch(browser, file) {
   console.log('Passed stopwatch scopes, pause, resume, rollover, reset and panel checks.');
 }
 
+function frameBytes(page) {
+  // Read the actual canvas in row order, independently of the RAM inspector.
+  return page.locator('#framebuffer').evaluate(canvas => {
+    const pixels = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+    const bytes = [];
+    for (let p = 0; p < pixels.length; p += 32) {
+      let byte = 0;
+      for (let bit = 0; bit < 8; ++bit) byte = byte * 2 + Number(pixels[p + bit * 4 + 1] > 128);
+      bytes.push(byte);
+    }
+    return bytes;
+  });
+}
+
 async function checkHandheld(browser, file) {
   const html = readFileSync(file, 'utf8');
   const trace = readTrace(embedded(html, 'trace'));
@@ -323,17 +337,7 @@ async function checkHandheld(browser, file) {
   await page.waitForSelector('#editInputs');
   const click = id => page.click('#' + id);
   const cursor = async () => Number(await page.textContent('#cursor'));
-  // Read the actual canvas in row order, independently of the RAM inspector.
-  const frame = () => page.locator('#framebuffer').evaluate(canvas => {
-    const pixels = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
-    const bytes = [];
-    for (let p = 0; p < pixels.length; p += 32) {
-      let byte = 0;
-      for (let bit = 0; bit < 8; ++bit) byte = byte * 2 + Number(pixels[p + bit * 4 + 1] > 128);
-      bytes.push(byte);
-    }
-    return bytes;
-  });
+  const frame = () => frameBytes(page);
   const seek = async edge => {
     const [start, end] = (await page.textContent('#range')).split('–').map(Number);
     const wave = await page.locator('#wave').boundingBox();
@@ -413,6 +417,84 @@ async function checkHandheld(browser, file) {
   assert.equal(finalWord, levels[2].toString(2));
   assert.deepEqual(errors, []);
   console.log('Passed framebuffer history, seek, replay, input, cartridge and dimension checks.');
+}
+
+async function checkAnimation(browser, file) {
+  const html = readFileSync(file, 'utf8');
+  const trace = readTrace(embedded(html, 'trace'));
+  const engine = readEngine(embedded(html, 'engine'));
+  const {media} = engine;
+  assert.equal(media.length, 65536);
+  const frame = n => media.slice(256 * n, 256 * (n + 1));
+  const index = name => trace.nodes.findIndex(n => n.name === name);
+  const page = await browser.newPage({viewport: {width: 1440, height: 900}});
+  const errors = [];
+  page.on('pageerror', error => errors.push(error));
+  page.setDefaultTimeout(5000);
+  await page.setContent(html);
+  await page.waitForSelector('#loadRom');
+  const click = id => page.click('#' + id);
+  const lcd = page.locator('#framebuffer');
+  const small = await lcd.boundingBox();
+  await click('display');
+  const large = await lcd.boundingBox();
+  assert.ok(large.width > small.width * 2);
+  assert.equal(await page.textContent('#cursor'), '255');
+  assert.deepEqual(await frameBytes(page), frame(0));
+
+  // Reversing at the first frame boundary reaches the top of the ROM.
+  await click('editInputs');
+  await page.selectOption('[data-input="' + index('reverse') + '"]', '1');
+  await click('applyInputs');
+  assert.equal(await page.textContent('#signal' + index('reader.address') + ' output'), '0xFF00');
+  await click('last');
+  assert.deepEqual(await frameBytes(page), frame(253));
+  await click('restore');
+  assert.deepEqual(await frameBytes(page), frame(3));
+
+  const load = size => page.setInputFiles('#romFile', {
+    name: 'blank.rom', mimeType: 'application/octet-stream', buffer: Buffer.alloc(size)
+  });
+  for (const size of [65535, 65537]) {
+    await load(size);
+    await page.waitForSelector('#notice');
+    assert.match(await page.textContent('#notice'), /65536/);
+    assert.equal(await page.isVisible('#restore'), false);
+    assert.deepEqual(await frameBytes(page), frame(3));
+  }
+  await load(65536);
+  await page.waitForSelector('#restore');
+  assert.deepEqual(await frameBytes(page), Array(256).fill(0));
+  await click('restore');
+  assert.deepEqual(await frameBytes(page), frame(3));
+  await click('startLive');
+  assert.equal(await page.inputValue('#liveRate'), '8192');
+  // The fourth frame is already visible. Run an entire cartridge loop,
+  // including 255 -> 0, well beyond both history and recording limits.
+  for (let n = 4; n < 260; ++n) {
+    await page.evaluate(() => advanceLive(256));
+    assert.deepEqual(await frameBytes(page), frame(n % 256), 'display frame ' + n);
+  }
+  assert.equal(await page.textContent('#cursor'), '66559');
+  await click('exitLive');
+  assert.equal(await page.textContent('#cursor'), '1023');
+  await click('overview');
+  assert.ok(await page.isVisible('.block'));
+
+  // An unvisited tail still belongs to the cartridge. Mutating a used
+  // byte in a correctly sized cartridge must also fail replay verification.
+  for (const damaged of [media.slice(0, -1), [...media, 0], [media[0] ^ 1, ...media.slice(1)]]) {
+    const failed = await browser.newPage();
+    failed.on('pageerror', error => errors.push(error));
+    const data = base64(encodeEngine({...engine, media: damaged}));
+    await failed.setContent(html.replace(/(id="engine">)[^<]*/, (_, prefix) => prefix + data));
+    await failed.waitForSelector('#notice', {timeout: 5000});
+    assert.equal(await failed.isVisible('#runControls'), false);
+    assert.deepEqual(await frameBytes(failed), frame(0));
+    await failed.close();
+  }
+  assert.deepEqual(errors, []);
+  console.log('Passed 64 KiB ROM, display, reverse, replacement, restore and damaged companion checks.');
 }
 
 async function check() {
@@ -505,6 +587,8 @@ async function check() {
     if (stopwatch) await checkStopwatch(browser, stopwatch);
     const handheld = process.argv[6] || (!process.argv[2] && 'build/handheld.html');
     if (handheld) await checkHandheld(browser, handheld);
+    const animation = process.argv[7] || (!process.argv[2] && 'build/animation.html');
+    if (animation) await checkAnimation(browser, animation);
   } finally {
     await browser.close();
   }
