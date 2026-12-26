@@ -27,7 +27,7 @@ Traces starting at edge 0 begin with zeroed memory. In later captures, **?** mar
 
 ## RAM framebuffers
 
-A framebuffer shows a monochrome image stored in RAM. For example, `--framebuffer screen 16 16` on the [handheld board](../../../samples/handheld/) displays the first 32 bytes of the `screen` RAM. Each row uses two bytes, with the most significant bit on the left. Click a pixel to inspect its word in **RAM**.
+A framebuffer shows a monochrome image stored in RAM. For example, `--framebuffer screen 16 16` on the [handheld board](../../../samples/handheld/) displays the first 32 bytes of the `screen` RAM. Each row uses two bytes, with the most significant bit on the left. Choose **Display** to fit the image to the workspace. You can zoom, pan and click a pixel to inspect its word in **RAM**.
 
 The viewer opens on the first complete nonblank frame, once every visible word has been written. For an incomplete recording it falls back to the first lit image, or the first edge if the screen stays blank. The panel always reflects storage after the selected edge, including writes on that edge. The signal value and waveform show the RAM read port in the selected phase. In partial captures unknown words appear gray.
 
@@ -39,7 +39,7 @@ When an export includes a WebAssembly module, the viewer replays the original in
 
 - **Inputs** or **I** changes one or more input levels immediately before the selected edge, after any recorded drives. Enter wider values in decimal, hex (`0x`) or binary (`0b`). Choose **Run** to rerun the circuit from the start, keeping the cursor at the current edge. The new level holds until the next drive or edit for that input.
 - A short amber line marks each edited edge on the timeline. Choose **Undo this edge** in the Inputs dialog to remove just those changes.
-- **Load ROM** replaces the ROM with a raw binary of the same length. The circuit runs again with the current input edits.
+- **Load ROM** replaces the ROM with a raw binary of the same length. The circuit runs again with the current input edits. Every ROM port must use the same 1–16 bit address width. A cartridge must supply exactly one byte per address, including addresses that the recording never reads. For example, a 16-bit address requires 65,536 bytes.
 - **Reset run** restores the original ROM and all recorded inputs.
 
 ## Live mode
@@ -52,7 +52,7 @@ Select an edge and choose **Live mode**. The viewer replays the circuit through 
 - Scrub the waveform to pause and review recent history. **Home** and **End** go to the oldest and newest retained edges. **Run** always resumes the latest state. The controls show the levels for the next step, while the signal list shows the inspected edge.
 - **Back to recording** discards the live run and restores the original position, ROM and input edits.
 
-Live mode retains up to 4,096 edges. Older waveform samples expire in batches. The viewer keeps the contents and last write of every RAM bank at the start of the retained window, so pixels and RAM values stay accurate. At higher clock rates the browser advances several consecutive edges per screen update. The rate is a target, and slower devices can run below it.
+Live mode retains up to 4,096 edges. Older waveform samples expire in batches. The viewer keeps the contents and last write of every RAM bank at the start of the retained window, so pixels and RAM values stay accurate. Live mode defaults to 512 Hz, or 8,192 Hz for framebuffers of at least 256 words. The [animation sample](../../../samples/animation/) writes 256 bytes per frame, so 8,192 edges per second supplies 32 frames per second. At higher clock rates the browser advances several consecutive edges per screen update. The rate is a target, and slower devices can run below it.
 
 ## Embedding
 

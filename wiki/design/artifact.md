@@ -35,7 +35,7 @@ Both FAB1 and FAB2 store the path directly in the existing name field. The dot i
 | 1 | `input` | External input. Starts at zero and holds its driven level. |
 | 2 | `const n` | Constant value. |
 | 3 | `reg n a` | Initially `n`. Samples `a` at the active edge. Both signals have the same width. |
-| 4 | `rom a` | Combinational byte lookup. Output is 8 bits. Address width is 1–8 bits. |
+| 4 | `rom a` | Combinational byte lookup. Output is 8 bits. Address width is 1–16 bits. |
 | 5 | `buf a` | Copy `a` at the same width. |
 | 6 | `not a` | Bitwise complement at the same width. |
 | 7 | `and a b` | Bitwise AND. Both operands match the output width. |
@@ -51,7 +51,7 @@ Both FAB1 and FAB2 store the path directly in the existing name field. The dot i
 | 17 | `bit a n` | One bit from `a`. Zero selects the least significant bit. The index must be below the width of `a`. |
 | 18 | `ram a b c d` | Synchronous memory. Read address `a` and write address `b` have equal widths of 1–12 bits. Data `c` matches the output width and write enable `d` is one bit. |
 
-Shifts discard bits outside the output width. A shift count at or above that width yields zero. Registers and RAM break feedback paths. A cycle entirely through combinational nodes is invalid. Every ROM reads the same supplied byte array. All ROM addresses therefore have the same width `w`, and the supplied array must contain exactly `2^w` bytes.
+Shifts discard bits outside the output width. A shift count at or above that width yields zero. Registers and RAM break feedback paths. A cycle entirely through combinational nodes is invalid. Every ROM reads the same supplied byte array. All ROM addresses therefore have the same width `w`, and the supplied array must contain exactly `2^w` bytes, up to 65,536. The [animation sample](../../samples/animation/README.md) reads the full range of a 16-bit address.
 
 ## Synchronous RAM
 
