@@ -12,11 +12,38 @@ build/omega-program trace samples/counter/counter.fab \
 | Option | Meaning |
 | --- | --- |
 | `--edges COUNT` | Simulate 1–10,000 edges, starting at edge zero. Default 32. |
+| `--until SIGNAL PHASE CONDITION` | Include the first [matching edge](#stop-at-a-signal) and stop, or record the full limit if there is no match. |
 | `--rom PATH` | Required for ROM circuits. Supply exactly `2^w` bytes for a `w`-bit address (1–16 bits). All ROM ports read the same image. |
 | `--set EDGE INPUT VALUE` | Drive before this edge. Decimal values must fit the named input. Up to 256 drives can be given in any order. The last one for the same input and edge wins. An undriven input starts at zero. |
 | `--panel SIGNAL WIDTH HEIGHT` | Interpret the post-edge value as a monochrome bitmap. The dimensions must multiply to the signal width. The most significant bit is the upper left pixel. |
 | `--framebuffer SIGNAL WIDTH HEIGHT` | Display two or more consecutive words of a RAM, starting at address zero. Each row must contain a whole number of words. |
 | `--viewer PATH` | Embed the recording and executable circuit in the [HTML template](../../source/distribution/viewer/index.html). This output contains the complete ROM. Share only media you intend to distribute. |
+
+## Stop at a signal
+
+Use one `--until SIGNAL PHASE CONDITION` to limit a recording. For example, capture the first contact on the [sprite board](../../samples/sprites/README.md).
+
+```sh
+build/omega-program trace samples/sprites/board.fab \
+  --rom samples/sprites/program.rom --edges 1536 \
+  --set 256 right 1 --set 768 right 0 --framebuffer screen 64 32 \
+  --until collision before rise > build/collision.ftrace
+```
+
+The recording includes edges 0 through 890. Both sides of edge 890 and its RAM write are available. Use `--until hit after rise` instead to capture the completed frame at edge 1023, or `--until io.page after eq 2` for the CPU's page update at edge 1057.
+
+Use the signal's full name, including any instance path. Choose `before` for the settled value after inputs have been driven and before the clock commits, or `after` for the settled value after that commit. Each comparison uses one phase throughout.
+
+| Condition | First matching sample |
+| --- | --- |
+| `eq VALUE` | The signal equals the specified unsigned decimal value. It must fit the signal width. Edge zero can match. |
+| `change` | The value differs from the previous edge in the same phase. |
+| `rise` | A one-bit signal changed from 0 to 1. |
+| `fall` | A one-bit signal changed from 1 to 0. |
+
+A transition needs two samples. If nothing matches, the recording contains all requested edges. The default limit remains 32. All drives must be valid within the requested limit. An HTML export retains only the drives through the last recorded edge, in their original order.
+
+The CLI first measures the length with the [session breakpoint evaluator](../../source/platform/session/breakpoint.omg), then replays that prefix to write the exact header and sample count. A recording made with `--until` is byte-identical to a fixed-length capture of the same edges. It carries no saved condition or stop reason. Use the [viewer breakpoint controls](../../source/distribution/viewer/README.md#signal-breakpoints) to search or continue a live run.
 
 ## Displaying RAM
 

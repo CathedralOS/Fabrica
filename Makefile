@@ -65,6 +65,7 @@ test: all cartridges
 	cmp $(HANDHELD)/rocket.rom build/rocket.rom
 	node tests/cartridges.mjs build/cartridges/omega-program
 	node tests/cli.mjs $(FABRICA)
+	node tests/breakpoints.mjs $(FABRICA)
 	node tests/sprite_unit.mjs $(FABRICA)
 	node tests/sprites.mjs $(FABRICA)
 	node tests/display_bus.mjs $(FABRICA)
@@ -79,6 +80,7 @@ test: all cartridges
 
 test-viewer: demo
 	node tests/viewer.cjs
+	node tests/breakpoints.cjs build/sprites.html $(FABRICA)
 	node tests/sprites.cjs build/sprites.html
 	node tests/scrolling.cjs build/scrolling.html
 	node tests/live.cjs $(FABRICA) build/handheld.html

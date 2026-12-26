@@ -14,7 +14,7 @@ make demo
 
 Open **`build/sprites.html`** in a current browser. The file contains the circuit evaluator, cartridge and recorded signals. It works offline. Choose **Display**, **Live mode** and **Run**. Hold **WASD** to steer the ship through five diamonds. **X** restarts the board.
 
-To see how the [sprite hardware](library/video/README.md) detects contact, choose **Back to recording** and inspect `collision` before edge 890. The [sprite guide](samples/sprites/README.md) follows that pixel through the frame flag, CPU read and score update.
+To see how the [sprite hardware](library/video/README.md) detects contact, choose **Back to recording** and press **B**. Set a [breakpoint](source/distribution/viewer/README.md#signal-breakpoints) on `collision` with **Before edge** and **Rises**. Press **]** to jump to edge 890. The [sprite guide](samples/sprites/README.md) follows that pixel through the frame flag, CPU read and score update.
 
 For a smaller programmable handheld, open **`build/handheld.html`**. Choose **64 Hz**, then press **Home** and **Space** to watch the CPU draw a heart and invert it after a button press. Click a pixel to find the byte that controls it.
 

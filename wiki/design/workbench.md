@@ -6,6 +6,12 @@ A session owns one running instance of a checked circuit. The CLI, desktop and t
 
 The current [browser workbench](../../source/distribution/viewer/) can inspect traces, rerun a compiled circuit with different inputs or media and [run it continuously](../../source/distribution/viewer/README.md#live-mode) with interactive controls. The [CLI](trace.md) builds those files. Persistent project editing and the full session interface below remain design goals.
 
+## Running to a breakpoint
+
+The [Omega session](../../source/platform/session/breakpoint.omg) accepts a checked signal index, phase, condition and additional edge limit. It returns `MATCH` after committing the matching edge or `LIMIT` after consuming the budget. An error leaves the session state unchanged. Resuming from a completed edge keeps its two observations available for the next transition test.
+
+The [CLI](trace.md#stop-at-a-signal) uses this operation for bounded captures. The [viewer](../../source/distribution/viewer/README.md#signal-breakpoints) checks the same conditions against recorded samples or the WebAssembly evaluator. A live batch ends immediately on a match so RAM, registers and the final displayed sample agree.
+
 ## Session operations
 
 The following names describe responsibilities. They do not commit the project to a particular transport or API spelling.
