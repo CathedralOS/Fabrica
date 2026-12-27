@@ -23,6 +23,8 @@ TILES = samples/tiles
 INTERRUPTS = samples/interrupts
 THUMB = samples/thumb
 THUMB_DRIVES = --rom $(THUMB)/program.rom --raster screen.color screen.dot screen.line sample 240 160
+BLEND = samples/blend
+BLEND_DRIVES = --rom $(VRAM)/lake.rom --raster color lcd.dot lcd.line lcd.pixel 240 160
 VRAM = samples/framebuffer
 VRAM_DRIVES = --rom $(VRAM)/lake.rom --raster screen.color screen.dot screen.line screen.pixel 240 160
 DMA = samples/dma
@@ -94,8 +96,11 @@ demo: all
 	$(FABRICA) trace $(DMA)/board.fab $(DMA_DRIVES) --set 280896 night 1 --from 280897 --edges 282129 --playback source/distribution/viewer/index.html > build/dma_frame.html
 	$(FABRICA) trace $(VRAM)/board.fab $(VRAM_DRIVES) --edges 1232 --viewer source/distribution/viewer/index.html > build/framebuffer.html
 	$(FABRICA) trace $(VRAM)/board.fab $(VRAM_DRIVES) --set 197120 dusk 1 --from 280896 --edges 282128 --playback source/distribution/viewer/index.html > build/framebuffer_frame.html
+	$(FABRICA) trace $(BLEND)/board.fab $(BLEND_DRIVES) --edges 1232 --viewer source/distribution/viewer/index.html > build/blend.html
+	$(FABRICA) trace $(BLEND)/board.fab $(BLEND_DRIVES) --set 280895 right 1 --from 280896 --edges 282128 --playback source/distribution/viewer/index.html > build/blend_frame.html
 	$(FABRICA) trace $(THUMB)/board.fab $(THUMB_DRIVES) --edges 256 --viewer source/distribution/viewer/index.html > build/thumb.html
 	$(FABRICA) trace $(THUMB)/board.fab $(THUMB_DRIVES) --set 478016 action 1 --set 478040 action 0 --from 478000 --edges 478512 --playback source/distribution/viewer/index.html > build/thumb_key.html
+	@echo "Open build/blend.html to mix the two lake palettes or build/blend_frame.html to inspect a scanline."
 	@echo "Open build/thumb.html to boot the Thumb cartridge or build/thumb_key.html to inspect a key press."
 	@echo "Open build/framebuffer.html to draw into color video RAM or build/framebuffer_frame.html for the first line at dusk."
 	@echo "Open build/dma.html to run the DMA board or build/dma_frame.html to inspect the first line of the night scene."
@@ -128,6 +133,8 @@ test: all cartridges
 	node tests/dma.mjs $(FABRICA)
 	node tests/large_ram.mjs $(FABRICA)
 	node tests/framebuffer.mjs $(FABRICA)
+	node tests/multiply.mjs $(FABRICA)
+	node tests/blend.mjs $(FABRICA)
 	node tests/thumb_unit.mjs $(FABRICA)
 	node tests/thumb.mjs $(FABRICA)
 	node tests/sprite_unit.mjs $(FABRICA)
@@ -164,9 +171,11 @@ test-viewer: demo
 	node tests/dma.cjs $(FABRICA) build/dma.html build/dma_frame.html
 	node tests/large_ram.cjs $(FABRICA)
 	node tests/framebuffer.cjs $(FABRICA) build/framebuffer.html build/framebuffer_frame.html
+	node tests/blend.cjs build/blend.html build/blend_frame.html
 	node tests/thumb.cjs $(FABRICA) build/thumb.html build/thumb_key.html
 
 compare-omega: all
+	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh --unforced 2176 $(BLEND)/board.fab $(VRAM)/lake.rom
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh --unforced 282128 $(LCD)/board.fab $(LCD)/chart.rom
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh --unforced 282128 $(LCD)/color.fab $(LCD)/chart.rom
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh $(INTERRUPTS)/board.fab $(INTERRUPTS)/program.rom

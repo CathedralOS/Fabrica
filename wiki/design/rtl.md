@@ -26,7 +26,7 @@ For example, the eight bytes in the cartridge boot sample give `64'h000380020001
 
 ## Behavior
 
-All 20 [operations](artifact.md#operations) use unsigned signals. A slice emits an indexed part-select `a[low +: width]`. Concatenation emits `{a, b}` with the high bits on the left. Sized literals and equal-width arithmetic preserve wrapping. Shifts are logical and retain the entire shift count, so shifting by the operand width or more produces zero. Feedback passes through registers or RAM.
+All 21 [operations](artifact.md#operations) use unsigned signals. A slice emits an indexed part-select `a[low +: width]`. Concatenation emits `{a, b}` with the high bits on the left. Sized literals and equal-width arithmetic preserve wrapping. A multiply assigns `a * b` to an equally wide signal, retaining the low product bits. Shifts are logical and retain the entire shift count, so shifting by the operand width or more produces zero. Feedback passes through registers or RAM.
 
 A register starts at its declared literal and takes its next value with a nonblocking assignment at the rising edge. This requires a synthesis target that supports register power-up initialization. Reset, if present, is ordinary circuit logic. The wrapper supplies clock, input levels and cartridge data. The exported module includes no file access, delays, clock generator or display logic beyond what the circuit describes.
 
@@ -64,6 +64,8 @@ The [Thumb board](../../samples/thumb/README.md) runs for 1,024 edges. A delayed
 The [full-size RAM fixture](../../tests/rtl/large_ram.fab) writes address 65535 and wraps to zero. The [color framebuffer](../../samples/framebuffer/README.md) runs through the end of its first 38,400-word fill. The testbench starts from power-on and compares both phases across the final write.
 
 The [DMA board](../../samples/dma/README.md) runs for 7,000 edges. The test stalls a write, resets mid-transfer and starts a new copy from the night bank. It changes the bank input before the copy finishes and stalls the bus again while the LCD continues reading.
+
+The [color mixer](../../samples/blend/board.fab) checks both palettes across a frame boundary as the controls switch from a gradual transition to two full-strength layers.
 
 The [interrupt board](../../samples/interrupts/board.fab) runs for 1,024 edges through a raster split, two frame handlers, a suppressed raster request and reset during interrupt return.
 
