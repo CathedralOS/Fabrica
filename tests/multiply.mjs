@@ -5,7 +5,7 @@ import {execFileSync} from 'node:child_process';
 import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {readTrace} from './wire.cjs';
+import {readTrace, signalSlots} from './wire.cjs';
 
 const cli = process.argv[2] || 'build/omega-program';
 const dir = mkdtempSync(join(tmpdir(), 'fabrica-multiply-'));
@@ -35,7 +35,7 @@ try {
   writeFileSync(saved, execFileSync(cli, ['build', board]));
   const module = new WebAssembly.Module(execFileSync(cli, ['wasm', saved]));
   const {memory, init, step, stepHeld} = new WebAssembly.Instance(module).exports;
-  const slots = nodes.length <= 256 ? 256 : 1024;
+  const slots = signalSlots(nodes.length);
   const after = new Uint32Array(memory.buffer, 0, slots);
   const before = new Uint32Array(memory.buffer, slots * 4, slots);
   const low = (bits, value) => Number(BigInt.asUintN(bits, value));

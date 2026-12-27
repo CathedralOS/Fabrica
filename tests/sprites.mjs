@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
-import {readTrace} from './wire.cjs';
+import {readTrace, signalSlots} from './wire.cjs';
 
 const cli = process.argv[2] || 'build/omega-program';
 const board = 'samples/sprites/board.fab';
@@ -16,7 +16,7 @@ const index = Object.fromEntries(nodes.map((n, i) => [n.name, i]));
 const module = new WebAssembly.Module(execFileSync(cli, ['wasm', board]));
 const {memory, init, step} = new WebAssembly.Instance(module).exports;
 const values = new Uint32Array(memory.buffer);
-const stride = nodes.length > 256 ? 1024 : 256;
+const stride = signalSlots(nodes.length);
 new Uint8Array(memory.buffer, stride * 8, rom.length).set(rom);
 // Work RAM precedes the screen bank.
 const screen = new Uint32Array(memory.buffer, 8 * stride + rom.length + 256 * 4, 256);

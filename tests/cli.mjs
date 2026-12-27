@@ -17,7 +17,7 @@ const args = ['--edges', 30, '--rom', rom, '--set', 0, 'controls_reset', 1,
 const press = ['--set', 6, 'controls_button', 1];
 
 function invoke(expected, ...argv) {
-  const {status, error, stdout, stderr} = spawnSync(binary, argv.map(String));
+  const {status, error, stdout, stderr} = spawnSync(binary, argv.map(String), {maxBuffer: 4 * 1024 * 1024});
   if (error) throw error;
   assert.equal(status, expected, argv.join(' ') + '\n' + stderr);
   if (expected) {
@@ -47,7 +47,7 @@ function compareWasm(source, ...options) {
   const {wasm, media, inputs} = engine;
   assert.deepEqual(Buffer.from(wasm), run('wasm', source));
   const {memory, init, step, stepHeld} = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(wasm))).exports;
-  const stride = reference.nodes.length > 256 ? 1024 : 256;
+  const stride = wire.signalSlots(reference.nodes.length);
   const base = stride * 8 + (stride === 256 && media.length <= 256 ? 256 : 65536);
   const words = reference.nodes.reduce((n, node) =>
     n + (node.op === 'ram' ? 2 ** reference.nodes[node.args[0]].width : 0), 0);
@@ -174,10 +174,10 @@ try {
   reject('check', file('excess-ports.fab', ports(17)));
 
   // A short source can expand to the entire signal budget.
-  const unit = 'component Unit\nx 1 const 1\noutput x\nend\n';
+  const unit = 'component Unit\nx 1 const 1\ny 1 buf x\nz 1 buf y\nq 1 buf z\noutput q\nend\n';
   const instances = Array.from({length: 1024}, (_, i) => 'instance u'+i+' Unit').join('\n');
   const max = file('max.fab', unit + instances);
-  assert.equal(trace(max, '--edges', 1).nodes[1023].name, 'u1023.x');
+  assert.equal(trace(max, '--edges', 1).nodes[4095].name, 'u1023.q');
   reject('check', file('too-many.fab', unit + instances + '\ninstance extra Unit'));
 
 
@@ -222,6 +222,70 @@ try {
   assert.equal(firstWide[15], 1);
   corrupt(firstWide, 11, 1); // n257 is out of range
   corrupt(firstWide, 3, 49);
+
+  // FAB4 encodes four independent 16-bit references. Read the ROM through
+  // the new memory layout, then feed the value to a high-index RAM port.
+  const large = Array.from({length: 4096}, (_, i) => 'n'+i+' 1 const 0');
+  large[0] = 'n0 8 ram n1024 n2048 n3072 n4095';
+  large[1] = 'n1 32 reg 4294967295 n1';
+  large[1024] = 'n1024 1 input';
+  large[2048] = 'n2048 1 input';
+  large[3072] = 'n3072 8 rom n2048';
+  large[4095] = 'n4095 1 input';
+  const huge = file('4096.fab', large.join('\n'));
+  const packed = run('build', huge);
+  assert.equal(packed.length, 196616);
+  assert.equal(packed.toString('ascii', 0, 4), 'FAB4');
+  assert.deepEqual([...packed.subarray(11, 20)], [0,0,4,0,8,0,12,255,15]);
+  const restored = file('4096.fabc', packed);
+  assert.deepEqual(run('build', restored), packed);
+  for (const target of ['omega', 'verilog', 'wasm'])
+    assert.deepEqual(run(target, restored), run(target, huge));
+  const drives = ['--edges', 5, '--rom', file('colors.rom', Buffer.of(0x5a, 0xa5)),
+    '--set', 0, 'n4095', 1, '--set', 1, 'n2048', 1, '--set', 2, 'n1024', 1];
+  assert.deepEqual(run('trace', huge, ...drives), run('trace', restored, ...drives));
+  const fullRun = trace(restored, ...drives);
+  assert.deepEqual(fullRun.nodes[0].args, [1024,2048,3072,4095]);
+  assert.deepEqual(fullRun.edges.map(e => e.after[0]), [0,0x5a,0xa5,0xa5,0xa5]);
+  assert.equal(fullRun.edges[0].after[1], 0xffffffff);
+  compareWasm(restored, ...drives);
+  corrupt(packed, 3, 51);   // FAB3 cannot carry a 4,096-node board.
+  corrupt(packed, 11, 1);   // reserved byte
+  corrupt(packed, 13, 16);  // operand index 4096
+  corrupt(packed, 55, 1);   // name padding
+  corrupt(packed, 8+48+7, 1); // unused high byte of b
+  reject('check', file('truncated-large.fabc', packed.subarray(0, -1)));
+  reject('check', file('long-large.fabc', Buffer.concat([packed, Buffer.of(0)])));
+  large[0] = 'n0 1 buf n1024';
+  const smallest = run('build', file('1025.fab', large.slice(0, 1025).join('\n')));
+  assert.equal(smallest.toString('ascii', 0, 4), 'FAB4');
+  corrupt(smallest, 12, 1); // operand 1025
+  const wrong = Buffer.from(smallest.subarray(0, -48));
+  wrong.writeUInt32LE(1024, 4);
+  wrong.writeUInt16LE(1, 12);
+  reject('check', file('noncanonical.fabc', wrong));
+
+  // Two independent Thumb cores. A stalled store commits exactly once.
+  // Their first disagreeing store must never reach the history buffer.
+  const lockstep = 'samples/lockstep/board.fab';
+  const sequence = ['--edges', 40, '--panel', 'counters', 16, 2,
+    '--set', 5, 'stall', 1, '--set', 8, 'stall', 0,
+    '--set', 15, 'inject', 1, '--set', 16, 'inject', 0,
+    '--set', 20, 'reset', 1, '--set', 21, 'reset', 0];
+  const lockRun = trace(lockstep, ...sequence);
+  const lockPins = Object.fromEntries(lockRun.nodes.map((node, i) => [node.name, i]));
+  assert.ok(lockPins.counters > 1023);
+  assert.equal(lockRun.edges[16].before[lockPins['primary.r0']], 4);
+  assert.equal(lockRun.edges[16].before[lockPins['shadow.r0']], 3);
+  for (const {edge, before, after} of lockRun.edges) {
+    assert.equal(before[lockPins.mismatch], +(edge >= 16 && edge < 20));
+    assert.equal(after[lockPins.failed], +(edge >= 16 && edge < 20));
+  }
+  assert.deepEqual(lockRun.edges.filter(row => row.before[lockPins.write]).map(row => row.edge),
+    [1, 8, 12, 22, 26, 30, 34, 38]);
+  assert.deepEqual(trace(lockstep, ...sequence, '--from', 21).words,
+    [1, 2, 3, ...Array(13).fill(0)]);
+  compareWasm(lockstep, ...sequence);
 
   // Preserve the declared width of the low field, even when it is zero.
   // Reversing the two fields rotates a 32-bit word left by one bit.
@@ -418,10 +482,19 @@ try {
   assert.deepEqual(trace(feedback, '--edges', 6).edges.map(e => e.after[3]), [0, 1, 1, 2, 2, 3]);
   compareWasm(feedback);
 
-  // Maximum node count, many independent banks. No implicit ROM or drivers.
+  // Maximum FAB3 node count, many independent banks. No implicit ROM or drivers.
   const many = Array.from({length: 1023}, (_, i) => 'bank'+i+' 1 ram x x x x');
   compareWasm(file('many.fab', ['x 1 input', ...many].join('\n')),
     '--set', 0, 'x', 1, '--edges', 3);
+
+  // Use all 4,096 signals with 3,968 independent RAM banks. This stresses
+  // code size, RAM offsets and the viewer's embedded engine record.
+  const bankRows = many.slice(0, 31);
+  const blocks = Array.from({length: 127}, (_, i) => 'instance group'+i+' Block x');
+  const dense = file('dense.fab', ['component Block', 'x 1 input', ...bankRows,
+    'output bank0', 'end', 'x 1 input', ...blocks, ...bankRows].join('\n'));
+  compareWasm(dense, '--set', 0, 'x', 1, '--edges', 3);
+  for (const target of ['omega', 'verilog']) assert.ok(run(target, dense).length);
   compareWasm(counter, '--set', 10, 'reset', 1, '--set', 11, 'reset', 0);
   const ramp = file('ramp.rom', Uint8Array.from({length: 256}, (_, i) => i));
   const shifts = [0, 1, 2, 3, 4, 31, 32, 33, 2**31, 2**32-1];

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
-import {readTrace} from './wire.cjs';
+import {readTrace, signalSlots} from './wire.cjs';
 
 const cli = process.argv[2] || 'build/omega-program';
 const board = 'samples/gba_lcd/board.fab';
@@ -59,7 +59,7 @@ for (const window of windows) {
 
 const wasm = new WebAssembly.Module(execFileSync(cli, ['wasm', board]));
 const {memory, init, step} = new WebAssembly.Instance(wasm).exports;
-const slots = nodes.length <= 256 ? 256 : 1024;
+const slots = signalSlots(nodes.length);
 const after = new Uint32Array(memory.buffer, 0, slots);
 const before = new Uint32Array(memory.buffer, slots * 4, slots);
 new Uint8Array(memory.buffer, slots * 8, chart.length).set(chart);

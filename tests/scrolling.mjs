@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
-import {readTrace} from './wire.cjs';
+import {readTrace, signalSlots} from './wire.cjs';
 
 const cli = process.argv[2] || 'build/omega-program';
 const sample = process.argv[3] ?? 'scrolling';
@@ -36,7 +36,7 @@ function run(count, events) {
   for (const [edge, name, value] of events) args.push('--set', String(edge), name, String(value));
   const trace = readTrace(execFileSync(cli, args, {maxBuffer: 8 * 1024 * 1024}));
   const index = Object.fromEntries(trace.nodes.map((node, i) => [node.name, i]));
-  const stride = trace.nodes.length > 256 ? 1024 : 256;
+  const stride = signalSlots(trace.nodes.length);
   new Uint8Array(memory.buffer, 8 * stride, rom.length).set(rom);
   init();
   let drive = 0;
