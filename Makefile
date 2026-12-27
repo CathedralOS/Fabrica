@@ -102,7 +102,7 @@ test-counter: counter-preview
 FLASHLIGHT = samples/flashlight
 FLASHLIGHT_OUT = build/flashlight
 
-.PHONY: flashlight-preview flashlight-catalog test-catalog-psi test-flashlight
+.PHONY: flashlight-preview flashlight-catalog flashlight-replay test-catalog-psi test-flashlight
 
 flashlight-catalog:
 	"$(OMEGA)" build --target linux_x86_64 --build-dir $(FLASHLIGHT_OUT)/catalog $(FLASHLIGHT)/catalog/build.omg
@@ -125,12 +125,19 @@ flashlight-preview: all flashlight-catalog
 	node $(FLASHLIGHT)/print.mjs $(FLASHLIGHT_OUT)/browser/out/flashlight.wasm build/flashlight.3mf
 	node $(FLASHLIGHT)/publish.mjs $(FLASHLIGHT_OUT) > build/flashlight.html
 
-test-flashlight: flashlight-preview
+flashlight-replay: all
+	mkdir -p $(FLASHLIGHT_OUT)/replay
+	$(FABRICA) omega $(FLASHLIGHT)/controller.fab > $(FLASHLIGHT_OUT)/replay/controller.omg
+	cp $(FLASHLIGHT)/device.omg $(FLASHLIGHT)/replay.omg $(FLASHLIGHT)/replay_main.omg $(FLASHLIGHT_OUT)/replay/
+	cp $(FLASHLIGHT)/replay_build.omg $(FLASHLIGHT_OUT)/replay/build.omg
+	"$(OMEGA)" build --target linux_x86_64 --build-dir $(FLASHLIGHT_OUT)/replay/out $(FLASHLIGHT_OUT)/replay/build.omg
+
+test-flashlight: flashlight-preview flashlight-replay
 	"$(OMEGA)" run $(FLASHLIGHT)/catalog/build.omg > $(FLASHLIGHT_OUT)/interpreted.fic
 	cmp $(FLASHLIGHT_OUT)/components.fic $(FLASHLIGHT_OUT)/interpreted.fic
 	node tests/catalog.cjs $(FLASHLIGHT_OUT)/components.fic
 	node tests/flashlight-locations.cjs $(FLASHLIGHT_OUT)
-	cp $(FLASHLIGHT_OUT)/browser/controller.omg $(FLASHLIGHT)/device.omg $(FLASHLIGHT)/housing.omg $(FLASHLIGHT)/verify.omg $(FLASHLIGHT_OUT)/verify/
+	cp $(FLASHLIGHT_OUT)/browser/controller.omg $(FLASHLIGHT)/device.omg $(FLASHLIGHT)/housing.omg $(FLASHLIGHT)/replay.omg $(FLASHLIGHT)/verify.omg $(FLASHLIGHT_OUT)/verify/
 	cp $(FLASHLIGHT)/verify_build.omg $(FLASHLIGHT_OUT)/verify/build.omg
 	"$(OMEGA)" build --target linux_x86_64 --build-dir $(FLASHLIGHT_OUT)/verify/out $(FLASHLIGHT_OUT)/verify/build.omg
 	$(FLASHLIGHT_OUT)/verify/out/omega-program
@@ -138,6 +145,7 @@ test-flashlight: flashlight-preview
 	"$(OMEGA)" --emit-psi $(FLASHLIGHT_OUT)/verify/check.psi $(FLASHLIGHT_OUT)/verify/build.omg
 	"$(OMEGA)" run $(FLASHLIGHT_OUT)/verify/check.psi
 	node tests/flashlight.mjs $(FABRICA) $(FLASHLIGHT_OUT)
+	node tests/replay.cjs $(FLASHLIGHT_OUT)
 	node tests/housing.mjs $(FLASHLIGHT_OUT)/browser/out/flashlight.wasm
 	python3 tests/flashlight_print.py build/flashlight.3mf
 
@@ -299,6 +307,7 @@ test: all cartridges
 test-viewer: demo test-counter test-flashlight
 	node tests/inspector.cjs
 	node tests/flashlight.cjs build/flashlight.html
+	node tests/flashlight-replay.cjs build/flashlight.html
 	node tests/trackpad.cjs build/flashlight.html
 	node tests/counter.cjs build/counter.html
 	FABRICA="$(FABRICA)" node tests/viewer.cjs

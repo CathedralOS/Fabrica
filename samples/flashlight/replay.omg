@@ -1,0 +1,100 @@
+// FLR1 records one contiguous window. Only the first edge has an explicit
+// predecessor. Later edges always use the state computed by the device.
+use device.omg;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/wire/compact_binary.omg as compact;
+use {omega}/language/core/wire/wire.omg;
+
+public data Result [copy] {
+    valid: bool8;
+    failed_tick: u64;
+    tick: u64;
+    word: u32;
+    count: u64;
+}
+
+const LAST_TICK: u64 = 4294967295u64;
+
+data Scalar {
+    value: u64;
+    next: u64;
+}
+
+machine scalar(
+    bytes: @[u8],
+    start: u64,
+    number: u64
+) -> Scalar {
+    let field: |wire|::UnsignedRead = |compact|::read_scalar_field(bytes, start, number);
+    transition field {
+        |wire|::UnsignedRead::Read { value, next } -> Scalar { value: value, next: next },
+        _ -> Scalar { .. }
+    }
+}
+
+public machine verify(
+    bytes: @[u8]
+) -> Result {
+    // Era zero has exactly one canonical byte.
+    let magic: bool8 = bytes.length >= 5 && |slice|::bytes_equal(@bytes[..4], "FLR1") && bytes[4] == 0u8;
+    let first: Scalar = scalar(bytes, 5, 0);
+    let cursor: Scalar = scalar(bytes, first.next, 1);
+    let retained: Scalar = scalar(bytes, cursor.next, 2);
+    let header: bool8 = magic && first.next > 0 && cursor.next > 0 && retained.next > 0;
+    let edges: @[u8] = match |compact|::read_blob_field(bytes, retained.next, 3) {
+        |wire|::BlobRead::Read { value, next } ->
+            match next == bytes.length {
+                true -> value,
+                false -> ""
+            },
+        _ -> ""
+    };
+    let count: u64 = edges.length / 3;
+    let complete: bool8 = edges.length % 3 == 0 && edges.length >= 3 && count <= 4096 && cursor.value < 4096 && cursor.value < count;
+    let initial: bool8 = retained.value < 8 && (first.value != 1 || retained.value == 0);
+    let verified: Result = match header && complete && initial && first.value > 0 && first.value <= LAST_TICK {
+        true -> {
+            let result: Result = Result {
+                valid: true,
+                tick: first.value + cursor.value,
+                count: count,
+                ..
+            };
+            match first.value + count - 1 <= LAST_TICK {
+                true -> replay(edges, first.value, retained.value as u32, result),
+                false -> Result { .. }
+            }
+        },
+        false -> Result { .. }
+    };
+    verified
+}
+
+machine replay(
+    edges: @[u8],
+    tick: u64,
+    retained: u32,
+    result: Result
+) -> Result
+    requires edges.length >= 3 && tick <= LAST_TICK
+    terminates by edges.length
+{
+    let packed: u32 = edges[0] as u32;
+    // The switch receives every upper bit. A reserved bit or cell code 3
+    // therefore fails device validation instead of silently losing data.
+    let word: u32 = |device|::advance(retained, packed & 3u32, (packed >> 2u32) & 3u32, packed >> 4u32, edges[1] as u32);
+    // Keep the first mismatch, but check the rest of the window for malformed
+    // inputs. A failed result never exposes an unverified cursor or prefix.
+    let next: Result = match {
+        !result.valid -> result,
+        word != (edges[2] as u32) -> Result { failed_tick: tick, .. },
+        tick == result.tick -> Result { valid: true, tick: tick, word: word, count: result.count, .. },
+        _ -> result
+    };
+    transition {
+        word == |device|::INVALID -> Result { .. },
+        edges.length == 3 -> next,
+        edges.length < 6 || tick == LAST_TICK -> Result { .. },
+        _ -> replay(@edges[3..], tick + 1, word & 7u32, next)
+    }
+}

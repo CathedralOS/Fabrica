@@ -76,7 +76,9 @@ For a [long run](trace.md#record-part-of-a-long-run) with a known end, the CLI s
 
 During an interval the simulator works on a private copy of the machine. It scans the input log on entry and whenever a drive is due. That scan applies simultaneous drives in insertion order and finds the next scheduled edge. Only a successful interval publishes its final state.
 
-A recording describes observations. Restoring an executable session also requires trusted code, media and a compatible machine state. Opening a recording always switches to playback.
+A circuit trace describes observations. Opening a trace always switches to playback. Restoring an executable session also requires trusted code, media and a compatible machine state.
+
+The [flashlight replay](../../samples/flashlight/README.md#save-and-verify-a-replay) stores a checkpoint, physical inputs, image bytes and expected observations for the retained interval. The receiving application supplies its own device model. The browser recomputes every step under both Wasm implementations before publishing any restored state. The native Omega verifier runs the same device adapter headlessly. Changing a physical input after restoration forks at the saved step. The recording carries no executable modules.
 
 ## Session operations
 
