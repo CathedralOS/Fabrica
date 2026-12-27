@@ -99,7 +99,7 @@ demo: all
 	$(FABRICA) trace $(BLEND)/board.fab $(BLEND_DRIVES) --edges 1232 --viewer source/distribution/viewer/index.html > build/blend.html
 	$(FABRICA) trace $(BLEND)/board.fab $(BLEND_DRIVES) --set 280895 right 1 --from 280896 --edges 282128 --playback source/distribution/viewer/index.html > build/blend_frame.html
 	$(FABRICA) trace $(THUMB)/board.fab $(THUMB_DRIVES) --edges 256 --viewer source/distribution/viewer/index.html > build/thumb.html
-	$(FABRICA) trace $(THUMB)/board.fab $(THUMB_DRIVES) --set 478016 action 1 --set 478016 right 1 --set 478048 action 0 --set 478048 right 0 --from 478000 --edges 478512 --playback source/distribution/viewer/index.html > build/thumb_key.html
+	$(FABRICA) trace $(THUMB)/board.fab $(THUMB_DRIVES) --set 478017 action 1 --set 478017 right 1 --set 478049 action 0 --set 478049 right 0 --from 478000 --edges 478512 --playback source/distribution/viewer/index.html > build/thumb_key.html
 	@echo "Open build/blend.html to mix the two lake palettes or build/blend_frame.html to inspect a scanline."
 	@echo "Open build/thumb.html to boot the Thumb cartridge or build/thumb_key.html to inspect a key press."
 	@echo "Open build/framebuffer.html to draw into color video RAM or build/framebuffer_frame.html for the first line at dusk."

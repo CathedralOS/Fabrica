@@ -186,7 +186,7 @@ def large_cartridge(tools):
         compare(tools, source, rom, len(addresses), events)
 
 
-def thumb_alu(tools):
+def thumb_core(tools):
     # With ready held low, ALU instructions must still retire. Seed
     # r3 = 0x80000001 and vary the register shift count around 32.
     program = [0x2301, 0x07DB, 0x3301]
@@ -200,6 +200,14 @@ def thumb_alu(tools):
             program.extend([0x0018, 0x4008 | (op << 6)])
     # INT_MAX plus carry, then borrow back across the signed boundary.
     program.extend([0x2001, 0x07C0, 0x3801, 0x4150, 0x4190])
+    # Save the outer link, call backwards, return twice, then read PC,
+    # write SP and update the flags with a high-register comparison.
+    program.extend([
+        0xF000, 0xF80E, 0x46F0, 0xF7FF, 0xFFFA, 0x4770, 0x4740,
+        0x46F9, 0x46CD, 0x44C5, 0x45CD, 0x46EF,
+    ])
+    # A BX to an ARM address faults. The next call cannot change LR or PC.
+    program.extend([0x2002, 0x4700, 0xF000, 0xF801])
     compare(tools, ROOT / "tests/thumb_unit.fab", None, len(program),
             [(tick, "instruction", word) for tick, word in enumerate(program)])
 
@@ -329,7 +337,7 @@ def main():
     compare(tools, framebuffer / "board.fab", framebuffer / "lake.rom",
             38416, [], first=38368)
 
-    thumb_alu(tools)
+    thumb_core(tools)
     thumb_cartridge(tools)
 
 

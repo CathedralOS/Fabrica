@@ -29,21 +29,41 @@ const grayscale = splash.map(pixel => ((pixel >> 5) & 31) * 0x421);
 assert.deepEqual(pixels, splash);
 assert.deepEqual(words.slice(0, 38400), splash);
 const key = edges.find(row => row.before[id.action] && row.before[id['cpu.load']] && row.before[id.at_keys]);
-assert.equal(key.edge, 478016);
+assert.equal(key.edge, 478017);
+assert.equal(key.before[id['cpu.pc']], 0x08000040);
 assert.equal(key.before[id.right], 1);
 assert.equal(key.after[id['cpu.r4']], 0x3ee);
 const at = edge => edges[edge - edges[0].edge];
 // TST sets Z without losing the direction bit needed by the drawing loop.
-assert.equal(at(478017).after[id['cpu.z']], 1);
-assert.equal(at(478017).after[id['cpu.r4']], 0x3ee);
-assert.equal(at(478020).after[id['cpu.r6']], 0x8000);
-assert.equal(at(478024).after[id['cpu.r7']], 0x421);
-const multiply = at(478047);
+assert.equal(at(478018).after[id['cpu.z']], 1);
+assert.equal(at(478018).after[id['cpu.r4']], 0x3ee);
+assert.equal(at(478021).after[id['cpu.r6']], 0x8000);
+assert.equal(at(478025).after[id['cpu.r7']], 0x421);
+// Follow both halfwords of each BL, the nested BX LR and the outer BX r8.
+// The first run has just one pixel, so the store loop falls through.
+const path = [0x24, 0x26, 0x5e, 0x60, 0x62, 0x64, 0x66, 0x72, 0x74,
+  0x76, 0x78, 0x68, 0x6a, 0x6c, 0x6e, 0x70, 0x28];
+for (let i = 0; i + 1 < path.length; i++) {
+  const row = at(478044 + i);
+  assert.equal(row.before[id['cpu.pc']], 0x08000000 + path[i]);
+  assert.equal(row.after[id['cpu.pc']], 0x08000000 + path[i + 1]);
+  if (row.edge >= 478046) assert.equal(row.after[id['cpu.r8']], 0x08000029);
+}
+assert.equal(at(478044).after[id['cpu.r14']], 0x08000028);
+assert.equal(at(478049).after[id['cpu.r14']], 0x08000068);
+assert.equal(at(478045).after[id['cpu.r14']], 0x08000029);
+assert.equal(at(478050).after[id['cpu.r14']], 0x08000069);
+assert.equal(at(478054).before[id['cpu.r14']], 0x08000069);
+const multiply = at(478053);
 assert.equal(multiply.before[id['cpu.r5']], 0x1c);
 assert.equal(multiply.after[id['cpu.r5']], 0x739c);
-const store = edges.find(row => row.before[id.write]);
-assert.equal(store.edge, 478048);
-assert.equal(store.before[id.color], 0x739c);
+const stores = edges.filter(row => row.before[id.write]);
+assert.equal(stores[0].edge, 478055);
+for (const [i, {before}] of stores.entries()) {
+  assert.equal(before[id['cpu.pc']], 0x08000068);
+  assert.equal(before[id.address], i);
+  assert.equal(before[id.color], ((rocket[i] >> 5) & 31) * 0x421);
+}
 
 async function panel(page, expected) {
   const actual = await page.locator('#framebuffer').evaluate(c => {
