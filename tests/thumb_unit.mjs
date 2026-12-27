@@ -107,9 +107,9 @@ function registerAlu(s, kind, rd, rs) {
   if (kind !== 8 && kind !== 10 && kind !== 11) s[rd] = result >>> 0; // TST, CMP, CMN
 }
 
-function execute(s, {instruction, reset, ready, read_data}) {
+function execute(s, {instruction, reset, ready, read_data, hold}) {
   if (reset) return Object.assign(s, initial, {pending: null});
-  if (s.fault) return;
+  if (hold || s.fault) return;
   const op = s.pending?.op ?? instruction;
   const bus = transfer(s, op);
   const group = op >> 11, rd = reg(op), rs = s[reg(op >> 3)];
@@ -216,7 +216,7 @@ function execute(s, {instruction, reset, ready, read_data}) {
   s.pc = next >>> 0;
 }
 
-const issue = (instruction, ready = 1, read_data = 0, reset = 0) => ({instruction, ready, read_data, reset});
+const issue = (instruction, ready = 1, read_data = 0, reset = 0) => ({instruction, ready, read_data, reset, hold: 0});
 const restart = issue(0x8000, 1, 0, 1);
 const cycles = [];
 const program = (...words) => cycles.push(...words.map(op => issue(op)));
@@ -283,7 +283,8 @@ function check(values, s, pins, phase) {
   }
   for (const name of registers) expect(name, s[name]);
   const bus = transfer(s, op);
-  const valid = bus?.aligned && !pins.reset && !s.fault;
+  const valid = bus?.aligned && !pins.reset && !pins.hold && !s.fault;
+  if (pins.hold) expect('cpu.retire', 0);
   const second = s.pending?.low !== undefined;
   expect('second', Number(second));
   expect('load', valid && bus.load ? 1 : 0);
@@ -300,6 +301,14 @@ function check(values, s, pins, phase) {
 function tick(s, pins, trace) {
   for (const name in pins) after[index[name]] = pins[name];
   step();
+  if (pins.hold) {
+    // Check internal state too, including the halfword, list mask and cursor.
+    nodes.forEach(({op, name, literal}, i) => {
+      if (op !== 'reg') return;
+      assert.equal(after[i], pins.reset ? literal : before[i], 'Wasm hold ' + name);
+      if (trace) assert.equal(trace.after[i], pins.reset ? literal : trace.before[i], 'native hold ' + name);
+    });
+  }
   if (trace) check(trace.before, s, pins, 'native before ' + trace.edge);
   check(before, s, pins, 'Wasm before');
   execute(s, pins);
@@ -318,6 +327,29 @@ function acceptedStores(samples) {
     .map(({before: v}) => [v[index.address], v[index.data]]);
 }
 compare(cycles, edges);
+
+// The DMA controller can take the bus even when ready is high. Vary fetch
+// and read data during the hold to expose any accidental CPU progress.
+const held = (op, ready = 1) => ({...issue(op, ready, 0xdead), hold: 1});
+const heldReset = {...restart, hold: 1};
+const dma = [
+  issue(0x3801), held(0x3001), held(0xf000, 0), held(0xde00), issue(0x3001),
+  held(0x7001), held(0x7801), held(0x8001), held(0x8801),
+  // LDR r1,[r0]. Hold before either half, including a wait for the high half.
+  held(0x6801), issue(0x6801, 1, 0x5678), held(0xde00), issue(0x8000, 0),
+  held(0x2001, 0), held(0xde00), issue(0xde00, 1, 0x1234),
+  // STMIA r3!,{r1,r2}. Suspend between words and on both upper halves.
+  issue(0x222a), issue(0xc306), held(0xde00), issue(0xde00),
+  held(0xde00), issue(0xde00), held(0xde00), issue(0xde00),
+  // Reset wins over hold halfway through the final word of LDMIA.
+  issue(0xcb06, 1, 1), issue(0xde00, 1, 2), issue(0xde00, 1, 3),
+  held(0xde00), heldReset, issue(0x2001),
+  // A held unaligned access cannot fault. A real fault survives a hold.
+  held(0x8801), issue(0x2109), issue(0xde00), held(0x2000), heldReset, issue(0x2201)
+];
+const dmaEdges = trace(dma).edges;
+compare(dma, dmaEdges);
+assert.deepEqual(acceptedStores(dmaEdges), [[0, 0x5678], [2, 0x1234], [4, 42], [6, 0]]);
 
 const high = (kind, dst, src) => 0x4400 | (kind << 8) | ((dst & 8) << 4) | (src << 3) | (dst & 7);
 // BL to +0x20, save LR in r8, BL to +0x40, then return twice with BX LR.

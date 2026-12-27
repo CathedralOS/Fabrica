@@ -65,6 +65,8 @@ The [Thumb core](../../tests/thumb_unit.fab) starts with 160 edges with the memo
 
 The [display status circuit](../../tests/gba_status.fab) compares lines around entry into VBlank with a simultaneous match on line 160 and an enable write. The [road cartridge](../../samples/thumb/road.md) compares both phases of edges 76376 through 78047 across a line match, the first HBlank request and a nine-clock stall on the acknowledgement.
 
+The [DMA3 fixture](../../tests/gba_dma3.fab) transfers two words with stalls on a read and a write, then resets partway through a new transfer. The [train cartridge](../../samples/thumb/train.md) compares edges 240632 through 241167 across the last row of the first panorama. A six-clock stall delays the final write, processor release and interrupt.
+
 The [keypad fixture](../../tests/gba_keypad.fab) programs KEYCNT one byte at a time and acknowledges IF while A+B remain held. The [keypad cartridge](../../samples/thumb/keypad.md) compares edges 244992 through 245127 with four buttons held and the IF store stalled for six clocks.
 
 The [timer cartridge](../../samples/thumb/scope.md) runs through edge 247519. Starting at edge 247168, the comparison covers the first four-way overflow and a six-clock stall on the IF acknowledgement. Separate test circuits exercise the [timers](../../tests/gba_timers.fab) at the slowest divider and the [interrupt controller](../../tests/gba_irq.fab) with concurrent requests and byte writes.

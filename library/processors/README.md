@@ -92,7 +92,9 @@ The core follows ARM7TDMI behavior when the list includes Rb.
 
 ### Memory and faults
 
-Connect the inputs in order as `reset` (1 bit), `instruction` (16), `ready` (1) and `read_data` (16). The core drives a 32-bit byte `address` and asserts either `load` or `store`. On each rising edge with `ready` high, accept one 16-bit transfer. For a load, present that halfword on `read_data`. For a store, write `data` only when `store` and `ready` are both high. Non-memory instructions ignore `ready`.
+Connect the inputs of `Thumb` in order as `reset` (1 bit), `instruction` (16), `ready` (1) and `read_data` (16). The core drives a 32-bit byte `address` and asserts either `load` or `store`. On each rising edge with a request and `ready` high, accept one 16-bit transfer. For a load, present that halfword on `read_data`. For a store, write `data` only when `store` and `ready` are both high. Non-memory instructions ignore `ready`.
+
+On a shared bus, use `ThumbWithHold` with an additional one-bit `hold` input after `read_data`. Assert it to give the bus to another device such as [DMA3](../bus/README.md#gba-dma3). While held, `load`, `store` and `byte` are low. No instruction retires, even with `ready` high. All processor state stays intact, including flags, faults, partially loaded words and register lists. On release, supply the instruction at the unchanged PC and resume any pending transfer. Synchronous reset takes priority over hold. The four-input `Thumb` component wraps the same core with `hold` tied low.
 
 | Form | Starting byte address |
 | --- | --- |

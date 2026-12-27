@@ -6,7 +6,7 @@ The cartridge checks its work RAM, reads a compressed picture from ROM, writes 3
 
 ![The startup screen and keypad load at edge 478018.](boot.png)
 
-Three more cartridges use the same board to [test all ten buttons](keypad.md), [plot its four hardware timers](scope.md) and [draw a road during each scan](road.md).
+Four more cartridges use the same board to [scroll a landscape with DMA3](train.md), [test all ten buttons](keypad.md), [plot its four hardware timers](scope.md) and [draw a road during each scan](road.md).
 
 ## Run it
 
@@ -131,6 +131,7 @@ Each run is a 16-bit count and a 16-bit color, both little-endian. A zero word e
 | `04000000–04000001` | Read or write display control. A byte write preserves the other byte. The board samples pixels only for `0403`, mode 3 with BG2 enabled. |
 | `04000004–04000005` | Read live [LCD flags](../../library/video/README.md#display-status-and-interrupt-requests) and configure interrupt enables and the compare line (DISPSTAT). |
 | `04000006–04000007` | Read the current LCD line, 0–227 (VCOUNT). |
+| `040000D4–040000DF` | Program [DMA3](../../library/bus/README.md#gba-dma3) to copy halfwords or words over the data bus. |
 | `04000100–0400010F` | Read counts and configure the [four timers](../../library/timing/README.md#gba-timers). |
 | `04000130–04000131` | Read the ten active-low [buttons](keypad.md#controls) in KEYINPUT. |
 | `04000132–04000133` | Select buttons and configure [keypad interrupts](../../library/bus/README.md#gba-keypad) in KEYCNT. |
@@ -139,5 +140,7 @@ Each run is a 16-bit count and a 16-bit color, both little-endian. A zero word e
 | `08000000–0800FFFF` | Fetch instructions or read cartridge data. |
 
 Unmapped data reads, including reads from the write-only video window, return zero. Unmapped stores have no effect. An out-of-range instruction fetch supplies the unsupported encoding `DE00`, which raises `cpu.fault`.
+
+While `dma.busy` is high the DMA controller owns the data bus. It can read the cartridge and work RAM and write work RAM and video RAM. Unmapped reads return zero. DMA cannot access I/O registers. The [processor](../../library/processors/README.md#thumb) holds all state until the last write completes. The timers, keypad and LCD continue to run. A stalled DMA write keeps its destination and data until the bus accepts it. See the [train recording](train.md#follow-the-final-write).
 
 The board uses a subset of ARMv4T Thumb, selected Game Boy Advance addresses and [LCD timing](../gba_lcd/README.md#timing). It starts in Thumb state at the cartridge base and has separate instruction and data ports. A long call takes two clocks. A [word transfer](../../library/processors/README.md#memory-and-faults) takes two accepted bus cycles. A register list takes two accepted cycles per register. Other supported instructions take one clock plus any wait states. A complete GBA boot would also require a BIOS, ARM state, more instructions and peripherals, and accurate pipeline and bus timing.
