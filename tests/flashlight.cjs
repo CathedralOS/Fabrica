@@ -11,10 +11,16 @@ async function test(page, html) {
   const el = (id) => page.locator('#' + id);
   const text = (id) => el(id).textContent();
   const click = (id) => el(id).click();
+  page.setDefaultTimeout(6000);
+  const tree = (id) => page.locator('[data-node="' + id + '"] > .tree-line');
+  const choose = (id) => tree(id).click();
+  const selection = () => el('details').getAttribute('data-selection');
+  const scope = () => el('diagram').getAttribute('data-scope');
   const snapshot = () =>
-    page.evaluate(() =>
-      ['reset', 'pc', 'pin', 'led', 'tick'].map((id) => document.getElementById(id).textContent).join(' '),
-    );
+    page.evaluate(() => {
+      const { reset, pc, pin, led } = flashlight.inspect();
+      return [reset, pc, pin, led ? 'On' : 'Off', document.getElementById('tick').textContent].join(' ');
+    });
   const load = async (bytes) => {
     await el('file').setInputFiles({
       name: 'image.bin',
@@ -25,10 +31,58 @@ async function test(page, html) {
   assert.equal(await text('status'), 'Wasm outputs agree');
   assert.equal(await snapshot(), '0 1 1 On 1 / 1');
   await page.waitForFunction(() => document.getElementById('scene').width > 300);
-  const first = await el('scene').screenshot();
+  const scene = el('scene');
+  // Sample just the rendered model. Hovering a toolbar button over the
+  // canvas changes a page screenshot even when the camera is identical.
+  const frame = async () => Buffer.from(await scene.evaluate(async canvas => {
+    await new Promise(done => requestAnimationFrame(done));
+    const sample = document.createElement('canvas');
+    sample.width = 160;
+    sample.height = 100;
+    const ctx = sample.getContext('2d');
+    ctx.drawImage(canvas, 0, 0, 160, 100);
+    return [...ctx.getImageData(0, 0, 160, 100).data];
+  }));
+  const first = await frame();
+  const bounds = await scene.boundingBox();
+  const x = bounds.x + bounds.width / 2,
+    y = bounds.y + bounds.height / 2;
+  // View gestures over the model must never actuate it.
+  for (const [button, alt] of [
+    ['left', true],
+    ['middle', false],
+    ['right', false],
+    ['right', true],
+    ['left', false],
+  ]) {
+    await page.mouse.move(x, y);
+    if (alt) await page.keyboard.down('Alt');
+    await page.mouse.down({ button });
+    await page.mouse.move(x + 32, y + 20, { steps: 3 });
+    await page.mouse.up({ button });
+    if (alt) await page.keyboard.up('Alt');
+    assert.ok(!(await frame()).equals(first), 'camera drag ' + button);
+    await click('home');
+  }
+  await page.mouse.move(x, y);
+  await page.mouse.down({ button: 'right' });
+  await page.keyboard.down('w');
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  await page.mouse.up({ button: 'right' });
+  await page.keyboard.up('w');
+  assert.ok(!(await frame()).equals(first));
+  await click('home');
+  assert.ok((await frame()).equals(first));
+  await choose('cellA');
+  const beforeFocus = await frame();
+  await page.keyboard.press('f');
+  assert.ok(!(await frame()).equals(beforeFocus));
+  await click('home');
+  await choose('flashlight');
+  assert.equal(await snapshot(), '0 1 1 On 1 / 1');
   await click('explode');
   await click('xray');
-  assert.ok(!(await el('scene').screenshot()).equals(first));
+  assert.ok(!(await frame()).equals(first));
   await click('home');
   await click('xray');
   await click('explode');
@@ -39,21 +93,63 @@ async function test(page, html) {
   assert.equal(await snapshot(), '0 3 0 Off 3 / 3');
   assert.match(await text('reason'), /Clear/);
   await click('back');
+  assert.equal(await selection(), 'flashlight');
+  const search = page.getByPlaceholder('Search components');
+  await search.fill('rear');
+  assert.ok(await tree('cellA').isVisible());
+  assert.ok(await tree('cellB').isHidden());
+  await search.press('ArrowDown');
+  await page.keyboard.press('End');
+  await page.keyboard.press('Enter');
+  assert.equal(await selection(), 'cellA');
+  await search.press('Escape');
+  assert.equal(await el('front').count(), 0);
   await el('rear').selectOption('0');
   assert.equal(await snapshot(), '1 0 0 Off 3 / 3');
+  await choose('cellB');
   await el('front').selectOption('2');
   assert.match(await text('reason'), /rear cell removed, front cell reversed/);
   await click('circuit');
-  await page.locator('#diagram [data-part="controller"] rect').click();
-  assert.equal(await el('selection').inputValue(), 'controller');
-  assert.equal(await text('registers'), 'RESET');
+  assert.equal(await scope(), 'supply');
+  await page.locator('[data-crumb="flashlight"]').click();
+  assert.equal(await scope(), 'flashlight');
+  await page.locator('#diagram [data-part="controller"]').first().click();
+  assert.equal(await selection(), 'controller');
+  assert.equal(await text('reset'), '1');
+  await page.locator('[data-open="controller"]').click();
+  assert.equal(await scope(), 'controller');
+  const beforeTrace = await snapshot();
+  await page.locator('[data-port="pin"]').click();
+  assert.equal(await scope(), 'flashlight');
+  assert.equal(await selection(), 'controller');
+  const traced = () => page.locator('#diagram g.traced').evaluateAll((gs) => gs.map((g) => g.dataset.net));
+  assert.deepEqual(await traced(), ['flashlight.pin']);
+  await page.locator('[data-open="controller"]').click();
+  await page.locator('[data-port="power"]').click();
+  assert.deepEqual(await traced(), ['flashlight.power', 'flashlight.power']);
+  await page.locator('[data-open="supply"]').click();
+  await page.locator('[data-port="power"]').click();
+  assert.equal(await selection(), 'supply');
+  assert.deepEqual(await traced(), ['flashlight.power', 'flashlight.power']);
+  assert.equal(await snapshot(), beforeTrace);
+  await page.locator('#diagram [data-part="led"]').click();
+  assert.deepEqual(await traced(), []);
+  await choose('cellA');
+  assert.equal(await scope(), 'supply');
   await el('rear').selectOption('1');
+  await choose('cellB');
   await el('front').selectOption('1');
   assert.equal(await snapshot(), '0 1 1 On 6 / 6');
-  await page.locator('#diagram [data-part="switch"] text').click();
+  await page.locator('#diagram [data-part="switch"]').first().click();
+  assert.equal(await selection(), 'switch');
+  assert.equal(await snapshot(), '0 1 1 On 6 / 6');
+  await click('power');
   assert.equal(await snapshot(), '1 0 0 Off 7 / 7');
   await click('assembly');
   await click('power');
+  await choose('controller');
+  await click('program');
+  assert.equal(await selection(), 'firmware');
   await el('image').selectOption('1');
   assert.equal(await snapshot(), '0 1 1 On 10 / 10');
   await click('back');
@@ -72,15 +168,18 @@ async function test(page, html) {
   await el('seek').fill('4');
   assert.equal(await snapshot(), '1 0 0 Off 4 / 17');
   assert.equal(await el('image').inputValue(), '33');
+  await choose('switch');
   await click('power');
   assert.equal(await snapshot(), '1 0 0 Off 5 / 5');
+  await choose('flashlight');
   await click('restart');
   await click('play');
   await page.waitForFunction(() => document.getElementById('led').textContent === 'Off');
   await click('play');
   assert.equal(await text('play'), 'Run');
   const last = await snapshot();
-  await click('fit');
+  await choose('housing');
+  await click('openFit');
   assert.equal(await text('fitStatus'), 'Fit passes');
   await el('fitGap').fill('0');
   assert.equal(await text('fitStatus'), 'Fit fails');
@@ -104,6 +203,9 @@ async function test(page, html) {
   }
   await click('fitClose');
   assert.equal(await snapshot(), last);
+  await click('help');
+  assert.match(await text('controls'), /Alt/);
+  await click('dismiss');
   await click('source');
   assert.equal(
     await page.locator('pre').first().textContent(),
@@ -113,7 +215,8 @@ async function test(page, html) {
   for (const width of [360, 768, 1024]) {
     await page.setViewportSize({ width, height: 820 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    await click('fit');
+    await choose('housing');
+    await click('openFit');
     assert.ok(await el('fitDialog').evaluate((d) => d.scrollWidth <= d.clientWidth));
     await click('fitClose');
   }
@@ -127,7 +230,7 @@ async function test(page, html) {
     await page.context().setOffline(true);
     await test(page, readFileSync(process.argv[2], 'utf8'));
     console.log(
-      'Offline flashlight passed assembly, schematic, power, firmware, replay, 3MF download and responsive layout checks.',
+      'Offline flashlight passed camera, Outliner, scoped schematic, properties, replay, firmware, 3MF download and layout checks.',
     );
   } finally {
     await browser.close();

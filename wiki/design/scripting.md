@@ -1,6 +1,6 @@
 # Embedding Omega scripts in a native Omega application
 
-[Projects](../architecture/projects.md) · [Workbench](workbench.md) · [Owner question on reflection](https://github.com/CathedralOS/Omega/issues/29323)
+[Projects](../architecture/projects.md) · [Workbench](workbench.md) · [Owner ruling on reflection](https://github.com/CathedralOS/Omega/issues/29323)
 
 Design proposal for Omega and Fabrica. Reviewed against [Omega b4d56741c69](https://github.com/CathedralOS/Omega/tree/b4d56741c69). Names in this note describe roles. This is not a new language specification.
 
@@ -101,13 +101,13 @@ A work-budget pause does not advance hardware time, commit a command or release 
 | Can a debugger write while paused? | [Embedded inspection](https://github.com/CathedralOS/Omega/blob/b4d56741c69/wiki/spec/language/reflection.md#embedded-inspection-and-edits) preserves active loans and stronger flow facts. Submit validated updates at legal boundaries. |
 | Can a replacement resume a previous invocation? | [Replacement](https://github.com/CathedralOS/Omega/blob/b4d56741c69/wiki/spec/build/embedding.md#replacement-and-native-equivalence) leaves running calls with the old code. Start with explicit scenario restart, preserving the device only when allowed. |
 
-## The potential gap in reflection
+## Read-only export inspection
 
-A host compiled against a known requirement can check it directly. A generic inspector compiled before a new component existed may also need a readable description of a selected operation, including inputs, outputs and effects. The component verifier already needs full contracts. The open question is how much of that information a generic consumer can access portably, under which retention request, and with what guarantees when source is absent.
+[Omega's export inspection contract](https://github.com/CathedralOS/Omega/blob/4b34fba0983/wiki/spec/build/embedding.md#read-only-export-inspection) settles the discovery model. A generic inspector can verify saved Psi under loading limits and enumerate explicitly exported requirements before instantiation. An export description conveys no execution authority. Field-level reflection requires explicit schema retention by the producer. The inspector must distinguish a missing schema from a zero-field type.
 
-An SDK can first implement a deliberate subset using ordinary generated typed adapters. Request a language or artifact change only where two conforming producers and consumers cannot agree through existing contracts.
+The current browser inspector uses component descriptions supplied by the sample. Future script-backed components can project verified contracts into this same property viewer. The shared interface still owns labels, units, grouping and typed edits.
 
-| Decision to test | Proposed default | Rejection case |
+| Operation | Contract | Rejection case |
 | --- | --- | --- |
 | Enumeration | Start with the verified component export inventory. Expose only intentionally retained, visible descriptions. | Public helper absent from the inventory never appears as an action. |
 | Signature description | Provide a read-only projection of each selected closed contract. Preserve ordered formals, result, access, relevant effects and links to authorized semantic schemas. Mark unavailable detail explicitly. | Missing schema must not appear as a zero-argument operation. Never synthesize a private type description. |

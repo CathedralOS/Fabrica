@@ -14,7 +14,7 @@ On **x86-64 Linux**, install [Omega](https://github.com/CathedralOS/Omega/blob/m
 make demo
 ```
 
-Run `make flashlight-preview` with Node.js installed and open **`build/flashlight.html`**. Operate the [programmable flashlight](samples/flashlight/README.md) in 3D, remove a cell, follow the reset in the schematic and load a different program. Select **Fit** to inspect worst-case clearance and [export a barrel and cap](samples/flashlight/README.md#print-a-fit-prototype) for a mechanical fit test.
+Run `make flashlight-preview` with Node.js installed and open **`build/flashlight.html`**. Operate the [programmable flashlight](samples/flashlight/README.md) in 3D, remove a cell, follow the reset in the schematic and load a different program. Select **Housing → Check fit** to inspect worst-case clearance and [export a barrel and cap](samples/flashlight/README.md#print-a-fit-prototype) for a mechanical fit test.
 
 For a first look at a single register, run `make counter-preview` with Node.js installed and open **`build/counter.html`**. The [counter scenario](samples/counter/README.md) runs an Omega script and checks two WebAssembly implementations on every edge.
 

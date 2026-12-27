@@ -3,6 +3,8 @@ import { join } from 'node:path';
 
 const read = (file) => readFileSync(new URL(file, import.meta.url), 'utf8');
 const module = (file) => readFileSync(join(process.argv[2], file)).toString('base64');
+const shared = (...files) =>
+  files.map((file) => read('../../source/distribution/inspector/' + file)).join('\n');
 const sources = [
   'controller.fab',
   'device.omg',
@@ -20,6 +22,10 @@ process.stdout.write(
     .replace('@manufacturing', () => read('../../source/manufacturing/three-mf.js'))
     .replace('@housing', () => read('housing.js'))
     .replace('@fitView', () => read('fit.js'))
+    .replace('@inspectorStyle', () => shared('details.css', 'outliner.css', 'schematic.css'))
+    .replace('@inspector', () => shared('details.js', 'outliner.js', 'camera.js', 'schematic.js'))
+    .replace('@components', () => read('components.js'))
+    .replace('@schematics', () => read('schematics.js'))
     .replace('@scene', () => read('scene.js'))
     .replace('@workbench', () => read('workbench.js'))
     .replace('@device', module('browser/out/flashlight.wasm'))

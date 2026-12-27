@@ -3,13 +3,28 @@ function start(deviceBytes, directBytes) {
   const text = (id, value) => {
     $(id).textContent = value;
   };
-  const light = (id, on) => $(id).classList.toggle('on', !!on);
-  const codes = ['Hold', 'Set', 'Clear', 'Toggle'];
-  const cells = ['Removed', 'Seated', 'Reversed'];
   const hex = (n) => '0x' + n.toString(16).padStart(2, '0').toUpperCase();
   const edges = [];
-  const view = { selected: 'led', xray: true, exploded: false };
+  const root = flashlightComponents();
+  const parts = new Map();
+  function index(part) {
+    parts.set(part.id, part);
+    for (const child of part.children || []) index(child);
+  }
+  index(root);
+  const programs = new Map([
+    [33, 'Blink'],
+    [1, 'Steady'],
+    [255, 'Fast blink'],
+    [9, 'Short pulse'],
+  ]);
+  const view = { selected: root.id, xray: true, exploded: false };
+  const outline = createOutliner($('outline'), [root], select);
+  const details = createDetails($('details'), dispatch);
+  const diagram = createSchematic($('diagram'), root, flashlightSchematics(), (id) => select(id, false));
   const scene = createScene($('scene'), pick);
+  let locked = false,
+    notice = '';
   let cursor = -1,
     timer,
     advance,
@@ -29,18 +44,20 @@ function start(deviceBytes, directBytes) {
 
   function fail(message) {
     pause();
-    for (const id of ['power', 'rear', 'front', 'image', 'load', 'step', 'play', 'restart'])
-      $(id).disabled = true;
+    locked = true;
+    for (const id of ['step', 'play', 'restart']) $(id).disabled = true;
     $('status').classList.add('failed');
     text('status', 'Check failed');
-    $('result').classList.add('failed');
-    text('result', message);
+    $('error').hidden = false;
+    text('error', message);
+    if (edges[cursor]) render();
   }
 
   // Commit only when both compilers agree. Restore the selected edge's
   // two registers before stepping so a new event can fork the recording.
   function commit(changes) {
-    if ($('power').disabled) return;
+    if (locked) return;
+    notice = '';
     const previous = edges[cursor];
     const inputs = { ...previous?.inputs, ...changes };
     const { cellA, cellB, switchOn, image } = inputs;
@@ -69,121 +86,63 @@ function start(deviceBytes, directBytes) {
     render();
   }
 
-  function pick(part) {
-    view.selected = part;
-    if (part === 'switch' && !$('power').disabled) togglePower();
-    else render();
+  function select(id, reveal = true) {
+    view.selected = id;
+    if (reveal && !$('diagram').hidden) diagram.reveal(id);
+    render();
   }
 
-  function inspect(edge, powered, lit, opcode) {
-    const { cellA, cellB, switchOn } = edge.inputs;
-    const causes = [];
-    if (!switchOn) causes.push('switch open');
-    for (const [name, value] of [
-      ['rear', cellA],
-      ['front', cellB],
-    ]) {
-      if (value !== 1) causes.push(name + ' cell ' + cells[value].toLowerCase());
+  function pick(id) {
+    select(id);
+    if (id === 'switch') dispatch('power', !edges[cursor].inputs.switchOn);
+  }
+
+  function dispatch(command, value) {
+    if (locked) return;
+    switch (command) {
+      case 'power':
+        return commit({ switchOn: value });
+      case 'cellA':
+      case 'cellB':
+        return commit({ [command]: Number(value) });
+      case 'image':
+        return replace(Number(value));
+      case 'load':
+        pause();
+        return $('file').click();
+      case 'firmware':
+        return select('firmware');
+      case 'fit':
+        return $('fit').click();
+      default:
+        throw new Error('Unknown component command');
     }
-    const why = 'Power blocked — ' + causes.join(', ') + '. Reset clears the pin and PC.';
-    const instruction =
-      'Slot ' +
-      edge.executed +
-      ' executed ' +
-      codes[opcode] +
-      '. Pin is ' +
-      (edge.word & 4 ? 'high.' : 'low.');
-    const path = 'Both cells are seated correctly and the switch is closed.';
-    const details = {
-      led: [lit ? 'LED on' : 'LED off', powered ? instruction : why],
-      controller: [powered ? 'Running · PC ' + (edge.word & 3) : 'In reset', powered ? instruction : why],
-      switch: [switchOn ? 'Closed' : 'Open', powered ? path : why],
-      contacts: [powered ? 'Path closed' : 'Path blocked', powered ? path : why],
-      cellA: ['Rear · ' + cells[cellA], powered ? path : why],
-      cellB: ['Front · ' + cells[cellB], powered ? path : why],
-      housing: [
-        'Two-piece enclosure',
-        'Concept geometry. Open Fit for the dimensioned barrel and cap prototype.',
-      ],
-    };
-    const [reading, reason] = details[view.selected];
-    $('selection').value = view.selected;
-    text('reading', reading);
-    light('reading', view.selected === 'led' ? lit : powered);
-    text('reason', reason);
   }
 
   function render() {
     const edge = edges[cursor];
-    const { cellA, cellB, switchOn, image } = edge.inputs;
-    const powered = !!(edge.word & 16),
-      lit = !!(edge.word & 8);
-    scene.update({ ...view, cellA, cellB, switchOn, powered, lit });
-    $('switchState').textContent = switchOn ? 'Switch closed' : 'Switch open';
-    $('power').setAttribute('aria-checked', switchOn);
-    for (const [id, value] of [
-      ['rear', cellA],
-      ['front', cellB],
-    ]) {
-      $(id).value = value;
-      $(id).previousElementSibling.className = ['battery empty', 'battery', 'battery reversed'][value];
-    }
-    $('image').value = image;
-    text('hex', hex(image));
-    const op = (i) => (image >> (2 * i)) & 3;
-    for (const [i, slot] of [...$('instructions').children].entries()) {
-      slot.textContent = codes[op(i)];
-      slot.classList.toggle('current', powered && i === edge.executed);
-    }
-    text(
-      'result',
-      powered
-        ? 'Executed slot ' + edge.executed + ' · next ' + (edge.word & 3)
-        : 'Reset held · no instruction executed',
-    );
-    text('rail', powered ? 'Available' : 'Blocked');
-    light('rail', powered);
-    for (const [id, value] of [
-      ['reset', edge.word >> 7],
-      ['pc', edge.word & 3],
-      ['pin', (edge.word >> 2) & 1],
-      ['led', +lit],
-    ]) {
-      text(id, id === 'led' ? (lit ? 'On' : 'Off') : value);
-      light(id, value);
-    }
+    if (!edge) return;
+    const state = flashlightObservation(edge, programs, notice);
+    const { cellA, cellB, switchOn, powered, lit } = state;
+    const internal = parts.get('controller').children.some((part) => part.id === view.selected);
+    scene.update({
+      ...view,
+      selected: internal ? 'controller' : view.selected,
+      cellA,
+      cellB,
+      switchOn,
+      powered,
+      lit,
+    });
+    outline.select(view.selected);
+    details(parts.get(view.selected), state, locked);
+    if (!$('diagram').hidden) diagram.update(view.selected, state);
     text('tick', edge.tick + ' / ' + edges.at(-1).tick);
     $('seek').max = edges.length;
     $('seek').value = cursor + 1;
     $('back').disabled = !cursor;
-    inspect(edge, powered, lit, op(edge.executed));
-    $('output').classList.toggle('live', lit);
-    $('registers').textContent = powered
-      ? 'PC ' + (edge.word & 3) + '   PIN ' + ((edge.word >> 2) & 1)
-      : 'RESET';
-    $('blade').setAttribute('d', switchOn ? 'M222 98H294' : 'M222 98L287 71');
-    $('diagram').querySelector('.wire').classList.toggle('live', powered);
-    for (const part of $('diagram').querySelectorAll('[data-part]')) {
-      const key = part.dataset.part;
-      part.classList.toggle('selected', key === view.selected);
-      part.classList.toggle('light', key === 'led' && lit);
-      if (key === 'cellA' || key === 'cellB') {
-        const cell = edge.inputs[key];
-        part.classList.toggle('fault', cell !== 1);
-        part
-          .querySelector('path')
-          .setAttribute(
-            'd',
-            ['M0 0v2m0 8v24', 'M-26 0H26M-12 10H12M0 10V34', 'M-12 0H12M-26 10H26M0 10V34'][cell],
-          );
-      }
-    }
   }
 
-  function togglePower() {
-    view.selected = 'switch';
-    commit({ switchOn: !edges[cursor].inputs.switchOn });
-  }
   function seek(index) {
     pause();
     cursor = index;
@@ -206,24 +165,22 @@ function start(deviceBytes, directBytes) {
     pause();
     const restore = edges[cursor].inputs.switchOn;
     commit({ switchOn: false, image });
-    if (restore && !$('power').disabled) commit({ switchOn: true });
+    if (restore && !locked) commit({ switchOn: true });
   }
   function schematic(show) {
     $('diagram').hidden = !show;
     $('scene').hidden = show;
     $('assembly').setAttribute('aria-pressed', !show);
     $('circuit').setAttribute('aria-pressed', show);
-    for (const id of ['xray', 'explode', 'home']) $(id).disabled = show;
-    text(
-      'hint',
-      show
-        ? 'Ideal supply · Click the switch to toggle power'
-        : 'Drag to orbit · Scroll to zoom · Click a part',
-    );
+    $('xray').parentElement.hidden = show;
+    if (show) diagram.reveal(view.selected);
+    render();
   }
 
-  $('source').onclick = () => document.querySelector('dialog').showModal();
-  $('close').onclick = () => document.querySelector('dialog').close();
+  $('source').onclick = () => $('sources').showModal();
+  $('close').onclick = () => $('sources').close();
+  $('help').onclick = () => $('controls').showModal();
+  $('dismiss').onclick = () => $('controls').close();
   try {
     const device = load(deviceBytes);
     advance = device.advance;
@@ -237,18 +194,6 @@ function start(deviceBytes, directBytes) {
     return fail('Could not load both WebAssembly modules.');
   }
 
-  for (let i = 0; i < 4; ++i) $('instructions').append(document.createElement('span'));
-  for (const [id, key] of [
-    ['rear', 'cellA'],
-    ['front', 'cellB'],
-  ]) {
-    cells.forEach((label, i) => $(id).add(new Option(label, i)));
-    $(id).onchange = () => {
-      view.selected = key;
-      commit({ [key]: +$(id).value });
-    };
-  }
-  for (const part of document.querySelectorAll('[data-part]')) part.onclick = () => pick(part.dataset.part);
   for (const [id, key] of [
     ['xray', 'xray'],
     ['explode', 'exploded'],
@@ -260,30 +205,23 @@ function start(deviceBytes, directBytes) {
     };
   }
   $('home').onclick = () => scene.resetView();
-  $('selection').onchange = () => {
-    view.selected = $('selection').value;
+  $('frame').onclick = () => scene.focusSelection();
+  function rejectFile(message) {
+    notice = message;
     render();
-  };
-  $('power').onclick = togglePower;
-  $('image').onchange = () => replace(+$('image').value);
-  $('load').onclick = () => {
-    pause();
-    $('file').click();
-  };
+  }
   $('file').onchange = async () => {
     const file = $('file').files[0];
     if (!file) return;
     $('file').value = '';
-    if (file.size !== 1) return text('result', 'Expected one byte. Image unchanged.');
+    if (file.size !== 1) return rejectFile('Expected one byte. Image unchanged.');
     let image;
     try {
       image = new Uint8Array(await file.arrayBuffer())[0];
     } catch {
-      return text('result', 'Read failed. Image unchanged.');
+      return rejectFile('Read failed. Image unchanged.');
     }
-    if (!$('image').querySelector('option[value="' + image + '"]')) {
-      $('image').add(new Option('Local ' + hex(image), image));
-    }
+    if (!programs.has(image)) programs.set(image, 'Local ' + hex(image));
     replace(image);
   };
   $('assembly').onclick = () => schematic(false);
@@ -301,4 +239,20 @@ function start(deviceBytes, directBytes) {
     timer = setInterval(next, 380);
   };
   restart();
+  // Programmatic inspection is a snapshot. It exposes no mutable storage
+  // or commands and never changes selection or moves the time cursor.
+  return Object.freeze({
+    inspect() {
+      const { tick, inputs, word } = edges[cursor];
+      return Object.freeze({
+        tick,
+        ...inputs,
+        pc: word & 3,
+        pin: (word >> 2) & 1,
+        led: !!(word & 8),
+        powered: !!(word & 16),
+        reset: word >> 7,
+      });
+    },
+  });
 }
