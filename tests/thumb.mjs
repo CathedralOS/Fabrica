@@ -28,7 +28,7 @@ assert.notDeepEqual(splash, rocket);
 
 const native = (...flags) => readTrace(execFileSync(cli,
   ['trace', board, '--rom', path, ...flags.map(String)], {maxBuffer: 8 * 1024 * 1024}));
-const events = [[13, 'stall', 1], [16, 'stall', 0], [23, 'stall', 1],
+const events = [[13, 'stall', 1], [16, 'stall', 0], [21, 'stall', 1],
   [29, 'stall', 0], [30, 'reset', 1], [31, 'reset', 0]];
 const {nodes, edges} = native('--edges', 256, ...events.flatMap(e => ['--set', ...e]));
 const id = Object.fromEntries(nodes.map(({name}, i) => [name, i]));
@@ -67,14 +67,21 @@ for (const unchanged of [step, stepHeld]) {
       assert.equal(before[id['cpu.load']], 1);
       assert.equal(after[id.pc], 0x1a);
     }
-    if (row.edge >= 23 && row.edge <= 29) {
+    // Ready is low during both halves of the call. Only the store waits.
+    if (row.edge === 21) assert.equal(after[id['cpu.r14']], 0x08000028);
+    if (row.edge === 22) assert.equal(after[id.pc], 0x5e);
+    if (row.edge >= 26 && row.edge <= 29) {
       assert.equal(before[id['cpu.store']], 1);
+      assert.equal(before[id['cpu.r8']], 0x08000029);
+      assert.equal(before[id['cpu.r14']], 0x08000029);
       assert.equal(before[id.write], +(row.edge === 29));
       assert.equal(before[id.address], 0);
       assert.equal(ram[0], row.edge === 29 ? splash[0] : 0);
     }
     if (row.edge === 30) {
       assert.equal(after[id['cpu.pc']], 0x08000000);
+      assert.equal(after[id['cpu.r8']], 0);
+      assert.equal(after[id['cpu.r14']], 0);
       assert.equal(ram[0], splash[0]);
     }
   }
@@ -84,7 +91,7 @@ for (const unchanged of [step, stepHeld]) {
 // Hold the first press through the whole second redraw. A fresh press
 // must be necessary to switch back. Check every store and every scan.
 init();
-const frame = 280896, press = 478016;
+const frame = 280896, press = 478017;
 const gray = splash.map(color => ((color >>> 5) & 31) * 0x421);
 const pictures = [splash, rocket, gray, rocket];
 const displays = [splash, rocket, rocket, gray, rocket];
@@ -116,7 +123,9 @@ for (let edge = 0; edge < 9 * frame; edge++) {
   }
   if (before[id.write]) {
     assert.equal(before[id.enabled], 0);
-    assert.equal(before[id.pc], 0x2e);
+    assert.equal(before[id.pc], 0x68);
+    assert.equal(before[id['cpu.r8']], 0x08000029);
+    assert.equal(before[id['cpu.r14']], fills === 2 ? 0x08000069 : 0x08000029);
     assert.equal(before[id['cpu.address']], 0x06000000 + 2 * writes);
     assert.equal(before[id.color], pictures[fills][writes]);
     writes++;

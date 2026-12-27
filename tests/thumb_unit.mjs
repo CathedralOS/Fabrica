@@ -8,6 +8,7 @@ const cli = process.argv[2] || 'build/omega-program';
 const board = 'tests/thumb_unit.fab';
 const initial = {
   pc: 0x08000000, r0: 0, r1: 0, r2: 0, r3: 0, r4: 0, r5: 0, r6: 0, r7: 0,
+  r8: 0, r9: 0, r10: 0, r11: 0, r12: 0, r13: 0, r14: 0,
   n: 0, z: 0, c: 0, v: 0, fault: 0
 };
 const registers = Object.keys(initial);
@@ -94,6 +95,30 @@ function execute(s, {instruction: op, reset, ready, read_data}) {
     if (group !== 5) s[destination] = result; // CMP updates flags only
   } else if ((op & 0xfc00) === 0x4000) {
     registerAlu(s, (op >> 6) & 15, rd, rs);
+  } else if ((op & 0xfc00) === 0x4400) {
+    const kind = (op >> 8) & 3;
+    const source = (op >> 3) & 15, destination = (op & 7) | ((op >> 4) & 8);
+    const read = i => i === 15 ? (s.pc + 4) >>> 0 : s['r' + i];
+    const right = read(source);
+    if (kind === 3) {
+      // BX requires a Thumb address. Bit 7 would select BLX.
+      if (destination !== 0 || !(right & 1)) {
+        s.fault = 1;
+        return;
+      }
+      next = right - 1;
+    } else if (destination < 8 && source < 8) {
+      s.fault = 1;
+      return;
+    } else if (kind === 1) {
+      const diff = arithmetic(s, read(destination), right, true);
+      s.n = diff >>> 31;
+      s.z = Number(diff === 0);
+    } else {
+      const result = kind === 0 ? (read(destination) + right) >>> 0 : right;
+      if (destination === 15) next = result & ~1;
+      else s['r' + destination] = result;
+    }
   } else if (group === 16 || group === 17) {
     if (address(s, op) % 2) {
       s.fault = 1;
@@ -110,6 +135,12 @@ function execute(s, {instruction: op, reset, ready, read_data}) {
     if (conditions[(op >> 8) & 15]) next = s.pc + 4 + 2 * signed(op, 8);
   } else if (group === 28) {
     next = s.pc + 4 + 2 * signed(op, 11);
+  } else if (group === 30) {
+    s.r14 = (s.pc + 4 + signed(op, 11) * 4096) >>> 0;
+  } else if (group === 31) {
+    // A suffix consumes the old LR, even if no prefix preceded it.
+    next = (s.r14 + 2 * (op & 0x7ff)) & ~1;
+    s.r14 = ((s.pc + 2) | 1) >>> 0;
   } else {
     s.fault = 1;
     return;
@@ -159,13 +190,16 @@ for (const count of [0, 1, 31, 32, 33, 64, 255, 256]) {
   for (const kind of shifts) program(0x0018, alu(kind, 0, 1)); // copy r3 before each shift
 }
 
-const args = ['trace', board, '--edges', String(cycles.length)];
-cycles.forEach((pins, edge) => {
-  for (const [name, value] of Object.entries(pins))
-    if (value !== cycles[edge - 1]?.[name]) args.push('--set', String(edge), name, String(value));
-});
-assert.ok((args.length - 4) / 4 <= 256);
-const {nodes, edges} = readTrace(execFileSync(cli, args, {maxBuffer: 4 * 1024 * 1024}));
+function trace(inputs) {
+  const args = ['trace', board, '--edges', String(inputs.length)];
+  inputs.forEach((pins, edge) => {
+    for (const [name, value] of Object.entries(pins))
+      if (value !== inputs[edge - 1]?.[name]) args.push('--set', String(edge), name, String(value));
+  });
+  assert.ok((args.length - 4) / 4 <= 256);
+  return readTrace(execFileSync(cli, args, {maxBuffer: 4 * 1024 * 1024}));
+}
+const {nodes, edges} = trace(cycles);
 const index = Object.fromEntries(nodes.map((node, i) => [node.name, i]));
 const module = new WebAssembly.Module(execFileSync(cli, ['wasm', board]));
 const {memory, init, step} = new WebAssembly.Instance(module).exports;
@@ -200,10 +234,38 @@ function tick(s, pins, trace) {
   if (trace) check(trace.after, s, pins, 'native after ' + trace.edge);
 }
 
-init();
-const reference = {...initial};
-assert.equal(edges.length, cycles.length);
-for (const edge of edges) tick(reference, cycles[edge.edge], edge);
+function compare(inputs, samples) {
+  init();
+  const reference = {...initial};
+  assert.equal(samples.length, inputs.length);
+  for (const edge of samples) tick(reference, inputs[edge.edge], edge);
+}
+compare(cycles, edges);
+
+const high = (kind, dst, src) => 0x4400 | (kind << 8) | ((dst & 8) << 4) | (src << 3) | (dst & 7);
+// BL to +0x20, save LR in r8, BL to +0x40, then return twice with BX LR.
+const calls = [0xf000, 0xf80e, 0x46f0, 0xf000, 0xf80d, 0x4770, 0x46c6, 0x4770].map(op => issue(op));
+function sequence(...ops) {
+  calls.push(restart, ...ops.map(op => issue(op)));
+}
+// Read PC at FFFFFFFE, keep bit one of the wrapped result, and exercise
+// both PC operands of ADD. High ADD and MOV never change the flags.
+sequence(0x3802, high(2, 15, 0), high(2, 8, 15), high(2, 15, 8), high(0, 15, 15),
+  high(0, 8, 8), high(1, 8, 8), high(1, 15, 8), high(1, 0, 15));
+sequence(0x2001, 0x07c0, high(2, 13, 0), 0x2101, high(1, 13, 1), high(0, 15, 1));
+sequence(0x3801, high(2, 14, 0), high(2, 15, 0), 0xffff); // target and link wrap
+sequence(0xf801, 0xf400, 0xffff, 0xf7ff, 0xf800); // lone suffix and negative prefixes
+sequence(0xf3ff, high(2, 9, 14), 0xf000, 0xf800); // a prefix can be overwritten
+sequence(0x2003, 0x4700, high(2, 9, 15)); // BX r0 to halfword address 2
+// Low-low encodings, reserved BX bits, BLX and ARM-state targets fault.
+// Attempt both a register write and a call while the fault is latched.
+for (const bad of [0x4401, 0x4501, 0x4601, 0x4701, 0x4780, 0x4708, 0x4778, 0xe800])
+  sequence(0x2003, 0x2102, high(2, 14, 0), bad, 0x2209, 0xf000, 0xf801);
+const links = trace(calls).edges;
+compare(calls, links);
+assert.deepEqual(links.slice(0, 8).map(edge => edge.after[index.pc] - initial.pc),
+  [2, 0x20, 0x22, 0x24, 0x40, 0x26, 0x28, 4]);
+assert.equal(links[7].after[index.r14], initial.pc + 5);
 
 // Save the entire Wasm signal array after real instructions have seeded
 // the registers. Restore it before each opcode so a fault cannot mask the next.
@@ -214,6 +276,12 @@ for (const program of [even, odd]) {
   init();
   const seed = {...initial};
   for (const op of program) tick(seed, issue(op));
+  // Distinguish the high registers from their low aliases. Adding PC
+  // preserves parity, so both valid BX targets and state faults are covered.
+  for (let r = 8; r <= 14; ++r) {
+    tick(seed, issue(high(2, r, r - 7)));
+    tick(seed, issue(high(0, r, 15)));
+  }
   const saved = after.slice();
   for (let op = 0; op < 65536; ++op) {
     after.set(saved);
@@ -249,4 +317,4 @@ for (let i = 0; i <= Math.floor(initial.pc / 2044); ++i) tick(wrap, backward);
 assert.ok(wrap.pc >= 0xfffff800);
 tick(wrap, issue(0xe3ff));
 assert.ok(wrap.pc < 2048);
-console.log('Passed Thumb flags, control flow, memory timing, faults and all 65,536 encodings in two states.');
+console.log('Passed Thumb flags, high registers, nested calls, memory timing, faults and all 65,536 encodings in two states.');

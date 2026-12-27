@@ -4,9 +4,9 @@
 
 ## Thumb
 
-[Thumb](thumb.fab) executes a subset of the ARMv4T Thumb instruction set. The board supplies a 16-bit instruction combinationally at the byte address `pc`. Each rising edge completes one instruction unless a data transfer stalls or a fault occurs.
+[Thumb](thumb.fab) executes a subset of the ARMv4T Thumb instruction set. The board supplies a 16-bit instruction combinationally at the byte address `pc`. Each rising edge executes one 16-bit instruction word unless a data transfer stalls or a fault occurs. A long call (`BL`) uses two words and takes two edges.
 
-At power-on and on synchronous `reset`, `pc` starts at `0x08000000`. The eight 32-bit registers `r0` through `r7`, the one-bit flags `n`, `z`, `c`, `v` and the one-bit `fault` register all start at zero.
+At power-on and on synchronous `reset`, `pc` starts at `0x08000000`. The fifteen 32-bit registers `r0` through `r14`, the one-bit flags `n`, `z`, `c`, `v` and the one-bit `fault` register all start at zero.
 
 Try the [Thumb cartridge](../../samples/thumb/README.md) to trace a memory-mapped key press and the resulting display writes.
 
@@ -21,13 +21,16 @@ Try the [Thumb cartridge](../../samples/thumb/README.md) to trace a memory-mappe
 | 4 | `4000–43FF` | `ANDS`, `EORS`, `TST`, `ORRS`, `MULS`, `BICS`, `MVNS` | NZ |
 | 4 | `4000–43FF` | `LSLS`, `LSRS`, `ASRS`, `RORS` by register | NZC |
 | 4 | `4000–43FF` | `ADCS`, `SBCS`, `NEGS`, `CMP`, `CMN` | NZCV |
+| 5 | `4400–46FF` | High-register `ADD`, `CMP`, `MOV` | NZCV for `CMP` only |
+| 5 | `4700–4778`, step 8 | `BX` to a Thumb address | None |
 | 10 | `8000–8FFF` | `STRH`, `LDRH` with scaled 5-bit immediate | None |
 | 16 | `D000–DDFF` | Conditional `B` from EQ through LE | None |
 | 18 | `E000–E7FF` | Unconditional `B` | None |
+| 19 | `F000–F7FF`, `F800–FFFF` | `BL` prefix and suffix | None |
 
 Arithmetic wraps to 32 bits. N is the result sign bit and Z marks a zero result. C indicates carry on addition or absence of borrow on subtraction. V indicates signed overflow. `CMP` sets the subtraction flags and leaves its operands intact. Shifts put the last bit shifted out into C. An immediate shift field of zero preserves C for `LSLS` and encodes a shift by 32 for `LSRS` and `ASRS`.
 
-The next PC is `pc + 2` unless a branch is taken. A taken branch adds twice the signed 8-bit or 11-bit displacement to `pc + 4`. For example, `E7FE` branches to itself.
+The PC normally advances by two bytes. A taken `B` adds twice the signed 8-bit or 11-bit displacement to `pc + 4`. For example, `E7FE` branches to itself.
 
 ### Register operations
 
@@ -38,13 +41,26 @@ In format 4, bits 9–6 select the operation. In order from 0 through 15 these a
 - `MULS` writes the low 32 bits of the product in one clock. The core preserves V and chooses to preserve C, which ARMv4 leaves unspecified.
 - Register shifts use the low byte of Rs. Zero preserves both Rd and C. A logical shift by 32 leaves zero in Rd and puts the last bit shifted out into C. Larger logical shifts clear both. Arithmetic right shifts by 32 or more fill Rd and C with the sign bit. A positive multiple of 32 for rotate right preserves Rd and copies bit 31 to C.
 
+### High registers and calls
+
+Register 13 is the stack pointer (SP), register 14 is the link register (LR) and register 15 is the program counter (PC). Watch `r13`, `r14` and `pc` in the viewer. A register read of PC gives the instruction address plus four bytes, including bit 1.
+
+In format 5, bits 6–3 select the source. Bit 7 followed by bits 2–0 selects the destination. The core requires at least one register in the range r8–r15 for `ADD`, `CMP` and `MOV`. Writing PC with `ADD` or `MOV` clears bit 0 and stays in Thumb state. For `BX`, bit 7 and bits 2–0 must all be zero. An odd source value selects Thumb state and the core clears bit 0 to get the next address. An even target requests ARM state and raises a fault.
+
+A long call works in two steps, each with its own visible effect on LR.
+
+1. The prefix writes `pc + 4 + (signed_imm11 << 12)` to LR and advances PC by two.
+2. The suffix adds twice its unsigned 11-bit field to the old LR, clears bit 0 and jumps there. It replaces LR with `(pc + 2) | 1` using the suffix address as PC.
+
+All addresses wrap at 32 bits. The suffix always uses the current LR, even if the previous instruction was something else. A nested call overwrites LR. The [cartridge](../../samples/thumb/README.md#follow-the-two-returns) keeps the outer link in r8 and returns with `BX r8`.
+
 ### Memory and faults
 
 Connect the inputs in order as `reset` (1 bit), `instruction` (16), `ready` (1) and `read_data` (16). During a transfer the core asserts either `load` or `store` and drives the 32-bit byte `address` with the base register plus twice the offset field. For stores, `data` carries the low 16 bits of the source register.
 
 Hold the instruction at the current PC while `ready` is low. The core holds the request and its register state. On an edge with `load` and `ready` high, the core zero-extends `read_data` to 32 bits. Commit a write only when both `store` and `ready` are high. Other instructions ignore `ready`.
 
-An unsupported encoding or an odd halfword address suppresses both requests immediately and sets `fault` on the edge, even if `ready` is low. The PC, flags and registers freeze at the offending instruction. Only reset clears the fault. Reset takes priority and suppresses both requests.
+An unsupported encoding, an ARM-state target or an odd halfword address suppresses both requests immediately and sets `fault` on the edge, even if `ready` is low. The PC, flags and registers freeze at the offending instruction. Only reset clears the fault. Reset takes priority and suppresses both requests.
 
 ### Example with synchronous RAM
 
