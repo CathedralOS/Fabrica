@@ -1,0 +1,119 @@
+// The independent decoder sees only the cartridge. The board has to
+// produce the two images by fetching instructions and committing stores.
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {readFileSync} from 'node:fs';
+import {readTrace} from './wire.cjs';
+
+const cli = process.argv[2] || 'build/omega-program';
+const board = 'samples/thumb/board.fab', path = 'samples/thumb/program.rom';
+const rom = readFileSync(path);
+assert.equal(rom.length, 65536);
+function decode(start) {
+  const pixels = [];
+  for (let pos = start; pos < start + 0x7f00; pos += 4) {
+    const count = rom.readUInt16LE(pos);
+    if (!count) {
+      assert.equal(pixels.length, 38400);
+      return pixels;
+    }
+    const color = rom.readUInt16LE(pos + 2);
+    assert.ok(color < 32768 && pixels.length + count <= 38400);
+    for (let i = 0; i < count; i++) pixels.push(color);
+  }
+  assert.fail('Missing end of picture');
+}
+const splash = decode(0x100), rocket = decode(0x8100);
+assert.notDeepEqual(splash, rocket);
+
+const native = (...flags) => readTrace(execFileSync(cli,
+  ['trace', board, '--rom', path, ...flags.map(String)], {maxBuffer: 8 * 1024 * 1024}));
+const events = [[13, 'stall', 1], [16, 'stall', 0], [21, 'stall', 1],
+  [29, 'stall', 0], [30, 'reset', 1], [31, 'reset', 0]];
+const {nodes, edges} = native('--edges', 256, ...events.flatMap(e => ['--set', ...e]));
+const id = Object.fromEntries(nodes.map(({name}, i) => [name, i]));
+const module = new WebAssembly.Module(execFileSync(cli, ['wasm', board]));
+const {memory, init, step} = new WebAssembly.Instance(module).exports;
+const stride = nodes.length > 256 ? 1024 : 256;
+const before = new Uint32Array(memory.buffer, stride * 4, nodes.length);
+const after = new Uint32Array(memory.buffer, 0, nodes.length);
+const media = new Uint8Array(memory.buffer, stride * 8, 65536);
+const ram = new Uint32Array(memory.buffer, stride * 8 + 65536, 65536);
+media.set(rom);
+init();
+for (const row of edges) {
+  for (const [edge, name, value] of events) if (row.edge === edge) after[id[name]] = value;
+  step();
+  for (let i = 0; i < nodes.length; ++i) {
+    assert.equal(before[i], row.before[i]);
+    assert.equal(after[i], row.after[i]);
+  }
+  if (row.edge >= 13 && row.edge < 16) {
+    assert.equal(before[id['cpu.load']], 1);
+    assert.equal(after[id.pc], 0x1a);
+  }
+  if (row.edge >= 21 && row.edge <= 29) {
+    assert.equal(before[id['cpu.store']], 1);
+    assert.equal(before[id.write], +(row.edge === 29));
+    assert.equal(before[id.address], 0);
+    assert.equal(ram[0], row.edge === 29 ? splash[0] : 0);
+  }
+  if (row.edge === 30) {
+    assert.equal(after[id['cpu.pc']], 0x08000000);
+    assert.equal(ram[0], splash[0]);
+  }
+}
+
+// Hold the first press through the whole second redraw. A fresh press
+// must be necessary to switch back. Check every store and every scan.
+init();
+const frame = 280896, press = 478016;
+const pictures = [splash, rocket, splash];
+let fills = 0, writes = 0, samples = 0, scans = 0;
+for (let edge = 0; edge < 7 * frame; edge++) {
+  const pressed = edge >= press && edge < 4 * frame || edge >= press + 3 * frame;
+  after[id.action] = +pressed;
+  step();
+  assert.equal(after[id['cpu.fault']], 0);
+  if (before[id['cpu.load']] && before[id.at_keys])
+    assert.equal(before[id.read_data], pressed ? 0x3fe : 0x3ff);
+  if (before[id.configure]) {
+    assert.ok(before[id['screen.line']] >= 160);
+    assert.equal(after[id.control], before[id.enabled] ? 0 : 0x403);
+    if (after[id.enabled]) {
+      assert.equal(writes, 38400);
+      assert.deepEqual([...ram.subarray(0, 38400)], pictures[fills++]);
+      writes = 0;
+    }
+  }
+  if (before[id.write]) {
+    assert.equal(before[id.enabled], 0);
+    assert.equal(before[id.pc], 0x24);
+    assert.equal(before[id['cpu.address']], 0x06000000 + 2 * writes);
+    assert.equal(before[id.color], pictures[fills][writes]);
+    writes++;
+  }
+  if (before[id.sample]) {
+    const expected = [splash, rocket, rocket, splash][scans];
+    assert.equal(before[id['screen.read']], samples);
+    assert.equal(before[id['screen.color']], expected[samples++]);
+    if (samples === 38400) {
+      ++scans;
+      samples = 0;
+    }
+  }
+}
+assert.deepEqual([fills, writes, scans, samples], [3, 0, 4, 0]);
+assert.ok(ram.subarray(38400).every(v => v === 0));
+
+// Replace the first halfword with the reserved conditional branch.
+// Fetching it must stop at the cartridge base without a display write.
+media[0] = 0; media[1] = 0xde;
+init();
+for (let i = 0; i < 16; i++) {
+  step();
+  assert.equal(after[id['cpu.fault']], 1);
+  assert.equal(after[id['cpu.pc']], 0x08000000);
+  assert.equal(before[id.commit], 0);
+}
+console.log('Passed Thumb boot, memory stalls, three software fills, four visible scans, held key and invalid instruction.');

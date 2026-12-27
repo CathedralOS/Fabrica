@@ -1,10 +1,73 @@
-# Cpu8 instruction set
+# Processors
 
-[Home](../../README.md) · [Processor source](cpu8.fab) · [Handheld board](../../samples/handheld/board.fab) · [Clock edges](../../wiki/design/simulation.md#one-clock-edge)
+[Home](../../README.md) · [Thumb](#thumb) · [Cpu8](#cpu8-instruction-set) · [Cpu8Irq](#optional-interrupts) · [Clock edges](../../wiki/design/simulation.md#one-clock-edge)
+
+## Thumb
+
+[Thumb](thumb.fab) executes a subset of the ARMv4T Thumb instruction set. The board supplies a 16-bit instruction combinationally at the byte address `pc`. Each rising edge completes one instruction unless a data transfer stalls or a fault occurs.
+
+At power-on and on synchronous `reset`, `pc` starts at `0x08000000`. The eight 32-bit registers `r0` through `r7`, the one-bit flags `n`, `z`, `c`, `v` and the one-bit `fault` register all start at zero.
+
+Try the [Thumb cartridge](../../samples/thumb/README.md) to trace a memory-mapped key press and the resulting display writes.
+
+### Encodings
+
+| Thumb format | Hex words | Instructions | Flags written |
+| --- | --- | --- | --- |
+| 1 | `0000–17FF` | `LSLS`, `LSRS`, `ASRS` by immediate | NZC |
+| 2 | `1800–1FFF` | `ADDS`, `SUBS` with register or 3-bit immediate | NZCV |
+| 3 | `2000–27FF` | `MOVS` with 8-bit immediate | NZ |
+| 3 | `2800–3FFF` | `CMP`, `ADDS`, `SUBS` with 8-bit immediate | NZCV |
+| 10 | `8000–8FFF` | `STRH`, `LDRH` with scaled 5-bit immediate | None |
+| 16 | `D000–DDFF` | Conditional `B` from EQ through LE | None |
+| 18 | `E000–E7FF` | Unconditional `B` | None |
+
+Arithmetic wraps to 32 bits. N is the result sign bit and Z marks a zero result. C indicates carry on addition or absence of borrow on subtraction. V indicates signed overflow. `CMP` sets the subtraction flags and leaves its operands intact. Shifts put the last bit shifted out into C. A zero shift field preserves C for `LSLS` and encodes a shift by 32 for `LSRS` and `ASRS`.
+
+The next PC is `pc + 2` unless a branch is taken. A taken branch adds twice the signed 8-bit or 11-bit displacement to `pc + 4`. For example, `E7FE` branches to itself.
+
+### Memory and faults
+
+Connect the inputs in order as `reset` (1 bit), `instruction` (16), `ready` (1) and `read_data` (16). During a transfer the core asserts either `load` or `store` and drives the 32-bit byte `address` with the base register plus twice the offset field. For stores, `data` carries the low 16 bits of the source register.
+
+Hold the instruction at the current PC while `ready` is low. The core holds the request and its register state. On an edge with `load` and `ready` high, the core zero-extends `read_data` to 32 bits. Commit a write only when both `store` and `ready` are high. Other instructions ignore `ready`.
+
+An unsupported encoding or an odd halfword address suppresses both requests immediately and sets `fault` on the edge, even if `ready` is low. The PC, flags and registers freeze at the offending instruction. Only reset clears the fault. Reset takes priority and suppresses both requests.
+
+### Example with synchronous RAM
+
+This board maps a 256-byte little-endian ROM and 256 halfwords of RAM using the low address bits. The first load edge presents the address to RAM. The next edge accepts the returned word. Save the board two directories below the repository root so the import resolves.
+
+```text
+use ../../library/processors/thumb.fab as processors
+reset 1 input
+instance cpu processors.Thumb reset instruction ready read_data
+
+fetch 8 slice cpu.pc 0
+one 8 const 1
+second 8 add fetch one
+low 8 rom fetch
+high 8 rom second
+instruction 16 concat high low
+
+word 8 slice cpu.address 1
+waiting 1 reg 0 first_load
+available 1 not waiting
+first_load 1 and cpu.load available
+ready 1 not first_load
+write 1 and cpu.store ready
+read_data 16 ram word word cpu.data write
+```
+
+Try the halfwords `202A 2104 80C8 88CA 2A2A D100 E7FE DE00` in that order, low byte first, with zero padding to 256 bytes. The program stores 42 at byte address 10 on edge 2. The load holds the PC at `0x08000006` on edge 3 and puts 42 into `r2` on edge 4. The comparison sets Z, so `BNE` falls through to the loop at `0x0800000C`. A mismatch branches to the unsupported word `DE00` and raises a fault.
+
+## Cpu8 instruction set
+
+[Processor source](cpu8.fab) · [Handheld board](../../samples/handheld/board.fab)
 
 `Cpu8` is a small accumulator processor with a 256-byte cartridge address space and a separate 256-byte data address space. The cartridge holds both instructions and lookup tables. The [scrolling board](../../samples/scrolling/README.md) maps the first page of a larger cartridge here and uses [memory-mapped registers](../bus/README.md) in the upper data addresses. The board supplies the memories and decides which writes reach peripherals.
 
-## State and timing
+### State and timing
 
 The processor has three unsigned 8-bit registers and a one-bit `waiting` register. The program counter (`pc`) addresses bytes. The accumulator (`a`) holds arithmetic results. The index (`x`) addresses RAM and indexes cartridge data.
 
@@ -12,7 +75,7 @@ Each instruction occupies two consecutive bytes. The first byte selects the oper
 
 All instructions complete in one rising edge except `LOAD`, which takes two. Synchronous `reset` has priority on either edge. It sets all four registers to zero, cancels a pending load and suppresses writes. Resetting the processor preserves RAM.
 
-## Opcodes
+### Opcodes
 
 The first column uses hexadecimal. Branches use absolute byte addresses. Conditions test the registers or button sampled at the edge. There are no stored flags.
 
@@ -37,7 +100,7 @@ The first column uses hexadecimal. Branches use absolute byte addresses. Conditi
 
 Unassigned bytes `10` through `FF` execute as `NOP`. The instruction names above describe the byte encoding. The [handheld cartridge builder](../../samples/handheld/cartridge.omg) writes the program and appends its bitmap.
 
-## Connect the component
+### Connect the component
 
 The [handheld](../../samples/handheld/) connects six inputs in declaration order. The first two are one bit wide. The other four carry bytes.
 
@@ -60,7 +123,7 @@ On the first edge of a load, `pc` holds and `waiting` becomes 1. On the next edg
 | 254 | `XOR FF` | A becomes `E3`. The next instruction asserts `write`. |
 | 255 | `STORE` | RAM byte 2 becomes `E3`. The RAM output still shows `1C`. |
 
-## Optional interrupts
+### Optional interrupts
 
 [Cpu8Irq](irq.fab) wraps `Cpu8` with one saved context. It adds a one-bit `irq` level and an eight-bit `vector` byte address after the six ordinary inputs. It exposes the same seven outputs as `Cpu8` plus the interrupt signals below. The base processor still treats the four extension opcodes as `NOP`.
 

@@ -307,6 +307,15 @@ def main():
     compare(tools, framebuffer / "board.fab", framebuffer / "lake.rom",
             38416, [], first=38368)
 
+    # Fetch real Thumb halfwords, delay a transfer, and reset the
+    # processor while the program expands an image into video RAM.
+    thumb = ROOT / "samples/thumb"
+    compare(tools, thumb / "board.fab", thumb / "program.rom", 1024, [
+        (10, "stall", 1), (34, "stall", 0),
+        (110, "stall", 1), (125, "reset", 1), (126, "reset", 0),
+        (133, "stall", 0), (257, "action", 1),
+    ])
+
 
 if __name__ == "__main__":
     main()

@@ -1,0 +1,150 @@
+// The core fetches this Thumb code at 08000000. Each listing address
+// is a byte offset from the beginning of the cartridge.
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use art.omg;
+
+const CODE: [u16; 45] = [
+    // 00  r0 = display control, r1 = keypad, r6 = picture offset
+    0x2004, // movs r0,#4
+    0x0600, // lsls r0,r0,#24
+    0x1c01, // adds r1,r0,#0
+    0x31ff, // adds r1,#255
+    0x3131, // adds r1,#49
+    0x2600, // movs r6,#0
+    // 0C  r2 = 08000100 + r6, r3 = first video address
+    0x2208, // movs r2,#8
+    0x0612, // lsls r2,r2,#24
+    0x3280, // adds r2,#128
+    0x3280, // adds r2,#128
+    0x1992, // adds r2,r2,r6
+    0x2306, // movs r3,#6
+    0x061b, // lsls r3,r3,#24
+    // 1A  Read the next length and color. Zero ends the image.
+    0x8814, // ldrh r4,[r2]
+    0x2c00, // cmp r4,#0
+    0xd006, // beq 2E
+    0x8855, // ldrh r5,[r2,#2]
+    0x3204, // adds r2,#4
+    // 24  Store one BGR555 pixel and repeat until the run is complete.
+    0x801d, // strh r5,[r3]
+    0x3302, // adds r3,#2
+    0x3c01, // subs r4,#1
+    0xd1fb, // bne 24
+    0xe7f5, // b 1A
+    // 2E  Wait for a hidden line, then enable mode 3 and BG2.
+    0x88c4, // ldrh r4,[r0,#6]
+    0x2ca0, // cmp r4,#160
+    0xd3fc, // blo 2E
+    0x2504, // movs r5,#4
+    0x022d, // lsls r5,r5,#8
+    0x3503, // adds r5,#3
+    0x8005, // strh r5,[r0]
+    // 3C  Wait for release, then for a fresh press on active-low bit 0.
+    0x880c, // ldrh r4,[r1]
+    0x07e4, // lsls r4,r4,#31
+    0xd0fc, // beq 3C
+    0x880c, // ldrh r4,[r1]
+    0x07e4, // lsls r4,r4,#31
+    0xd1fc, // bne 42
+    // 48  Alternate the offset between 0 and 8000.
+    0x2780, // movs r7,#128
+    0x023f, // lsls r7,r7,#8
+    0x1bbe, // subs r6,r7,r6
+    // 4E  Wait for blanking, stop sampling and draw the next picture.
+    0x88c4, // ldrh r4,[r0,#6]
+    0x2ca0, // cmp r4,#160
+    0xd3fc, // blo 4E
+    0x2500, // movs r5,#0
+    0x8005, // strh r5,[r0]
+    0xe7d8 // b 0C
+];
+
+machine put(
+    image: @mutable [u8; 65536],
+    pos: u64,
+    value: u16
+)
+    requires pos < 65535 {
+    image[pos] = (value & 255u16) as u8;
+    image[pos + 1] = (value / 256u16) as u8;
+}
+
+machine program(
+    image: @mutable [u8; 65536],
+    i: u64
+)
+    requires i <= 128
+    terminates by 128 - i {
+    transition i < CODE.length && i < 128 {
+        true -> {
+            put(image, i * 2, CODE[i]);
+            program(image, i + 1)
+        },
+        false -> {}
+    }
+}
+
+// Each half of the cartridge reserves its first 256 bytes. Emit pairs
+// of little-endian halfwords and leave room for a zero count at the end.
+machine encode(
+    image: @mutable [u8; 65536],
+    second: bool8,
+    pos: u64,
+    i: u64,
+    color: u16,
+    count: u16
+) -> bool8
+    requires i <= 38400
+    terminates by 38400 - i {
+    let limit: u64 = match second {
+        true -> 65536,
+        false -> 32768
+    };
+    transition {
+        pos > 65530 || pos +% 6 > limit || color >= 32768u16 -> false,
+        i == 38400 -> {
+            put(image, pos, count);
+            put(image, pos + 2, color);
+            put(image, pos + 4, 0u16);
+            true
+        },
+        _ -> {
+            let next: u16 = |art|::pixel(i % 240, i / 240, second);
+            transition {
+                count == 0u16 -> encode(image, second, pos, i + 1, next, 1u16),
+                next == color -> encode(image, second, pos, i + 1, color, count +% 1u16),
+                _ -> {
+                    put(image, pos, count);
+                    put(image, pos + 2, color);
+                    encode(image, second, pos + 4, i + 1, next, 1u16)
+                }
+            }
+        }
+    }
+}
+
+machine cartridge(
+) -> i32
+    reaches |process|::StandardOutput {
+    mutable image: [u8; 65536];
+    program(@mutable image, 0);
+    transition {
+        !encode(@mutable image, false, 256, 0, 0u16, 0u16) -> 1i32,
+        !encode(@mutable image, true, 33024, 0, 0u16, 0u16) -> 1i32,
+        _ -> {
+            transition |console|::Console::write_stdout_bytes(@image[..]) {
+                |fs|::IoResult::Ok { count } if count == image.length -> 0i32,
+                _ -> 1i32
+            }
+        }
+    }
+}
+
+public machine main()
+    reaches |process|::StandardOutput + |exit|::ProcessExit
+    terminates? {
+    |exit|::ProcessExit::exit_process(cartridge());
+}
