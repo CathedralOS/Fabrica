@@ -54,7 +54,7 @@ SPRITES_DRIVES = --edges 1536 --rom $(SPRITES)/program.rom --set 256 right 1 --s
 LIFE = samples/life
 LIFE_DRIVES = --edges 96 --set 32 pause 1 --set 48 pause 0 --set 76 reset 1 --set 77 reset 0 \
     --framebuffer screen 16 16
-PACKAGES = electrical circuit compiler/source-to-circuit simulation platform/session platform/trace platform/projects \
+PACKAGES = geometry electrical circuit compiler/source-to-circuit simulation platform/session platform/trace platform/projects \
     compiler/circuit-to-omega compiler/circuit-to-rtl compiler/circuit-to-wasm
 
 .PHONY: all format check-format cartridges demo test test-viewer compare-omega compare-rtl counter-preview test-counter scenario-host test-host
@@ -108,13 +108,14 @@ flashlight-preview: all
 	mkdir -p $(FLASHLIGHT_OUT)/browser $(FLASHLIGHT_OUT)/verify
 	$(FABRICA) omega $(FLASHLIGHT)/controller.fab > $(FLASHLIGHT_OUT)/browser/controller.omg
 	$(FABRICA) wasm $(FLASHLIGHT)/controller.fab > $(FLASHLIGHT_OUT)/direct.wasm
-	cp $(FLASHLIGHT)/device.omg $(FLASHLIGHT_OUT)/browser/
+	cp $(FLASHLIGHT)/device.omg $(FLASHLIGHT)/housing.omg $(FLASHLIGHT_OUT)/browser/
 	cp $(FLASHLIGHT)/browser_build.omg $(FLASHLIGHT_OUT)/browser/build.omg
 	"$(OMEGA)" build --target wasm32_freestanding --build-dir $(FLASHLIGHT_OUT)/browser/out $(FLASHLIGHT_OUT)/browser/build.omg
+	node $(FLASHLIGHT)/print.mjs $(FLASHLIGHT_OUT)/browser/out/flashlight.wasm build/flashlight.3mf
 	node $(FLASHLIGHT)/publish.mjs $(FLASHLIGHT_OUT) > build/flashlight.html
 
 test-flashlight: flashlight-preview
-	cp $(FLASHLIGHT_OUT)/browser/controller.omg $(FLASHLIGHT)/device.omg $(FLASHLIGHT)/verify.omg $(FLASHLIGHT_OUT)/verify/
+	cp $(FLASHLIGHT_OUT)/browser/controller.omg $(FLASHLIGHT)/device.omg $(FLASHLIGHT)/housing.omg $(FLASHLIGHT)/verify.omg $(FLASHLIGHT_OUT)/verify/
 	cp $(FLASHLIGHT)/verify_build.omg $(FLASHLIGHT_OUT)/verify/build.omg
 	"$(OMEGA)" build --target linux_x86_64 --build-dir $(FLASHLIGHT_OUT)/verify/out $(FLASHLIGHT_OUT)/verify/build.omg
 	$(FLASHLIGHT_OUT)/verify/out/omega-program
@@ -122,6 +123,8 @@ test-flashlight: flashlight-preview
 	"$(OMEGA)" --emit-psi $(FLASHLIGHT_OUT)/verify/check.psi $(FLASHLIGHT_OUT)/verify/build.omg
 	"$(OMEGA)" run $(FLASHLIGHT_OUT)/verify/check.psi
 	node tests/flashlight.mjs $(FABRICA) $(FLASHLIGHT_OUT)
+	node tests/housing.mjs $(FLASHLIGHT_OUT)/browser/out/flashlight.wasm
+	python3 tests/flashlight_print.py build/flashlight.3mf
 
 scenario-host:
 	OMEGA="$(OMEGA)" OMEGA_REPO="$(OMEGA_REPO)" sh source/platform/scenario-host/build.sh

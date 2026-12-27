@@ -14,7 +14,7 @@ On **x86-64 Linux**, install [Omega](https://github.com/CathedralOS/Omega/blob/m
 make demo
 ```
 
-Run `make flashlight-preview` with Node.js installed and open **`build/flashlight.html`**. Operate the [programmable flashlight](samples/flashlight/README.md) in 3D, remove a cell, follow the reset in the schematic and load a different program.
+Run `make flashlight-preview` with Node.js installed and open **`build/flashlight.html`**. Operate the [programmable flashlight](samples/flashlight/README.md) in 3D, remove a cell, follow the reset in the schematic and load a different program. Select **Fit** to inspect worst-case clearance and [export a barrel and cap](samples/flashlight/README.md#print-a-fit-prototype) for a mechanical fit test.
 
 For a first look at a single register, run `make counter-preview` with Node.js installed and open **`build/counter.html`**. The [counter scenario](samples/counter/README.md) runs an Omega script and checks two WebAssembly implementations on every edge.
 
@@ -116,12 +116,12 @@ Run `make format` to apply Omega's built-in formatter to the build plan, source 
 | --- | --- | --- |
 | `make check-format` | Check Omega source formatting without changing files | Omega |
 | `make test` | Native and Psi package tests, cartridge builds, CLI diagnostics, library imports, artifact round trips, display timing, memory behavior and WebAssembly comparisons | Node.js 18+ |
-| `make test-flashlight` | Check power loss, firmware and reset across native, Psi, both Wasm compilers and the reference simulator | Omega, Node.js |
+| `make test-flashlight` | Compare native, Psi, both Wasm compilers and the reference simulator. Check the exported 3MF parts | Omega, Node.js, Python 3, optionally lib3mf |
 | `make test-counter` | Check native and Psi runs, compare both Wasm compilers against reference traces and test provider selection | Omega, Node.js |
-| `make test-host OMEGA_REPO=/path/to/Omega` | Load saved Psi in a [native scenario host](wiki/design/scripting.md#run-the-native-host) and test input, authority and execution limits | Omega with Psi 329, Node.js, local Omega checkout, Git, tar, GNU timeout |
+| `make test-host OMEGA_REPO=/path/to/Omega` | Load saved Psi in a [native scenario host](wiki/design/scripting.md#run-the-native-host) and test input, authority and execution limits | Omega with Psi 329, Node.js, Python 3, local Omega checkout, Git, tar, GNU timeout |
 | `make compare-omega` | Compile the generated Omega evaluator and compare every signal with the reference simulator | Omega |
 | `make compare-rtl` | Compare both clock phases for the sample boards, two ROM ports and operator fixtures | Python 3.10+, Verilator 5 and a C++ toolchain |
-| `make test-viewer` | Browser navigation, input edits, cartridge changes, playback and live simulation against the CLI | Node.js and Playwright with Chromium, optionally set `CHROMIUM` to the browser path |
+| `make test-viewer` | Browser navigation, input edits, cartridge changes, playback and live simulation against the CLI | Python 3, Node.js and Playwright with Chromium, optionally set `CHROMIUM` to the browser path |
 
 ## Architecture
 
