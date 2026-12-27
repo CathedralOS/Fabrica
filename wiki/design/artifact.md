@@ -49,7 +49,7 @@ All three versions store the path directly in the existing name field. The dot i
 | 15 | `lt a b` | One bit indicating unsigned `a < b` for equal-width operands. |
 | 16 | `mux a b c` | Selector `a` is one bit. Choose `b` when set, otherwise `c`. Both choices match the output width. |
 | 17 | `bit a n` | One bit from `a`. Zero selects the least significant bit. The index must be below the width of `a`. |
-| 18 | `ram a b c d` | Synchronous memory. Read address `a` and write address `b` have equal widths of 1–12 bits. Data `c` matches the output width and write enable `d` is one bit. |
+| 18 | `ram a b c d` | Synchronous memory. Read address `a` and write address `b` have equal widths of 1–16 bits. Data `c` matches the output width and write enable `d` is one bit. |
 | 19 | `slice a n` | Copy the declared number of bits from `a`, starting at bit `n`. The entire field must fit inside `a`. |
 | 20 | `concat a b` | Join `a` above `b`. The result width must equal the sum of their widths, at most 32. |
 
@@ -72,7 +72,7 @@ Concatenation preserves the declared width of each operand, including leading ze
 
 ## Synchronous RAM
 
-Each `ram` declaration creates independent storage. An address width of `w` gives `2^w` words. The declared width sets the bits per word. A circuit may contain up to 4,096 words in total across all RAMs. Every word and the registered read output start at zero.
+Each `ram` declaration creates independent storage. An address width of `w` gives `2^w` words. The declared width sets the bits per word. A circuit may contain up to 65,536 words in total across all RAMs. Every word and the registered read output start at zero.
 
 ```text
 r 4 input

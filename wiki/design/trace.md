@@ -135,8 +135,8 @@ The [numbered schemas](../../source/platform/trace/record.omg) use Omega's [Comp
 An observation file (`.ftrace`) starts with four ASCII bytes identifying one of three layouts. All contain a checked circuit and observations.
 
 - `FTR1` carries a header followed by the declared number of edges. Complete runs start at edge zero. Older partial captures may start later with unknown initial RAM.
-- `FTR2` carries a header, one preceding edge, a RAM snapshot and then the declared number of visible edges. The preceding edge is always exactly one earlier than the first visible edge. It supplies both phases for transition checks and stays outside the visible count. A segment starting at edge 1 thus stores edge 0 as context.
-- `FTR3` carries a header and raster descriptor followed by the declared edges. If the first edge is positive, insert the preceding edge, one RAM snapshot and the display snapshots between the descriptor and the first visible edge. A raster starting at zero omits all this context.
+- `FTR2` carries a header, one preceding edge, the RAM snapshot blocks and then the declared number of visible edges. The preceding edge is always exactly one earlier than the first visible edge. It supplies both phases for transition checks and stays outside the visible count. A segment starting at edge 1 thus stores edge 0 as context.
+- `FTR3` carries a header and raster descriptor followed by the declared edges. If the first edge is positive, insert the preceding edge, the RAM snapshot blocks and the display snapshots between the descriptor and the first visible edge. A raster starting at zero omits all this context.
 
 The separately encoded `FEN1` companion holds the executable evaluator, original cartridge and timed drives for a trusted standalone HTML export.
 
@@ -158,7 +158,9 @@ Each record is one length-prefixed blob. Its body begins with era zero followed 
 | Engine | 1 | Blob | ROM bytes, up to 65,536, empty when absent |
 | Engine | 2 | Packed | Ordered triples of edge, zero-based input index and value |
 
-The RAM snapshot contains exactly the combined depth of all RAM banks, at most 4,096 words. Each value fits its bank's word width. A bank written on the preceding edge contains that write at the sampled address, even when its registered output still shows the old word. A circuit with no RAM uses an empty packed field. Apply visible writes starting with the first visible edge. Each absolute edge number fits an unsigned 32-bit integer.
+The RAM snapshot contains exactly the combined depth of all RAM banks, at most 65,536 words. Concatenate the banks in declaration order, with addresses increasing within each bank. Write one Snapshot record per 4,096 words. Only the last block can be shorter. The circuit determines how many records to read, including one empty record if there is no RAM. For example, an eight-word bank followed by an 8,192-word bank occupies three records of 4,096, 4,096 and eight values. The first record holds all eight words from the first bank and addresses 0–4087 of the second. Older circuits with at most 4,096 words keep the same single-record encoding.
+
+Each value fits its bank's word width. A bank written on the preceding edge contains that write at the sampled address, even when its registered output still shows the old word. Apply visible writes starting with the first visible edge. Each absolute edge number fits an unsigned 32-bit integer.
 
 In an FTR3 segment, display snapshots cover exactly `width × height` pixels in row order. Each snapshot contains 4,096 values except the last, which contains the remaining 1–4,096. Each value must fit 15 bits. If the preceding edge sampled a visible pixel, that pixel must agree with the snapshot. A 240 × 160 display uses nine full records and a final record of 1,536 pixels.
 
@@ -172,17 +174,17 @@ For HTML transport the CLI base64-encodes the magic and each complete framed rec
 
 ## Running the same circuit offline
 
-`build/omega-program wasm FILE` emits an import-free WebAssembly module with fixed memory. The signal count and cartridge size determine the fixed layout. The [generator](../../source/compiler/circuit-to-wasm/wasm.omg) verifies the circuit and lowers its combinational schedule into straight-line instructions. Register and RAM updates sample the pre-edge values. Integer operations use 32-bit words, mask narrow outputs and explicitly handle oversized shifts. The browser needs WebAssembly bulk memory support.
+`build/omega-program wasm FILE` emits an import-free WebAssembly module with fixed memory. The signal count and cartridge size determine the offsets. RAM depth determines how many pages the module needs. The [generator](../../source/compiler/circuit-to-wasm/wasm.omg) verifies the circuit and lowers its combinational schedule into straight-line instructions. Register and RAM updates sample the pre-edge values. Integer operations use 32-bit words, mask narrow outputs and explicitly handle oversized shifts. The browser needs WebAssembly bulk memory support.
 
-These are byte offsets in exported `memory`. Each page contains 65,536 bytes.
+These are byte offsets in exported `memory`. Each page contains 65,536 bytes. Round `RAM offset + 4 × total RAM words` up to a whole number of pages. The initial size and maximum size are equal.
 
 | Signals | ROM bytes | Pages | Current values | Pre-edge values | ROM | RAM |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1–256 | 0–256 | 1 | 0 | 1024 | 2048 | 2304 |
-| 1–256 | 512–65,536 | 2 | 0 | 1024 | 2048 | 67584 |
-| 257–1,024 | 0–65,536 | 2 | 0 | 4096 | 8192 | 73728 |
+| 1–256 | 0–256 | 1–5 | 0 | 1024 | 2048 | 2304 |
+| 1–256 | 512–65,536 | 2–6 | 0 | 1024 | 2048 | 67584 |
+| 257–1,024 | 0–65,536 | 2–6 | 0 | 4096 | 8192 | 73728 |
 
-Current and pre-edge values are little-endian unsigned 32-bit words in declaration order. The pre-edge copy is valid after `step()`. RAM banks are packed in declaration order with one little-endian 32-bit word per address. Both two-page layouts reserve the full ROM range even for smaller cartridges. All three layouts leave the ROM in place when resetting RAM.
+Current and pre-edge values are little-endian unsigned 32-bit words in declaration order. The pre-edge copy is valid after `step()`. RAM banks are packed in declaration order with one little-endian 32-bit word per address. The last two layouts reserve the full ROM range even for smaller cartridges. All three layouts leave the ROM in place when resetting RAM.
 
 Each call to `init()` clears all RAM words and registered read outputs. Each `ram` node exposes its registered output in the trace. Its four operands are read address, write address, data and enable. A write uses the **before** values. The output after that edge is the old contents of the sampled read address. [The RAM example](../../samples/ram/README.md) shows how these observations differ.
 

@@ -181,24 +181,25 @@ async function checkRam(browser, file) {
 
   // Exercise the full address and word widths without a large fixture.
   const wide = structuredClone(trace);
-  for (const name of ['bus_read', 'bus_write']) wide.nodes[index(name)].width = 12;
+  for (const name of ['bus_read', 'bus_write']) wide.nodes[index(name)].width = 16;
   for (const name of ['bus_data', 'memory_a', 'memory_b', 'display_pixels']) wide.nodes[index(name)].width = 32;
-  // A 12-bit address uses the full 4096-word budget, so mirror the bank.
+  // A 16-bit address uses the full 65,536-word budget, so mirror the bank.
   Object.assign(wide.nodes[index('memory_b')], {op: 'buf', args: [index('memory_a')]});
   wide.panel.height = 8;
   wide.edges = wide.edges.slice(0, 1);
   for (const phase of ['before', 'after']) {
-    wide.edges[0][phase][index('bus_write')] = 4095;
+    wide.edges[0][phase][index('bus_write')] = 65535;
     wide.edges[0][phase][index('bus_data')] = 0xFFFFFFFF;
   }
   await load(wide);
-  await page.fill('#address', '0xFFF');
+  await page.fill('#address', '0xFFFF');
   await page.press('#address', 'Enter');
-  assert.equal(await word(4095), '0xFFFFFFFF');
+  assert.equal(await word(65535), '0xFFFFFFFF');
+  assert.equal(await page.isEnabled('#memNext'), false);
   await click('seekRead');
   assert.equal(await word(3), '0x00000000');
   await click('seekWrite');
-  assert.equal(await word(4095), '0xFFFFFFFF');
+  assert.equal(await word(65535), '0xFFFFFFFF');
   await click('overview');
   assert.equal(await page.locator('#board').isVisible(), true);
   assert.deepEqual(errors, []);
@@ -399,7 +400,7 @@ async function checkHandheld(browser, file) {
     assert.equal(await cursor(), 16);
     assert.deepEqual(await frame(), [0, 0, heart[2], ...Array(29).fill(0)]);
   }
-  // A full 4096-word bank can have more columns than one canvas supports.
+  // A 4096-word bank can have more columns than one canvas supports.
   const levels = [0, 4095, 0x80000001, 1, 0];
   const wide = {
     nodes: [12, 12, 32, 1].map((width, i) => ({name: 'input' + i, op: 'input', width, args: [], literal: 0})),
@@ -409,12 +410,19 @@ async function checkHandheld(browser, file) {
   wide.nodes.push({name: 'screen', op: 'ram', width: 32, args: [0, 1, 2, 3], literal: 0});
   await upload(page, encodeTrace(wide));
   await page.waitForSelector('#framebuffer[height="1"]');
-  const finalWord = await page.locator('#scene canvas').evaluateAll(tiles => {
+  const finalWord = () => page.locator('#scene canvas').evaluateAll(tiles => {
     const last = tiles.at(-1);
-    const pixels = last.getContext('2d').getImageData(last.width - 32, 0, 32, 1).data;
+    const pixels = last.getContext('2d').getImageData(last.width - 32, last.height - 1, 32, 1).data;
     return Array.from({length: 32}, (_, i) => Number(pixels[i * 4 + 1] > 128)).join('');
   });
-  assert.equal(finalWord, levels[2].toString(2));
+  assert.equal(await finalWord(), levels[2].toString(2));
+  // One 32-bit word per scanline exceeds the canvas height limit too.
+  wide.nodes[0].width = wide.nodes[1].width = 16;
+  levels[1] = 65535;
+  wide.panel = {signal: 4, width: 32, height: 65536};
+  await upload(page, encodeTrace(wide));
+  await page.waitForSelector('#framebuffer[width="32"]');
+  assert.equal(await finalWord(), levels[2].toString(2));
   assert.deepEqual(errors, []);
   console.log('Passed framebuffer history, seek, replay, input, cartridge and dimension checks.');
 }

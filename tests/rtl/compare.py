@@ -69,7 +69,19 @@ def read_trace(data, count, first=0):
         previous, _, _ = record(stream, uint, blob, blob)
         if previous != first - 1:
             raise ValueError("wrong trace predecessor")
-        record(stream, blob)
+        depth = 0
+        for kind, low, high in iter_unpack("<xBxB3xB36x", circuit[8:]):
+            if kind == 18:
+                addr = low | ((high & 3) << 8)
+                depth += 1 << nodes[addr][1]
+        if depth > 65536:
+            raise ValueError("invalid combined RAM depth")
+        for offset in range(0, max(1, depth), 4096):
+            values = BytesIO(record(stream, blob)[0])
+            for _ in range(min(4096, depth - offset)):
+                uint(values)
+            if values.read(1):
+                raise ValueError("oversized RAM snapshot block")
     rows = []
     for tick in range(first, count):
         index, before, after = record(stream, uint, blob, blob)
@@ -284,6 +296,16 @@ def main():
         (25, "reset", 1), (26, "reset", 0), (26, "night", 1),
         (48, "night", 0), (57, "stall", 1), (113, "stall", 0),
     ])
+
+    # Read the last word after a collision. Skip past the write to
+    # exercise a segmented trace with a 16-block RAM snapshot.
+    compare(tools, ROOT / "tests/rtl/large_ram.fab", None, 6, [
+        (0, "data", 0xffffffff), (0, "enable", 1), (1, "data", 0x80000000),
+        (2, "enable", 0),
+    ], first=1)
+    framebuffer = ROOT / "samples/framebuffer"
+    compare(tools, framebuffer / "board.fab", framebuffer / "lake.rom",
+            38416, [], first=38368)
 
 
 if __name__ == "__main__":

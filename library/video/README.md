@@ -15,6 +15,12 @@
 
 Reset suppresses `visible`, `pixel` and `frame` immediately. It returns both counters to zero on the edge. The three status flags always follow the current counters.
 
+## Color framebuffer
+
+[Framebuffer240x160](framebuffer.fab) combines the scanner with a 65,536-word synchronous video RAM. Connect `reset`, a 16-bit word `address`, 15-bit BGR555 `data` and a one-bit `write` in that order. Reset restarts scanning and suppresses writes while preserving RAM. The [lake example](../../samples/framebuffer/README.md) uses the rising edge of `vblank` to begin each redraw.
+
+Each visible dot reads address `240 × line + dot`. The read address remains stable for four clocks. The panel samples the registered `color` when `pixel` is high, one clock after the third read. A write on that third clock produces the old word for the current pixel. The component also exports `read`, `frame`, `vblank`, `dot` and `line`. Only the first 38,400 words are visible. The write port can reach the entire bank.
+
 ## Color output
 
 [ColorRamp](color_ramp.fab) maps an eight-bit position to a 15-bit BGR555 `color`. Its red, green and blue channels use the same four-part waveform with offsets of 0, −85 and +85. Each channel stays at 31 for 64 positions, falls to zero over 64, stays at zero for 64 and rises to 31 over the final 64. The cycle wraps at 256.

@@ -22,6 +22,8 @@ Open **`build/sprites.html`** and choose **Display**, **Live mode** and **Run**.
 
 To see how the [sprite hardware](library/video/README.md) detects contact, choose **Back to recording** and press **B**. Set a [breakpoint](source/distribution/viewer/README.md#signal-breakpoints) on `collision` with **Before edge** and **Rises**. Press **]** to jump to edge 890. The [sprite guide](samples/sprites/README.md) follows that pixel through the frame flag, CPU read and score update.
 
+For a [full-resolution color framebuffer](samples/framebuffer/README.md), open **`build/framebuffer.html`**, choose **Live mode** and **Run**, then toggle **dusk**. The circuit writes one BGR555 word for each of the 38,400 pixels. Open **`build/framebuffer_frame.html`** to compare the image on the LCD with the next picture in video RAM.
+
 For a [color LCD](samples/gba_lcd/README.md#run-the-color-board), open **`build/color.html`**, choose **Live mode** and **Run**. Toggle **hold** to stop sampling pixels while the scanner keeps running. Open **`build/color_frame.html`**, press **End** and click a pixel in the top three rows to trace the signal that supplied its color.
 
 To watch a [240 × 160 test card](samples/gba_lcd/README.md#draw-the-test-card-live) appear one scanline at a time, open **`build/gba_lcd_live.html`**. Choose **Display**, **Live mode**, **Fast** and **Run**. Toggle **invert** to change the next frame. The circuit uses Game Boy Advance LCD timing and a monochrome pixel source.
@@ -82,7 +84,7 @@ $fabrica verilog build/counter.fabc > build/counter.sv
 $fabrica wasm build/counter.fabc > build/counter.wasm
 ```
 
-The compiler expands [nested components](wiki/design/components.md) into single-clock circuits with up to 1,024 named 1–32 bit signals, registers, combinational logic, [bit slicing and concatenation](wiki/design/artifact.md#split-and-join-a-bus), up to 64 KiB of asynchronous ROM and up to 4,096 words of synchronous RAM. The browser can replay edits or continue executing a verified WebAssembly module with [live inputs](source/distribution/viewer/README.md#live-mode). The [cartridge example](samples/cartridge_boot/) is a small custom computer. Multiple clocks, component parameters, schematic editing and console-scale hardware remain open work.
+The compiler expands [nested components](wiki/design/components.md) into single-clock circuits with up to 1,024 named 1–32 bit signals, registers, combinational logic, [bit slicing and concatenation](wiki/design/artifact.md#split-and-join-a-bus), up to 64 KiB of asynchronous ROM and up to 65,536 words of synchronous RAM. The browser can replay edits or continue executing a verified WebAssembly module with [live inputs](source/distribution/viewer/README.md#live-mode). The [cartridge example](samples/cartridge_boot/) is a small custom computer. Multiple clocks, component parameters, schematic editing and console-scale hardware remain open work.
 
 ## Verify a build
 
