@@ -60,6 +60,15 @@ check_crash build/counter/disabled.psi Trap
 expect /dev/null 2 '^expected a readable Psi program'
 head -c 64 "$counter" > "$stage/truncated"
 expect "$stage/truncated" 3 '^invalid or unsupported artifact'
+# Keep the complete program and damage the final byte of its saved artifact.
+# A host that silently drops the optional proof ledger would run the program.
+node - "$counter" "$stage/damaged" <<'JS'
+const fs = require('node:fs');
+const bytes = fs.readFileSync(process.argv[2]);
+bytes[bytes.length - 1] ^= 1;
+fs.writeFileSync(process.argv[3], bytes);
+JS
+expect "$stage/damaged" 3 '^invalid or unsupported artifact'
 head -c 1048576 /dev/zero > "$stage/full"
 expect "$stage/full" 3 '^invalid or unsupported artifact'
 printf x >> "$stage/full"
@@ -75,6 +84,9 @@ for guest in denied fault abort exhaust; do
 done
 expect "$stage/denied.psi" 5 '^launch or synchronization refused'
 check_crash "$stage/fault.psi" Trap
+# The same trap built for Windows must stop before the first Linux frame.
+"${OMEGA:-omega}" --target windows_x86_64 --emit-psi "$stage/windows.psi" "$stage/fault/build.omg"
+expect "$stage/windows.psi" 4 '^missing Linux x86-64 program entry$'
 check_crash "$stage/abort.psi" Abort
 expect "$stage/exhaust.psi" 7 "$exhausted"
 grep -q '^work budget exhausted: used 10000000, remaining 0, required 1,' "$stage/error"
@@ -99,4 +111,4 @@ for units in 1 2 3 4 5 6 7 8; do
     esac
 done
 test "$operation_seen" = yes && test "$edge_seen" = yes || exit 1
-echo "Native Psi host passed counter, handheld, flashlight, input, authority, crash site and budget checks"
+echo "Native Psi host passed counter, handheld, flashlight, input, target, authority, crash site and budget checks"
