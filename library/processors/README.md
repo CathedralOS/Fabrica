@@ -18,13 +18,25 @@ Try the [Thumb cartridge](../../samples/thumb/README.md) to trace a memory-mappe
 | 2 | `1800–1FFF` | `ADDS`, `SUBS` with register or 3-bit immediate | NZCV |
 | 3 | `2000–27FF` | `MOVS` with 8-bit immediate | NZ |
 | 3 | `2800–3FFF` | `CMP`, `ADDS`, `SUBS` with 8-bit immediate | NZCV |
+| 4 | `4000–43FF` | `ANDS`, `EORS`, `TST`, `ORRS`, `MULS`, `BICS`, `MVNS` | NZ |
+| 4 | `4000–43FF` | `LSLS`, `LSRS`, `ASRS`, `RORS` by register | NZC |
+| 4 | `4000–43FF` | `ADCS`, `SBCS`, `NEGS`, `CMP`, `CMN` | NZCV |
 | 10 | `8000–8FFF` | `STRH`, `LDRH` with scaled 5-bit immediate | None |
 | 16 | `D000–DDFF` | Conditional `B` from EQ through LE | None |
 | 18 | `E000–E7FF` | Unconditional `B` | None |
 
-Arithmetic wraps to 32 bits. N is the result sign bit and Z marks a zero result. C indicates carry on addition or absence of borrow on subtraction. V indicates signed overflow. `CMP` sets the subtraction flags and leaves its operands intact. Shifts put the last bit shifted out into C. A zero shift field preserves C for `LSLS` and encodes a shift by 32 for `LSRS` and `ASRS`.
+Arithmetic wraps to 32 bits. N is the result sign bit and Z marks a zero result. C indicates carry on addition or absence of borrow on subtraction. V indicates signed overflow. `CMP` sets the subtraction flags and leaves its operands intact. Shifts put the last bit shifted out into C. An immediate shift field of zero preserves C for `LSLS` and encodes a shift by 32 for `LSRS` and `ASRS`.
 
 The next PC is `pc + 2` unless a branch is taken. A taken branch adds twice the signed 8-bit or 11-bit displacement to `pc + 4`. For example, `E7FE` branches to itself.
+
+### Register operations
+
+In format 4, bits 9–6 select the operation. In order from 0 through 15 these are `AND`, `EOR`, `LSL`, `LSR`, `ASR`, `ADC`, `SBC`, `ROR`, `TST`, `NEG`, `CMP`, `CMN`, `ORR`, `MUL`, `BIC` and `MVN`. Bits 5–3 select Rs and bits 2–0 select Rd.
+
+- `TST`, `CMP` and `CMN` set flags from Rd AND Rs, Rd − Rs and Rd + Rs respectively. They leave both registers intact. Other operations write Rd.
+- `ADCS` adds C to the sum. `SBCS` subtracts an extra one when C is clear. `NEGS` computes zero minus Rs.
+- `MULS` writes the low 32 bits of the product in one clock. The core preserves V and chooses to preserve C, which ARMv4 leaves unspecified.
+- Register shifts use the low byte of Rs. Zero preserves both Rd and C. A logical shift by 32 leaves zero in Rd and puts the last bit shifted out into C. Larger logical shifts clear both. Arithmetic right shifts by 32 or more fill Rd and C with the sign bit. A positive multiple of 32 for rotate right preserves Rd and copies bit 31 to C.
 
 ### Memory and faults
 

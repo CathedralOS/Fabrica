@@ -1,4 +1,4 @@
-// Press the viewer's real action key and inspect both pictures. No host
+// Drive the viewer's action and direction keys and inspect both pictures. No host
 // code switches images or populates VRAM during the run.
 const assert = require('node:assert/strict');
 const {readFileSync} = require('node:fs');
@@ -25,12 +25,25 @@ function image(offset) {
   return result;
 }
 const splash = image(0x100), rocket = image(0x8100);
+const grayscale = splash.map(pixel => ((pixel >> 5) & 31) * 0x421);
 assert.deepEqual(pixels, splash);
 assert.deepEqual(words.slice(0, 38400), splash);
 const key = edges.find(row => row.before[id.action] && row.before[id['cpu.load']] && row.before[id.at_keys]);
 assert.equal(key.edge, 478016);
-assert.equal(key.after[id['cpu.r4']], 0x3fe);
-assert.equal(edges.find(row => row.before[id.write]).edge, 478040);
+assert.equal(key.before[id.right], 1);
+assert.equal(key.after[id['cpu.r4']], 0x3ee);
+const at = edge => edges[edge - edges[0].edge];
+// TST sets Z without losing the direction bit needed by the drawing loop.
+assert.equal(at(478017).after[id['cpu.z']], 1);
+assert.equal(at(478017).after[id['cpu.r4']], 0x3ee);
+assert.equal(at(478020).after[id['cpu.r6']], 0x8000);
+assert.equal(at(478024).after[id['cpu.r7']], 0x421);
+const multiply = at(478047);
+assert.equal(multiply.before[id['cpu.r5']], 0x1c);
+assert.equal(multiply.after[id['cpu.r5']], 0x739c);
+const store = edges.find(row => row.before[id.write]);
+assert.equal(store.edge, 478048);
+assert.equal(store.before[id.color], 0x739c);
 
 async function panel(page, expected) {
   const actual = await page.locator('#framebuffer').evaluate(c => {
@@ -65,19 +78,33 @@ async function check(page) {
   await page.selectOption('#bpKind', 'rise');
   await page.click('#bpSet');
 
-  for (let i = 0; i < 4; i++) {
-    if (i === 2) await page.keyboard.down('x');
-    if (i === 3) await page.keyboard.up('x');
+  async function vblank(number, expected, keys = 0x3ff) {
     await page.click('#play');
     await page.waitForFunction(target => Number(document.getElementById('cursor').textContent) === target,
-      197119 + i * 280896, {timeout: 120000});
-    await panel(page, [Array(38400).fill(0), splash, splash, rocket][i]);
+      197119 + (number - 1) * 280896, {timeout: 120000});
+    assert.equal(Number(await page.textContent('#signal' + id.keys + ' output')), keys);
+    await panel(page, expected);
   }
+  await vblank(1, Array(38400).fill(0));
+  await vblank(2, splash);
+  await page.keyboard.down('x');
+  await vblank(3, splash, 0x3fe);
+  await page.keyboard.up('x');
+  await vblank(4, rocket);
   const saved = await save(page);
   const capture = readTrace(saved);
   assert.ok(saved.equals(encodeTrace(capture)));
   assert.deepEqual(capture.words.slice(0, 38400), rocket);
   assert.equal(capture.edges.at(-1).after[id['cpu.fault']], 0);
+
+  // D and X drive active-low bits 4 and 0. The previous frame stays
+  // visible during the redraw, and the new scan outlasts the key press.
+  await page.keyboard.down('d');
+  await page.keyboard.down('x');
+  await vblank(5, rocket, 0x3ee);
+  await page.keyboard.up('x');
+  await page.keyboard.up('d');
+  await vblank(6, grayscale);
   await page.click('#exitLive');
   await page.setInputFiles('#file', {name: 'rocket.ftrace', mimeType: 'application/octet-stream', buffer: saved});
   await page.waitForFunction(n => document.getElementById('cursor').textContent === String(n),
@@ -95,7 +122,7 @@ async function check(page) {
     page.setDefaultTimeout(30000);
     await check(page);
     assert.deepEqual(errors, []);
-    console.log('Passed live Thumb boot, X key, display gating, cartridge pictures, save and reimport.');
+    console.log('Passed live Thumb boot, X color and D+X grayscale redraws, display gating, save and reimport.');
   } finally {
     await browser.close();
   }

@@ -15,12 +15,51 @@ const reg = n => 'r' + (n & 7);
 const signed = (word, bits) => (word << (32 - bits)) >> (32 - bits);
 const address = (s, op) => (s[reg(op >> 3)] + 2 * ((op >> 6) & 31)) >>> 0;
 
-function arithmetic(s, left, right, subtract) {
-  const sum = subtract ? left - right : left + right;
-  const signedSum = subtract ? (left | 0) - (right | 0) : (left | 0) + (right | 0);
+function arithmetic(s, left, right, subtract, adjustment = 0) {
+  const sum = (subtract ? left - right : left + right) + adjustment;
+  const signedSum = (left | 0) + (subtract ? -(right | 0) : right | 0) + adjustment;
   s.c = Number(subtract ? sum >= 0 : sum > 0xffffffff);
   s.v = Number(signedSum < -0x80000000 || signedSum > 0x7fffffff);
   return sum >>> 0;
+}
+
+// Format 4 shifts use the low byte of Rs. Shift one bit at a time so
+// counts of 32, larger counts and rotations retain the last outgoing bit.
+function registerShift(s, kind, value, count) {
+  for (let i = 0; i < (count & 255); ++i) {
+    s.c = kind === 2 ? value >>> 31 : value & 1;
+    if (kind === 2) value = value << 1;
+    if (kind === 3) value = value >>> 1;
+    if (kind === 4) value = value >> 1;
+    if (kind === 7) value = (value >>> 1) | (s.c << 31);
+  }
+  return value;
+}
+
+function registerAlu(s, kind, rd, rs) {
+  const left = s[rd];
+  let result;
+  switch (kind) {
+    case 0: case 8: result = left & rs; break; // AND, TST
+    case 1: result = left ^ rs; break;
+    case 2: case 3: case 4: case 7:
+      result = registerShift(s, kind, left, rs);
+      break;
+    case 5: result = arithmetic(s, left, rs, false, s.c); break;
+    case 6: result = arithmetic(s, left, rs, true, s.c - 1); break;
+    case 9: result = arithmetic(s, 0, rs, true); break;
+    case 10: result = arithmetic(s, left, rs, true); break;
+    case 11: result = arithmetic(s, left, rs, false); break;
+    case 12: result = left | rs; break;
+    case 13: // MULS preserves C and V on this core.
+      result = Number(BigInt.asUintN(32, BigInt(left) * BigInt(rs)));
+      break;
+    case 14: result = left & ~rs; break;
+    case 15: result = ~rs; break;
+  }
+  s.n = result >>> 31;
+  s.z = Number(result === 0);
+  if (kind !== 8 && kind !== 10 && kind !== 11) s[rd] = result >>> 0; // TST, CMP, CMN
 }
 
 function execute(s, {instruction: op, reset, ready, read_data}) {
@@ -53,6 +92,8 @@ function execute(s, {instruction: op, reset, ready, read_data}) {
     s.n = result >>> 31;
     s.z = Number(result === 0);
     if (group !== 5) s[destination] = result; // CMP updates flags only
+  } else if ((op & 0xfc00) === 0x4000) {
+    registerAlu(s, (op >> 6) & 15, rd, rs);
   } else if (group === 16 || group === 17) {
     if (address(s, op) % 2) {
       s.fault = 1;
@@ -103,11 +144,27 @@ cycles.push(restart, issue(0x2101, 0), issue(0x8808, 0), restart);
 program(0xde00, 0x2405, 0x8000); // unsupported instruction freezes execution
 cycles.push(restart, issue(0x8800, 0), issue(0x8800, 1, 0xffff, 1));
 
+const alu = (op, rd, rs) => 0x4000 | (op << 6) | (rs << 3) | rd;
+// ADC crosses INT_MAX using only carry-in, then SBC borrows back. TST,
+// CMP and CMN leave both operands available for an aliased multiply.
+program(0x2001, 0x07c0, 0x3801, 0x2101, alu(5, 0, 2), alu(6, 0, 2),
+  alu(11, 0, 1), alu(8, 0, 1), alu(10, 0, 1), alu(13, 0, 0));
+program(alu(9, 0, 1), alu(14, 0, 1), alu(1, 0, 1), alu(0, 0, 1),
+  alu(15, 0, 0), alu(12, 0, 1));
+program(0x2301, 0x07db, 0x3301); // r3 = 0x80000001
+const shifts = [2, 3, 4, 7];
+for (const count of [0, 1, 31, 32, 33, 64, 255, 256]) {
+  if (count === 256) program(0x2101, 0x0209);
+  else program(0x2100 + count);
+  for (const kind of shifts) program(0x0018, alu(kind, 0, 1)); // copy r3 before each shift
+}
+
 const args = ['trace', board, '--edges', String(cycles.length)];
 cycles.forEach((pins, edge) => {
   for (const [name, value] of Object.entries(pins))
     if (value !== cycles[edge - 1]?.[name]) args.push('--set', String(edge), name, String(value));
 });
+assert.ok((args.length - 4) / 4 <= 256);
 const {nodes, edges} = readTrace(execFileSync(cli, args, {maxBuffer: 4 * 1024 * 1024}));
 const index = Object.fromEntries(nodes.map((node, i) => [node.name, i]));
 const module = new WebAssembly.Module(execFileSync(cli, ['wasm', board]));
@@ -165,6 +222,21 @@ for (const program of [even, odd]) {
       after.set(saved);
       tick({...seed}, issue(op, Number(program === odd), 0xffff));
     }
+  }
+}
+
+// Load all 256 shift counts with high bits set. INT_MIN - 1 sets C and V,
+// but the result has a clear sign bit. ROR by 0 preserves C, ROR by 32 clears it.
+init();
+const shiftSeed = {...initial};
+for (const op of [0x2001, 0x07c0, 0x3801]) tick(shiftSeed, issue(op));
+const shiftState = after.slice();
+for (let count = 0; count < 256; ++count) {
+  for (const kind of shifts) {
+    after.set(shiftState);
+    const state = {...shiftSeed};
+    tick(state, issue(0x8831, 1, 0xff00 + count)); // LDRH r1, [r6]
+    tick(state, issue(alu(kind, 0, 1)));
   }
 }
 
