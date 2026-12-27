@@ -25,7 +25,11 @@ Try the [Thumb cartridge](../../samples/thumb/README.md) to trace a memory-mappe
 | 5 | `4700–4778`, step 8 | `BX` to a Thumb address | None |
 | 6 | `4800–4FFF` | PC-relative `LDR` | None |
 | 7 | `5000–51FF`, `5800–59FF` | `STR`, `LDR` with register offset | None |
+| 7 | `5400–55FF`, `5C00–5DFF` | `STRB`, `LDRB` with register offset | None |
+| 8 | `5200–53FF`, `5A00–5BFF` | `STRH`, `LDRH` with register offset | None |
+| 8 | `5600–57FF`, `5E00–5FFF` | `LDRSB`, `LDRSH` with register offset | None |
 | 9 | `6000–6FFF` | `STR`, `LDR` with scaled 5-bit immediate | None |
+| 9 | `7000–7FFF` | `STRB`, `LDRB` with unscaled 5-bit immediate | None |
 | 10 | `8000–8FFF` | `STRH`, `LDRH` with scaled 5-bit immediate | None |
 | 11 | `9000–9FFF` | SP-relative `STR`, `LDR` | None |
 | 12 | `A000–AFFF` | Form an address with `ADD Rd,pc,#offset` or `ADD Rd,sp,#offset` | None |
@@ -95,17 +99,23 @@ Connect the inputs in order as `reset` (1 bit), `instruction` (16), `ready` (1) 
 | Literal load | Round `pc + 4` down to a multiple of four, then add `imm8 × 4` |
 | Register offset | `Rb + Ro`, with the offset in bytes |
 | Word immediate | `Rb + imm5 × 4` |
+| Byte immediate | `Rb + imm5` |
 | Halfword immediate | `Rb + imm5 × 2` |
 | Stack relative | `r13 + imm8 × 4` |
 
-Supply the same instruction while the first request waits. `STRH` writes the low 16 bits of the source register. `LDRH` zero-extends one halfword. A word uses two accepted transfers in little-endian order.
+Supply the same instruction while the first request waits. The core asserts `byte` only for a byte request, including any clocks spent waiting. The bus still carries 16 bits. For a read, provide the halfword containing `address`, with its low bit cleared when indexing memory.
+
+- `LDRB` and `LDRSB` select bits 0–7 for even addresses and 8–15 for odd addresses. `LDRH` and `LDRSH` take both bytes. The signed forms extend the selected sign bit through bit 31. The others fill with zeros.
+- `STRB` repeats the low byte of the source in both halves of `data`. Use address bit 0 to select which byte to replace in memory. The [Thumb board](../../samples/thumb/README.md#watch-a-byte-write) shows a synchronous read followed by a merge. `STRH` writes the low 16 bits directly.
+
+A word uses two accepted transfers in little-endian order.
 
 1. With `second = 0`, transfer bits 0–15 at the starting address. The core captures the instruction and any loaded data. PC, flags and general registers stay unchanged.
 2. With `second = 1`, transfer bits 16–31 two bytes higher. The captured instruction controls the bus even if the fetch input changes. The core holds this request through any stalls. On acceptance, a load writes the full register. A single-word instruction advances PC by two. For a list, the core keeps the captured instruction between words and restarts at `second = 0` for the next register.
 
 Each store half takes effect independently. Reset cancels a pending transfer and suppresses both requests. A write already accepted by memory remains visible. See the [four-pixel store](../../samples/thumb/README.md#inspect-a-four-pixel-store).
 
-The core requires word addresses divisible by four and halfword addresses divisible by two. It faults on unaligned accesses before issuing either request, even if `ready` is low. This is a checked subset of ARMv4T. Unsupported encodings and ARM-state targets also set `fault`. The PC, flags and registers freeze at the offending instruction until reset.
+Byte accesses accept any address. The core requires word addresses divisible by four and halfword addresses divisible by two, including for `LDRSH`. It faults on unaligned accesses before issuing either request, even if `ready` is low. This is a checked subset of ARMv4T. Unsupported encodings and ARM-state targets also set `fault`. The PC, flags and registers freeze at the offending instruction until reset.
 
 ### Example with synchronous RAM
 

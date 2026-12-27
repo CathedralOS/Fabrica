@@ -103,14 +103,28 @@ Both addresses wrap from `FFFF` to `0000`. Copies proceed forward, so a write to
 
 ## 32 KiB work RAM
 
-[WorkRam32K](work_ram.fab) connects a 16-bit data bus to synchronous RAM at byte addresses `0x03000000–0x03007FFF`. The [Thumb board](../../samples/thumb/board.fab) uses the following connections.
+[WorkRam32K](work_ram.fab) connects a 16-bit data bus to synchronous RAM at byte addresses `0x03000000–0x03007FFF`. Only even halfword addresses in the window match. The low 14 halfword address bits select one of 16,384 words. Use `work.mapped` to select `work.value` in the read multiplexer.
+
+The [Thumb board](../../samples/thumb/board.fab) connects the processor through a byte selector. Clearing address bit 0 selects the containing halfword. The original bit selects the byte within it.
 
 ```text
-instance work bus.WorkRam32K reset cpu.address cpu.load cpu.store cpu.data stall
+align 32 const 4294967294
+aligned 32 and cpu.address align
+high 1 bit cpu.address 0
+byte_store 1 and cpu.byte cpu.store
+work_read 1 or cpu.load byte_store
+instance work_data bus.ByteLanes16 cpu.byte high cpu.data work.value
+instance work bus.WorkRam32K reset aligned work_read cpu.store work_data.merged stall
 ```
 
-Use `work.mapped` to select `work.value` in the read multiplexer. Only even halfword addresses in the window match. There are no mirrors. The low 14 halfword address bits select one of 16,384 words. Drive at most one of `load` and `store` at once.
+Connect `work.ready` to the master. Keep the request and address steady while waiting. The `stall` input blocks acceptance on the whole bus, including accesses outside this window.
 
-Connect `work.ready` to the master. A store completes on the first unstalled edge. A read needs one edge to address the RAM and a second edge to accept its registered output. Hold the request and address steady while waiting. `stall` blocks acceptance on the whole bus, including accesses outside this window. External devices that need more time can hold `stall` high.
+| RAM inputs | Operation without stalls |
+| --- | --- |
+| `store` | Write the full halfword in one clock. |
+| `load` | Present the address for one clock and accept the registered data on the second. |
+| `load` and `store` | Read the old halfword on the first clock. Write the merged data on the second. |
+
+`ByteLanes16` takes a byte enable, a high-byte selector, a 16-bit input and a previous halfword. With the enable set it replaces the selected byte with bits 0–7 of the input. Otherwise it passes the entire input through. The same component can update a register without an extra clock when its previous value is already available.
 
 Reset cancels a pending read and suppresses writes. The memory keeps previously written data. See the [startup check](../../samples/thumb/README.md#check-work-ram-at-startup) for the two halves of a stack-relative load.

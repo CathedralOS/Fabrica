@@ -37,20 +37,27 @@ function transfer(s, op) {
     };
   }
   const base = s[reg(op >> 3)];
-  const word = (op >> 12) !== 8;
-  let address, rd = reg(op);
+  const format = op >> 12;
+  let address, rd = reg(op), size = 4, load = !!(op & 0x800), extend = false;
   if ((op >> 11) === 9) {
     rd = reg(op >> 8);
     address = (Math.floor((s.pc + 4) / 4) + (op & 255)) * 4;
-  } else if ((op & 0xf600) === 0x5000) {
+  } else if (format === 5) {
+    // STR, STRH, STRB, LDRSB, LDR, LDRH, LDRB, LDRSH.
+    const kind = (op >> 9) & 7;
+    size = [4, 2, 1, 1, 4, 2, 1, 2][kind];
+    load = kind >= 3;
+    extend = kind === 3 || kind === 7;
     address = base + s[reg(op >> 6)];
-  } else if ((op >> 12) === 6 || !word) {
-    address = base + ((op >> 6) & 31) * (word ? 4 : 2);
-  } else if ((op >> 12) === 9) {
+  } else if (format >= 6 && format <= 8) {
+    size = format === 6 ? 4 : format === 7 ? 1 : 2;
+    address = base + ((op >> 6) & 31) * size;
+  } else if (format === 9) {
     rd = reg(op >> 8);
     address = s.r13 + 4 * (op & 255);
   } else return null;
-  return {rd, word, load: !!(op & 0x800), address: address >>> 0, aligned: address % (word ? 4 : 2) === 0};
+  return {rd, word: size === 4, byte: size === 1, load, extend,
+    address: address >>> 0, aligned: address % size === 0};
 }
 
 function arithmetic(s, left, right, subtract, adjustment = 0) {
@@ -169,7 +176,10 @@ function execute(s, {instruction, reset, ready, read_data}) {
       return;
     }
     if (bus.load) {
-      const result = bus.word ? s.pending.low + 65536 * read_data : read_data;
+      let result = read_data;
+      if (bus.word) result = s.pending.low + 65536 * read_data;
+      if (bus.byte) result = bus.address & 1 ? read_data >>> 8 : read_data & 255;
+      if (bus.extend) result = signed(result, bus.byte ? 8 : 16) >>> 0;
       if (bus.rd === 'pc') next = result & ~1;
       else s[bus.rd] = result;
     }
@@ -278,10 +288,12 @@ function check(values, s, pins, phase) {
   expect('second', Number(second));
   expect('load', valid && bus.load ? 1 : 0);
   expect('store', valid && !bus.load ? 1 : 0);
+  expect('byte', valid && bus.byte ? 1 : 0);
   if (bus?.rd) {
     const value = bus.storeBase ? bus.end : bus.rd === 'pc' ? (s.pc + 4) >>> 0 : s[bus.rd];
     expect('address', (bus.address + (second ? 2 : 0)) >>> 0);
-    expect('data', second ? value >>> 16 : value & 65535);
+    if (bus.byte && !bus.load) expect('data', (value & 255) * 0x101);
+    else expect('data', second ? value >>> 16 : value & 65535);
   }
 }
 
@@ -300,6 +312,10 @@ function compare(inputs, samples) {
   const reference = {...initial};
   assert.equal(samples.length, inputs.length);
   for (const edge of samples) tick(reference, inputs[edge.edge], edge);
+}
+function acceptedStores(samples) {
+  return samples.filter(({before: v}) => v[index.ready] && v[index.store])
+    .map(({before: v}) => [v[index.address], v[index.data]]);
 }
 compare(cycles, edges);
 
@@ -359,6 +375,38 @@ assert.equal(busTrace[4].after[index.r4], 0x12345678);
 assert.equal(busTrace[8].before[index.address], 0);
 assert.equal(busTrace[8].before[index.data], 0x5678);
 assert.equal(busTrace[10].before[index.data], 0x1234);
+
+// r0 = -1, r1 = 1, r2 = 2. Wrap to byte addresses 0 and 1 with register
+// offsets. Also exercise the highest byte and a full five-bit immediate.
+const narrow = [
+  issue(0x3801), issue(0x2101), issue(0x2202), issue(0x8813, 1, 0xa5eb),
+  issue(0x2601), issue(0x07f6), issue(0x2e01), // CMP sets C and V
+  issue(0x5443, 0), issue(0x5443), issue(0x5483),
+  issue(0x7003), issue(0x77c3, 0), issue(0x77c3), issue(0x5243, 0), issue(0x5243)
+];
+const reads = [
+  // Every response is an aligned halfword. Choose opposite signs per lane.
+  [0x7804, 0x807f, 128], [0x7fc4, 0x807f, 127],
+  [0x5c44, 0xff80, 128], [0x5c84, 0xff80, 255],
+  [0x5644, 0x807f, 127], [0x5684, 0x807f, 0xffffff80],
+  [0x5644, 0x7fff, 0xffffffff], [0x5684, 0x7fff, 127],
+  [0x5a44, 0x8000, 0x8000], [0x5e44, 0x7fff, 0x7fff],
+  [0x5e44, 0x8000, 0xffff8000], [0x5e44, 0xffff, 0xffffffff]
+];
+const readStart = narrow.length;
+for (const [op, response] of reads) narrow.push(issue(op, 0, response ^ 0xffff), issue(op, 1, response));
+// Cancel denied bytes on reset. Reject odd halfwords even when ready is low,
+// then suppress a byte request while the alignment fault remains latched.
+narrow.push(issue(0x7003, 0), issue(0x7003, 1, 0, 1), issue(0x7804, 0), issue(0x7804, 1, 0xffff, 1));
+for (const bad of [0x5243, 0x5a44, 0x5e44])
+  narrow.push(restart, issue(0x2101), issue(bad, 0), issue(0x7003), issue(0x7804));
+const narrowTrace = trace(narrow).edges;
+compare(narrow, narrowTrace);
+assert.deepEqual(acceptedStores(narrowTrace), [
+  [0, 0xebeb], [1, 0xebeb], [0xffffffff, 0xebeb], [30, 0xebeb], [0, 0xa5eb]
+]);
+for (const [i, [, , expected]] of reads.entries())
+  assert.equal(narrowTrace[readStart + i * 2 + 1].after[index.r4], expected);
 
 const stack = [
   // PC is halfword aligned here. SP subtracts 508 through zero and adds it back.
@@ -426,8 +474,7 @@ for (const bad of [0xc100, 0xc900, 0xc107, 0xc907]) {
 }
 const multipleTrace = trace(multiple).edges;
 compare(multiple, multipleTrace);
-assert.deepEqual(multipleTrace.filter(({before: v}) => v[index.ready] && v[index.store])
-  .map(({before: v}) => [v[index.address], v[index.data]]), [
+assert.deepEqual(acceptedStores(multipleTrace), [
   [0xfffffffc, 0xfffc], [0xfffffffe, 0xffff], [0, 5], [2, 0], [4, 10], [6, 0],
   [0xfffffff4, 8], [0xfffffff6, 0], [0xfffffff8, 0], [0xfffffffa, 0], [0xfffffffc, 10], [0xfffffffe, 0],
   [0, 0x42]
@@ -463,26 +510,34 @@ for (const program of [even, odd]) {
   }
 }
 
-// Every word encoding must also complete successfully with aligned operands.
-// Stall the high half and change the supplied opcode on both following edges.
+// Every single-register transfer must complete with aligned operands.
+// Stall a narrow transfer or the high half of a word, changing the supplied
+// opcode after the first half of a word has been accepted.
 init();
 const aligned = {...initial};
 for (const op of [0x3804, 0x2104, 0x2201, 0x07d2, 0x23fc, 0x2496, 0x0224,
   0x252c, 0x2610, 0x27a0, 0x057f, high(2, 13, 0)]) tick(aligned, issue(op));
 const alignedState = after.slice();
-let words = 0;
+let words = 0, bytes = 0, halves = 0;
 for (let op = 0x4800; op < 0xa000; ++op) {
-  if (!transfer(aligned, op)?.word) continue;
+  const bus = transfer(aligned, op);
   after.set(alignedState);
   const state = {...aligned};
-  tick(state, issue(op, 1, op));
-  assert.ok(state.pending);
-  tick(state, issue(0x2203, 0, 0xbad));
-  tick(state, issue(0xde00, 1, 0xabcd));
+  if (bus.word) {
+    tick(state, issue(op, 1, op));
+    assert.ok(state.pending);
+    tick(state, issue(0x2203, 0, 0xbad));
+    tick(state, issue(0xde00, 1, 0xabcd));
+    ++words;
+  } else {
+    tick(state, issue(op, 0, 0x7fff));
+    tick(state, issue(op, 1, 0x80fe));
+    if (bus.byte) ++bytes;
+    else ++halves;
+  }
   assert.ok(!state.pending && !state.fault);
-  ++words;
 }
-assert.equal(words, 11264);
+assert.deepEqual([words, bytes, halves], [11264, 5632, 5632]);
 
 // Deny every half once and change the external instruction after acceptance.
 const population = mask => mask.toString(2).split('1').length - 1;
@@ -544,4 +599,4 @@ for (let i = 0; i <= Math.floor(initial.pc / 2044); ++i) tick(wrap, backward);
 assert.ok(wrap.pc >= 0xfffff800);
 tick(wrap, issue(0xe3ff));
 assert.ok(wrap.pc < 2048);
-console.log('Passed Thumb flags, calls, 1,022 stack lists, 4,080 STMIA/LDMIA lists, 11,264 word transfers and all 65,536 encodings in two states.');
+console.log('Passed Thumb flags, calls, 1,022 stack lists, 4,080 STMIA/LDMIA lists, 22,528 single transfers and all 65,536 encodings in two states.');

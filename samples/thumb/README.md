@@ -36,7 +36,23 @@ The [32 KiB work RAM](../../library/bus/README.md#32-kib-work-ram) has 16,384 ha
 | 15–18 | `LDR r3,[sp]` presents each halfword address for a clock before accepting the data on edges 16 and 18. |
 | 21–24 | `LDR r3,[r1]` reads the beginning of the bank. |
 
-A mismatch branches to the unsupported instruction at `0x080000B6` and sets `cpu.fault` before the program can draw. On success, the CPU starts decoding the first picture. Select `screen.color` to inspect the separate 65,536-word video bank. Its address 0 belongs to the top-left pixel.
+A mismatch branches to the unsupported instruction at `0x080000B6` and sets `cpu.fault` before the program can draw. On success, the CPU tests the individual bytes of a third halfword before drawing. Select `screen.color` to inspect the separate 65,536-word video bank. Its address 0 belongs to the top-left pixel.
+
+## Watch a byte write
+
+In **build/thumb.html**, choose **RAM**, select `work.value` and enter address `2`. This is the halfword at byte addresses `0x03000004` and `0x03000005`. Move to edge 36 and switch from **Before edge** to **After edge**. The low byte changes from `00` to `7F` while the high byte stays at `80`.
+
+![A byte store merges 7F into the low byte of 8000.](bytes.png)
+
+Each byte store takes one clock to read the old halfword and a second to write the result. Pin `cpu.data`, `work.value` and `work_data.merged` to compare the incoming byte, previous halfword and result.
+
+| Edge | Operation |
+| ---: | --- |
+| 33 | `STRB` writes `80` to the odd address. The halfword becomes `0x8000`. |
+| 36 | `STRB` drives `0x7F7F`. Only the low byte reaches RAM. The halfword becomes `0x807F`. |
+| 38 | `LDRSB` reads the high byte into r3 as `0xFFFFFF80` (−128). |
+| 43 | `LDRSH` reads the whole halfword into r3 as `0xFFFF807F` (−32,641). |
+| 49 | Both comparisons passed. `STRH` clears the halfword in one clock. |
 
 ## Trace one key press
 
@@ -44,8 +60,8 @@ Open **build/thumb_key.html** to inspect the recorded transition with the startu
 
 | Edge | Offset | What happens |
 | ---: | ---: | --- |
-| 478018 | `30` | `LDRH r4,[r1]` reads `0x03EE`. Bits 0 and 4 are low because X and D are down. |
-| 478019–20 | `32–34` | `TST r4,r7` tests bit 0 and keeps the keypad word in r4. Z is set, so `BNE` falls through. |
+| 478018 | `30` | `LDRB r4,[r1]` selects `0xEE` from the keypad value `0x03EE`. Bits 0 and 4 are low because X and D are down. |
+| 478019–20 | `32–34` | `TST r4,r7` tests bit 0 and keeps the keypad byte in r4. Z is set, so `BNE` falls through. |
 | 478021–22 | `36–38` | A left shift and `EORS` toggle bit 15 of r6 to select the other picture. |
 | 478023–24 | `3A–3C` | `LSRS` copies bit 4 into C. `SBCS r7,r7` gives all ones because C is clear. With D released it would give zero. |
 | 478025–26 | `3E–40` | Adding 30 to the display setting `0x0403` gives `0x0421`. `ANDS` keeps that multiplier in r7 for the whole redraw. |
@@ -72,7 +88,7 @@ Pin `cpu.r14`, `cpu.r13` and `cpu.pc`. A [long call](../../library/processors/RE
 | 478056–58 | `82–86` | Two shifts isolate the green value, 28. `MULS r5,r7` produces `0x739C`. |
 | 478059 | `88` | `BX lr` returns to the drawing routine at `58`. |
 | 478070 | `7C` | The run has only one pixel. `STRH r5,[r3]` writes it to `0x06000000`. |
-| 478072–75 | `80` | `POP {r2,pc}` restores r2. Each halfword read takes two clocks. |
+| 478072–75 | `80` | `POP {r2,pc}` restores r2. Reads and byte writes take two clocks. Halfword writes take one. |
 | 478076–79 | `80` | The same instruction loads the saved link into PC, clears bit 0 and restores SP. |
 | 478081 | `0A` | The next run starts at the address recovered in r2. |
 
@@ -97,11 +113,11 @@ The second run starts at pixel 1 and contains 151 pixels. A halfword store at ed
 
 The last two bits of the run length tell the program how to finish. A shift by 31 at offset `74` sets carry for a leftover pair and clears Z for a leftover single. The pair store at `78` preserves both flags.
 
-With no stalls, the program writes the last startup pixel at edge 146511. It uses 8,522 four-pixel stores, 1,091 pair stores and 2,130 singles. The LCD waits for vertical blanking before sampling the finished picture.
+With no stalls, the program writes the last startup pixel at edge 146532. It uses 8,522 four-pixel stores, 1,091 pair stores and 2,130 singles. The LCD waits for vertical blanking before sampling the finished picture.
 
 ## Cartridge layout
 
-Run `make cartridges` to build **build/thumb.rom** from [program.omg](program.omg) and [art.omg](art.omg). The [checked-in ROM](program.rom) is 65,536 bytes. Each 32 KiB half reserves the first 256 bytes. The first half contains the drawing code at `0000–0089`, four constants at `008C–009B`, the startup check at `009C–00BD` and four more constants at `00C0–00CF`. The two image streams start at offsets `0100` and `8100`.
+Run `make cartridges` to build **build/thumb.rom** from [program.omg](program.omg) and [art.omg](art.omg). The [checked-in ROM](program.rom) is 65,536 bytes. Each 32 KiB half reserves the first 256 bytes. The first half contains the drawing code at `0000–0089`, four constants at `008C–009B`, the word check at `009C–00BD`, four more constants at `00C0–00CF`, the byte check at `00D0–00EF` and its expected value at `00F0–00F3`. The two image streams start at offsets `0100` and `8100`.
 
 Each run is a 16-bit count and a 16-bit color, both little-endian. A zero word ends the image. Adjacent rows can share a run. The destination advances two bytes per pixel. The [framebuffer component](../../library/video/framebuffer.fab) addresses words, so the board drops the low address bit. Red occupies bits 0–4, green 5–9 and blue 10–14.
 
@@ -109,12 +125,12 @@ Each run is a 16-bit count and a 16-bit color, both little-endian. A zero word e
 
 | Byte address | Operation |
 | --- | --- |
-| `03000000–03007FFF` | Read or write work RAM. Each halfword read takes two clocks. |
-| `04000000` | Read or write the display control register. The board samples pixels only for `0403`, mode 3 with BG2 enabled. |
-| `04000006` | Read the current LCD line, 0–227. |
-| `04000130` | Read the active-low keypad. X drives the A button on bit 0. D drives Right on bit 4. The other eight buttons stay released. |
-| `06000000–06012BFF` | Write one halfword per pixel, in row order. Bit 15 is ignored. |
-| `08000000–0800FFFF` | Fetch instructions or read cartridge halfwords. |
+| `03000000–03007FFF` | Read or write work RAM. Reads and byte writes take two clocks. Halfword writes take one. |
+| `04000000–04000001` | Read or write display control. A byte write preserves the other byte. The board samples pixels only for `0403`, mode 3 with BG2 enabled. |
+| `04000006–04000007` | Read the current LCD line, 0–227. |
+| `04000130–04000131` | Read the active-low keypad. X drives the A button on bit 0. D drives Right on bit 4. The other eight buttons stay released. |
+| `06000000–06012BFF` | Write one halfword per pixel, in row order. A byte store repeats the byte across the pixel. Bit 15 is ignored. |
+| `08000000–0800FFFF` | Fetch instructions or read cartridge data. |
 
 Unmapped data reads, including reads from the write-only video window, return zero. Unmapped stores have no effect. An out-of-range instruction fetch supplies the unsupported encoding `DE00`, which raises `cpu.fault`.
 

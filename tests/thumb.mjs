@@ -28,12 +28,13 @@ assert.notDeepEqual(splash, rocket);
 
 const native = (...flags) => readTrace(execFileSync(cli,
   ['trace', board, '--rom', path, ...flags.map(String)], {maxBuffer: 8 * 1024 * 1024}));
-// Stall both halves of the run load, then three beats of the first
-// four-pixel store. Reset in place of its final high halfword.
-const events = [[36, 'stall', 1], [39, 'stall', 0], [40, 'stall', 1], [43, 'stall', 0],
-  [49, 'stall', 1], [51, 'stall', 0], [64, 'stall', 1], [67, 'stall', 0],
-  [68, 'stall', 1], [71, 'stall', 0], [72, 'stall', 1], [75, 'stall', 0],
-  [76, 'reset', 1], [77, 'reset', 0]];
+// Hold each byte write and the signed byte read after RAM is ready.
+// Then stall the run load and reset during a four-pixel store.
+const events = [[33, 'stall', 1], [36, 'stall', 0], [39, 'stall', 1], [42, 'stall', 0],
+  [44, 'stall', 1], [47, 'stall', 0], [66, 'stall', 1], [69, 'stall', 0],
+  [70, 'stall', 1], [73, 'stall', 0], [79, 'stall', 1], [81, 'stall', 0],
+  [94, 'stall', 1], [97, 'stall', 0], [98, 'stall', 1], [101, 'stall', 0],
+  [102, 'stall', 1], [105, 'stall', 0], [106, 'reset', 1], [107, 'reset', 0]];
 const {nodes, edges} = native('--edges', 256, ...events.flatMap(e => ['--set', ...e]));
 const id = Object.fromEntries(nodes.map(({name}, i) => [name, i]));
 const module = new WebAssembly.Module(execFileSync(cli, ['wasm', board]));
@@ -92,38 +93,50 @@ for (const unchanged of [step, stepHeld]) {
     }
     const tickIndex = row.edge;
     if (tickIndex === 24) assert.deepEqual(work, patterns);
-    if (tickIndex >= 31 && tickIndex <= 34) {
-      const beat = tickIndex - 31;
+    if (tickIndex >= 32 && tickIndex <= 47 && tickIndex !== 37) {
+      const load = tickIndex >= 43;
+      const high = tickIndex <= 36 || load;
+      assert.equal(before[id['cpu.byte']], 1);
+      assert.equal(before[id['cpu.address']], 0x03000004 + Number(high));
+      assert.equal(before[id['cpu.load']], +load);
+      assert.equal(before[id['work.write']], +(tickIndex === 36 || tickIndex === 42));
+      assert.equal(work[2], tickIndex < 36 ? 0 : tickIndex < 42 ? 0x8000 : 0x807f);
+      if (load) assert.equal(after[id['cpu.r3']], tickIndex === 47 ? 0xffffff80 : 127);
+    }
+    if (tickIndex === 52) assert.equal(after[id['cpu.r3']], 0xffff807f);
+    if (tickIndex === 58) assert.deepEqual(work, patterns);
+    if (tickIndex >= 61 && tickIndex <= 64) {
+      const beat = tickIndex - 61;
       assert.equal(before[id.pc], 6);
       assert.equal(before[id['cpu.address']], 0x0800008c + beat * 2);
       assert.equal(before[id['cpu.second']], beat & 1);
       assert.equal(after[id['cpu.r1']], beat === 3 ? 0x08000094 : 0x0800008c);
       assert.equal(after[id['cpu.r2']], beat >= 1 ? 0x08000100 : 0xa55a5aa5);
-      assert.equal(after[id['cpu.r3']], beat === 3 ? 0x06000000 : 0x5aa5a55a);
+      assert.equal(after[id['cpu.r3']], beat === 3 ? 0x06000000 : 0xffff807f);
     }
-    if (tickIndex >= 36 && tickIndex <= 43) {
-      const high = Number(tickIndex >= 40);
+    if (tickIndex >= 66 && tickIndex <= 73) {
+      const high = Number(tickIndex >= 70);
       assert.equal(before[id['cpu.load']], 1);
       assert.equal(before[id['cpu.second']], high);
       assert.equal(before[id['cpu.address']], 0x08000100 + high * 2);
       assert.equal(before[id.read_data], rom.readUInt16LE(256 + high * 2));
-      assert.equal(after[id.pc], tickIndex === 43 ? 0x0c : 0x0a);
-      assert.equal(after[id['cpu.r4']], tickIndex === 43 ? rom.readUInt32LE(256) : 0);
+      assert.equal(after[id.pc], tickIndex === 73 ? 0x0c : 0x0a);
+      assert.equal(after[id['cpu.r4']], tickIndex === 73 ? rom.readUInt32LE(256) : 0);
     }
     // The call ignores ready. Each store beat must wait for it.
-    if (tickIndex === 49) assert.equal(after[id['cpu.r14']], 0x0800001a);
-    if (tickIndex === 50) assert.equal(after[id.pc], 0x4e);
-    if (tickIndex >= 64 && tickIndex < 76) {
-      const beat = (tickIndex - 64) >> 2;
+    if (tickIndex === 79) assert.equal(after[id['cpu.r14']], 0x0800001a);
+    if (tickIndex === 80) assert.equal(after[id.pc], 0x4e);
+    if (tickIndex >= 94 && tickIndex < 106) {
+      const beat = (tickIndex - 94) >> 2;
       assert.equal(before[id['cpu.store']], 1);
       assert.equal(before[id['cpu.second']], beat & 1);
-      assert.equal(before[id.write], +(tickIndex % 4 === 3));
+      assert.equal(before[id.write], +((tickIndex - 94) % 4 === 3));
       assert.equal(before[id.address], beat);
       assert.equal(after[id.pc], 0x6e);
       assert.equal(after[id['cpu.r3']], 0x06000000);
-      assert.equal(ram[beat], tickIndex % 4 === 3 ? splash[beat] : 0);
+      assert.equal(ram[beat], (tickIndex - 94) % 4 === 3 ? splash[beat] : 0);
     }
-    if (tickIndex === 76) {
+    if (tickIndex === 106) {
       assert.equal(before[id['cpu.second']], 1);
       assert.equal(before[id.write], 0);
       assert.equal(after[id['cpu.second']], 0);
@@ -251,6 +264,65 @@ for (const low of [0, 0x8000]) {
 }
 media.set(rom);
 
+// A reset between the RAM read and byte write must cancel only the
+// pending merge. Repeat with extra clocks held at the same address.
+for (const delay of [0, 3]) {
+  init();
+  for (let i = 0; i < 36; i++) step();
+  assert.equal(work[2], 0x8000);
+  assert.equal(after[id['work.waiting']], 1);
+  after[id.stall] = 1;
+  for (let i = 0; i < delay; i++) step();
+  after[id.reset] = 1;
+  after[id.stall] = 0;
+  step();
+  assert.equal(before[id['work.write']], 0);
+  assert.equal(after[id['work.waiting']], 0);
+  assert.equal(work[2], 0x8000);
+  after[id.reset] = 0;
+  for (let i = 0; i <= 49; i++) step();
+  assert.deepEqual(work, patterns);
+  assert.equal(after[id.pc], 0xee);
+}
+
+// Change only the second store's lane. The high byte must no longer
+// pass the signed-byte check, and the cartridge must stop before drawing.
+media[0xd8] ^= 1 << 6;
+init();
+for (let i = 0; i < 50; i++) step();
+assert.equal(work[2], 0x7f00);
+assert.equal(after[id.pc], 0xb6);
+assert.equal(after[id['cpu.fault']], 1);
+media.set(rom);
+
+// A small second program distinguishes the board's byte policies.
+// The last ROM byte belongs to the high lane. Display control preserves
+// its other lane, while a video byte replaces both lanes of the pixel.
+const code = [
+  0x4807, 0x7801,          // r1 = ROM[0xffff]
+  0x4807, 0x2203, 0x7002,  // low control byte = 3
+  0x2204, 0x7042, 0x7843,  // high control byte = 4, read high into r3
+  0x4805, 0x7041,          // store r1 to odd video address
+  0x4805, 0x7844,          // read high keypad byte into r4
+  0xe7fe
+];
+const image = Buffer.from(media.buffer, media.byteOffset, media.byteLength);
+code.forEach((op, i) => image.writeUInt16LE(op, 2 * i));
+[0x0800ffff, 0x04000000, 0x06000000, 0x04000130].forEach((word, i) =>
+  image.writeUInt32LE(word, 32 + 4 * i));
+media[0xfffe] = 0x34;
+media[0xffff] = 0x95;
+init();
+for (let i = 0; i < 24; i++) step();
+assert.equal(after[id['cpu.fault']], 0);
+assert.equal(after[id['cpu.r1']], 0x95);
+assert.equal(after[id.control], 0x0403);
+assert.equal(after[id['cpu.r3']], 4);
+assert.equal(after[id['cpu.r4']], 3);
+assert.equal(ram[0], 0x1595);
+assert.equal(ram[1], 0);
+media.set(rom);
+
 // Replace the first halfword with the reserved conditional branch.
 // Fetching it must stop at the cartridge base without a display write.
 media[0] = 0; media[1] = 0xde;
@@ -261,4 +333,4 @@ for (let i = 0; i < 16; i++) {
   assert.equal(after[id['cpu.pc']], 0x08000000);
   assert.equal(before[id.commit], 0);
 }
-console.log('Passed Thumb work RAM check, alias detection, stacked calls, stalled register lists, partial writes, four software fills, five visible scans, grayscale selection, held key and invalid instruction.');
+console.log('Passed Thumb work RAM check, byte merges, signed loads, alias detection, stacked calls, stalled register lists, partial writes, four software fills, five visible scans, grayscale selection, held key and invalid instruction.');

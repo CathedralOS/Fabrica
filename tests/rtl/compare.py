@@ -213,6 +213,9 @@ def thumb_core(tools):
     # A BX to an ARM address faults. The next call cannot change LR or PC.
     program.extend([0x2002, 0x4700, 0xF000, 0xF801])
     events = [(tick, "instruction", word) for tick, word in enumerate(program)]
+    # Keep each recording below the 256-event drive limit.
+    compare(tools, ROOT / "tests/thumb_unit.fab", None, len(program), events)
+
     # Each row drives one clock. Change the external instruction while
     # the high half is pending. Only the captured instruction can retire.
     bus = [
@@ -284,12 +287,30 @@ def thumb_core(tools):
         (0, 0xC905, 1, 0x5678),
         (0, 0xC905, 1, 0x1234),
         (0, 0xC905, 1, 0x1234),
+        (1, 0x0000, 0, 0),
+        (0, 0x20F0, 1, 0),
+        (0, 0x2101, 1, 0),
+        (0, 0x2280, 1, 0),
+        (0, 0x5442, 0, 0),       # STRB r2,[r0,r1] high byte
+        (0, 0x5442, 1, 0),
+        (0, 0x5643, 0, 0x7FFF),  # LDRSB waits for the accepted sign bit
+        (0, 0x5643, 1, 0x807F),
+        (0, 0x5C44, 1, 0x807F),  # LDRB at the same odd address
+        (0, 0x7003, 1, 0),       # STRB r3,[r0]
+        (0, 0x7805, 1, 0xFF7F),  # LDRB r5,[r0]
+        (0, 0x2102, 1, 0),
+        (0, 0x5244, 1, 0),       # STRH r4,[r0,r1]
+        (0, 0x5A46, 1, 0x8001),
+        (0, 0x5E47, 1, 0x8001),  # LDRSH r7,[r0,r1]
+        (0, 0x2101, 1, 0),
+        (0, 0x5E47, 1, 0),       # misaligned signed halfword
     ]
+    events = []
     for i, row in enumerate(bus):
         for j, name in enumerate(("reset", "instruction", "ready", "read_data")):
             if i == 0 or row[j] != bus[i - 1][j]:
-                events.append((len(program) + i, name, row[j]))
-    compare(tools, ROOT / "tests/thumb_unit.fab", None, len(program) + len(bus), events)
+                events.append((i, name, row[j]))
+    compare(tools, ROOT / "tests/thumb_unit.fab", None, len(bus), events)
 
 
 def main():
@@ -427,6 +448,7 @@ def thumb_cartridge(tools):
     thumb = ROOT / "samples/thumb"
     compare(tools, thumb / "board.fab", thumb / "program.rom", 1024, [
         (10, "stall", 1), (34, "stall", 0),
+        (57, "stall", 1), (60, "stall", 0),  # hold the first byte merge
         (110, "stall", 1), (125, "reset", 1), (126, "reset", 0),
         (133, "stall", 0), (257, "action", 1),
     ])
