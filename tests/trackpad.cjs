@@ -54,9 +54,29 @@ async function test(page, html) {
   assert.ok(await scene.evaluate((canvas) => document.activeElement === canvas));
   await page.keyboard.down('w');
   await frames();
+  const flight = page.locator('#flight');
+  assert.ok(await flight.isVisible());
+  assert.equal(await flight.locator('.active').innerText(), 'W');
+  assert.ok(await page.locator('#speed').isHidden(), 'scroll still zooms during trackpad flight');
   await page.keyboard.up('w');
   assert.ok((await snapshot()) !== initial, 'fly immediately after enabling Trackpad');
   await home();
+  for (const shift of [false, true]) {
+    await scene.focus();
+    await page.mouse.move(x, y);
+    await page.keyboard.down('w');
+    if (shift) await page.keyboard.down('Shift');
+    await page.mouse.down();
+    await page.mouse.move(x + 42, y + 26);
+    await page.mouse.up();
+    if (shift) await page.keyboard.up('Shift');
+    await frames();
+    assert.ok(await flight.isVisible(), 'lifting a finger leaves held keys active');
+    assert.equal(await flight.locator('.active').innerText(), 'W');
+    await page.keyboard.up('w');
+    assert.ok(await flight.isHidden());
+    await home();
+  }
   await page.locator('#circuit').click();
   await page.locator('#assembly').click();
   assert.equal(await pressed(), 'true');
@@ -80,6 +100,7 @@ async function test(page, html) {
   await frames();
   const search = page.getByPlaceholder('Search components');
   await search.focus();
+  assert.ok(await flight.isHidden(), 'leaving the viewport clears held keys');
   const moved = await snapshot();
   assert.ok(moved !== initial, 'focused viewport flies without a mouse button');
   await scene.focus();
