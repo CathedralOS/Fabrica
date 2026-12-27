@@ -33,35 +33,52 @@ const events = [[13, 'stall', 1], [16, 'stall', 0], [21, 'stall', 1],
 const {nodes, edges} = native('--edges', 256, ...events.flatMap(e => ['--set', ...e]));
 const id = Object.fromEntries(nodes.map(({name}, i) => [name, i]));
 const module = new WebAssembly.Module(execFileSync(cli, ['wasm', board]));
-const {memory, init, step} = new WebAssembly.Instance(module).exports;
+const {memory, init, step, stepHeld} = new WebAssembly.Instance(module).exports;
 const stride = nodes.length > 256 ? 1024 : 256;
 const before = new Uint32Array(memory.buffer, stride * 4, nodes.length);
 const after = new Uint32Array(memory.buffer, 0, nodes.length);
 const media = new Uint8Array(memory.buffer, stride * 8, 65536);
 const ram = new Uint32Array(memory.buffer, stride * 8 + 65536, 65536);
 media.set(rom);
-init();
-for (const row of edges) {
-  for (const [edge, name, value] of events) if (row.edge === edge) after[id[name]] = value;
-  step();
-  for (let i = 0; i < nodes.length; ++i) {
-    assert.equal(before[i], row.before[i]);
-    assert.equal(after[i], row.after[i]);
+// First replay entirely with step. Then use stepHeld from the first
+// settled sample after init, returning to step whenever an input changes.
+for (const unchanged of [step, stepHeld]) {
+  init();
+  const expected = new Uint32Array(ram.length);
+  for (const row of edges) {
+    let tick = unchanged;
+    for (const [edge, name, value] of events) {
+      if (row.edge !== edge) continue;
+      after[id[name]] = value;
+      tick = step;
+    }
+    tick();
+    assert.equal(after[id['screen.color']], expected[before[id['screen.read']]]);
+    if (before[id.write]) {
+      const address = before[id.address];
+      expected[address] = before[id.color];
+      assert.equal(ram[address], expected[address]);
+    }
+    for (let i = 0; i < nodes.length; ++i) {
+      assert.equal(before[i], row.before[i]);
+      assert.equal(after[i], row.after[i]);
+    }
+    if (row.edge >= 13 && row.edge < 16) {
+      assert.equal(before[id['cpu.load']], 1);
+      assert.equal(after[id.pc], 0x1a);
+    }
+    if (row.edge >= 21 && row.edge <= 29) {
+      assert.equal(before[id['cpu.store']], 1);
+      assert.equal(before[id.write], +(row.edge === 29));
+      assert.equal(before[id.address], 0);
+      assert.equal(ram[0], row.edge === 29 ? splash[0] : 0);
+    }
+    if (row.edge === 30) {
+      assert.equal(after[id['cpu.pc']], 0x08000000);
+      assert.equal(ram[0], splash[0]);
+    }
   }
-  if (row.edge >= 13 && row.edge < 16) {
-    assert.equal(before[id['cpu.load']], 1);
-    assert.equal(after[id.pc], 0x1a);
-  }
-  if (row.edge >= 21 && row.edge <= 29) {
-    assert.equal(before[id['cpu.store']], 1);
-    assert.equal(before[id.write], +(row.edge === 29));
-    assert.equal(before[id.address], 0);
-    assert.equal(ram[0], row.edge === 29 ? splash[0] : 0);
-  }
-  if (row.edge === 30) {
-    assert.equal(after[id['cpu.pc']], 0x08000000);
-    assert.equal(ram[0], splash[0]);
-  }
+  assert.deepEqual(ram, expected);
 }
 
 // Hold the first press through the whole second redraw. A fresh press
@@ -72,8 +89,11 @@ const pictures = [splash, rocket, splash];
 let fills = 0, writes = 0, samples = 0, scans = 0;
 for (let edge = 0; edge < 7 * frame; edge++) {
   const pressed = edge >= press && edge < 4 * frame || edge >= press + 3 * frame;
-  after[id.action] = +pressed;
-  step();
+  if (after[id.action] === +pressed) stepHeld();
+  else {
+    after[id.action] = +pressed;
+    step();
+  }
   assert.equal(after[id['cpu.fault']], 0);
   if (before[id['cpu.load']] && before[id.at_keys])
     assert.equal(before[id.read_data], pressed ? 0x3fe : 0x3ff);

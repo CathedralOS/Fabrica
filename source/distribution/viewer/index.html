@@ -1045,7 +1045,7 @@ async function enableEngine(raw,original) {
     check(data.media.length===original.romBytes);
     const {instance}=await WebAssembly.instantiate(data.wasm);
     if(trace!==original)return;
-    const {memory,init,step}=instance.exports;
+    const {memory,init,step,stepHeld=step}=instance.exports;
     // The compiled module reserves two equal signal regions, then ROM.
     // Only expose the actual signal count so replay and live snapshots
     // cannot accidentally include padding between regions.
@@ -1061,7 +1061,7 @@ async function enableEngine(raw,original) {
       if(!drives.has(at))drives.set(at,new Map());
       drives.get(at).set(i,v);
     }
-    const candidate={inputs,init,step,after,before,drives,original,rom,media,originalMedia:media,edits:new Map()};
+    const candidate={inputs,init,step,stepHeld,after,before,drives,original,rom,media,originalMedia:media,edits:new Map()};
     // A mismatched backend, ROM or drive schedule must leave playback intact.
     replay(candidate,candidate.edits,media,original.edges);
     engine=candidate;
@@ -1076,7 +1076,7 @@ async function enableEngine(raw,original) {
   }
 }
 function replay(machine,edits,media,verifyRows) {
-  const {init,step,after,before,drives,original}=machine;
+  const {init,step,stepHeld,after,before,drives,original}=machine;
   const edges=[];
   check(machine.rom.length===media.bytes.length);
   machine.rom.set(media.bytes);
@@ -1084,7 +1084,9 @@ function replay(machine,edits,media,verifyRows) {
   for(const row of verifyRows??original.edges) {
     for(const [i,v] of drives.get(row.edge)||[])after[i]=v;
     for(const [i,v] of edits.get(row.edge)||[])after[i]=v;
-    step();
+    // Verify the same held-input path that runs between live edits.
+    if(drives.has(row.edge)||edits.has(row.edge))step();
+    else stepHeld();
     if(verifyRows) {
       for(let i=0;i<after.length;i++) {
         if(before[i]!==row.before[i]||after[i]!==row.after[i])throw Error('Trace mismatch at edge '+row.edge);
@@ -1238,20 +1240,27 @@ function findBreakpoint(direction) {
 $('bpPrev').onclick=()=>findBreakpoint(-1);
 $('bpNext').onclick=()=>findBreakpoint(1);
 
-// Keep one slot for each retained edge, the preceding sample and a
-// complete incoming batch. Never reuse a slot while an edge still needs it.
-const liveLimit=4096,liveBatch=512;
-function liveSample(number,before,after) {
-  const slot=number%(liveLimit+1+liveBatch);
-  const row=live.pool[slot]??={before:new Uint32Array(before.length),after:new Uint32Array(after.length)};
+// With inputs held, each pre-edge sample is the preceding post-edge
+// sample. Keep that extra slot even for the predecessor of the window,
+// until the full incoming batch has been checked and trimmed.
+const liveLimit=4096,liveBatch=512,liveSlots=liveLimit+2+liveBatch;
+function liveSample(number,before,after,held) {
+  const slot=number%liveSlots;
+  const start=slot*after.length;
+  const words=live.samples??=new Uint32Array(liveSlots*after.length);
+  const row=live.pool[slot]??={after:words.subarray(start,start+after.length),before:null,driven:null};
   row.edge=number;
-  row.before.set(before);
+  if(held)row.before=held;
+  else {
+    row.before=row.driven??=new Uint32Array(before.length);
+    row.before.set(before);
+  }
   row.after.set(after);
   return row;
 }
 function advanceLive(count,deadline=Infinity) {
   if(!live || !count)return;
-  const {inputs,step,after,before}=engine;
+  const {inputs,step,stepHeld,after,before}=engine;
   let previous=trace.edges.at(-1);
   const next=previous.edge+1;
   count=Math.min(count,2**32-next);
@@ -1260,13 +1269,19 @@ function advanceLive(count,deadline=Infinity) {
     return notify('Reached the last recordable edge. Save the trace to keep these samples.');
   }
   try {
-    for(const i of inputs)after[i]=live.levels[i];
+    let driven=false;
+    for(const i of inputs)if(after[i]!==live.levels[i]) {
+      after[i]=live.levels[i];
+      driven=true;
+    }
     let hit=false,removed=0;
     for(let j=0;j<count;) {
       const end=Math.min(j+liveBatch,count);
       while(j<end) {
-        step();
-        const row=liveSample(next+j,before,after);
+        if(driven)step();
+        else stepHeld();
+        const row=liveSample(next+j,before,after,driven?null:previous.after);
+        driven=false;
         trace.edges.push(row);
         j++;
         // Commit the first match and leave the machine on that edge.
@@ -1300,7 +1315,7 @@ function runLive() {
     const now=performance.now();
     // Fast mode still checks every breakpoint and yields between batches
     // of work so users can change inputs or pause.
-    if(rate===0)return advanceLive(65536,now+8);
+    if(rate===0)return advanceLive(65536,now+12);
     pending+=(now-last)*rate/1000;
     last=now;
     // Limit work per draw on slow devices. Slow the clock while keeping
@@ -1718,8 +1733,10 @@ function framebufferBank() {
 // One enabled strobe can update one pixel. All four signals come from
 // the same pre-edge sample, independent of the inspector's phase.
 function rasterAddress(panel,before) {
-  const {width,height,raster}=panel,x=before[raster.x],y=before[raster.y];
-  return before[raster.enable] && x<width && y<height ? y*width+x : -1;
+  const {width,height,raster}=panel;
+  if(!before[raster.enable])return -1;
+  const x=before[raster.x],y=before[raster.y];
+  return x<width && y<height ? y*width+x : -1;
 }
 function applyRaster(pixels,end) {
   const {panel,edges}=trace;
@@ -2499,6 +2516,8 @@ function scope() {
 }
 function refresh() {
   if(!trace)return;
+  // Measure the waveform before changing hundreds of signal labels.
+  scope();
   $('cursor').textContent=edge().edge;
   $('breakpoint').classList.toggle('match',!!breakpoint&&matchesAt(cursor));
   $('first').disabled=$('back').disabled=cursor===0;
@@ -2532,7 +2551,6 @@ function refresh() {
   if(!$('memory').hidden)drawMemory();
   else if(activeGroup!=null&&activeGroup!==selected)showGroup(selected);
   else drawBoard();
-  scope();
 }
 function stop(){
   clearInterval(playback); playback=0;

@@ -46,7 +46,7 @@ function compareWasm(source, ...options) {
   assert.deepEqual(wire.encodeEngine(engine), payload);
   const {wasm, media, inputs} = engine;
   assert.deepEqual(Buffer.from(wasm), run('wasm', source));
-  const {memory, init, step} = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(wasm))).exports;
+  const {memory, init, step, stepHeld} = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(wasm))).exports;
   const stride = reference.nodes.length > 256 ? 1024 : 256;
   const base = stride * 8 + (stride === 256 && media.length <= 256 ? 256 : 65536);
   const words = reference.nodes.reduce((n, node) =>
@@ -56,11 +56,16 @@ function compareWasm(source, ...options) {
   cartridge.set(media);
   const values = new Uint32Array(memory.buffer);
   // A fresh replay also has to clear input drives from the previous run.
-  for (let replay = 0; replay < 2; ++replay) {
+  // Check the ordinary host contract and the viewer's held-input path.
+  for (const unchanged of [step, stepHeld]) {
     init();
     for (const edge of reference.edges) {
-      for (const [tick, index, value] of inputs) if (edge.edge === tick) values[index] = value;
-      step();
+      let advance = unchanged;
+      for (const [tick, index, value] of inputs) if (edge.edge === tick) {
+        values[index] = value;
+        advance = step;
+      }
+      advance();
       for (const [phase, base] of [['before', stride], ['after', 0]]) {
         edge[phase].forEach((v, i) => assert.equal(values[base+i], v,
           [source, edge.edge, phase, reference.nodes[i].name].join(' ')));
