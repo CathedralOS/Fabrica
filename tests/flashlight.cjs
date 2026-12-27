@@ -29,6 +29,19 @@ async function test(page, html) {
     });
   };
   assert.equal(await text('status'), 'Wasm outputs agree');
+  const catalog = await page.evaluate(() => {
+    const parts = flashlight.components;
+    return {
+      immutable: Object.isFrozen(parts) && parts.every(Object.isFrozen),
+      matches: parts.every(({ id, parent, label }) => {
+        const node = document.querySelector('[data-node="' + id + '"]');
+        return node?.getAttribute('aria-label') === label &&
+          (node.parentElement.closest('[data-node]')?.dataset.node || '') === parent;
+      }),
+      count: parts.length,
+    };
+  });
+  assert.deepEqual(catalog, { immutable: true, matches: true, count: 12 });
   assert.equal(await snapshot(), '0 1 1 On 1 / 1');
   await page.waitForFunction(() => document.getElementById('scene').width > 300);
   const scene = el('scene');
@@ -233,6 +246,7 @@ async function test(page, html) {
     await page.locator('pre').first().textContent(),
     readFileSync('samples/flashlight/controller.fab', 'utf8'),
   );
+  assert.equal(await page.locator('pre').nth(1).textContent(), readFileSync('samples/flashlight/catalog/main.omg', 'utf8'));
   await click('close');
   for (const width of [360, 768, 1024]) {
     await page.setViewportSize({ width, height: 820 });

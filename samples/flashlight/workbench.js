@@ -1,11 +1,13 @@
-function start(deviceBytes, directBytes) {
+function start(deviceBytes, directBytes, catalogBytes) {
   const $ = (id) => document.getElementById(id);
   const text = (id, value) => {
     $(id).textContent = value;
   };
   const hex = (n) => '0x' + n.toString(16).padStart(2, '0').toUpperCase();
   const edges = [];
-  const root = flashlightComponents();
+  const decode = (bytes) => Uint8Array.from(atob(bytes), (ch) => ch.charCodeAt(0));
+  const components = readComponentCatalog(decode(catalogBytes));
+  const root = flashlightComponents(components);
   const project = indexComponents(root, flashlightSchematics());
   const parts = project.components;
   const programs = new Map([
@@ -35,7 +37,7 @@ function start(deviceBytes, directBytes) {
     signals;
 
   function load(bytes) {
-    const module = new WebAssembly.Module(Uint8Array.from(atob(bytes), (ch) => ch.charCodeAt(0)));
+    const module = new WebAssembly.Module(decode(bytes));
     return new WebAssembly.Instance(module).exports;
   }
 
@@ -127,7 +129,7 @@ function start(deviceBytes, directBytes) {
     if (!edge) return;
     const state = flashlightObservation(edge, programs, notice);
     const { cellA, cellB, switchOn, powered, lit } = state;
-    const internal = parts.get('controller').children.some((part) => part.id === view.selected);
+    const internal = project.parentOf(view.selected) === 'controller';
     scene.update({
       ...view,
       selected: internal ? 'controller' : view.selected,
@@ -257,6 +259,7 @@ function start(deviceBytes, directBytes) {
   // Programmatic inspection is a snapshot. It exposes no mutable storage
   // or commands and never changes selection or moves the time cursor.
   return Object.freeze({
+    components,
     inspect() {
       const { tick, inputs, word } = edges[cursor];
       return Object.freeze({

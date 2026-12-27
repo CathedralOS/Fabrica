@@ -1,0 +1,176 @@
+// FIC1 stores components in parent-before-child order. Stable IDs identify
+// instances independently of their display labels and shared kinds.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/types/reflect.omg;
+use {omega}/language/core/wire/compact_binary.omg as compact;
+use {omega}/language/core/wire/wire.omg;
+
+public data Text [copy] {
+    bytes: [u8; 96];
+    used: u64;
+}
+
+public data Component [copy] {
+    # 0 id: Text;
+    # 1 parent: Text;
+    # 2 kind: Text;
+    # 3 label: Text;
+}
+
+public machine component(
+    id: @[u8],
+    parent: @[u8],
+    kind: @[u8],
+    label: @[u8]
+) -> Component {
+    Component {
+        id: text(id),
+        parent: text(parent),
+        kind: text(kind),
+        label: text(label)
+    }
+}
+
+// An oversized field retains its original length and fails validation.
+// Never turn a clipped ID into a reference to a different component.
+machine text(
+    input: @[u8]
+) -> Text {
+    mutable value: Text;
+    value.used = input.length;
+    _ = |slice|::copy_range::<u8>(input, @mutable value.bytes[..], 0, 0, input.length);
+    value
+}
+
+machine valid(
+    value: @Text
+) -> bool8 {
+    let size: u64 = value.used;
+    size <= value.bytes.length && |compact|::valid_utf8(@value.bytes[..size]) && |slice|::find_byte(@value.bytes[..size], 0u8, 0) == size
+}
+
+machine equal(
+    a: @Text,
+    b: @Text
+) -> bool8 {
+    let size: u64 = a.used;
+    size == b.used && size <= a.bytes.length && size <= b.bytes.length && |slice|::bytes_equal(@a.bytes[..size], @b.bytes[..size])
+}
+
+// Scan all earlier IDs even after finding the parent to rule out duplicates.
+machine linked(
+    earlier: @[Component],
+    value: @Component,
+    found: bool8,
+    i: u64
+) -> bool8
+    terminates by earlier.length -| i
+{
+    let duplicate: bool8 = i < earlier.length && equal(@earlier[i].id, @value.id);
+    let parent: bool8 = found || (i < earlier.length && equal(@earlier[i].id, @value.parent));
+    transition {
+        i >= earlier.length -> found,
+        duplicate -> false,
+        _ -> linked(earlier, value, parent, i + 1)
+    }
+}
+
+machine accepted(
+    earlier: @[Component],
+    value: @Component
+) -> bool8 {
+    let root: bool8 = earlier.length == 0;
+    let named: bool8 = value.id.used > 0 && value.kind.used > 0 && value.label.used > 0;
+    let placed: bool8 = (value.parent.used == 0) == root;
+    let keys: bool8 = valid(@value.id) && valid(@value.parent);
+    let description: bool8 = valid(@value.kind) && valid(@value.label);
+    named && placed && keys && description && linked(earlier, value, root, 0)
+}
+
+machine member<Kind>(
+    context: @mutable |wire|::EncodeContext,
+    info: @|reflect|::FieldInfo,
+    value: @Kind
+)
+    requires Kind == Text
+{
+    write_text(context, info, value)
+}
+
+machine write_text(
+    context: @mutable |wire|::EncodeContext,
+    info: @|reflect|::FieldInfo,
+    value: @Text
+) {
+    let size: u64 = value.used;
+    match size <= value.bytes.length {
+        true -> |compact|::blob_field(context, info, @value.bytes[..size]),
+        false -> {
+            context.valid = false;
+        }
+    };
+}
+
+machine fields(
+    value: @Component,
+    context: @mutable |wire|::EncodeContext
+) {
+    |reflect|::visit_runtime_fields::<Component, member>(value, context);
+}
+
+machine cursor(
+    result: |wire|::EncodeResult
+) -> u64 {
+    transition result {
+        |wire|::EncodeResult::Encoded { next } -> next,
+        _ -> 0
+    }
+}
+
+machine append(
+    value: @Component,
+    output: @mutable [u8],
+    start: u64
+) -> u64 {
+    // Era byte and four fields, each with one-byte tag and length.
+    mutable record: [u8; 393];
+    mutable scratch: [u8; 393];
+    mutable slots: [|wire|::EncodedField; 4];
+    let size: u64 = cursor(|compact|::encode::<Component, fields>(value, @mutable record[..], @mutable scratch[..], @mutable slots[..], 4096));
+    let end: u64 = match size > 0 && size <= record.length {
+        true -> cursor(|compact|::write_blob(output, start, @record[..size], 4096)),
+        false -> 0
+    };
+    end
+}
+
+machine records(
+    components: @[Component],
+    output: @mutable [u8],
+    start: u64,
+    i: u64
+) -> u64
+    terminates by components.length -| i
+{
+    let next: u64 = match {
+        start == 0 || i >= components.length -> start,
+        !accepted(@components[..i], @components[i]) -> 0,
+        _ -> append(@components[i], output, start)
+    };
+    transition {
+        next == 0 || i >= components.length -> next,
+        _ -> records(components, output, next, i + 1)
+    }
+}
+
+// Only publish the returned prefix. Zero means an invalid catalog or insufficient output.
+public machine encode(
+    components: @[Component],
+    output: @mutable [u8]
+) -> u64 {
+    let start: u64 = match components.length > 0 && |slice|::copy_range::<u8>("FIC1", output, 0, 0, 4) {
+        true -> cursor(|compact|::write_unsigned(output, 4, components.length)),
+        false -> 0
+    };
+    records(components, output, start, 0)
+}
