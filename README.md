@@ -2,6 +2,8 @@
 
 Fabrica is a digital hardware workbench written in [Omega](https://github.com/CathedralOS/Omega). Describe a circuit, simulate it one edge at a time, and inspect the results in a browser. Change an input or swap a ROM to see which signals and pixels change.
 
+The [project architecture](wiki/architecture/projects.md) describes the planned physical workbench, from programmable devices and [Omega scripting](wiki/design/scripting.md) to [3D inspection](wiki/design/workbench.md#visibility-and-interaction) and [manufacturing](wiki/design/physical_design.md). The examples below run today on the digital simulator.
+
 ![The Thumb cartridge startup screen, CPU registers and a keypad read.](samples/thumb/boot.png)
 
 ## Run the samples
@@ -100,7 +102,7 @@ $fabrica verilog build/counter.fabc > build/counter.sv
 $fabrica wasm build/counter.fabc > build/counter.wasm
 ```
 
-The compiler expands [nested components](wiki/design/components.md) into single-clock circuits with up to 4,096 named 1–32 bit signals, registers, [wrapping multiplication](wiki/design/artifact.md#multiply-two-signals), [bit slicing and concatenation](wiki/design/artifact.md#split-and-join-a-bus), up to 64 KiB of asynchronous ROM and up to 262,144 words of synchronous RAM across banks of up to 65,536 words each. The browser can replay edits or continue executing a verified WebAssembly module with [live inputs](source/distribution/viewer/README.md#live-mode). The [cartridge example](samples/cartridge_boot/) is a small custom computer. Multiple clocks, component parameters, schematic editing and console-scale hardware remain open work.
+The compiler expands [nested components](wiki/design/components.md) into single-clock circuits with up to 4,096 named 1–32 bit signals, registers, [wrapping multiplication](wiki/design/artifact.md#multiply-two-signals), [bit slicing and concatenation](wiki/design/artifact.md#split-and-join-a-bus), up to 64 KiB of asynchronous ROM and up to 262,144 words of synchronous RAM across banks of up to 65,536 words each. The browser can replay edits or continue executing a verified WebAssembly module with [live inputs](source/distribution/viewer/README.md#live-mode). The [cartridge example](samples/cartridge_boot/) is a small custom computer. Multiple clocks, component parameters and console-scale hardware remain open work.
 
 ## Verify a build
 
