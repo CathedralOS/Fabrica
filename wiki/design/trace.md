@@ -20,6 +20,7 @@ build/omega-program trace samples/counter/counter.fab \
 | `--set EDGE INPUT VALUE` | Drive before this edge. Decimal values must fit the named input. Up to 256 drives can be given in any order. The last one for the same input and edge wins. An undriven input starts at zero. |
 | `--panel SIGNAL WIDTH HEIGHT` | Interpret the post-edge value as a monochrome bitmap. The dimensions must multiply to the signal width. The most significant bit is the upper left pixel. |
 | `--framebuffer SIGNAL WIDTH HEIGHT` | Display two or more consecutive words of a RAM, starting at address zero. Each row must contain a whole number of words. |
+| `--raster COLOR X Y ENABLE WIDTH HEIGHT` | Drive a [BGR555 display](#sampling-a-color-display) from four pre-edge signals. |
 | `--viewer PATH` | Embed the recording and executable circuit in the [HTML template](../../source/distribution/viewer/index.html). This output contains the complete ROM. Share only media you intend to distribute. |
 | `--playback PATH` | Embed the recording in the HTML template for offline inspection. Supports segments and long runs. Choose either `--playback` or `--viewer`. |
 
@@ -96,7 +97,7 @@ The viewer can inspect, search and save this recording. It has no executable cir
 
 ## Displaying RAM
 
-Choose at most one of `--panel` and `--framebuffer`. On a RAM signal, `--panel` shows the registered read output. Use `--framebuffer` to see the contents of memory after each write, independently of the read address.
+Choose at most one of `--panel`, `--framebuffer` and `--raster`. On a RAM signal, `--panel` shows the registered read output. Use `--framebuffer` to see the contents of memory after each write, independently of the read address.
 
 This example writes 165 and 60 to addresses 0 and 1 of the first [RAM bank](../../samples/ram/README.md). The first row reads `#.#..#.#..####..` after edge 1. The remaining seven rows are blank.
 
@@ -111,14 +112,31 @@ For a RAM with `B` bits per word, the framebuffer width must be a positive multi
 
 To reconstruct the image at edge `k`, start with zeroed words and apply writes from edge 0 through edge `k`, inclusive. Take write enable, write address and data from the RAM's fourth, second and third operands in each **before** sample. An enabled write to a displayed address replaces that word immediately for the selected image. Writes outside the displayed range leave the image unchanged. When a read and a write share an address, the panel can show the old read value while the framebuffer already contains the new word.
 
+## Sampling a color display
+
+The [color test card](../../samples/gba_lcd/README.md#inspect-a-color-pixel) sends one 15-bit BGR555 pixel at a time. To retain a completed picture and the first three lines of the following scan, run
+
+```sh
+build/omega-program trace samples/gba_lcd/color.fab \
+  --rom samples/gba_lcd/chart.rom --from 280896 --edges 284592 \
+  --raster color lcd.dot lcd.line sample 240 160 > build/color_frame.ftrace
+```
+
+Each display dimension must be 1–1,024 and the total area at most 65,536 pixels. The coordinate signals must be wide enough to address the last pixel in their respective dimensions. Coordinates start at zero at the upper left.
+
+Every pixel starts black. Sample color, X, Y and the one-bit enable from the same **before** observation. A high enable updates the pixel at `Y × width + X` when both coordinates are in range. A low enable or an out-of-range position leaves the panel unchanged. The displayed image includes the selected edge, even when inspecting the before phase.
+
+Red occupies bits 0–4, green bits 5–9 and blue bits 10–14. The viewer expands each five-bit channel `v` to eight bits with `(v << 3) | (v >> 2)`. The [session sampler](../../source/platform/session/raster.omg) replays the skipped prefix once more for a segment to reconstruct the display independently of the circuit's RAM. Budget extra time for this pass on long runs.
+
 ## Omega Wire records
 
 The [numbered schemas](../../source/platform/trace/record.omg) use Omega's [CompactBinary codec](https://github.com/CathedralOS/Omega/blob/main/source/library/core/wire/compact_binary.omg). The [CLI](../../source/distribution/cli/trace.omg) streams the header once, then one edge at a time. The viewer retains both phases for every signal. The CLI accepts up to 65,536 bytes per source file, 262,144 bytes per [project](components.md#current-limits) and 131,072 bytes of HTML template.
 
-An observation file (`.ftrace`) starts with four ASCII bytes identifying one of two layouts. Both contain a checked circuit and observations.
+An observation file (`.ftrace`) starts with four ASCII bytes identifying one of three layouts. All contain a checked circuit and observations.
 
 - `FTR1` carries a header followed by the declared number of edges. Complete runs start at edge zero. Older partial captures may start later with unknown initial RAM.
 - `FTR2` carries a header, one preceding edge, a RAM snapshot and then the declared number of visible edges. The preceding edge is always exactly one earlier than the first visible edge. It supplies both phases for transition checks and stays outside the visible count. A segment starting at edge 1 thus stores edge 0 as context.
+- `FTR3` carries a header and raster descriptor followed by the declared edges. If the first edge is positive, insert the preceding edge, one RAM snapshot and the display snapshots between the descriptor and the first visible edge. A raster starting at zero omits all this context.
 
 The separately encoded `FEN1` companion holds the executable evaluator, original cartridge and timed drives for a trusted standalone HTML export.
 
@@ -130,17 +148,21 @@ Each record is one length-prefixed blob. Its body begins with era zero followed 
 | Header | 1 | Scalar | Visible edge count, 1–10,000 |
 | Header | 2 | Scalar | Display signal index plus one, or zero for no display |
 | Header | 3, 4 | Scalars | Display width and height in pixels, both zero when absent |
+| Raster | 0, 1, 2 | Scalars | Zero-based signal indices for X, Y and enable. The header display signal is the color index plus one. |
+| Raster | 3 | Scalar | First visible edge number |
 | Edge | 0 | Scalar | Consecutive edge number, starting at zero for a complete run |
 | Edge | 1 | Packed | Settled input and signal values before sampling |
 | Edge | 2 | Packed | Settled values after the simultaneous state update |
-| Snapshot | 0 | Packed | Committed RAM after the preceding edge, in bank declaration order and ascending address order |
+| Snapshot | 0 | Packed | RAM words or a block of BGR555 pixels after the preceding edge |
 | Engine | 0 | Blob | WebAssembly module |
 | Engine | 1 | Blob | ROM bytes, up to 65,536, empty when absent |
 | Engine | 2 | Packed | Ordered triples of edge, zero-based input index and value |
 
-The snapshot contains exactly the combined depth of all RAM banks, at most 4,096 words. Each value fits its bank's word width. A bank written on the preceding edge contains that write at the sampled address, even when its registered output still shows the old word. A circuit with no RAM uses an empty packed field. Apply visible writes starting with the first visible edge. Each absolute edge number fits an unsigned 32-bit integer.
+The RAM snapshot contains exactly the combined depth of all RAM banks, at most 4,096 words. Each value fits its bank's word width. A bank written on the preceding edge contains that write at the sampled address, even when its registered output still shows the old word. A circuit with no RAM uses an empty packed field. Apply visible writes starting with the first visible edge. Each absolute edge number fits an unsigned 32-bit integer.
 
-The header dimensions identify the display mode without extra fields. When a display is present, an area equal to the signal width selects the single-word panel. A larger area selects a [RAM framebuffer](#displaying-ram) and must satisfy its layout rules. Smaller areas are invalid. FTR1 stores the write operands as ordinary signal samples, so no extra snapshots are needed.
+In an FTR3 segment, display snapshots cover exactly `width × height` pixels in row order. Each snapshot contains 4,096 values except the last, which contains the remaining 1–4,096. Each value must fit 15 bits. If the preceding edge sampled a visible pixel, that pixel must agree with the snapshot. A 240 × 160 display uses nine full records and a final record of 1,536 pixels.
+
+In FTR1 and FTR2 the header dimensions identify the display mode without extra fields. When a display is present, an area equal to the signal width selects the single-word panel. A larger area selects a [RAM framebuffer](#displaying-ram) and must satisfy its layout rules. Smaller areas are invalid. FTR1 stores the write operands as ordinary signal samples, so no extra snapshots are needed.
 
 Each phase contains one value per signal in declaration order. The viewer reconstructs [nested instances](components.md) from dotted paths. On flat boards it groups adjacent names with the same prefix before the first underscore. The circuit bytes remain the only source of signal definitions.
 
@@ -166,4 +188,4 @@ Each call to `init()` clears all RAM words and registered read outputs. Each `ra
 
 A host copies the exact ROM into memory and calls `init()` to clear inputs, seed registers and settle. Before each call to `step()`, write only declared inputs with values fitting their widths. The host owns timing and input validation. To swap a ROM, replace the bytes, call `init()` and replay from edge zero.
 
-The standalone viewer embeds this module alongside the ROM and input schedule. It replays the original run and compares every value in both phases before enabling edits or [live mode](../../source/distribution/viewer/README.md#live-mode). Each recording edit reruns the same bounded interval. Live execution replays through the selected edge and checks that prefix against the current recording, including any edits. The host then steps the same WebAssembly instance with user-controlled input levels. Saving the retained history writes a separate file and leaves the embedded records unchanged. A live run uses FTR1 while it retains edge zero and FTR2 after the history rolls forward. Imported files stay in playback mode.
+The standalone viewer embeds this module alongside the ROM and input schedule. It replays the original run and compares every value in both phases before enabling edits or [live mode](../../source/distribution/viewer/README.md#live-mode). Each recording edit reruns the same bounded interval. Live execution replays through the selected edge and checks that prefix against the current recording, including any edits. The host then steps the same WebAssembly instance with user-controlled input levels. Saving the retained history writes a separate file and leaves the embedded records unchanged. A raster uses FTR3 throughout a live run. Other live runs use FTR1 while they retain edge zero and FTR2 after the history rolls forward. Imported files stay in playback mode.

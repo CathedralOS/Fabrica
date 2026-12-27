@@ -183,6 +183,7 @@ def main():
     # Compare the last hidden scanline and the next frame's first visible one.
     lcd = ROOT / "samples/gba_lcd"
     compare(tools, lcd / "board.fab", lcd / "chart.rom", 282128, [], first=279664)
+    compare(tools, lcd / "color.fab", lcd / "chart.rom", 282128, [], first=279664)
     # A raster interrupt, two frame handlers, one suppressed request,
     # and reset during the return sequence of the next raster handler.
     interrupts = ROOT / "samples/interrupts"

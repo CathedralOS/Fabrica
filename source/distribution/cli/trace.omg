@@ -4,6 +4,7 @@ use {fabrica_circuit}/circuit.omg as ir;
 use {fabrica_circuit}/artifact.omg;
 use {fabrica_simulation}/simulation.omg as sim;
 use {fabrica_session}/session.omg;
+use {fabrica_session}/raster.omg;
 use {fabrica_trace}/record.omg;
 use source/distribution/cli/io.omg;
 use source/distribution/cli/stream.omg;
@@ -12,6 +13,8 @@ public data Panel [copy] {
     signal: u64;
     width: u64;
     height: u64;
+    // Nonzero pin dimensions select a BGR555 raster.
+    pins: |raster|::Pins;
 }
 
 public machine run(
@@ -27,14 +30,20 @@ public machine run(
     reaches |process|::StandardOutput + |process|::StandardError {
     mutable frame: |record|::Frame;
     mutable sample: |record|::Edge;
+    mutable pixels: [u16; 65536];
     sample.before.used = board.count;
     sample.after.used = board.count;
     let first: u64 = state.edge;
+    let area: u64 = panel.pins.width *| panel.pins.height;
     transition {
         first >= edges || edges -| first > 10000 -> |io|::fail("invalid trace range"),
-        !header(board, @mutable frame, edges - first, panel, first > 0, embedded) -> |io|::fail("cannot write trace header"),
+        area > pixels.length || plan.ram_words > state.ram.length -> |io|::fail("invalid snapshot size"),
+        first > 0 && area > 0 && !|raster|::capture(board, plan, media, inputs, panel.pins, first, @mutable pixels[..area]) ->
+            |io|::fail("cannot reconstruct raster"),
+        !header(board, @mutable frame, edges - first, panel, first, embedded) -> |io|::fail("cannot write trace header"),
         first > 0 && !write_edge(state, @mutable frame, @mutable sample, embedded) -> |io|::fail("cannot write predecessor"),
-        first > 0 && !snapshot(state, plan.ram_words, @mutable frame, embedded) -> |io|::fail("cannot write RAM snapshot"),
+        first > 0 && !snapshot::<u32>(@state.ram[..plan.ram_words], @mutable frame, embedded) -> |io|::fail("cannot write RAM snapshot"),
+        first > 0 && area > 0 && !snapshot::<u16>(@pixels[..area], @mutable frame, embedded) -> |io|::fail("cannot write raster snapshot"),
         !emit_edges(board, plan, media, inputs, state, @mutable frame, @mutable sample, edges - first, embedded) ->
             |io|::fail("simulation or trace write failed"),
         _ -> 0i32
@@ -46,7 +55,7 @@ machine header(
     frame: @mutable |record|::Frame,
     edges: u64,
     panel: Panel,
-    segment: bool8,
+    first: u64,
     embedded: bool8
 ) -> bool8
     reaches |process|::StandardOutput {
@@ -60,28 +69,51 @@ machine header(
     };
     value.width = panel.width;
     value.height = panel.height;
-    let magic: @[u8] = match segment {
-        true -> "FTR2",
-        false -> "FTR1"
+    let magic: @[u8] = match {
+        panel.pins.width > 0 -> "FTR3",
+        first > 0 -> "FTR2",
+        _ -> "FTR1"
     };
-    n > 0 && |record|::header(@value, frame) && |stream|::write(magic, embedded) && |stream|::send(frame, embedded)
+    transition {
+        n == 0 || !|record|::header(@value, frame) || !|stream|::write(magic, embedded) || !|stream|::send(frame, embedded) -> false,
+        panel.pins.width == 0 -> true,
+        _ -> {
+            let descriptor: |record|::Raster = |record|::Raster {
+                x: panel.pins.x,
+                y: panel.pins.y,
+                enable: panel.pins.enable,
+                first: first
+            };
+            |record|::raster(@descriptor, frame) && |stream|::send(frame, embedded)
+        }
+    }
 }
 
-// State RAM is already flattened in the plan's bank order. The snapshot
-// contains committed words, including writes made on the preceding edge.
-machine snapshot(
-    state: @|sim|::State,
-    count: u64,
+// RAM occupies one snapshot even for an empty bank list. Larger pixel
+// arrays use consecutive snapshots with only the last block shortened.
+machine snapshot<Word>(
+    words: @[Word],
     frame: @mutable |record|::Frame,
     embedded: bool8
 ) -> bool8
-    reaches |process|::StandardOutput {
+    reaches |process|::StandardOutput
+    requires Word == u16 || Word == u32
+    terminates by words.length {
     mutable value: |record|::Snapshot;
+    let count: u64 = match words.length > value.words.items.length {
+        true -> value.words.items.length,
+        false -> words.length
+    };
     value.words.used = count;
-    copy(@state.ram[..], @mutable value.words.items[..], count) && |record|::snapshot(@value, frame) && |stream|::send(frame, embedded)
+    transition {
+        !copy(words, @mutable value.words.items[..], count) -> false,
+        !|record|::snapshot(@value, frame) || !|stream|::send(frame, embedded) -> false,
+        count == words.length -> true,
+        _ -> snapshot::<Word>(@words[count..], frame, embedded)
+    }
 
     machine copy(
-        words: @[u32],
+        words: @[Word],
         out: @mutable [u64],
         remaining: u64
     ) -> bool8

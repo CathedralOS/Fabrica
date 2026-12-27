@@ -90,8 +90,9 @@ function circuit(nodes) {
 }
 
 function readTrace(bytes) {
-  const segment = bytes.subarray(0, 4).equals(Buffer.from('FTR2'));
-  const r = new Reader(bytes, segment ? 'FTR2' : 'FTR1');
+  const magic = bytes.subarray(0, 4).toString('latin1');
+  assert(['FTR1', 'FTR2', 'FTR3'].includes(magic));
+  const r = new Reader(bytes, magic);
   const [fab, count, panel, width, height] = r.record('buuuu');
   const size = fab.readUInt32LE(4), edges = [];
   assert(size > 0 && size <= 1024 && fab.length === 8 + 44 * size);
@@ -110,7 +111,20 @@ function readTrace(bytes) {
     return {edge, before, after};
   }
   const result = {nodes, edges};
-  if (segment) {
+  if (panel) result.panel = {signal: panel - 1, width, height};
+  else assert(!width && !height, 'dimensions without panel');
+  let first = 0;
+  if (magic === 'FTR3') {
+    const [x, y, enable, start] = r.record('uuuu');
+    assert.equal(nodes[panel - 1].width, 15);
+    assert.equal(nodes[enable].width, 1);
+    assert(0 < width && width <= 1024 && width <= 2 ** nodes[x].width);
+    assert(0 < height && height <= 1024 && height <= 2 ** nodes[y].width);
+    assert(width * height <= 65536);
+    result.panel.raster = {x, y, enable};
+    first = start;
+  }
+  if (magic === 'FTR2' || first) {
     result.previous = readEdge();
     result.words = unpack(r.record('b')[0]);
     let offset = 0;
@@ -120,21 +134,38 @@ function readTrace(bytes) {
       for (let i = 0; i < depth; i++) assert(result.words[offset++] < 2 ** node.width);
     }
     assert.equal(result.words.length, offset);
+    if (magic === 'FTR3') {
+      result.pixels = [];
+      for (let i = 0; i < width * height; i += 4096) {
+        const block = unpack(r.record('b')[0]);
+        assert.equal(block.length, Math.min(4096, width * height - i));
+        assert(block.every(color => color < 32768));
+        result.pixels.push(...block);
+      }
+    }
   }
   for (let i = 0; i < count; ++i) edges.push(readEdge());
-  if (segment) assert.equal(edges[0].edge, result.previous.edge + 1);
+  if (result.previous) assert.equal(edges[0].edge, result.previous.edge + 1);
+  if (magic === 'FTR3') assert.equal(edges[0].edge, first);
   r.end();
-  if (panel) result.panel = {signal: panel - 1, width, height};
-  else assert(!width && !height, 'dimensions without panel');
   return result;
 }
 
-function encodeTrace({nodes, edges, panel, previous, words}) {
+function encodeTrace({nodes, edges, panel, previous, words, pixels}) {
   const header = record(circuit(nodes), edges.length, panel ? panel.signal + 1 : 0,
     panel?.width ?? 0, panel?.height ?? 0);
   const sample = ({edge, before, after}) => record(edge, pack(before), pack(after));
-  return Buffer.concat([Buffer.from(previous ? 'FTR2' : 'FTR1'), header,
-    ...(previous ? [sample(previous), record(pack(words))] : []), ...edges.map(sample)]);
+  const raster = panel?.raster;
+  const chunks = [Buffer.from(raster ? 'FTR3' : previous ? 'FTR2' : 'FTR1'), header];
+  if (raster) chunks.push(record(raster.x, raster.y, raster.enable, edges[0].edge));
+  if (previous) {
+    chunks.push(sample(previous), record(pack(words)));
+    if (raster) {
+      for (let i = 0; i < pixels.length; i += 4096)
+        chunks.push(record(pack(pixels.slice(i, i + 4096))));
+    }
+  }
+  return Buffer.concat([...chunks, ...edges.map(sample)]);
 }
 
 function readEngine(bytes) {

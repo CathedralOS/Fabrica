@@ -1,8 +1,37 @@
 # Game Boy Advance LCD timing
 
-[Home](../../README.md) · [Timing component](../../library/video/gba_lcd.fab) · [Board](board.fab) · [Test card generator](chart.omg)
+[Home](../../README.md) · [Timing component](../../library/video/gba_lcd.fab) · [Monochrome board](board.fab) · [Color board](color.fab) · [Test card generator](chart.omg)
 
-This sample uses the Game Boy Advance scan timing to draw a 240 × 160 monochrome test card. One Fabrica edge advances the LCD by one CPU clock. The board supplies pixels directly from a small ROM. Its scope is scan timing and three display status signals. It leaves out the GBA graphics modes, color pipeline, CPU, memory bus and interrupt handling.
+Two boards use Game Boy Advance scan timing to draw a 240 × 160 test card from the same ROM. One Fabrica edge advances the LCD by one CPU clock. The examples model scan timing and three display status signals. They use their own pixel sources. The GBA graphics modes, CPU, memory bus and interrupt handling are outside their scope.
+
+## Run the color board
+
+Run `make demo` and open **build/color.html**. Choose **Live mode** and **Run**. The scanner draws the card from the top down. The [color ramp](../../library/video/color_ramp.fab) advances eight positions at each frame boundary.
+
+- Toggle **pause** to stop moving the colors. The scanner continues refreshing the panel.
+- Toggle **invert** to exchange the bright and dark areas starting with the next frame.
+- Toggle **hold** to suppress the pixel strobe. The existing picture stays on the display. Watch `lcd.dot`, `lcd.line` and `color` continue changing while `sample` stays low. Release **hold** to resume drawing at the current position.
+
+The color board has no display RAM. The [raster display](../../wiki/design/trace.md#sampling-a-color-display) receives four signals. At the fourth clock of a visible dot, `sample` enables a write of `color` to position (`lcd.dot`, `lcd.line`). The display retains that pixel until another write reaches it. The monochrome board below instead accumulates 16 pixels per RAM word.
+
+## Inspect a color pixel
+
+Open **build/color_frame.html** to start with a completed frame. The recording covers the first three lines of the next scan. Press **End** and click a pixel in the top three rows. The viewer jumps to its last recorded write and selects the color signal **Before edge**.
+
+![Color test card with the pixel strobe, coordinates and BGR555 data at edge 282267](color.png)
+
+For example, pixel (34, 1) is sampled at edge 280896 + 1232 + 34 × 4 + 3 = **282267**. The new palette position is 42. The 15-bit value `0x015F` has red 31, green 10 and blue 0. Click the center of the card and the viewer reports that the write predates the recording. The saved display image still tells us its color.
+
+Generate a live viewer from the repository root with
+
+```sh
+build/omega-program trace samples/gba_lcd/color.fab \
+  --rom samples/gba_lcd/chart.rom --edges 1232 \
+  --raster color lcd.dot lcd.line sample 240 160 \
+  --viewer source/distribution/viewer/index.html > build/color.html
+```
+
+For the short recording, replace `--edges 1232` with `--from 280896 --edges 284592`, change `--viewer` to `--playback` and write to **build/color_frame.html**.
 
 ## Draw the test card live
 

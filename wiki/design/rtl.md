@@ -57,7 +57,7 @@ python3 tests/rtl/compare.py build/omega-program
 
 The script accepts a path to the CLI and an optional `--verilator` executable path. It generates a testbench in a temporary directory, drives the same events in both engines and checks every signal before and after each recorded edge. The [16 × 16 Game of Life board](../../samples/life/board.fab) exercises FAB3 signal indices across all sixteen rows over 96 edges, including pause and reset. The [two-port circuit](../../tests/rtl/two_ports.fab) reads opposite ends of a 64 KiB image while writing RAM. The animation test runs 520 edges, scrolling frames 0 and 255 across both row and byte boundaries before wrapping back to frame 0.
 
-The [GBA LCD sample](../../samples/gba_lcd/README.md) runs for 282,128 clocks. Verilator advances from power-on without loading a snapshot. The test compares all 72 signals against an FTR2 recording of edges 279664 through 282127. This covers the final hidden line and the next visible line without printing the entire run.
+Both [GBA LCD boards](../../samples/gba_lcd/README.md) run for 282,128 clocks. Verilator advances from power-on without loading a snapshot. The test compares all 72 monochrome or 114 color signals against an FTR2 recording of edges 279664 through 282127. This covers the final hidden line and the next visible line without printing the entire run.
 
 The [interrupt board](../../samples/interrupts/board.fab) runs for 1,024 edges through a raster split, two frame handlers, a suppressed raster request and reset during interrupt return.
 

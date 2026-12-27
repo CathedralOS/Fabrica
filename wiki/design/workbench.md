@@ -53,11 +53,11 @@ Keep the board, flattened schematic, internals, waveforms and register inspector
 
 Use a spatial index for visible components and wires. Cache static geometry and labels, then draw live signal overlays from observations. At low zoom, summarize activity over a time interval. A selected probe exposes exact recorded transitions. Reserve desktop widgets for panels and controls so large netlists can use batched software drawing.
 
-The guest LCD samples the modeled video interface. A host viewer converts the panel state into a pixel surface and submits it to the window provider. It cannot recover an image by reading guest video memory directly. A broken enable line should blank the panel while the bus analyzer continues to show reads.
+The [color LCD](../../samples/gba_lcd/README.md#run-the-color-board) samples the modeled video interface. The viewer converts the panel state into a pixel surface. An enable line held low from power-on leaves the image black while the bus analyzer can still show reads. Disabling updates later holds the last picture. The separate monochrome RAM view remains useful for inspecting storage directly.
 
 ## Debugging a pixel
 
-Select a panel coordinate to find the time it was sampled. Inspect the pixel data and enable pins at that time. Follow the driver through the display controller to the memory transaction that supplied the pixel. The origin map takes the reader from a signal to its definition. Finding which earlier write supplied a value requires recorded history or an instrumented replay. When evidence is missing, identify the interval and offer to replay it.
+Click a [raster pixel](trace.md#sampling-a-color-display) to find the most recent retained write. Inspect the color, position and enable pins at that time. A display snapshot preserves the picture but contains no per-pixel timestamps. If the write is outside the recording the viewer reports that limitation. Follow the driver through the display controller to the memory transaction that supplied the pixel. The origin map takes the reader from a signal to its definition. Finding which earlier write supplied a value requires recorded history or an instrumented replay. When evidence is missing, identify the interval and offer to replay it.
 
 ## Delivery order
 
