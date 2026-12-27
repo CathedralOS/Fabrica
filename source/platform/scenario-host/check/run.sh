@@ -38,6 +38,46 @@ check_crash() {
     grep -Eq "^terminator $site kind=Crash .*cause: $2" "$stage/inspection"
 }
 
+# Ask the host for a description of the exact bytes used by the CLI.
+# Neither a successful guest return nor a guest trap can supply this text.
+inspect_supplier() {
+    artifact=$1
+    provider=$2
+    method=$3
+    parameters=$4
+    "${OMEGA:-omega}" psi inspect --artifact "$artifact" > "$stage/inspection"
+    declaration=$(sed -n 's/^provider_export schema=\([^ ]*\) application=Scenario .*/\1/p' "$stage/inspection")
+    test -n "$declaration"
+    cat > "$stage/expected" <<EOF
+exports 1
+provider $provider
+  source side_table::provider::$provider
+  requirement $declaration
+  application Scenario
+  action Scenario::$method parameters=$parameters result=yes
+EOF
+    timeout 30 build/scenario-host --inspect < "$artifact" > "$stage/out" 2> "$stage/error"
+    test ! -s "$stage/error"
+    cmp "$stage/expected" "$stage/out"
+}
+
+inspect_supplier build/counter/component.psi ResetAtThreshold request_reset 2
+inspect_supplier build/counter/disabled-component.psi Disabled request_reset 2
+inspect_supplier build/handheld-scenario/component.psi InvertPicture react 1
+# Check the Linux write error path with a valid component.
+status=0
+timeout 30 build/scenario-host --inspect < build/counter/component.psi > /dev/full 2> "$stage/error" || status=$?
+test "$status" -eq 13
+grep -qx 'could not write inspection report' "$stage/error"
+
+# The disabled and rejected programs would trap if inspection ran them.
+printf 'exports 0\n' > "$stage/expected"
+for program in "$counter" build/counter/disabled.psi build/handheld-scenario/rejected.psi; do
+    timeout 30 build/scenario-host --inspect < "$program" > "$stage/out" 2> "$stage/error"
+    test ! -s "$stage/error"
+    cmp "$stage/expected" "$stage/out"
+done
+
 expect "$counter" 0 ''
 expect build/flashlight/verify/check.psi 0 ''
 expect build/handheld-scenario/verify/check.psi 0 ''
@@ -49,6 +89,9 @@ check_crash build/handheld-scenario/rejected.psi Trap
 expect "$counter" 0 '' --psi-work-budget 18446744073709551615
 usage='^usage: scenario-host'
 expect /dev/null 11 "$usage" --unknown
+expect /dev/null 11 "$usage" --inspect extra
+expect /dev/null 11 "$usage" --inspect --psi-work-budget 1
+expect /dev/null 11 "$usage" --psi-work-budget 1 --inspect
 expect /dev/null 11 "$usage" --psi-work-budget
 expect /dev/null 11 "$usage" --psi-work-budget 10 extra
 for bad in '' 0 0000 -1 1x 18446744073709551616 100000000000000000000; do
@@ -62,8 +105,10 @@ cmp "$stage/first" "$stage/error"
 # The alternate provider never pulses, so the unmodified verifier must trap.
 check_crash build/counter/disabled.psi Trap
 expect /dev/null 2 '^expected a readable Psi program'
+expect /dev/null 2 '^expected a readable Psi program' --inspect
 head -c 64 "$counter" > "$stage/truncated"
 expect "$stage/truncated" 3 '^invalid or unsupported artifact'
+expect "$stage/truncated" 3 '^invalid or unsupported artifact' --inspect
 # Keep the complete program and damage the final byte of its saved artifact.
 # A host that silently drops the optional proof ledger would run the program.
 node - "$counter" "$stage/damaged" <<'JS'
@@ -73,10 +118,12 @@ bytes[bytes.length - 1] ^= 1;
 fs.writeFileSync(process.argv[3], bytes);
 JS
 expect "$stage/damaged" 3 '^invalid or unsupported artifact'
+expect "$stage/damaged" 3 '^invalid or unsupported artifact' --inspect
 head -c 1048576 /dev/zero > "$stage/full"
 expect "$stage/full" 3 '^invalid or unsupported artifact'
 printf x >> "$stage/full"
 expect "$stage/full" 2 '^expected a readable Psi program'
+expect "$stage/full" 2 '^expected a readable Psi program' --inspect
 
 # Compile after building the host. The guest's attempt to exit successfully
 # must be refused even though the native host itself has ProcessExit.
@@ -115,4 +162,4 @@ for units in 1 2 3 4 5 6 7 8; do
     esac
 done
 test "$operation_seen" = yes && test "$edge_seen" = yes || exit 1
-echo "Native Psi host passed counter, handheld, flashlight, input, target, authority, crash site and budget checks"
+echo "Native Psi host passed inspection, counter, handheld, flashlight, input, target, authority, crash site and budget checks"

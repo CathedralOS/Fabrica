@@ -126,7 +126,7 @@ Run `make format` to apply Omega's built-in formatter to the build plan, source 
 | `make test-flashlight` | Compare native, Psi, both Wasm compilers and the reference simulator. Check the exported 3MF parts | Omega, Node.js, Python 3, optionally lib3mf |
 | `make test-counter` | Check native and Psi runs, compare both Wasm compilers against reference traces and test provider selection | Omega, Node.js |
 | `make scenario-components` | [Export the counter and handheld scripts](wiki/design/scripting.md#export-the-scripts) as standalone Psi packages | Omega with Psi 330 |
-| `make test-host OMEGA_REPO=/path/to/Omega` | Load saved Psi in a [native scenario host](wiki/design/scripting.md#run-the-native-host) and test input, authority and execution limits | Omega with Psi 330, Node.js, Python 3, local Omega checkout, Git, tar, GNU timeout |
+| `make test-host OMEGA_REPO=/path/to/Omega` | Inspect suppliers and execute saved Psi in a [native scenario host](wiki/design/scripting.md#run-the-native-host) and test input, authority and execution limits | Omega with Psi 330, Node.js, Python 3, local Omega checkout, Git, tar, GNU timeout |
 | `make compare-omega` | Compile the generated Omega evaluator and compare every signal with the reference simulator | Omega |
 | `make compare-rtl` | Compare both clock phases for the sample boards, two ROM ports and operator fixtures | Python 3.10+, Verilator 5 and a C++ toolchain |
 | `make test-viewer` | Browser navigation, input edits, cartridge changes, playback and live simulation against the CLI | Python 3, Node.js and Playwright with Chromium, optionally set `CHROMIUM` to the browser path |

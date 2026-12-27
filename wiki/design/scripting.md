@@ -41,7 +41,18 @@ Look for `entry=none` and a single `provider_export`. Each supplier and its veri
 
 [Omega checks each explicit export](https://github.com/CathedralOS/Omega/pull/29450) against its service schema when reading the component. Every method must resolve to one implementation from the named provider and match the declaring interface. A private implementation alone exposes no action.
 
-The running examples still select providers at build time. The host tests feed the default counter, alternate counter and handheld components to `build/scenario-host`. Each passes inspection and returns status 4 because the program runner needs an entry. The same alternate provider linked into a complete counter program runs and traps when the verifier expects a reset.
+The [native host](#run-the-native-host) can also inspect a supplier directly through [Omega’s inspection library](https://github.com/CathedralOS/Omega/tree/6f4b3690761c/source/subsystems/compiler/psi/artifact/inspection). After building the host, try both counter scripts.
+
+```sh
+build/scenario-host --inspect < build/counter/component.psi
+build/scenario-host --inspect < build/counter/disabled-component.psi
+```
+
+The two reports should show the same package-qualified requirement, application and action, with distinct providers named `ResetAtThreshold` and `Disabled`. Each `Scenario::request_reset` takes two parameters and returns a result. The handheld supplier also calls its interface `Scenario`, but its requirement belongs to another package and it offers `react`.
+
+Inspection reads explicit provider exports in declaration order without creating a guest. A linked program can report `exports 0` even when its verifier uses a provider internally. Report text is for people. In particular, a matching action name and parameter count cannot establish type compatibility. Typed invocation and replacement still need the complete contract and an admitted adapter.
+
+The running examples select providers at build time. Without `--inspect`, a supplier alone returns status 4 because it has no program entry. The alternate provider linked into a complete counter program runs and traps when the verifier expects a reset.
 
 ### From build-time selection to independent loading
 
@@ -74,7 +85,7 @@ Use a **Psi 330** producer with vocabulary 143. [Omega #29394](https://github.co
 
 For a source build, use the release compiler from the same revision as the pinned interpreter. It includes [Omega #29443](https://github.com/CathedralOS/Omega/pull/29443), which fixes a regression that caused valid interpreter memory operations to fail proof checking.
 
-On Linux x86-64, use a matching Omega installation and a local checkout of CathedralOS/Omega containing [6f4b3690761c](https://github.com/CathedralOS/Omega/tree/6f4b3690761c). The [build script](../../source/platform/scenario-host/build.sh) stages that revision's interpreter and its dependencies under `TMPDIR` because those packages live outside the installed SDK. It leaves the checkout untouched. Only the build needs the checkout.
+On Linux x86-64, use a matching Omega installation and a local checkout of CathedralOS/Omega containing [6f4b3690761c](https://github.com/CathedralOS/Omega/tree/6f4b3690761c). The [build script](../../source/platform/scenario-host/build.sh) stages that revision's interpreter, inspection package and dependencies under `TMPDIR` because those packages live outside the installed SDK. It leaves the checkout untouched. Only the build needs the checkout.
 
 ```sh
 make test-host OMEGA_REPO=/path/to/Omega
@@ -83,14 +94,14 @@ build/scenario-host < build/handheld-scenario/verify/check.psi
 echo $?
 ```
 
-To build just the executable, use `make scenario-host OMEGA_REPO=/path/to/Omega`. Supply one complete Psi program on standard input, then close the stream. Fabrica enforces a 1 MiB input limit, reads host options and writes diagnostics. It passes the saved bytes, Linux x86-64 target, default load limits and execution budget to [Omega’s contained runner](https://github.com/CathedralOS/Omega/blob/6f4b3690761c/source/subsystems/interpreter/contained.omg). The runner sizes decoding storage from the artifact and creates a fresh interpreter with no guest arguments or service providers. It releases the instance on the first event. Only a normal unit return succeeds.
+To build just the executable, use `make scenario-host OMEGA_REPO=/path/to/Omega`. Supply one complete saved Psi artifact on standard input, then close the stream. Both modes enforce a 1 MiB input limit. Use `--inspect` alone for a read-only report on standard output. Control bytes, backslashes and non-ASCII bytes in names appear as hex escapes. In execution mode the host passes the saved bytes, Linux x86-64 target, default load limits and execution budget to [Omega’s contained runner](https://github.com/CathedralOS/Omega/blob/6f4b3690761c/source/subsystems/interpreter/contained.omg). The runner sizes decoding storage from the artifact and creates a fresh interpreter with no guest arguments or service providers. It releases the instance on the first event. Only a normal unit return succeeds.
 
 The default provider passes the 32-edge check. The same verifier with the Disabled provider must trap when the expected reset is absent. The handheld verifier checks all 515 edges and traps if the provider requests release before pressing the button.
 
 | Exit | Meaning |
 | ---: | --- |
-| 0 | The verifier completed all checks. |
-| 1 | Interpreter storage unavailable. |
+| 0 | Inspection succeeded or the verifier completed all checks. |
+| 1 | Host storage unavailable. |
 | 2 | Read failure, empty stream or more than 1 MiB. |
 | 3 | Invalid artifact. |
 | 4 | No entry for this target. |
@@ -101,8 +112,10 @@ The default provider passes the 32-edge check. The same verifier with the Disabl
 | 9 | Unexpected completion, request or other event. |
 | 10 | Malformed execution. |
 | 11 | Invalid host options. |
+| 12 | Inspection exceeded the load work limit. |
+| 13 | Could not finish writing the report. |
 
-A successful run is silent. On failure the host writes one line to standard error and leaves standard output empty. A crash reports its cause and, when an active frame exists, the Psi machine and block. To investigate the Disabled provider, inspect the same artifact with the matching Omega CLI.
+A successful execution is silent. Failures produce a single diagnostic on standard error. Invalid artifacts produce no report. Discard any partial report if an output error occurs. A crash reports its cause and, when an active frame exists, the Psi machine and block. To investigate the Disabled provider, inspect the same artifact with the matching Omega CLI.
 
 ```sh
 build/scenario-host < build/counter/disabled.psi
