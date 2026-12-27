@@ -39,7 +39,9 @@ omega psi inspect --artifact build/handheld-scenario/component.psi
 
 Look for `entry=none` and a single `provider_export`. Each supplier and its verifier share one staged interface directory. A second local copy can have a different package identity even when its files are identical. The [regression test](../../tests/scenario-component.mjs) compares the exported requirement's package with the parameter and command types in both builds. It reads the CLI report only for testing.
 
-The standalone packages are ready for inspection. The running examples still use build-time selection. Feeding a component to `build/scenario-host` returns status 4 because the program runner needs an entry.
+[Omega checks each explicit export](https://github.com/CathedralOS/Omega/pull/29450) against its service schema when reading the component. Every method must resolve to one implementation from the named provider and match the declaring interface. A private implementation alone exposes no action.
+
+The running examples still select providers at build time. The host tests feed the default counter, alternate counter and handheld components to `build/scenario-host`. Each passes inspection and returns status 4 because the program runner needs an entry. The same alternate provider linked into a complete counter program runs and traps when the verifier expects a reset.
 
 ### From build-time selection to independent loading
 
@@ -72,7 +74,7 @@ Use a **Psi 330** producer with vocabulary 143. [Omega #29394](https://github.co
 
 For a source build, use the release compiler from the same revision as the pinned interpreter. It includes [Omega #29443](https://github.com/CathedralOS/Omega/pull/29443), which fixes a regression that caused valid interpreter memory operations to fail proof checking.
 
-On Linux x86-64, use a matching Omega installation and a local checkout of CathedralOS/Omega containing [04962dc0a150](https://github.com/CathedralOS/Omega/tree/04962dc0a150). The [build script](../../source/platform/scenario-host/build.sh) stages that revision's interpreter and its dependencies under `TMPDIR` because those packages live outside the installed SDK. It leaves the checkout untouched. Only the build needs the checkout.
+On Linux x86-64, use a matching Omega installation and a local checkout of CathedralOS/Omega containing [6f4b3690761c](https://github.com/CathedralOS/Omega/tree/6f4b3690761c). The [build script](../../source/platform/scenario-host/build.sh) stages that revision's interpreter and its dependencies under `TMPDIR` because those packages live outside the installed SDK. It leaves the checkout untouched. Only the build needs the checkout.
 
 ```sh
 make test-host OMEGA_REPO=/path/to/Omega
@@ -81,7 +83,7 @@ build/scenario-host < build/handheld-scenario/verify/check.psi
 echo $?
 ```
 
-To build just the executable, use `make scenario-host OMEGA_REPO=/path/to/Omega`. Supply one complete Psi program on standard input, then close the stream. Fabrica enforces a 1 MiB input limit, reads host options and writes diagnostics. It passes the saved bytes, Linux x86-64 target, default load limits and execution budget to [Omega’s contained runner](https://github.com/CathedralOS/Omega/blob/04962dc0a150/source/subsystems/interpreter/contained.omg). The runner sizes decoding storage from the artifact and creates a fresh interpreter with no guest arguments or service providers. It releases the instance on the first event. Only a normal unit return succeeds.
+To build just the executable, use `make scenario-host OMEGA_REPO=/path/to/Omega`. Supply one complete Psi program on standard input, then close the stream. Fabrica enforces a 1 MiB input limit, reads host options and writes diagnostics. It passes the saved bytes, Linux x86-64 target, default load limits and execution budget to [Omega’s contained runner](https://github.com/CathedralOS/Omega/blob/6f4b3690761c/source/subsystems/interpreter/contained.omg). The runner sizes decoding storage from the artifact and creates a fresh interpreter with no guest arguments or service providers. It releases the instance on the first event. Only a normal unit return succeeds.
 
 The default provider passes the 32-edge check. The same verifier with the Disabled provider must trap when the expected reset is absent. The handheld verifier checks all 515 edges and traps if the provider requests release before pressing the button.
 

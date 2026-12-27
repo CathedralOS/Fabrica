@@ -33,7 +33,7 @@ try {
   checkComponent(omega, join(root, 'component.psi'), verifier, 'ResetAtThreshold', 'request_reset', parameters);
   copyFileSync('samples/counter/scenario/disabled.omg', provider);
   selectDisabled('component', []);
-  const replacement = join(stage, 'disabled-component.psi');
+  const replacement = join(root, 'disabled-component.psi');
   const supplier = compile('linux_x86_64', '--emit-psi', replacement);
   assert.equal(supplier.status, 0, supplier.stderr);
   checkComponent(omega, replacement, verifier, 'Disabled', 'request_reset', parameters);
