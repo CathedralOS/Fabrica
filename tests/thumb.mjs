@@ -28,8 +28,11 @@ assert.notDeepEqual(splash, rocket);
 
 const native = (...flags) => readTrace(execFileSync(cli,
   ['trace', board, '--rom', path, ...flags.map(String)], {maxBuffer: 8 * 1024 * 1024}));
-const events = [[13, 'stall', 1], [16, 'stall', 0], [21, 'stall', 1],
-  [29, 'stall', 0], [30, 'reset', 1], [31, 'reset', 0]];
+// Stall each half of the first run load and the first paired store.
+// Reset between the two writes of the next pair.
+const events = [[8, 'stall', 1], [11, 'stall', 0], [12, 'stall', 1], [15, 'stall', 0],
+  [21, 'stall', 1], [35, 'stall', 0], [36, 'stall', 1], [39, 'stall', 0],
+  [44, 'reset', 1], [45, 'reset', 0]];
 const {nodes, edges} = native('--edges', 256, ...events.flatMap(e => ['--set', ...e]));
 const id = Object.fromEntries(nodes.map(({name}, i) => [name, i]));
 const module = new WebAssembly.Module(execFileSync(cli, ['wasm', board]));
@@ -63,26 +66,38 @@ for (const unchanged of [step, stepHeld]) {
       assert.equal(before[i], row.before[i]);
       assert.equal(after[i], row.after[i]);
     }
-    if (row.edge >= 13 && row.edge < 16) {
+    const tickIndex = row.edge;
+    if (tickIndex >= 8 && tickIndex <= 15) {
+      const high = Number(tickIndex >= 12);
       assert.equal(before[id['cpu.load']], 1);
-      assert.equal(after[id.pc], 0x1a);
+      assert.equal(before[id['cpu.second']], high);
+      assert.equal(before[id['cpu.address']], 0x08000100 + high * 2);
+      assert.equal(before[id.read_data], rom.readUInt16LE(256 + high * 2));
+      assert.equal(after[id.pc], tickIndex === 15 ? 0x0c : 0x0a);
+      assert.equal(after[id['cpu.r4']], tickIndex === 15 ? rom.readUInt32LE(256) : 0);
     }
     // Ready is low during both halves of the call. Only the store waits.
-    if (row.edge === 21) assert.equal(after[id['cpu.r14']], 0x08000028);
-    if (row.edge === 22) assert.equal(after[id.pc], 0x5e);
-    if (row.edge >= 26 && row.edge <= 29) {
+    if (tickIndex === 21) assert.equal(after[id['cpu.r14']], 0x0800001a);
+    if (tickIndex === 22) assert.equal(after[id.pc], 0x4e);
+    if (tickIndex >= 32 && tickIndex <= 39) {
+      const high = Number(tickIndex >= 36);
       assert.equal(before[id['cpu.store']], 1);
-      assert.equal(before[id['cpu.r8']], 0x08000029);
-      assert.equal(before[id['cpu.r14']], 0x08000029);
-      assert.equal(before[id.write], +(row.edge === 29));
-      assert.equal(before[id.address], 0);
-      assert.equal(ram[0], row.edge === 29 ? splash[0] : 0);
+      assert.equal(before[id['cpu.second']], high);
+      assert.equal(before[id.write], +(tickIndex === 35 || tickIndex === 39));
+      assert.equal(before[id.address], high);
+      assert.equal(after[id.pc], tickIndex === 39 ? 0x6e : 0x6c);
+      assert.equal(ram[0], tickIndex >= 35 ? splash[0] : 0);
+      assert.equal(ram[1], tickIndex === 39 ? splash[1] : 0);
     }
-    if (row.edge === 30) {
+    if (tickIndex === 44) {
+      assert.equal(before[id['cpu.second']], 1);
+      assert.equal(before[id.write], 0);
+      assert.equal(after[id['cpu.second']], 0);
       assert.equal(after[id['cpu.pc']], 0x08000000);
       assert.equal(after[id['cpu.r8']], 0);
       assert.equal(after[id['cpu.r14']], 0);
-      assert.equal(ram[0], splash[0]);
+      assert.equal(ram[2], splash[2]);
+      assert.equal(ram[3], 0);
     }
   }
   assert.deepEqual(ram, expected);
@@ -91,12 +106,13 @@ for (const unchanged of [step, stepHeld]) {
 // Hold the first press through the whole second redraw. A fresh press
 // must be necessary to switch back. Check every store and every scan.
 init();
-const frame = 280896, press = 478017;
+const frame = 280896, press = 478018;
 const gray = splash.map(color => ((color >>> 5) & 31) * 0x421);
 const pictures = [splash, rocket, gray, rocket];
 const displays = [splash, rocket, rocket, gray, rocket];
 const second = press + 3 * frame, third = press + 5 * frame;
 let fills = 0, writes = 0, samples = 0, scans = 0;
+let paired = 0, pending = false;
 for (let edge = 0; edge < 9 * frame; edge++) {
   // Right alone cannot trigger a redraw. Release it just after the
   // second key read. Only this one picture should be gray.
@@ -117,15 +133,33 @@ for (let edge = 0; edge < 9 * frame; edge++) {
     assert.equal(after[id.control], before[id.enabled] ? 0 : 0x403);
     if (after[id.enabled]) {
       assert.equal(writes, 38400);
+      assert.equal(pending, false);
+      // Every aligned pair with the same color should use one STR.
+      const original = fills % 2 ? rocket : splash;
+      let expected = 0;
+      for (let i = 0; i < 38400; i += 2)
+        if (original[i] === original[i + 1]) expected += 2;
+      assert.equal(paired, expected);
+      paired = 0;
       assert.deepEqual([...ram.subarray(0, 38400)], pictures[fills++]);
       writes = 0;
     }
   }
+  if (pending) assert.equal(before[id.write], 1);
   if (before[id.write]) {
     assert.equal(before[id.enabled], 0);
-    assert.equal(before[id.pc], 0x68);
-    assert.equal(before[id['cpu.r8']], 0x08000029);
-    assert.equal(before[id['cpu.r14']], fills === 2 ? 0x08000069 : 0x08000029);
+    const pair = before[id.pc] === 0x6c;
+    assert.equal(before[id['cpu.second']], Number(pending));
+    if (pair) {
+      assert.equal(writes % 2, Number(pending));
+      pending = !pending;
+      paired++;
+    } else {
+      assert.equal(pending, false);
+      assert.equal(before[id.pc], writes % 2 ? 0x5c : 0x78);
+    }
+    assert.equal(before[id['cpu.r8']], 0x0800001b);
+    assert.equal(before[id['cpu.r14']], fills === 2 ? 0x08000059 : 0x0800001b);
     assert.equal(before[id['cpu.address']], 0x06000000 + 2 * writes);
     assert.equal(before[id.color], pictures[fills][writes]);
     writes++;
@@ -153,4 +187,4 @@ for (let i = 0; i < 16; i++) {
   assert.equal(after[id['cpu.pc']], 0x08000000);
   assert.equal(before[id.commit], 0);
 }
-console.log('Passed Thumb boot, memory stalls, four software fills, five visible scans, grayscale selection, held key and invalid instruction.');
+console.log('Passed Thumb boot, stalled word transfers, partial writes, four software fills, five visible scans, grayscale selection, held key and invalid instruction.');

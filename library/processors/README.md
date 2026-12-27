@@ -4,7 +4,7 @@
 
 ## Thumb
 
-[Thumb](thumb.fab) executes a subset of the ARMv4T Thumb instruction set. The board supplies a 16-bit instruction combinationally at the byte address `pc`. Each rising edge executes one 16-bit instruction word unless a data transfer stalls or a fault occurs. A long call (`BL`) uses two words and takes two edges.
+[Thumb](thumb.fab) executes a subset of the ARMv4T Thumb instruction set. The board supplies a 16-bit instruction combinationally at the byte address `pc`. Most instructions take one rising edge. A long call (`BL`) takes two edges to execute its two halfwords. A 32-bit data transfer also needs two edges, plus any wait states.
 
 At power-on and on synchronous `reset`, `pc` starts at `0x08000000`. The fifteen 32-bit registers `r0` through `r14`, the one-bit flags `n`, `z`, `c`, `v` and the one-bit `fault` register all start at zero.
 
@@ -23,7 +23,11 @@ Try the [Thumb cartridge](../../samples/thumb/README.md) to trace a memory-mappe
 | 4 | `4000–43FF` | `ADCS`, `SBCS`, `NEGS`, `CMP`, `CMN` | NZCV |
 | 5 | `4400–46FF` | High-register `ADD`, `CMP`, `MOV` | NZCV for `CMP` only |
 | 5 | `4700–4778`, step 8 | `BX` to a Thumb address | None |
+| 6 | `4800–4FFF` | PC-relative `LDR` | None |
+| 7 | `5000–51FF`, `5800–59FF` | `STR`, `LDR` with register offset | None |
+| 9 | `6000–6FFF` | `STR`, `LDR` with scaled 5-bit immediate | None |
 | 10 | `8000–8FFF` | `STRH`, `LDRH` with scaled 5-bit immediate | None |
+| 11 | `9000–9FFF` | SP-relative `STR`, `LDR` | None |
 | 16 | `D000–DDFF` | Conditional `B` from EQ through LE | None |
 | 18 | `E000–E7FF` | Unconditional `B` | None |
 | 19 | `F000–F7FF`, `F800–FFFF` | `BL` prefix and suffix | None |
@@ -56,15 +60,28 @@ All addresses wrap at 32 bits. The suffix always uses the current LR, even if th
 
 ### Memory and faults
 
-Connect the inputs in order as `reset` (1 bit), `instruction` (16), `ready` (1) and `read_data` (16). During a transfer the core asserts either `load` or `store` and drives the 32-bit byte `address` with the base register plus twice the offset field. For stores, `data` carries the low 16 bits of the source register.
+Connect the inputs in order as `reset` (1 bit), `instruction` (16), `ready` (1) and `read_data` (16). The core drives a 32-bit byte `address` and asserts either `load` or `store`. On each rising edge with `ready` high, accept one 16-bit transfer. For a load, present that halfword on `read_data`. For a store, write `data` only when `store` and `ready` are both high. Non-memory instructions ignore `ready`.
 
-Hold the instruction at the current PC while `ready` is low. The core holds the request and its register state. On an edge with `load` and `ready` high, the core zero-extends `read_data` to 32 bits. Commit a write only when both `store` and `ready` are high. Other instructions ignore `ready`.
+| Form | Starting byte address |
+| --- | --- |
+| Literal load | Round `pc + 4` down to a multiple of four, then add `imm8 × 4` |
+| Register offset | `Rb + Ro`, with the offset in bytes |
+| Word immediate | `Rb + imm5 × 4` |
+| Halfword immediate | `Rb + imm5 × 2` |
+| Stack relative | `r13 + imm8 × 4` |
 
-An unsupported encoding, an ARM-state target or an odd halfword address suppresses both requests immediately and sets `fault` on the edge, even if `ready` is low. The PC, flags and registers freeze at the offending instruction. Only reset clears the fault. Reset takes priority and suppresses both requests.
+Supply the same instruction while the first request waits. `STRH` writes the low 16 bits of the source register. `LDRH` zero-extends one halfword. A word uses two accepted transfers in little-endian order.
+
+1. With `second = 0`, transfer bits 0–15 at the starting address. The core captures the instruction and any loaded data. PC, flags and general registers stay unchanged.
+2. With `second = 1`, transfer bits 16–31 two bytes higher. The captured instruction controls the bus even if the fetch input changes. The core holds this request through any stalls. On acceptance, a load writes the full register and either operation advances PC by two.
+
+Each store half takes effect independently. Reset cancels a pending transfer and suppresses both requests. A write already accepted by memory remains visible. See the [stalled pixel pair](../../samples/thumb/README.md#inspect-a-stalled-word-store).
+
+The core requires word addresses divisible by four and halfword addresses divisible by two. It faults on unaligned accesses before issuing either request, even if `ready` is low. This is a checked subset of ARMv4T. Unsupported encodings and ARM-state targets also set `fault`. The PC, flags and registers freeze at the offending instruction until reset.
 
 ### Example with synchronous RAM
 
-This board maps a 256-byte little-endian ROM and 256 halfwords of RAM using the low address bits. The first load edge presents the address to RAM. The next edge accepts the returned word. Save the board two directories below the repository root so the import resolves.
+This board maps a 256-byte little-endian ROM and 256 halfwords of RAM using the low address bits. For each halfword read, the first edge presents the address to RAM and the next accepts the data. A word load takes four edges. Save the board two directories below the repository root so the import resolves.
 
 ```text
 use ../../library/processors/thumb.fab as processors
@@ -88,6 +105,8 @@ read_data 16 ram word word cpu.data write
 ```
 
 Try the halfwords `202A 2104 80C8 88CA 2A2A D100 E7FE DE00` in that order, low byte first, with zero padding to 256 bytes. The program stores 42 at byte address 10 on edge 2. The load holds the PC at `0x08000006` on edge 3 and puts 42 into `r2` on edge 4. The comparison sets Z, so `BNE` falls through to the loop at `0x0800000C`. A mismatch branches to the unsupported word `DE00` and raises a fault.
+
+To try a word transfer, use `2012 0400 3022 2104 6008 680A 4282 D100 E7FE DE00` instead. Edges 4 and 5 store `0x0022` at byte address 4 and `0x0012` at address 6. The load keeps r2 unchanged through edge 8. At edge 9 it writes `0x00120022` to r2. The comparison at edge 10 sets Z.
 
 ## Cpu8 instruction set
 

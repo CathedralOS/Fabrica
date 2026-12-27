@@ -29,38 +29,86 @@ const grayscale = splash.map(pixel => ((pixel >> 5) & 31) * 0x421);
 assert.deepEqual(pixels, splash);
 assert.deepEqual(words.slice(0, 38400), splash);
 const key = edges.find(row => row.before[id.action] && row.before[id['cpu.load']] && row.before[id.at_keys]);
-assert.equal(key.edge, 478017);
-assert.equal(key.before[id['cpu.pc']], 0x08000040);
+assert.equal(key.edge, 478018);
+assert.equal(key.before[id['cpu.pc']], 0x08000030);
 assert.equal(key.before[id.right], 1);
 assert.equal(key.after[id['cpu.r4']], 0x3ee);
-const at = edge => edges[edge - edges[0].edge];
-// TST sets Z without losing the direction bit needed by the drawing loop.
-assert.equal(at(478018).after[id['cpu.z']], 1);
-assert.equal(at(478018).after[id['cpu.r4']], 0x3ee);
-assert.equal(at(478021).after[id['cpu.r6']], 0x8000);
-assert.equal(at(478025).after[id['cpu.r7']], 0x421);
-// Follow both halfwords of each BL, the nested BX LR and the outer BX r8.
-// The first run has just one pixel, so the store loop falls through.
-const path = [0x24, 0x26, 0x5e, 0x60, 0x62, 0x64, 0x66, 0x72, 0x74,
-  0x76, 0x78, 0x68, 0x6a, 0x6c, 0x6e, 0x70, 0x28];
-for (let i = 0; i + 1 < path.length; i++) {
-  const row = at(478044 + i);
-  assert.equal(row.before[id['cpu.pc']], 0x08000000 + path[i]);
-  assert.equal(row.after[id['cpu.pc']], 0x08000000 + path[i + 1]);
-  if (row.edge >= 478046) assert.equal(row.after[id['cpu.r8']], 0x08000029);
+
+// Follow the cartridge listing in order. Word transfers hold the PC
+// through their first beat, and branches change it on the final beat.
+let cursor = edges.indexOf(key) + 1;
+function instruction(offset, next = offset + 2) {
+  while (cursor < edges.length) {
+    const {before} = edges[cursor];
+    if (!before[id.stall] && before[id['cpu.pc']] === 0x08000000 + offset) break;
+    cursor++;
+  }
+  assert.ok(cursor < edges.length, 'missing cartridge instruction at ' + offset.toString(16));
+  const row = edges[cursor++];
+  assert.equal(row.after[id['cpu.pc']], 0x08000000 + next, 'PC after edge ' + row.edge);
+  return row;
 }
-assert.equal(at(478044).after[id['cpu.r14']], 0x08000028);
-assert.equal(at(478049).after[id['cpu.r14']], 0x08000068);
-assert.equal(at(478045).after[id['cpu.r14']], 0x08000029);
-assert.equal(at(478050).after[id['cpu.r14']], 0x08000069);
-assert.equal(at(478054).before[id['cpu.r14']], 0x08000069);
-const multiply = at(478053);
+
+// TST sets Z without losing the direction bit needed by the drawing loop.
+const test = instruction(0x32);
+assert.equal(test.after[id['cpu.z']], 1);
+assert.equal(test.after[id['cpu.r4']], 0x3ee);
+assert.equal(instruction(0x38).after[id['cpu.r6']], 0x8000);
+assert.equal(instruction(0x40).after[id['cpu.r7']], 0x421);
+
+// Load the two pointers from the literal pool, then the packed run.
+function loadWord(offset, address, register, value) {
+  const low = instruction(offset, offset), high = instruction(offset);
+  assert.equal(high.edge, low.edge + 1);
+  for (const [beat, {before}] of [low, high].entries()) {
+    assert.equal(before[id['cpu.load']], 1);
+    assert.equal(before[id['cpu.second']], beat);
+    assert.equal(before[id['cpu.address']], address + 2 * beat);
+    assert.equal(before[id.read_data], (value >>> (16 * beat)) & 0xffff);
+  }
+  assert.equal(low.after[id[register]], low.before[id[register]]);
+  assert.equal(high.after[id[register]], value);
+}
+loadWord(0x04, 0x0800008c, 'cpu.r2', 0x08000100);
+loadWord(0x08, 0x08000090, 'cpu.r3', 0x06000000);
+loadWord(0x0a, 0x08008100, 'cpu.r4', 0x679f0001);
+
+// The outer BL saves its link in r8 before the grayscale call reuses LR.
+assert.equal(instruction(0x16).after[id['cpu.r14']], 0x0800001a);
+assert.equal(instruction(0x18, 0x4e).after[id['cpu.r14']], 0x0800001b);
+assert.equal(instruction(0x4e).after[id['cpu.r8']], 0x0800001b);
+assert.equal(instruction(0x54).after[id['cpu.r14']], 0x08000058);
+assert.equal(instruction(0x56, 0x7e).after[id['cpu.r14']], 0x08000059);
+const multiply = instruction(0x82);
 assert.equal(multiply.before[id['cpu.r5']], 0x1c);
 assert.equal(multiply.after[id['cpu.r5']], 0x739c);
+assert.equal(instruction(0x84, 0x58).before[id['cpu.r14']], 0x08000059);
+
+// A single-pixel run is followed by a run starting on an odd pixel.
+// STRH aligns the next STR. Its second half stalls for three clocks.
 const stores = edges.filter(row => row.before[id.write]);
-assert.equal(stores[0].edge, 478055);
+assert.ok(stores.length >= 4);
+assert.equal(instruction(0x78).edge, stores[0].edge);
+assert.equal(instruction(0x7c, 0x1a).before[id['cpu.r8']], 0x0800001b);
+assert.equal(instruction(0x5c).edge, stores[1].edge);
+assert.equal(instruction(0x6c, 0x6c).edge, stores[2].edge);
+assert.equal(instruction(0x6c).edge, stores[3].edge);
+assert.deepEqual(stores.slice(0, 4).map(row => row.edge), [478062, 478086, 478094, 478098]);
+const upper = stores[3].before;
+for (let edge = stores[2].edge + 1; edge < stores[3].edge; edge++) {
+  const {before, after} = edges[edge - edges[0].edge];
+  assert.equal(before[id.stall], 1);
+  assert.equal(before[id.write], 0);
+  assert.equal(before[id['cpu.store']], 1);
+  for (const name of ['cpu.pc', 'cpu.address', 'cpu.data', 'cpu.second']) {
+    assert.equal(before[id[name]], upper[id[name]], name + ' before edge ' + edge);
+    assert.equal(after[id[name]], upper[id[name]], name + ' after edge ' + edge);
+  }
+}
 for (const [i, {before}] of stores.entries()) {
-  assert.equal(before[id['cpu.pc']], 0x08000068);
+  const pair = before[id.pc] === 0x6c;
+  assert.equal(before[id['cpu.second']], pair ? i % 2 : 0);
+  assert.equal(before[id['cpu.address']], 0x06000000 + 2 * i);
   assert.equal(before[id.address], i);
   assert.equal(before[id.color], ((rocket[i] >> 5) & 31) * 0x421);
 }
@@ -81,6 +129,26 @@ async function save(page) {
 async function check(page) {
   await page.setContent(playback);
   await panel(page, splash);
+  // Inspect the partial store using the same breakpoint as the sample guide.
+  await page.click('#breakpoint');
+  await page.fill('#bpSignal', 'stall');
+  await page.selectOption('#bpPhase', 'before');
+  await page.selectOption('#bpKind', 'rise');
+  await page.click('#bpSet');
+  await page.click('#bpNext');
+  assert.equal(await page.textContent('#cursor'), '478095');
+  await page.click('#ram');
+  const word = async i => Number(await page.textContent('[data-address="' + i + '"] output'));
+  assert.equal(await word(2), 0x421);
+  for (let i = 0; i < 3; i++) {
+    assert.equal(await word(3), splash[3]);
+    await page.click('#next');
+  }
+  assert.equal(await page.textContent('#memPhase'), 'Before edge 478098');
+  assert.equal(await word(3), splash[3]);
+  await page.click('#after');
+  assert.equal(await word(3), 0x421);
+  await page.click('#display');
   await page.click('#last');
   // The CPU has written part of the rocket, but sampling is disabled.
   await panel(page, splash);

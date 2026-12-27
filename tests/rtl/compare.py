@@ -208,8 +208,39 @@ def thumb_core(tools):
     ])
     # A BX to an ARM address faults. The next call cannot change LR or PC.
     program.extend([0x2002, 0x4700, 0xF000, 0xF801])
-    compare(tools, ROOT / "tests/thumb_unit.fab", None, len(program),
-            [(tick, "instruction", word) for tick, word in enumerate(program)])
+    events = [(tick, "instruction", word) for tick, word in enumerate(program)]
+    # Each row drives one clock. Change the external instruction while
+    # the high half is pending. Only the captured instruction can retire.
+    bus = [
+        # reset, instruction, ready, read_data
+        (1, 0x0000, 0, 0),
+        (0, 0x2104, 1, 0),       # r1 = 4
+        (0, 0x4CFF, 0, 0),       # PC-relative LDR at a halfword boundary
+        (0, 0x4CFF, 1, 0x5678),
+        (0, 0xDE00, 0, 0xFFFF),
+        (0, 0xDE00, 1, 0x1234),
+        (0, 0x604C, 1, 0),       # STR r4,[r1,#4]
+        (0, 0x2100, 0, 0),
+        (0, 0x2100, 1, 0),
+        (0, 0x504C, 1, 0),       # STR r4,[r1,r1]
+        (0, 0x504C, 1, 0),
+        (0, 0x5849, 1, 0xFFFC),  # LDR r1,[r1,r1]
+        (0, 0x5849, 1, 0xFFFF),
+        (0, 0x468D, 0, 0),       # MOV sp,r1
+        (0, 0x9401, 1, 0),       # STR r4,[sp,#4] wraps to address zero
+        (0, 0x9401, 1, 0),
+        (0, 0x9AFF, 1, 0xBA98),  # LDR r2,[sp,#1020]
+        (0, 0x9AFF, 1, 0xFEDC),
+        (0, 0x6800, 1, 0xDEAD),  # reset during the load
+        (1, 0x6800, 1, 0xBEEF),
+        (0, 0x2002, 1, 0),
+        (0, 0x6001, 1, 0),       # misaligned store faults before either write
+    ]
+    for i, row in enumerate(bus):
+        for j, name in enumerate(("reset", "instruction", "ready", "read_data")):
+            if i == 0 or row[j] != bus[i - 1][j]:
+                events.append((len(program) + i, name, row[j]))
+    compare(tools, ROOT / "tests/thumb_unit.fab", None, len(program) + len(bus), events)
 
 
 def main():
