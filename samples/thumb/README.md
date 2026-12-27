@@ -6,7 +6,7 @@ The cartridge checks its work RAM, reads a compressed picture from ROM, writes 3
 
 ![The startup screen and keypad load at edge 478018.](boot.png)
 
-Four more cartridges use the same board to [scroll a landscape with DMA3](train.md), [test all ten buttons](keypad.md), [plot its four hardware timers](scope.md) and [draw a road during each scan](road.md).
+Five more cartridges use the same board to [animate a waterfall with LCD triggers](waterfall.md), [scroll a landscape with DMA3](train.md), [test all ten buttons](keypad.md), [plot its four hardware timers](scope.md) and [draw a road during each scan](road.md).
 
 ## Run it
 
@@ -140,6 +140,8 @@ Each run is a 16-bit count and a 16-bit color, both little-endian. A zero word e
 | `08000000–0800FFFF` | Fetch instructions or read cartridge data. |
 
 Unmapped data reads, including reads from the write-only video window, return zero. Unmapped stores have no effect. An out-of-range instruction fetch supplies the unsupported encoding `DE00`, which raises `cpu.fault`.
+
+An [LCD trigger](waterfall.md) can start a transfer while the processor waits for work RAM. RAM checks the sampled word address before releasing a response to the current bus owner.
 
 While `dma.busy` is high the DMA controller owns the data bus. It can read the cartridge and work RAM and write work RAM and video RAM. Unmapped reads return zero. DMA cannot access I/O registers. The [processor](../../library/processors/README.md#thumb) holds all state until the last write completes. The timers, keypad and LCD continue to run. A stalled DMA write keeps its destination and data until the bus accepts it. See the [train recording](train.md#follow-the-final-write).
 

@@ -29,6 +29,8 @@ ROAD_DRIVES = --rom $(THUMB)/road.rom $(THUMB_LCD)
 KEYPAD_DRIVES = --rom $(THUMB)/keypad.rom $(THUMB_LCD)
 TRAIN_DRIVES = --rom $(THUMB)/train.rom $(THUMB_LCD)
 TRAIN_EVENTS = --set 478014 action 1 --set 478014 right 1 --set 522841 stall 1 --set 522847 stall 0
+WATERFALL_DRIVES = --rom $(THUMB)/waterfall.rom $(THUMB_LCD)
+WATERFALL_EVENTS = --set 410000 action 1 --set 478018 stall 1 --set 478024 stall 0
 KEYPAD_EVENTS = --set 245000 action 1 --set 245000 right 1 --set 245000 shoulder_l 1 --set 245000 button_b 1 \
                 --set 460000 button_b 0 --set 478016 button_b 1 --set 478035 stall 1 --set 478041 stall 0
 BLEND = samples/blend
@@ -89,6 +91,8 @@ cartridges:
 	build/keypad/omega-program > build/keypad.rom
 	"$(OMEGA)" build --target linux_x86_64 --build-dir build/train $(THUMB)/train_build.omg
 	build/train/omega-program > build/train.rom
+	"$(OMEGA)" build --target linux_x86_64 --build-dir build/waterfall $(THUMB)/waterfall_build.omg
+	build/waterfall/omega-program > build/waterfall.rom
 
 demo: all
 	$(FABRICA) trace samples/lockstep/board.fab --edges 40 --panel counters 16 2 --set 5 stall 1 --set 8 stall 0 --set 15 inject 1 --set 16 inject 0 --set 20 reset 1 --set 21 reset 0 --viewer source/distribution/viewer/index.html > build/lockstep.html
@@ -128,6 +132,9 @@ demo: all
 	$(FABRICA) trace $(THUMB)/board.fab $(TRAIN_DRIVES) --edges 96 --viewer source/distribution/viewer/index.html > build/train.html
 	$(FABRICA) trace $(THUMB)/board.fab $(TRAIN_DRIVES) --from 522832 --edges 522880 $(TRAIN_EVENTS) --playback source/distribution/viewer/index.html > build/train_frame.html
 	@echo "Open build/train.html for the scrolling panorama or build/train_frame.html to inspect DMA3 completion."
+	$(FABRICA) trace $(THUMB)/board.fab $(WATERFALL_DRIVES) --edges 96 --viewer source/distribution/viewer/index.html > build/waterfall.html
+	$(FABRICA) trace $(THUMB)/board.fab $(WATERFALL_DRIVES) --from 478008 --edges 478080 $(WATERFALL_EVENTS) --playback source/distribution/viewer/index.html > build/waterfall_frame.html
+	@echo "Open build/waterfall.html to control the waterfall or build/waterfall_frame.html to inspect VBlank DMA."
 	@echo "Open build/scope.html to run the timer cartridge or build/scope_frame.html for the completed plot."
 	@echo "Open build/lockstep.html to see two Thumb cores disagree before a write."
 	@echo "Open build/blend.html to mix the two lake palettes or build/blend_frame.html to inspect a scanline."
@@ -146,6 +153,7 @@ test: all cartridges
 	cmp $(THUMB)/road.rom build/road.rom
 	cmp $(THUMB)/keypad.rom build/keypad.rom
 	cmp $(THUMB)/train.rom build/train.rom
+	cmp $(THUMB)/waterfall.rom build/waterfall.rom
 	cmp $(VRAM)/lake.rom build/lake.rom
 	cmp $(DMA)/scene.rom build/scene.rom
 	cmp $(LCD)/chart.rom build/chart.rom
@@ -181,6 +189,8 @@ test: all cartridges
 	node tests/gba_dma3.mjs $(FABRICA)
 	node tests/thumb_dma.mjs $(FABRICA)
 	node tests/train.mjs $(FABRICA)
+	node tests/thumb_timed_dma.mjs $(FABRICA)
+	node tests/waterfall.mjs $(FABRICA)
 	node tests/sprite_unit.mjs $(FABRICA)
 	node tests/sprites.mjs $(FABRICA)
 	node tests/display_bus.mjs $(FABRICA)
@@ -221,6 +231,7 @@ test-viewer: demo
 	node tests/road.cjs build/road.html build/road_frame.html
 	node tests/keypad.cjs build/keypad.html build/keypad_frame.html
 	node tests/train.cjs build/train.html build/train_frame.html
+	node tests/waterfall.cjs build/waterfall.html build/waterfall_frame.html
 
 compare-omega: all
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh samples/lockstep/board.fab
@@ -255,6 +266,8 @@ compare-omega: all
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh --unforced 280896 $(THUMB)/board.fab $(THUMB)/keypad.rom
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh tests/gba_dma3.fab
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh --unforced 241160 $(THUMB)/board.fab $(THUMB)/train.rom
+	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh tests/gba_timed_dma3.fab
+	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh --unforced 478080 $(THUMB)/board.fab $(THUMB)/waterfall.rom
 
 compare-rtl: all
 	python3 tests/rtl/compare.py $(FABRICA) --verilator "$(VERILATOR)"

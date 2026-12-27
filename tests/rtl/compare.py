@@ -454,6 +454,30 @@ def main():
     display_interrupts(tools)
     keypad(tools)
     dma3(tools)
+    timed_dma3(tools)
+
+
+def timed_dma3(tools):
+    # Reload the destination, drop a trigger during a stall and cancel
+    # on the same edge as the next HBlank.
+    events = [(0, "write", 1)]
+    for i, value in enumerate([0x100, 0x800, 0x200, 0x600, 2, 0xe260]):
+        events.extend([(i, "address", 0x040000d4 + 2 * i), (i, "data", value)])
+    events.extend([
+        (6, "write", 0), (6, "grant", 1), (6, "vstart", 1), (7, "vstart", 0),
+        (7, "hstart", 1), (8, "hstart", 0), (8, "read", 0xabcd), (9, "grant", 0),
+        (10, "hstart", 1), (11, "hstart", 0), (11, "grant", 1), (12, "read", 0x1234),
+        (14, "hstart", 1), (15, "hstart", 0), (19, "write", 1), (19, "data", 0),
+        (19, "hstart", 1), (20, "hstart", 0), (20, "write", 0), (21, "reset", 1),
+    ])
+    compare(tools, ROOT / "tests/gba_timed_dma3.fab", None, 22, events)
+
+    # Watch HBlank on line 47 paint the first row and restart on line 48.
+    thumb = ROOT / "samples/thumb"
+    start = 280896 + 47 * 1232 + 1005
+    compare(tools, thumb / "board.fab", thumb / "waterfall.rom", start + 1248, [
+        (start + 1, "stall", 1), (start + 4, "stall", 0),
+    ], first=start - 8)
 
 
 def dma3(tools):

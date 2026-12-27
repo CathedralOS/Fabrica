@@ -4,7 +4,6 @@ import {execFileSync} from 'node:child_process';
 import {readTrace, signalSlots} from './wire.cjs';
 
 const cli = process.argv[2] || 'build/omega-program';
-const board = 'tests/gba_dma3.fab';
 const base = 0x040000d4, mask = 0x0fffffff;
 const bus = (read = 0, grant = 1) => ({reset: 0, address: base + 10, byte: 0, data: 0, write: 0, grant, read});
 const store = (offset, data, byte = 0) => ({...bus(0, 0), address: base + offset, byte, data, write: 1});
@@ -13,12 +12,29 @@ const program = (src, dst, count, control) => [
   store(8, count), store(10, control)
 ];
 
-function model() {
+function model(timed) {
   // The programmed bytes survive completion. Running addresses and count
   // belong to this transfer only. A unit queues all reads before any writes.
   const ports = Buffer.alloc(12), payload = [];
   let source = 0, destination = 0, remaining = 0, phase = 0;
-  function observe({reset, address, grant}) {
+  let armed = false;
+  function command({reset, address, byte, data, write, vstart, hstart}) {
+    const old = ports.readUInt16LE(10);
+    const writing = write && (address === base + 10 || address === base + 11);
+    let control = data;
+    if (byte && address % 2) control = (old & 255) | ((data & 255) << 8);
+    else if (byte) control = (old & 0xff00) | (data & 255);
+    control &= 0xffe0;
+    const cancel = armed && writing && !(control & 0x8000);
+    const timing = (control >> 12) & 3;
+    if (timing > (timed ? 2 : 0) || (control & 0x800) || (control & 0x180) === 0x180)
+      control &= 0x7fff;
+    const immediate = !remaining && writing && (control & 0x8000) && !timing;
+    const triggered = armed && !cancel && (old & 0x1000 ? vstart : hstart);
+    return {control, cancel, launch: !reset && (immediate || triggered)};
+  }
+  function observe(pins) {
+    const {reset, address, grant} = pins;
     const offset = address - base;
     const control = ports.readUInt16LE(10);
     const halves = control & 0x400 ? 2 : 1;
@@ -26,17 +42,30 @@ function model() {
     const complete = storing && grant && remaining === 1 && phase === 2 * halves - 1;
     return {
       mapped: Number(offset >= 0 && offset < 12), value: offset === 10 || offset === 11 ? control : 0,
-      control, busy: Number(remaining !== 0), remaining, storing: Number(storing),
+      control, busy: Number(remaining !== 0 && !armed), remaining, storing: Number(storing),
+      armed: timed ? Number(armed) : undefined,
+      launch: timed ? Number(command(pins).launch) : undefined,
       source: source + (halves === 2 && phase === 1 ? 2 : 0),
       destination: destination + (phase === 3 ? 2 : 0),
       payload: storing ? payload[phase - halves] : undefined,
       complete: Number(complete), request: Number(complete && !!(control & 0x4000))
     };
   }
-  function clock({reset, address, byte, data, write, grant, read}) {
+  function clock(pins) {
+    const {reset, address, byte, data, write, grant, read} = pins;
     if (reset) {
       ports.fill(0);
       source = destination = remaining = phase = 0;
+      armed = false;
+      return;
+    }
+    if (armed) {
+      const {control, cancel, launch} = command(pins);
+      if (cancel) {
+        ports.writeUInt16LE(control, 10);
+        remaining = 0;
+      }
+      if (launch || cancel) armed = false;
       return;
     }
     if (remaining) {
@@ -49,21 +78,27 @@ function model() {
         const delta = [size, -size, 0, size];
         source = (source + delta[(control >> 7) & 3]) & mask;
         destination = (destination + delta[(control >> 5) & 3]) & mask;
-        if (--remaining === 0) ports[11] &= 0x7f;
+        if (--remaining === 0) {
+          if ((control & 0x3000) && (control & 0x200)) {
+            armed = true;
+            remaining = ports.readUInt16LE(8) || 65536;
+            if ((control & 0x60) === 0x60) destination = ports.readUInt32LE(4) & mask & -size;
+          } else ports[11] &= 0x7f;
+        }
       }
       return;
     }
     const offset = address - base;
     if (!write || offset < 0 || offset >= 12) return;
-    if (byte) ports[offset] = data & 255;
-    else ports.writeUInt16LE(data, offset & ~1);
-    ports[10] &= 0xe0;
-    const control = ports.readUInt16LE(10);
-    if (!(control & 0x8000)) return;
-    if ((control & 0x3800) || (control & 0x180) === 0x180) {
-      ports[11] &= 0x7f;
+    if (offset < 10) {
+      if (byte) ports[offset] = data & 255;
+      else ports.writeUInt16LE(data, offset & ~1);
       return;
     }
+    const {control, launch} = command(pins);
+    ports.writeUInt16LE(control, 10);
+    if (!(control & 0x8000)) return;
+    armed = !launch;
     const aligned = mask & (control & 0x400 ? ~3 : ~1);
     source = ports.readUInt32LE(0) & aligned;
     destination = ports.readUInt32LE(4) & aligned;
@@ -72,9 +107,7 @@ function model() {
   return {observe, clock};
 }
 
-const wasm = new WebAssembly.Module(execFileSync(cli, ['wasm', board]));
-const {memory, init, step} = new WebAssembly.Instance(wasm).exports;
-function trace(cycles) {
+function trace(board, cycles) {
   const args = ['trace', board, '--edges', String(cycles.length)];
   cycles.forEach((pins, edge) => {
     for (const [key, value] of Object.entries(pins))
@@ -82,14 +115,22 @@ function trace(cycles) {
   });
   return readTrace(execFileSync(cli, args));
 }
-const {nodes} = trace([bus()]);
-const id = Object.fromEntries(nodes.map(({name}, i) => [name, i]));
-const slots = signalSlots(nodes.length);
-const after = new Uint32Array(memory.buffer, 0, slots);
-const before = new Uint32Array(memory.buffer, slots * 4, slots);
-function run(cycles) {
-  const {edges} = trace(cycles);
-  const channel = model(), writes = [];
+function fixture(board, timed) {
+  const wasm = new WebAssembly.Module(execFileSync(cli, ['wasm', board]));
+  const {memory, init, step} = new WebAssembly.Instance(wasm).exports;
+  const {nodes} = trace(board, [bus()]);
+  const id = Object.fromEntries(nodes.map(({name}, i) => [name, i]));
+  const slots = signalSlots(nodes.length);
+  const after = new Uint32Array(memory.buffer, 0, slots);
+  const before = new Uint32Array(memory.buffer, slots * 4, slots);
+  return {board, timed, id, after, before, init, step};
+}
+const immediate = fixture('tests/gba_dma3.fab', false);
+function run(cycles, target = immediate) {
+  const {board, timed, id, after, before, init, step} = target;
+  if (timed) cycles = cycles.map(pins => ({vstart: 0, hstart: 0, ...pins}));
+  const {edges} = trace(board, cycles);
+  const channel = model(timed), writes = [];
   function check(native, wasm, pins, phase) {
     for (const [key, value] of Object.entries(channel.observe(pins))) {
       if (value === undefined) continue;
@@ -156,6 +197,7 @@ assert.deepEqual(run(aborts), [[0x404, 0x5aac]]);
 
 // Zero count means 65536 units, independently of width. Check every beat
 // directly, without materializing a full native trace of the transfer.
+const {id, after, before, init, step} = immediate;
 for (const halves of [1, 2]) {
   init();
   for (const pins of program(0x08000001, 0x06000001, 0, halves === 2 ? 0xc400 : 0x8000)) {
@@ -183,4 +225,49 @@ for (const halves of [1, 2]) {
   assert.equal(after[id['dma.busy']], 0);
   assert.equal(after[id['dma.remaining']], 0);
 }
-console.log('Passed DMA3 registers, denied phases, address modes, reset, completion and both 65,536-unit widths.');
+const timed = fixture('tests/gba_timed_dma3.fab', true);
+for (const trigger of ['vstart', 'hstart']) {
+  const reload = trigger === 'vstart', other = reload ? 'hstart' : 'vstart';
+  for (const size of [2, 4]) {
+    // Start one unit below wrap. VBlank restores the destination between
+    // bursts, HBlank keeps advancing it. Both keep advancing the source.
+    const control = 0xc200 | (reload ? 0x1060 : 0x2000) | (size === 4 ? 0x400 : 0);
+    const cycles = program(0xffffffff, 0xffffffff, 2, control);
+    cycles[5][trigger] = 1; // a simultaneous enable and trigger only arms
+    cycles.push(bus(), store(8, 1), store(4, 0), store(10, 0, 1), store(10, 0xb000));
+    const writes = [];
+    for (let burst = 0; burst < 2; ++burst) {
+      cycles.push({...bus(), [other]: 1}, {...bus(), [trigger]: 1}, store(10, 0));
+      for (let unit = 0; unit < 2; ++unit) {
+        const data = 0x1234 + 16 * burst + 2 * unit;
+        const beats = size === 4 ? stalled(data, data + 1, 0, 0) : stalled(data, 0);
+        beats[0][trigger] = 1; // ignored during a denied read
+        if (unit === 1) beats.at(-1)[trigger] = 1; // and on the final grant
+        cycles.push(...beats);
+        const address = ((reload ? 0 : 2 * burst) + unit - 1) * size;
+        writes.push([address & mask, data]);
+        if (size === 4) writes.push([(address + 2) & mask, data + 1]);
+      }
+      cycles.push(bus()); // no queued trigger
+    }
+    // An explicit high-byte disable wins against a matching trigger.
+    cycles.push({...store(11, 0xab41, 1), [trigger]: 1}, {...bus(), [trigger]: 1}, bus());
+    assert.deepEqual(run(cycles, timed), writes);
+  }
+}
+
+const vertical = {...bus(), vstart: 1}, horizontal = {...bus(), hstart: 1};
+assert.deepEqual(run([
+  // Unsupported timing, DRQ and prohibited source mode stay disabled.
+  store(10, 0xb000), store(10, 0x9800), store(10, 0xa180), vertical, horizontal,
+  // One-shot VBlank ignores a second trigger. Immediate ignores repeat.
+  ...program(3, 3, 1, 0xd000), horizontal, vertical, bus(1), bus(), vertical, bus(),
+  store(10, 0xc200), bus(2), bus(), bus(),
+  // The HBlank one-shot still completes with its interrupt masked.
+  store(10, 0xa400), vertical, horizontal, bus(5), bus(6), bus(), bus(), horizontal,
+  // Reset an armed transfer on trigger, then cancel a running word on
+  // its last store. Only the low half has reached the bus.
+  store(10, 0xa200), {...horizontal, reset: 1}, horizontal,
+  ...program(3, 3, 1, 0xe400), horizontal, bus(3), bus(4), bus(), {...bus(), reset: 1}, bus()
+], timed), [[2, 1], [2, 2], [0, 5], [2, 6], [0, 3]]);
+console.log('Passed immediate and blanking DMA3, repeat, reload, stalls, IRQs, reset and both 65,536-unit widths.');

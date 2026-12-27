@@ -1,13 +1,13 @@
 use work_ram.fab as bus
 
 # Each pointer keeps its programmed start separate from the live address.
-# A fresh launch reuses the original start even after a completed transfer.
+# A fresh enable reuses the original start even after a completed transfer.
 component DmaPointer
   reset 1 input
   write 1 input
   upper 1 input
   merged 16 input
-  launch 1 input
+  initialize 1 input
   word 1 input
   mode 2 input
   advance 1 input
@@ -43,13 +43,13 @@ component DmaPointer
   fixed 2 const 2
   decrease 1 eq mode backward
   hold 1 eq mode fixed
-  # Destination mode 3 increments for the duration of a one-shot copy.
+  # Mode 3 increments within a block and reloads on a repeat boundary.
   increased 28 add current step
   decreased 28 sub current step
   moved 28 mux decrease decreased increased
   updated 28 mux hold current moved
   saved 28 mux advance updated current
-  selected 28 mux launch start saved
+  selected 28 mux initialize start saved
   next_address 28 mux reset origin selected
 
   # The high half is always two bytes above the unit's base address.
@@ -61,9 +61,8 @@ component DmaPointer
   output address
 end
 
-# Immediate, one-shot DMA3 on a halfword bus. A granted read samples
-# read on this edge. A granted write commits payload on this edge.
-component GbaDma3
+# Shared channel for the immediate and LCD-triggered interfaces.
+component Dma3Engine
   reset 1 input
   address 32 input
   byte 1 input
@@ -71,6 +70,9 @@ component GbaDma3
   write 1 input
   grant 1 input
   read 16 input
+  vstart 1 input
+  hstart 1 input
+  timed 1 input
 
   # D4/D6 source, D8/DA destination, DC length, DE control.
   pair 30 slice address 2
@@ -93,8 +95,11 @@ component GbaDma3
   # The CPU programs the channel only while idle. Merge a byte with the
   # selected latch even when the corresponding register reads as zero.
   active 1 not reset
-  busy 1 bit control 15
-  idle 1 not busy
+  enabled 1 bit control 15
+  idle 1 not enabled
+  busy 1 reg 0 next_busy
+  waiting 1 not busy
+  armed 1 and enabled waiting
   available 1 and active idle
   configure 1 and available write
   set_source 1 and configure at_source
@@ -110,27 +115,67 @@ component GbaDma3
   saved_count 16 mux set_count lanes.merged count
   next_count 16 mux reset zero saved_count
 
-  # Bits 5..15 are writable. Delayed starts, Game Pak DRQ and the
-  # reserved source mode cannot arm the channel. Repeat has no effect
-  # on an immediate transfer. Completion clears only the enable bit.
+  # Bits 5..15 are writable. Reject DRQ, timing 3 and reserved source
+  # mode. The immediate-only interface also rejects both LCD timings.
   writable 16 const 65504
   disabled 16 const 32767
-  timed_or_drq 16 const 14336
-  reserved 2 const 3
+  now 2 const 0
+  three 2 const 3
   candidate 16 and lanes.merged writable
-  unsupported 16 and candidate timed_or_drq
-  immediate 1 eq unsupported zero
+  new_timing 2 slice candidate 12
+  immediate 1 eq new_timing now
+  normal 1 lt new_timing three
+  lcd_allowed 1 and timed normal
+  valid_timing 1 or immediate lcd_allowed
+  drq 1 bit candidate 11
+  no_drq 1 not drq
   new_source_mode 2 slice candidate 7
-  valid_source 1 lt new_source_mode reserved
-  supported 1 and immediate valid_source
+  valid_source 1 lt new_source_mode three
+  valid_mode 1 and no_drq valid_source
+  supported 1 and valid_mode valid_timing
   rejected 16 and candidate disabled
   accepted 16 mux supported candidate rejected
   enable 1 bit accepted 15
-  launch 1 and set_control enable
-  programmed 16 mux set_control accepted control
+  initialize 1 and set_control enable
+
+  # Only an explicit clear of bit 15 may change an armed channel.
+  # It wins over a simultaneous trigger, even on an upper-byte store.
+  wants_enable 1 bit candidate 15
+  clear_enable 1 not wants_enable
+  control_write 1 and write at_control
+  disable_write 1 and control_write clear_enable
+  cancel 1 and armed disable_write
+  change 1 or set_control cancel
+  programmed 16 mux change accepted control
   stopped 16 and control disabled
-  saved_control 16 mux complete stopped programmed
+  saved_control 16 mux stop stopped programmed
   next_control 16 mux reset zero saved_control
+
+  # Test the old armed state. No pulses are queued on the enabling
+  # edge or while a block owns the bus, including its final write.
+  delayed_mode 2 slice control 12
+  immediate_mode 1 eq delayed_mode now
+  delayed 1 not immediate_mode
+  horizontal 1 bit control 13
+  trigger 1 mux horizontal hstart vstart
+  eligible 1 and armed trigger
+  not_cancelled 1 not cancel
+  triggered 1 and eligible not_cancelled
+  direct 1 and initialize immediate
+  start 1 or direct triggered
+  launch 1 and active start
+  unfinished 1 not complete
+  continuing 1 and busy unfinished
+  run 1 or launch continuing
+  next_busy 1 and active run
+
+  # A repeating block releases the bus but retains enable. Reload
+  # the count now so the next trigger needs no setup cycle.
+  repeat_bit 1 bit control 9
+  repeat 1 and delayed repeat_bit
+  reload 1 and complete repeat
+  once 1 not repeat
+  stop 1 and complete once
 
   # Halfword mode visits phases 0 and 2. Word mode visits all four
   # in order, reading both halves before it writes either of them.
@@ -177,22 +222,111 @@ component GbaDma3
   remaining 17 reg 0 next_remaining
   reduced 17 sub remaining one
   saved_remaining 17 mux advance reduced remaining
-  selected_count 17 mux launch length saved_remaining
-  next_remaining 17 mux reset empty selected_count
+  load_count 1 or initialize reload
+  selected_count 17 mux load_count length saved_remaining
+  clear_count 1 or reset cancel
+  next_remaining 17 mux clear_count empty selected_count
   last 1 eq remaining one
   complete 1 and advance last
   interrupt 1 bit control 14
   request 1 and complete interrupt
 
-  # On the launch edge alignment uses the newly written width.
+  # Initialize on the enable store, using the newly written width.
+  # Source continues across blocks. Only destination mode 3 rewinds.
   new_word 1 bit accepted 10
-  width 1 mux launch new_word word
+  width 1 mux initialize new_word word
   source_mode 2 slice control 7
   dest_mode 2 slice control 5
-  instance src DmaPointer reset set_source upper lanes.merged launch width source_mode advance high_read
-  instance dst DmaPointer reset set_dest upper lanes.merged launch width dest_mode advance high_write
+  reload_mode 1 eq dest_mode three
+  rewind 1 and reload reload_mode
+  load_dest 1 or initialize rewind
+  instance src DmaPointer reset set_source upper lanes.merged initialize width source_mode advance high_read
+  instance dst DmaPointer reset set_dest upper lanes.merged load_dest width dest_mode advance high_write
   source 32 buf src.address
   destination 32 buf dst.address
+
+  output mapped
+  output value
+  output busy
+  output source
+  output destination
+  output storing
+  output payload
+  output remaining
+  output complete
+  output request
+  output control
+  output launch
+  output armed
+end
+
+# Immediate, VBlank and visible HBlank transfers.
+component GbaTimedDma3
+  reset 1 input
+  address 32 input
+  byte 1 input
+  data 16 input
+  write 1 input
+  grant 1 input
+  read 16 input
+  vstart 1 input
+  hstart 1 input
+
+  timed 1 const 1
+  instance core Dma3Engine reset address byte data write grant read vstart hstart timed
+  mapped 1 buf core.mapped
+  value 16 buf core.value
+  busy 1 buf core.busy
+  source 32 buf core.source
+  destination 32 buf core.destination
+  storing 1 buf core.storing
+  payload 16 buf core.payload
+  remaining 17 buf core.remaining
+  complete 1 buf core.complete
+  request 1 buf core.request
+  control 16 buf core.control
+  launch 1 buf core.launch
+  armed 1 buf core.armed
+
+  output mapped
+  output value
+  output busy
+  output source
+  output destination
+  output storing
+  output payload
+  output remaining
+  output complete
+  output request
+  output control
+  output launch
+  output armed
+end
+
+# Original seven-input interface. Reject non-immediate starts.
+component GbaDma3
+  reset 1 input
+  address 32 input
+  byte 1 input
+  data 16 input
+  write 1 input
+  grant 1 input
+  read 16 input
+
+  low 1 const 0
+  instance core Dma3Engine reset address byte data write grant read low low low
+  mapped 1 buf core.mapped
+  value 16 buf core.value
+  busy 1 buf core.busy
+  source 32 buf core.source
+  destination 32 buf core.destination
+  storing 1 buf core.storing
+  payload 16 buf core.payload
+  remaining 17 buf core.remaining
+  complete 1 buf core.complete
+  request 1 buf core.request
+  control 16 buf core.control
+  launch 1 buf core.launch
 
   output mapped
   output value
