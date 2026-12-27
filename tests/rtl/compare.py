@@ -70,10 +70,12 @@ def read_trace(data, count, first=0):
         if previous != first - 1:
             raise ValueError("wrong trace predecessor")
         depth = 0
-        for kind, low, high in iter_unpack("<xBxB3xB36x", circuit[8:]):
+        for kind, low, write_low, high in iter_unpack("<xBxBB2xB36x", circuit[8:]):
             if kind == 18:
                 addr = low | ((high & 3) << 8)
-                if addr >= size or not 1 <= nodes[addr][1] <= 16:
+                write = write_low | (((high >> 2) & 3) << 8)
+                if (addr >= size or write >= size or not 1 <= nodes[addr][1] <= 16
+                        or nodes[addr][1] != nodes[write][1]):
                     raise ValueError("invalid RAM address width")
                 depth += 1 << nodes[addr][1]
         if depth > 262144:
