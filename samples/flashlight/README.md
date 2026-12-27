@@ -23,11 +23,25 @@ The [desktop panel](../../source/distribution/desktop/panel.omg) draws the [proj
 | W A S D, Q E | Move the camera horizontally, forward and back, or vertically |
 | Click a part, F, R | Select, frame selection, return home |
 | Space, T | Flip the switch, step the controller |
+| P | Load the next program and restart the controller |
 | 1, 2 | Cycle the rear or front cell through seated, reversed and removed |
 | C, X | Toggle the cutaway or exploded view |
 | Esc | Close the window |
 
-The desktop uses the blink firmware and advances on physical changes or **T**. Navigation never advances the clock. The initial window is 1120 × 700. The drawing area supports 900 × 624 through 1280 × 800. The fixed panel fits this sample and uses a small ASCII font. Run `make test-flashlight-view` without a display to exercise rendering, panel selection, switch picking, live readings, power and camera movement.
+The desktop starts with Blink by default. Physical changes and **T** advance the clock. Loading a program resets the controller and evaluates its first edge. Navigation never advances the clock. The initial window is 1120 × 700. The drawing area supports 900 × 624 through 1280 × 800. The fixed panel fits this sample and uses a small ASCII font. Run `make test-flashlight-view` without a display to exercise rendering, panel selection, switch picking, live readings, power and camera movement.
+
+### Boot a firmware file
+
+The [controller](controller.fab) reads one binary byte. Each pair of bits encodes one instruction, starting at the low end. The codes 0, 1, 2 and 3 mean Hold, Set, Clear and Toggle. Any build tool can emit the byte. For a quick test, write `0xE4` and start the native window.
+
+```sh
+printf '\344' > build/controller.bin
+build/flashlight-desktop --firmware build/controller.bin
+```
+
+Select **Firmware** in the outline. At startup the first slot holds the initial low pin. Press **Tick** to light the LED and again to clear it. The fourth tick toggles it back on. A missing path, empty input or extra byte produces a diagnostic and exit status 2 before the window opens.
+
+**P** cycles through Blink, Steady, Fast blink, Short pulse and your launch byte if distinct. It keeps the switch, cells and camera in place. It never writes to the file.
 
 ## Offline preview
 

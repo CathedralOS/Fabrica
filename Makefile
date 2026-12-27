@@ -155,12 +155,13 @@ FLASHLIGHT_VIEW = $(addprefix $(FLASHLIGHT)/,device.omg assembly.omg ray.omg pro
 .PHONY: flashlight-desktop test-flashlight-view
 
 flashlight-desktop: FLASHLIGHT_ENTRY = desktop
+flashlight-desktop: FLASHLIGHT_HOST = $(FLASHLIGHT)/firmware_file.omg
 test-flashlight-view: FLASHLIGHT_ENTRY = view_check
 flashlight-desktop test-flashlight-view: all
 	mkdir -p $(FLASHLIGHT_OUT)/$@
 	$(FABRICA) omega $(FLASHLIGHT)/controller.fab > $(FLASHLIGHT_OUT)/$@/controller.omg
 	cp $(FLASHLIGHT_VIEW) $(FLASHLIGHT)/view.omg $(FLASHLIGHT)/inspector.omg $(FLASHLIGHT_OUT)/$@/
-	cp $(FLASHLIGHT)/$(FLASHLIGHT_ENTRY).omg $(FLASHLIGHT_OUT)/$@/
+	cp $(FLASHLIGHT)/$(FLASHLIGHT_ENTRY).omg $(FLASHLIGHT_HOST) $(FLASHLIGHT_OUT)/$@/
 	cp $(FLASHLIGHT)/$(FLASHLIGHT_ENTRY)_build.omg $(FLASHLIGHT_OUT)/$@/build.omg
 	"$(OMEGA)" build --target linux_x86_64 --build-dir $(FLASHLIGHT_OUT)/$@/out $(FLASHLIGHT_OUT)/$@/build.omg
 	cp $(FLASHLIGHT_OUT)/$@/out/omega-program build/$@
