@@ -4,7 +4,7 @@
 
 A session owns one running instance of a checked circuit. The CLI, desktop and test runner use the same operations. Multiple views can observe the same instance. Running two revisions side by side requires two instances.
 
-The current [browser workbench](../../source/distribution/viewer/) can inspect traces, rerun a compiled circuit with different inputs or media and [run it continuously](../../source/distribution/viewer/README.md#live-mode) with interactive controls. The [CLI](trace.md) builds those files. Persistent project editing and the full session interface below remain design goals.
+The current [browser workbench](../../source/distribution/viewer/) can inspect traces, rerun a compiled circuit with different inputs or media and [run it continuously](../../source/distribution/viewer/README.md#live-mode) with interactive controls. The [CLI](trace.md) builds those files. The full session interface and the spatial views below remain design goals.
 
 ## Running to a breakpoint
 
@@ -43,7 +43,7 @@ The following names describe responsibilities. They do not commit the project to
 | Probe | Subscribe to specific signals, time intervals and sampling phases. |
 | Capture or restore | Save or recover a consistent state and input position. |
 
-A button press changes a modeled input. Rewiring a component produces a new circuit. Moving a symbol only edits the layout. The editor should identify the revision being simulated when a newer edit fails to compile.
+A button press changes a modeled input. Rewiring a component produces a new circuit. Moving a symbol only edits the layout. The viewer should identify the revision being simulated when a newer edit fails to compile.
 
 ## Data ownership
 
@@ -63,9 +63,25 @@ The [color LCD](../../samples/gba_lcd/README.md#run-the-color-board) samples the
 
 Click a [raster pixel](trace.md#sampling-a-color-display) to find the most recent retained write. Inspect the color, position and enable pins at that time. A display snapshot preserves the picture but contains no per-pixel timestamps. If the write is outside the recording the viewer reports that limitation. Follow the driver through the display controller to the memory transaction that supplied the pixel. The origin map takes the reader from a signal to its definition. Finding which earlier write supplied a value requires recorded history or an instrumented replay. When evidence is missing, identify the interval and offer to replay it.
 
-## Delivery order
+## Visibility and interaction
 
-1. Run the [cartridge boot sample](../../samples/cartridge_boot/README.md) headlessly and save an exact trace.
-2. Display the recorded bus activity and panel state, then attach the same viewers to a live session.
-3. Add schematic selection, layout persistence and source-preserving connection edits.
-4. Add breakpoints, checkpoints and replay. Keep comparing the compiled evaluator against the same observations.
+Human tools prioritize inspection and physical operation. Give authors and agents [ordinary source projects](../architecture/projects.md), headless checks and precise diagnostics. A general-purpose sketch editor, graphical rewiring, source round-tripping and a built-in text editor are outside the initial scope. Expose a small number of owner-selected parameters as typed overrides. Re-evaluate them as a new design revision. Keep the previous working session available on failure.
+
+Use a single selection and time cursor across interchangeable views. Let someone arrange a 3D assembly, 2D schematic, PCB layers, logic, waveform, registers, memory, firmware and screen together. Layout and camera state are personal preferences. No fixed tab sequence should be necessary to follow a fault.
+
+| Human action | Model response |
+| --- | --- |
+| Orbit, pan, zoom, switch perspective or orthographic projection | Change camera only |
+| X-ray the enclosure, slice the assembly, isolate a net, explode parts | Change visibility and displayed transforms. Preserve physical contacts |
+| Pick a contact or measure a clearance | Resolve instance, part, source declaration, dimensions and material |
+| Insert a compatible cartridge or cell, press a button, flip a switch | Submit a timestamped session action and report acceptance or rejection |
+| Follow a signal, current or instruction | Show the model used, units, clock domain, phase and contributing events |
+| Pause, step or rewind | Inspect a consistent observation and identify missing evidence explicitly |
+
+Use a native Omega renderer with software rendering as a design target. Share evaluated geometry, selection identities and overlays with web previews where practical. Derive level of detail from the available model. Mark conceptual chip diagrams, simplified electrical models and measured geometry distinctly. A camera change cannot change simulated time.
+
+## Inspecting a failure
+
+If a powered handheld has a black screen, select a pixel and follow the last sample to the display enable, framebuffer write, executing instruction and firmware location. If no write exists, inspect reset and the power rail. Trace it through the regulator and switch to each cell. Display unavailable evidence rather than inventing a causal link. If a model lacks electrical detail, end the explanation at its documented boundary.
+
+Each step must also be available as a query without rendering. Return revision, instance path, time, measurement or failure, and related source locations. For example, a clearance diagnostic names both overlapping parts, the measured overlap, the required gap and both construction sites. Let an agent render a requested section and compare it with the underlying measurements. See [physical design](physical_design.md) and [scripts](scripting.md).

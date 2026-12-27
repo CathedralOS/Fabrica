@@ -6,9 +6,9 @@ A circuit describes a digital machine. It determines what can change at an edge 
 
 The implemented language supports [components and instances](components.md), [primitive operations and saved circuits](artifact.md). The sections below describe the longer-term design for parameters, additional timing models and editable projects.
 
-## One editable design
+## Authoring circuits
 
-Start with a textual hardware language implemented in Omega. Support named components, explicitly sized ports, parameters, instances, wires, combinational expressions, registers, memories and clocked updates. Define bit ordering, signedness, extension, truncation, overflow and reset priority explicitly. The following is illustrative pseudocode. Concrete syntax is open.
+An [Omega project](../architecture/projects.md) can construct a circuit through libraries or import a textual hardware description. Support named components, explicitly sized ports, parameters, instances, wires, combinational expressions, registers, memories and clocked updates. Define bit ordering, signedness, extension, truncation, overflow and reset priority explicitly. The following is illustrative pseudocode. Concrete syntax is open.
 
 ```text
 component Counter(width) {
@@ -27,14 +27,14 @@ component Counter(width) {
 }
 ```
 
-Text and schematic editors edit the same document. A visual wiring change becomes a source edit that preserves comments and unrelated formatting. A move or zoom changes a separate layout document. Validate each semantic edit before replacing the last good circuit. An invalid edit can remain visible in the editor while the session shows exactly which earlier revision it is running.
+Keep authoring in version-controlled source. A schematic projects the checked design. A move or zoom changes view state. Linking back to a generator must identify the selected instance. Validate each semantic change before replacing the last good circuit.
 
 ## Representation boundaries
 
 ```mermaid
 flowchart LR
-    T[Text editor] --> D[Authored design]
-    V[Schematic editor] --> D
+    T[Omega program or .fab] --> D[Authored design]
+    C --> V[Schematic]
     V --> L[Layout and views]
     D --> E[Resolve, type, elaborate]
     E --> C[Checked circuit]

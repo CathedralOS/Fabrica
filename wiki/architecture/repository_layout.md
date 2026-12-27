@@ -2,7 +2,7 @@
 
 [Home](../../README.md) · [Architectural precedents](precedents.md) · [Cartridge boot sample](../../samples/cartridge_boot/README.md)
 
-Two decisions have different owners. **Which machine did we build?** The board author chooses parts, clocks, wiring and external ports. **How are we running it?** A session selects media, an executor, input sources, observations and presentation.
+The [physical project architecture](projects.md) extends this digital foundation to complete devices. Two decisions have different owners. **Which machine did we build?** The board author chooses parts, clocks, wiring and external ports. **How are we running it?** A session selects media, an executor, input sources, observations and presentation.
 
 For example, the cartridge defines bus timing. A host provider opens a file and supplies its bytes. A slow disk can delay the start of a session, but it cannot add a simulated wait state.
 
@@ -10,7 +10,7 @@ For example, the cartridge defines bus timing. A host provider opens a file and 
 
 The [project package](../../source/platform/projects/) resolves paths and tracks imports. The [CLI reader](../../source/distribution/cli/reader.omg) supplies file contents. The [source compiler](../../source/compiler/source-to-circuit/) receives a complete in-memory file table, checks file-local aliases and expands instances. The [circuit package](../../source/circuit/) currently keeps the IR, verification, scheduling and artifact codec together. [Code generators](../../source/compiler/) lower the checked IR to Omega, WebAssembly and SystemVerilog. The [simulation package](../../source/simulation/) owns register updates and in-memory checkpoints. The [session package](../../source/platform/session/) owns the timed drive log and replay. The [trace package](../../source/platform/trace/) defines numbered Omega Wire records for the recording and its optional evaluator. The [CLI](../../source/distribution/cli/) binds operating system services and streams those records. The [browser viewer](../../source/distribution/viewer/) draws observations and runs the generated WebAssembly module.
 
-The tree below describes the longer-term split as project editing, execution providers and desktop views grow.
+The tree below describes the longer-term split as physical design, script hosting and desktop views grow.
 
 ## Proposed tree
 
@@ -19,6 +19,11 @@ These directories describe where code will live as capabilities arrive. Begin wi
 ```text
 Fabrica/
   source/
+    design/               Device identities, assembly and source provenance
+    geometry/             Units, solids, constraints, tessellation and measurement
+    electrical/           Terminals, materials, nets and power models
+    manufacturing/        Process checks and interchange writers
+    rendering/            Software drawing, 3D scenes, picking and sections
     circuit/
       semantics/          Values, nets, clocks, storage and legal transitions
       artifact/           Wire schema, publication, loading and inspection
@@ -26,6 +31,7 @@ Fabrica/
     compiler/
       source-to-circuit/  Parse, resolve, type, elaborate, check and publish
       circuit-to-omega/   Generate an evaluator for compiled simulation
+      circuit-to-wasm/    Browser evaluator from checked digital logic
       circuit-to-rtl/     Export a supported SystemVerilog subset
     simulation/
       contracts/          Stimuli, observations, checkpoints and stop reasons
@@ -36,6 +42,7 @@ Fabrica/
     platform/
       contracts/          Commands, events and queries for clients
       projects/           Source, dependency locks, profiles and layouts
+      scripting/          Omega host bindings and scenario commands
       session/            Live runs, replay, session lifetime and input history
       providers/          Host files, input, audio, display and pacing
       debugging/          Breakpoints, stepping and trace navigation
@@ -44,7 +51,7 @@ Fabrica/
       desktop/            Stock workbench, panels, docking, themes and shortcuts
       cli/                Build, inspect, run and compare
       headless/           Automated runs and conformance tests
-  library/                Hardware descriptions of reusable electronic parts
+  library/                Reusable mechanical, electrical and digital parts
   systems/                Complete hardware projects and device tests
   samples/                Small examples such as cartridge_boot/
   tests/                  Cross-package contracts and end-to-end fixtures
@@ -60,12 +67,16 @@ An arrow means the consumer may import the named definitions. An application bui
 
 | Consumer | Allowed dependencies inside Fabrica |
 | --- | --- |
+| Design and assembly | Units, immutable geometry, electrical and circuit interfaces, part definitions |
+| Manufacturing | Checked revision, geometry and connectivity, process definitions |
+| Rendering | Derived scenes, view state and immutable inspection data |
+| Script host | Public Omega compiler and interpreter APIs, shared interfaces and session commands |
 | Circuit semantics | Self-contained value and hardware definitions |
 | Artifact and verification | Circuit definitions. Loading calls verification on decoded data |
 | Source compiler | Its own stages, circuit definitions, verification and publication |
 | Code generators | Checked circuit definitions, target admission and relevant execution contracts |
-| Simulation contracts | Circuit definitions |
-| Kernel, planners and executors | Circuit definitions and simulation contracts. A compiled adapter can bind an evaluator through its contract |
+| Simulation contracts | Device, electrical and circuit definitions |
+| Kernel, planners and executors | Checked models and simulation contracts. A compiled adapter can bind an evaluator through its contract |
 | Platform contracts | Public circuit and simulation definitions |
 | Platform packages | Their contracts, sibling libraries and explicit build, load or execution interfaces |
 | Distribution | Public platform packages and contracts. Build plans select concrete providers |
