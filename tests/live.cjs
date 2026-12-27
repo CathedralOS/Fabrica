@@ -103,6 +103,12 @@ async function checkRolling(page) {
   await advance(page, run, 272);
   await page.click(toggle);
   await advance(page, run, 545);
+  // No extra copy for clocks with stable inputs. A drive needs its own
+  // settled pre-edge values, including the first release after a press.
+  assert.deepEqual(await page.evaluate(() => {
+    const shared = i => trace.edges[i].before === trace.edges[i - 1].after;
+    return [220, 259, 260, 261, 272, 273].map(shared);
+  }), [true, true, false, true, false, true]);
   assert.deepEqual(await frame(page), inverted);
 
   await advance(page, run, 4096);
@@ -184,7 +190,7 @@ async function checkOscillator(browser) {
   const directory = mkdtempSync(join(tmpdir(), 'fabrica-'));
   try {
     const source = join(directory, 'oscillator.fab');
-    writeFileSync(source, 'state 1 reg 0 next\nnext 1 not state\n');
+    writeFileSync(source, 'state 1 reg 0 next\nphase 1 reg 0 state\nnext 1 not phase\n');
     const template = join(__dirname, '../source/distribution/viewer/index.html');
     const demo = execFileSync(binary, ['trace', source, '--edges', '1', '--viewer', template]);
     const page = await browser.newPage();
@@ -196,15 +202,15 @@ async function checkOscillator(browser) {
     await page.click('#startLive');
     assert(await page.isEnabled('#play'));
     await page.click('#next');
-    assert.equal(await page.textContent('#signal0 output'), '0');
-    await page.keyboard.press('ArrowRight');
     assert.equal(await page.textContent('#signal0 output'), '1');
+    await page.keyboard.press('ArrowRight');
+    assert.equal(await page.textContent('#signal0 output'), '0');
     assert.equal(await page.textContent('#cursor'), '2');
-    // One pool rotation in a single refresh reuses the displayed row.
-    // The odd step count toggles the oscillator on every rotation.
+    // Cross a full pool rotation and toggle the oscillator in one
+    // refresh. The displayed row will have been reused before drawing.
     await page.click('#signal0');
-    for (const bit of ['0', '1']) {
-      await page.evaluate(() => advanceLive(4096 + 512 + 1));
+    for (const bit of ['1', '0']) {
+      await page.evaluate(() => advanceLive(liveSlots));
       assert.equal(await page.textContent('#signal0 output'), bit);
       assert.equal(await page.textContent('#bits'), bit);
       assert.equal(await page.textContent('.slot[data-signal="0"] .value'), bit);
