@@ -239,6 +239,36 @@ def thumb_core(tools):
         (1, 0x6800, 1, 0xBEEF),
         (0, 0x2002, 1, 0),
         (0, 0x6001, 1, 0),       # misaligned store faults before either write
+        (1, 0x0000, 0, 0),
+        (0, 0xB002, 0, 0),       # ADD sp,#8
+        (0, 0xA1FF, 0, 0),       # ADD r1,pc,#1020
+        (0, 0xAB01, 0, 0),       # ADD r3,sp,#4
+        (0, 0xB081, 0, 0),       # SUB sp,#4
+        (0, 0xF000, 0, 0),
+        (0, 0xF802, 0, 0),
+        (0, 0xB50A, 0, 0),       # PUSH {r1,r3,lr} crosses zero
+        (0, 0xB50A, 1, 0),
+        (0, 0xDE00, 0, 0),
+        (0, 0xDE00, 1, 0),
+        (0, 0xDE00, 1, 0),
+        (0, 0xDE00, 1, 0),
+        (0, 0xDE00, 1, 0),
+        (0, 0xDE00, 1, 0),
+        (0, 0xBD0A, 1, 0x1234),  # POP {r1,r3,pc}
+        (0, 0xDE00, 1, 0x5678),
+        (0, 0xDE00, 0, 0),
+        (0, 0xDE00, 1, 0xABCD),
+        (0, 0xDE00, 1, 0xEF01),
+        (0, 0xDE00, 1, 0x001B),
+        (0, 0xDE00, 0, 0),
+        (0, 0xDE00, 1, 0x0800),
+        (0, 0xB5FF, 1, 0),
+        (1, 0xB5FF, 1, 0),       # reset before the first high half
+        (0, 0xBC00, 1, 0),       # empty list
+        (1, 0x0000, 1, 0),
+        (0, 0x2102, 1, 0),
+        (0, 0x468D, 1, 0),
+        (0, 0xB501, 1, 0),       # unaligned SP
     ]
     for i, row in enumerate(bus):
         for j, name in enumerate(("reset", "instruction", "ready", "read_data")):

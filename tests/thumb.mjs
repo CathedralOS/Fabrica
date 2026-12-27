@@ -31,8 +31,8 @@ const native = (...flags) => readTrace(execFileSync(cli,
 // Stall each half of the first run load and the first paired store.
 // Reset between the two writes of the next pair.
 const events = [[35, 'stall', 1], [38, 'stall', 0], [39, 'stall', 1], [42, 'stall', 0],
-  [48, 'stall', 1], [62, 'stall', 0], [63, 'stall', 1], [66, 'stall', 0],
-  [71, 'reset', 1], [72, 'reset', 0]];
+  [48, 'stall', 1], [50, 'stall', 0], [62, 'stall', 1], [65, 'stall', 0],
+  [66, 'stall', 1], [69, 'stall', 0], [74, 'reset', 1], [75, 'reset', 0]];
 const {nodes, edges} = native('--edges', 256, ...events.flatMap(e => ['--set', ...e]));
 const id = Object.fromEntries(nodes.map(({name}, i) => [name, i]));
 const module = new WebAssembly.Module(execFileSync(cli, ['wasm', board]));
@@ -103,26 +103,28 @@ for (const unchanged of [step, stepHeld]) {
     // Ready is low during both halves of the call. Only the store waits.
     if (tickIndex === 48) assert.equal(after[id['cpu.r14']], 0x0800001a);
     if (tickIndex === 49) assert.equal(after[id.pc], 0x4e);
-    if (tickIndex >= 59 && tickIndex <= 66) {
-      const high = Number(tickIndex >= 63);
+    if (tickIndex >= 62 && tickIndex <= 69) {
+      const high = Number(tickIndex >= 66);
       assert.equal(before[id['cpu.store']], 1);
       assert.equal(before[id['cpu.second']], high);
-      assert.equal(before[id.write], +(tickIndex === 62 || tickIndex === 66));
+      assert.equal(before[id.write], +(tickIndex === 65 || tickIndex === 69));
       assert.equal(before[id.address], high);
-      assert.equal(after[id.pc], tickIndex === 66 ? 0x6e : 0x6c);
-      assert.equal(ram[0], tickIndex >= 62 ? splash[0] : 0);
-      assert.equal(ram[1], tickIndex === 66 ? splash[1] : 0);
+      assert.equal(after[id.pc], tickIndex === 69 ? 0x6e : 0x6c);
+      assert.equal(ram[0], tickIndex >= 65 ? splash[0] : 0);
+      assert.equal(ram[1], tickIndex === 69 ? splash[1] : 0);
     }
-    if (tickIndex === 71) {
+    if (tickIndex === 74) {
       assert.equal(before[id['cpu.second']], 1);
       assert.equal(before[id.write], 0);
       assert.equal(after[id['cpu.second']], 0);
       assert.equal(after[id['cpu.pc']], 0x08000000);
-      assert.equal(after[id['cpu.r8']], 0);
+      assert.equal(after[id['cpu.r13']], 0);
       assert.equal(after[id['cpu.r14']], 0);
       assert.equal(ram[2], splash[2]);
       assert.equal(ram[3], 0);
-      assert.deepEqual(work, patterns);
+      const saved = patterns.slice();
+      saved.set([0x104, 0x800, 0x1b, 0x800], 16378);
+      assert.deepEqual(work, saved);
     }
   }
   assert.deepEqual(ram, expected);
@@ -131,13 +133,15 @@ for (const unchanged of [step, stepHeld]) {
 // Hold the first press through the whole second redraw. A fresh press
 // must be necessary to switch back. Check every store and every scan.
 init();
-const frame = 280896, press = 478018;
+const frame = 280896, press = 478016;
 const gray = splash.map(color => ((color >>> 5) & 31) * 0x421);
 const pictures = [splash, rocket, gray, rocket];
 const displays = [splash, rocket, rocket, gray, rocket];
 const second = press + 3 * frame, third = press + 5 * frame;
 let fills = 0, writes = 0, samples = 0, scans = 0;
 let paired = 0, pending = false;
+let runs = 0;
+const saved = patterns.slice();
 for (let edge = 0; edge < 9 * frame; edge++) {
   // Right alone cannot trigger a redraw. Release it just after the
   // second key read. Only this one picture should be gray.
@@ -153,11 +157,31 @@ for (let edge = 0; edge < 9 * frame; edge++) {
   assert.equal(after[id['cpu.fault']], 0);
   if (before[id['cpu.load']] && before[id.at_keys])
     assert.equal(before[id.read_data], 0x3ff - Number(pressed) - 16 * Number(right));
+  // Every drawing call borrows r2 as a scratch register. Check the
+  // stacked pointer against the ROM stream, independently of the CPU.
+  if (before[id.pc] === 0x4e && before[id['work.write']]) {
+    const half = before[id['work.index']] - 16378;
+    if (half === 0) {
+      const next = (fills % 2 ? 0x8100 : 0x100) + 4 * ++runs;
+      saved.set([next, 0x800, 0x1b, 0x800], 16378);
+    }
+    assert.ok(half >= 0 && half < 4);
+    assert.equal(before[id['cpu.data']], saved[16378 + half]);
+  }
+  if (before[id.pc] === 0x7c && after[id.pc] !== 0x7c) {
+    assert.equal(after[id['cpu.pc']], 0x0800001a);
+    assert.equal(after[id['cpu.r13']], 0x03007ffc);
+    assert.equal(after[id['cpu.r2']], 0x08000000 + saved[16378]);
+  }
   if (before[id.configure]) {
     assert.ok(before[id['screen.line']] >= 160);
     assert.equal(after[id.control], before[id.enabled] ? 0 : 0x403);
     if (after[id.enabled]) {
       assert.equal(writes, 38400);
+      assert.ok(runs > 0);
+      assert.equal(rom.readUInt16LE(saved[16378]), 0);
+      assert.deepEqual(work, saved);
+      runs = 0;
       assert.equal(pending, false);
       // Every aligned pair with the same color should use one STR.
       const original = fills % 2 ? rocket : splash;
@@ -183,7 +207,7 @@ for (let edge = 0; edge < 9 * frame; edge++) {
       assert.equal(pending, false);
       assert.equal(before[id.pc], writes % 2 ? 0x5c : 0x78);
     }
-    assert.equal(before[id['cpu.r8']], 0x0800001b);
+    assert.equal(before[id['cpu.r13']], 0x03007ff4);
     assert.equal(before[id['cpu.r14']], fills === 2 ? 0x08000059 : 0x0800001b);
     assert.equal(before[id['cpu.address']], 0x06000000 + 2 * writes);
     assert.equal(before[id.color], pictures[fills][writes]);
@@ -202,7 +226,7 @@ for (let edge = 0; edge < 9 * frame; edge++) {
 assert.deepEqual([fills, writes, scans, samples], [4, 0, 5, 0]);
 assert.ok(ram.subarray(38400).every(v => v === 0));
 
-assert.deepEqual(work, patterns);
+assert.deepEqual(work, saved);
 
 // Point SP at the first word instead of the last, then just beyond the
 // mapped window. The cartridge must detect both errors before drawing.
@@ -229,4 +253,4 @@ for (let i = 0; i < 16; i++) {
   assert.equal(after[id['cpu.pc']], 0x08000000);
   assert.equal(before[id.commit], 0);
 }
-console.log('Passed Thumb work RAM check, alias detection, stalled word transfers, partial writes, four software fills, five visible scans, grayscale selection, held key and invalid instruction.');
+console.log('Passed Thumb work RAM check, alias detection, stacked calls, stalled word transfers, partial writes, four software fills, five visible scans, grayscale selection, held key and invalid instruction.');
