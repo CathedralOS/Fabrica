@@ -18,6 +18,7 @@ expect() {
 }
 
 expect "$counter" 0
+expect build/flashlight/verify/check.psi 0
 # The alternate provider never pulses, so the unmodified verifier must trap.
 expect build/counter/disabled.psi 6
 expect /dev/null 2
@@ -39,4 +40,4 @@ done
 expect "$stage/denied.psi" 5
 expect "$stage/fault.psi" 6
 expect "$stage/exhaust.psi" 7
-echo "Native Psi host passed counter, input, authority, trap and work limit checks"
+echo "Native Psi host passed counter, flashlight, input, authority, trap and work limit checks"

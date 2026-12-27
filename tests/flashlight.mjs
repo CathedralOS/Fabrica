@@ -1,0 +1,91 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { readTrace, signalSlots } from './wire.cjs';
+
+const [cli, root] = process.argv.slice(2);
+function load(file) {
+  const module = new WebAssembly.Module(readFileSync(join(root, file)));
+  assert.deepEqual(WebAssembly.Module.imports(module), []);
+  return new WebAssembly.Instance(module).exports;
+}
+const { advance } = load('browser/out/flashlight.wasm');
+const direct = load('direct.wasm');
+const count = 22;
+const before = new Uint32Array(direct.memory.buffer, signalSlots(count) * 4, count);
+const after = new Uint32Array(direct.memory.buffer, 0, count);
+
+for (const args of [
+  [8, 1, 1, 1, 0],
+  [0, 3, 1, 1, 0],
+  [0, 1, 3, 1, 0],
+  [0, 1, 1, 2, 0],
+  [0, 1, 1, 1, 256],
+]) {
+  assert.equal(advance(...args), 256);
+}
+
+// Independent instruction semantics for every valid request, including
+// states unreachable in a particular firmware image.
+let requests = 0;
+for (let image = 0; image < 256; ++image) {
+  for (let state = 0; state < 8; ++state) {
+    const pc = state & 3,
+      pin = state >> 2;
+    const opcode = (image >> (pc * 2)) & 3;
+    const next = [pin, 1, 0, 1 - pin][opcode];
+    for (const a of [0, 1, 2])
+      for (const b of [0, 1, 2])
+        for (const closed of [0, 1]) {
+          const missing = !a || !b,
+            reversed = a === 2 || b === 2;
+          const power = +(closed && !missing && !reversed);
+          const expected = power ? 16 + next * 12 + ((pc + 1) % 4) : 128 + missing * 32 + reversed * 64;
+          assert.equal(advance(state, a, b, closed, image), expected);
+          direct.init();
+          after.set([power, image, pc, pin]);
+          direct.step();
+          assert.deepEqual(
+            [...after.slice(2, 6)],
+            [expected & 3, (expected >> 2) & 1, (expected >> 3) & 1, 1 - power],
+          );
+          requests++;
+        }
+  }
+}
+
+const args = ['trace', 'samples/flashlight/controller.fab', '--edges', '18'];
+for (const [tick, name, value] of [
+  [0, 'image', 33],
+  [1, 'power', 1],
+  [6, 'power', 0],
+  [7, 'image', 255],
+  [8, 'power', 1],
+  [16, 'power', 0],
+]) {
+  args.push('--set', String(tick), name, String(value));
+}
+const { nodes, edges } = readTrace(execFileSync(cli, args));
+assert.equal(nodes.length, count);
+assert.deepEqual(
+  nodes.slice(0, 6).map((n) => n.name),
+  ['power', 'image', 'pc', 'pin', 'led', 'reset'],
+);
+assert.equal(edges.length, 18);
+direct.init();
+let retained = 0;
+for (const edge of edges) {
+  const [power, image] = edge.before;
+  const result = advance(retained, 1, 1, power, image);
+  retained = result & 7;
+  after.set([power, image]);
+  direct.step();
+  assert.deepEqual([...before], edge.before);
+  assert.deepEqual([...after], edge.after);
+  assert.equal(result, after[2] + after[3] * 4 + after[4] * 8 + power * 16 + after[5] * 128);
+}
+console.log(
+  requests +
+    ' flashlight transitions matched across both Wasm compilers and all reference trace signals agreed.',
+);

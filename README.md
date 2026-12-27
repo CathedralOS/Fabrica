@@ -14,6 +14,8 @@ On **x86-64 Linux**, install [Omega](https://github.com/CathedralOS/Omega/blob/m
 make demo
 ```
 
+Run `make flashlight-preview` with Node.js installed and open **`build/flashlight.html`**. Operate the [programmable flashlight](samples/flashlight/README.md) in 3D, remove a cell, follow the reset in the schematic and load a different program.
+
 For a first look at a single register, run `make counter-preview` with Node.js installed and open **`build/counter.html`**. The [counter scenario](samples/counter/README.md) runs an Omega script and checks two WebAssembly implementations on every edge.
 
 Open **`build/thumb.html`** in a current browser. Choose **Live mode** and **Run**. The [Thumb cartridge](samples/thumb/README.md) [checks both ends of work RAM](samples/thumb/README.md#check-work-ram-at-startup), [tests byte writes](samples/thumb/README.md#watch-a-byte-write), fills video RAM and turns on the LCD. Press **X** when the prompt appears to switch pictures. Hold **D** as you press **X** to draw the next picture in grayscale. Each file contains the circuit evaluator or playback data it needs and works offline.
@@ -114,6 +116,7 @@ Run `make format` to apply Omega's built-in formatter to the build plan, source 
 | --- | --- | --- |
 | `make check-format` | Check Omega source formatting without changing files | Omega |
 | `make test` | Native and Psi package tests, cartridge builds, CLI diagnostics, library imports, artifact round trips, display timing, memory behavior and WebAssembly comparisons | Node.js 18+ |
+| `make test-flashlight` | Check power loss, firmware and reset across native, Psi, both Wasm compilers and the reference simulator | Omega, Node.js |
 | `make test-counter` | Check native and Psi runs, compare both Wasm compilers against reference traces and test provider selection | Omega, Node.js |
 | `make test-host OMEGA_REPO=/path/to/Omega` | Load saved Psi in a [native scenario host](wiki/design/scripting.md#run-the-native-host) and test input, authority and execution limits | Omega with Psi 329, Node.js, local Omega checkout, Git, tar, GNU timeout |
 | `make compare-omega` | Compile the generated Omega evaluator and compare every signal with the reference simulator | Omega |

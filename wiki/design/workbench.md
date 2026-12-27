@@ -4,7 +4,7 @@
 
 A session owns one running instance of a checked circuit. The CLI, desktop and test runner use the same operations. Multiple views can observe the same instance. Running two revisions side by side requires two instances.
 
-The current [browser workbench](../../source/distribution/viewer/) can inspect traces, rerun a compiled circuit with different inputs or media and [run it continuously](../../source/distribution/viewer/README.md#live-mode) with interactive controls. The [CLI](trace.md) builds those files. The full session interface and the spatial views below remain design goals.
+The current [browser workbench](../../source/distribution/viewer/) can inspect traces, rerun a compiled circuit with different inputs or media and [run it continuously](../../source/distribution/viewer/README.md#live-mode) with interactive controls. The [CLI](trace.md) builds those files. The [flashlight](../../samples/flashlight/README.md) also links a sample-specific software-rendered assembly and schematic to the same time cursor. A general spatial viewer and the full session interface remain design goals.
 
 ## Running to a breakpoint
 
