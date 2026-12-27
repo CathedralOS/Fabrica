@@ -14,7 +14,7 @@ On **x86-64 Linux**, install [Omega](https://github.com/CathedralOS/Omega/blob/m
 make demo
 ```
 
-Run `make flashlight-desktop` and launch **`build/flashlight-desktop`** on Linux x86-64. The [native flashlight](samples/flashlight/README.md#desktop) draws the 3D assembly in Omega and presents pixels through Omega’s window library. Drag to orbit, scroll to zoom, and click the orange switch. Press **C** for a cutaway and **X** to separate the parts.
+Run `make flashlight-desktop` and launch **`build/flashlight-desktop`** on Linux x86-64. The [native flashlight](samples/flashlight/README.md#desktop) draws the 3D assembly in Omega and presents pixels through Omega’s window library. Select a part in the model or outline to inspect its values. Drag to orbit, scroll to zoom, and click the orange switch. Press **C** for a cutaway and **X** to separate the parts.
 
 Run `make flashlight-preview` with Node.js installed and open **`build/flashlight.html`**. Operate the [programmable flashlight](samples/flashlight/README.md) in 3D, remove a cell, follow the reset in the schematic and load a different program. Open **Replay** to [save a run or reopen a recording](samples/flashlight/README.md#save-and-verify-a-replay). Select **Housing → Check fit** to inspect worst-case clearance and [export a barrel and cap](samples/flashlight/README.md#print-a-fit-prototype) for a mechanical fit test.
 
