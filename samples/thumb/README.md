@@ -2,7 +2,7 @@
 
 [Home](../../README.md) · [Board](board.fab) · [Processor](../../library/processors/README.md#thumb) · [Program](program.omg) · [Artwork](art.omg)
 
-The cartridge starts with 45 Thumb instructions. They read a compressed picture from ROM, write 38,400 halfwords to video RAM, enable the LCD and wait for a key. The second picture uses the same drawing loop. You can follow the key press from the external input to the branch and the first pixel store.
+The cartridge starts with 54 Thumb instructions. They read a compressed picture from ROM, write 38,400 halfwords to video RAM, enable the LCD and wait for a key. The second picture uses the same drawing loop. You can follow the key press from the external input to the branch and the first pixel store.
 
 ![The startup screen and keypad load at edge 478016.](boot.png)
 
@@ -14,6 +14,10 @@ Press **X** when the prompt appears. A rocket replaces the startup picture. Rele
 
 ![The second picture after the cartridge has handled X and redrawn the screen.](rocket.png)
 
+Hold **D** as you press **X** for a [grayscale redraw](grayscale.png). The program checks D once, when it detects X. D alone does nothing. Release both keys and press X again for color. To use the on-screen controls, set **right** before **action**.
+
+The cartridge takes the five green bits of each color and multiplies them by `0x0421` (1 + 32 + 1024). This copies green into all three channels. The CPU does the conversion once per run of pixels, before writing video RAM.
+
 - Toggle **stall** to withhold the next data transfer. The processor holds the request and its registers. The LCD keeps scanning. Release **stall** to let the transfer complete.
 - Assert **reset** to stop the processor and the display. Release it to fetch the first instruction again. The RAM bank keeps its contents until the program overwrites them.
 
@@ -23,14 +27,21 @@ Open **build/thumb_key.html** to inspect the recorded transition with the startu
 
 | Edge | Offset | What happens |
 | ---: | ---: | --- |
-| 478016 | `42` | `LDRH r4,[r1]` reads `0x03FE`. Bit 0 is low because X is down. |
-| 478017 | `44` | `LSLS r4,r4,#31` moves bit 0 into the sign position. The result is zero, so Z is set. |
-| 478018 | `46` | `BNE` falls through. With the key released, it would branch back to `42`. |
-| 478021 | `4C` | Subtracting the old offset from `0x8000` selects the second image. |
-| 478022 | `4E` | The program reads line 160, the first hidden line. |
-| 478026 | `56` | A halfword store disables sampling. The panel retains its previous pixels. |
-| 478035 | `1A` | The drawing loop reads the first run length from `0x08008100`. |
-| 478040 | `24` | `STRH r5,[r3]` writes the first color to `0x06000000`. |
+| 478016 | `4E` | `LDRH r4,[r1]` reads `0x03EE`. Bits 0 and 4 are low because X and D are down. |
+| 478017 | `50` | `TST r4,r7` tests bit 0, sets Z and keeps the keypad word in r4. |
+| 478018 | `52` | `BNE` falls through. With X released it would branch back to `4E`. |
+| 478019–20 | `54–56` | A left shift and `EORS` toggle bit 15 of r6 to select the other picture. |
+| 478021 | `58` | `LSRS r4,r4,#5` copies bit 4 into C. |
+| 478022 | `5A` | `SBCS r7,r7` gives all ones because C is clear. With D released it would give zero. |
+| 478023–24 | `5C–5E` | Adding 30 to the display setting `0x0403` gives `0x0421`. `ANDS` keeps that multiplier in r7 for the whole redraw. |
+| 478025 | `60` | The program reads line 160, the first hidden line. |
+| 478029 | `68` | A halfword store disables sampling. The panel retains its previous pixels. |
+| 478038 | `1A` | The drawing loop reads the first run length from `0x08008100`. |
+| 478041 | `20` | The first color is `0x679F`. |
+| 478043–44 | `24–26` | `TST` and `BEQ` skip the conversion only if r7 is zero. |
+| 478045–46 | `28–2A` | Two shifts isolate the green value, 28. |
+| 478047 | `2C` | `MULS r5,r7` produces `0x739C`. Look at `cpu.ops.product` before the edge and `cpu.r5` after it. |
+| 478048 | `2E` | Both keys are released. `STRH r5,[r3]` writes the gray pixel to `0x06000000`. |
 
 Choose **RAM** and inspect address 0 before and after the last edge. The value changes while the picture stays on screen. The program waits until vertical blanking to reenable sampling once the entire picture is in RAM.
 
@@ -46,7 +57,7 @@ Each run is a 16-bit count and a 16-bit color, both little-endian. A zero count 
 | --- | --- |
 | `04000000` | Read or write the display control register. The board samples pixels only for `0403`, mode 3 with BG2 enabled. |
 | `04000006` | Read the current LCD line, 0–227. |
-| `04000130` | Read the active-low keypad. X drives the A button on bit 0. The other nine buttons stay released. |
+| `04000130` | Read the active-low keypad. X drives the A button on bit 0. D drives Right on bit 4. The other eight buttons stay released. |
 | `06000000–06012BFF` | Write one halfword per pixel, in row order. Bit 15 is ignored. |
 | `08000000–0800FFFF` | Fetch instructions or read cartridge halfwords. |
 

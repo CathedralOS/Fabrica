@@ -186,6 +186,24 @@ def large_cartridge(tools):
         compare(tools, source, rom, len(addresses), events)
 
 
+def thumb_alu(tools):
+    # With ready held low, ALU instructions must still retire. Seed
+    # r3 = 0x80000001 and vary the register shift count around 32.
+    program = [0x2301, 0x07DB, 0x3301]
+    for op in range(16):
+        for count in ([0, 1, 31, 32, 33, 64, 255, 256] if op in (2, 3, 4, 7) else [3]):
+            if count == 256:
+                program.extend([0x2101, 0x0209])
+            else:
+                program.append(0x2100 | count)
+            # Copy r3 to r0, then operate on r0 and r1.
+            program.extend([0x0018, 0x4008 | (op << 6)])
+    # INT_MAX plus carry, then borrow back across the signed boundary.
+    program.extend([0x2001, 0x07C0, 0x3801, 0x4150, 0x4190])
+    compare(tools, ROOT / "tests/thumb_unit.fab", None, len(program),
+            [(tick, "instruction", word) for tick, word in enumerate(program)])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fabrica")
@@ -311,6 +329,11 @@ def main():
     compare(tools, framebuffer / "board.fab", framebuffer / "lake.rom",
             38416, [], first=38368)
 
+    thumb_alu(tools)
+    thumb_cartridge(tools)
+
+
+def thumb_cartridge(tools):
     # Fetch real Thumb halfwords, delay a transfer, and reset the
     # processor while the program expands an image into video RAM.
     thumb = ROOT / "samples/thumb"

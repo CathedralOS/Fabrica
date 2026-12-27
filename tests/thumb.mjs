@@ -28,7 +28,7 @@ assert.notDeepEqual(splash, rocket);
 
 const native = (...flags) => readTrace(execFileSync(cli,
   ['trace', board, '--rom', path, ...flags.map(String)], {maxBuffer: 8 * 1024 * 1024}));
-const events = [[13, 'stall', 1], [16, 'stall', 0], [21, 'stall', 1],
+const events = [[13, 'stall', 1], [16, 'stall', 0], [23, 'stall', 1],
   [29, 'stall', 0], [30, 'reset', 1], [31, 'reset', 0]];
 const {nodes, edges} = native('--edges', 256, ...events.flatMap(e => ['--set', ...e]));
 const id = Object.fromEntries(nodes.map(({name}, i) => [name, i]));
@@ -67,7 +67,7 @@ for (const unchanged of [step, stepHeld]) {
       assert.equal(before[id['cpu.load']], 1);
       assert.equal(after[id.pc], 0x1a);
     }
-    if (row.edge >= 21 && row.edge <= 29) {
+    if (row.edge >= 23 && row.edge <= 29) {
       assert.equal(before[id['cpu.store']], 1);
       assert.equal(before[id.write], +(row.edge === 29));
       assert.equal(before[id.address], 0);
@@ -85,18 +85,26 @@ for (const unchanged of [step, stepHeld]) {
 // must be necessary to switch back. Check every store and every scan.
 init();
 const frame = 280896, press = 478016;
-const pictures = [splash, rocket, splash];
+const gray = splash.map(color => ((color >>> 5) & 31) * 0x421);
+const pictures = [splash, rocket, gray, rocket];
+const displays = [splash, rocket, rocket, gray, rocket];
+const second = press + 3 * frame, third = press + 5 * frame;
 let fills = 0, writes = 0, samples = 0, scans = 0;
-for (let edge = 0; edge < 7 * frame; edge++) {
-  const pressed = edge >= press && edge < 4 * frame || edge >= press + 3 * frame;
-  if (after[id.action] === +pressed) stepHeld();
+for (let edge = 0; edge < 9 * frame; edge++) {
+  // Right alone cannot trigger a redraw. Release it just after the
+  // second key read. Only this one picture should be gray.
+  const right = edge >= second - 1000 && edge < second + 3;
+  const pressed = edge >= press && edge < 4 * frame ||
+    edge >= second && edge < second + 32 || edge >= third;
+  if (after[id.action] === +pressed && after[id.right] === +right) stepHeld();
   else {
     after[id.action] = +pressed;
+    after[id.right] = +right;
     step();
   }
   assert.equal(after[id['cpu.fault']], 0);
   if (before[id['cpu.load']] && before[id.at_keys])
-    assert.equal(before[id.read_data], pressed ? 0x3fe : 0x3ff);
+    assert.equal(before[id.read_data], 0x3ff - Number(pressed) - 16 * Number(right));
   if (before[id.configure]) {
     assert.ok(before[id['screen.line']] >= 160);
     assert.equal(after[id.control], before[id.enabled] ? 0 : 0x403);
@@ -108,13 +116,13 @@ for (let edge = 0; edge < 7 * frame; edge++) {
   }
   if (before[id.write]) {
     assert.equal(before[id.enabled], 0);
-    assert.equal(before[id.pc], 0x24);
+    assert.equal(before[id.pc], 0x2e);
     assert.equal(before[id['cpu.address']], 0x06000000 + 2 * writes);
     assert.equal(before[id.color], pictures[fills][writes]);
     writes++;
   }
   if (before[id.sample]) {
-    const expected = [splash, rocket, rocket, splash][scans];
+    const expected = displays[scans];
     assert.equal(before[id['screen.read']], samples);
     assert.equal(before[id['screen.color']], expected[samples++]);
     if (samples === 38400) {
@@ -123,7 +131,7 @@ for (let edge = 0; edge < 7 * frame; edge++) {
     }
   }
 }
-assert.deepEqual([fills, writes, scans, samples], [3, 0, 4, 0]);
+assert.deepEqual([fills, writes, scans, samples], [4, 0, 5, 0]);
 assert.ok(ram.subarray(38400).every(v => v === 0));
 
 // Replace the first halfword with the reserved conditional branch.
@@ -136,4 +144,4 @@ for (let i = 0; i < 16; i++) {
   assert.equal(after[id['cpu.pc']], 0x08000000);
   assert.equal(before[id.commit], 0);
 }
-console.log('Passed Thumb boot, memory stalls, three software fills, four visible scans, held key and invalid instruction.');
+console.log('Passed Thumb boot, memory stalls, four software fills, five visible scans, grayscale selection, held key and invalid instruction.');
