@@ -14,7 +14,24 @@ const initial = {
 const registers = Object.keys(initial);
 const reg = n => 'r' + (n & 7);
 const signed = (word, bits) => (word << (32 - bits)) >> (32 - bits);
-const address = (s, op) => (s[reg(op >> 3)] + 2 * ((op >> 6) & 31)) >>> 0;
+
+function transfer(s, op) {
+  const base = s[reg(op >> 3)];
+  const word = (op >> 12) !== 8;
+  let address, rd = reg(op);
+  if ((op >> 11) === 9) {
+    rd = reg(op >> 8);
+    address = (Math.floor((s.pc + 4) / 4) + (op & 255)) * 4;
+  } else if ((op & 0xf600) === 0x5000) {
+    address = base + s[reg(op >> 6)];
+  } else if ((op >> 12) === 6 || !word) {
+    address = base + ((op >> 6) & 31) * (word ? 4 : 2);
+  } else if ((op >> 12) === 9) {
+    rd = reg(op >> 8);
+    address = s.r13 + 4 * (op & 255);
+  } else return null;
+  return {rd, word, load: !!(op & 0x800), address: address >>> 0, aligned: address % (word ? 4 : 2) === 0};
+}
 
 function arithmetic(s, left, right, subtract, adjustment = 0) {
   const sum = (subtract ? left - right : left + right) + adjustment;
@@ -63,9 +80,11 @@ function registerAlu(s, kind, rd, rs) {
   if (kind !== 8 && kind !== 10 && kind !== 11) s[rd] = result >>> 0; // TST, CMP, CMN
 }
 
-function execute(s, {instruction: op, reset, ready, read_data}) {
-  if (reset) return Object.assign(s, initial);
+function execute(s, {instruction, reset, ready, read_data}) {
+  if (reset) return Object.assign(s, initial, {pending: null});
   if (s.fault) return;
+  const op = s.pending?.op ?? instruction;
+  const bus = transfer(s, op);
   const group = op >> 11, rd = reg(op), rs = s[reg(op >> 3)];
   let next = s.pc + 2;
   if (group < 8) {
@@ -119,13 +138,18 @@ function execute(s, {instruction: op, reset, ready, read_data}) {
       if (destination === 15) next = result & ~1;
       else s['r' + destination] = result;
     }
-  } else if (group === 16 || group === 17) {
-    if (address(s, op) % 2) {
+  } else if (bus) {
+    if (!bus.aligned) {
       s.fault = 1;
       return;
     }
     if (!ready) return;
-    if (group === 17) s[rd] = read_data;
+    if (bus.word && !s.pending) {
+      s.pending = {op, low: read_data};
+      return;
+    }
+    if (bus.load) s[bus.rd] = bus.word ? s.pending.low + 65536 * read_data : read_data;
+    s.pending = null;
   } else if (op >= 0xd000 && op < 0xde00) {
     const {n, z, c, v} = s;
     const conditions = [
@@ -208,19 +232,20 @@ const after = new Uint32Array(memory.buffer, 0, slots);
 const before = new Uint32Array(memory.buffer, slots * 4, slots);
 
 function check(values, s, pins, phase) {
-  const op = pins.instruction;
+  const op = s.pending?.op ?? pins.instruction;
   function expect(name, value) {
     const actual = values[index[name]];
     if (actual !== value) assert.equal(actual, value, phase + ' 0x' + op.toString(16) + ' ' + name);
   }
   for (const name of registers) expect(name, s[name]);
-  const memoryOp = (op >> 12) === 8;
-  const valid = memoryOp && !pins.reset && !s.fault && address(s, op) % 2 === 0;
-  expect('load', Number(valid && op >= 0x8800));
-  expect('store', Number(valid && op < 0x8800));
-  if (memoryOp) {
-    expect('address', address(s, op));
-    expect('data', s[reg(op)] & 65535);
+  const bus = transfer(s, op);
+  const valid = bus?.aligned && !pins.reset && !s.fault;
+  expect('second', Number(!!s.pending));
+  expect('load', valid && bus.load ? 1 : 0);
+  expect('store', valid && !bus.load ? 1 : 0);
+  if (bus) {
+    expect('address', (bus.address + (s.pending ? 2 : 0)) >>> 0);
+    expect('data', s.pending ? s[bus.rd] >>> 16 : s[bus.rd] & 65535);
   }
 }
 
@@ -267,6 +292,38 @@ assert.deepEqual(links.slice(0, 8).map(edge => edge.after[index.pc] - initial.pc
   [2, 0x20, 0x22, 0x24, 0x40, 0x26, 0x28, 4]);
 assert.equal(links[7].after[index.r14], initial.pc + 5);
 
+// LDR literal at PC+2 rounds the pipeline PC down to a word boundary.
+// Only the accepted low half selects the instruction for the second beat.
+const transfers = [
+  issue(0x2001), issue(0x4cff, 0, 0x1111), issue(0x4cff, 1, 0x5678),
+  issue(0x2100, 0, 0x2222), issue(0x8001, 1, 0x1234),
+  // Store r4 through base FFFFFFFC + 4. Stall both phases.
+  issue(0x2000), issue(0x3804), issue(0x6044, 0), issue(0x6044),
+  issue(0x4fff, 0), issue(0xde00),
+  // SP-relative STR/LDR at the largest offset, then load the base itself.
+  issue(high(2, 13, 0)), issue(0x94ff), issue(0x94ff),
+  issue(0x9fff, 1, 0xabcd), issue(0x9fff, 1, 0xface),
+  issue(0x6800, 1, 16), issue(0x6800, 1, 0x1200),
+  // Base, offset and data all name r0. Both halves use the original r0.
+  issue(0x5000), issue(0x5000), issue(0x5800, 1, 3), issue(0x5800, 1, 0x8000),
+  // A wrapped literal PC addresses byte zero, and the PC wraps on completion.
+  restart, issue(0x3802), issue(high(2, 15, 0)), issue(0x4800), issue(0x4800),
+  // A denied first access can be replaced. A reset cancels a pending half.
+  issue(0x4900, 0), issue(0x2207), issue(0x4900, 1, 0x5555), restart,
+  issue(0x6000), issue(0xffff, 0, 0, 1), issue(0x2301)
+];
+for (const op of [0x6000, 0x6800, 0x5040, 0x5840, 0x9000, 0x9800]) {
+  // Address two is halfword aligned but illegal for a word transfer.
+  transfers.push(restart, issue(0x2002), issue(high(2, 13, 0)), issue(op, 0), issue(0x2209));
+}
+const busTrace = trace(transfers).edges;
+compare(transfers, busTrace);
+assert.equal(busTrace[2].before[index.address], initial.pc + 1024);
+assert.equal(busTrace[4].after[index.r4], 0x12345678);
+assert.equal(busTrace[8].before[index.address], 0);
+assert.equal(busTrace[8].before[index.data], 0x5678);
+assert.equal(busTrace[10].before[index.data], 0x1234);
+
 // Save the entire Wasm signal array after real instructions have seeded
 // the registers. Restore it before each opcode so a fault cannot mask the next.
 const even = [0x3802, 0x2101, 0x07c9, 0x22fe, 0x237e, 0x061b,
@@ -285,13 +342,38 @@ for (const program of [even, odd]) {
   const saved = after.slice();
   for (let op = 0; op < 65536; ++op) {
     after.set(saved);
-    tick({...seed}, issue(op, Number(program === even), op ^ 0x5a5a));
-    if ((op >> 12) === 8) {
+    const state = {...seed};
+    tick(state, issue(op, Number(program === even), op ^ 0x5a5a));
+    if (state.pending) tick(state, issue(0xde00, 1, op));
+    if (transfer(seed, op)) {
       after.set(saved);
-      tick({...seed}, issue(op, Number(program === odd), 0xffff));
+      const other = {...seed};
+      tick(other, issue(op, Number(program === odd), 0xffff));
+      if (other.pending) tick(other, issue(0x8000, 1, 0x8765));
     }
   }
 }
+
+// Every word encoding must also complete successfully with aligned operands.
+// Stall the high half and change the supplied opcode on both following edges.
+init();
+const aligned = {...initial};
+for (const op of [0x3804, 0x2104, 0x2201, 0x07d2, 0x23fc, 0x2496, 0x0224,
+  0x252c, 0x2610, 0x27a0, 0x057f, high(2, 13, 0)]) tick(aligned, issue(op));
+const alignedState = after.slice();
+let words = 0;
+for (let op = 0x4800; op < 0xa000; ++op) {
+  if (!transfer(aligned, op)?.word) continue;
+  after.set(alignedState);
+  const state = {...aligned};
+  tick(state, issue(op, 1, op));
+  assert.ok(state.pending);
+  tick(state, issue(0x2203, 0, 0xbad));
+  tick(state, issue(0xde00, 1, 0xabcd));
+  assert.ok(!state.pending && !state.fault);
+  ++words;
+}
+assert.equal(words, 11264);
 
 // Load all 256 shift counts with high bits set. INT_MIN - 1 sets C and V,
 // but the result has a clear sign bit. ROR by 0 preserves C, ROR by 32 clears it.
@@ -317,4 +399,4 @@ for (let i = 0; i <= Math.floor(initial.pc / 2044); ++i) tick(wrap, backward);
 assert.ok(wrap.pc >= 0xfffff800);
 tick(wrap, issue(0xe3ff));
 assert.ok(wrap.pc < 2048);
-console.log('Passed Thumb flags, high registers, nested calls, memory timing, faults and all 65,536 encodings in two states.');
+console.log('Passed Thumb flags, nested calls, 11,264 two-phase word transfers and all 65,536 encodings in two states.');

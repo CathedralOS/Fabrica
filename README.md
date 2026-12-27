@@ -14,7 +14,7 @@ make demo
 
 Open **`build/thumb.html`** in a current browser. Choose **Live mode** and **Run**. The [Thumb cartridge](samples/thumb/README.md) fills video RAM and turns on the LCD. Press **X** when the prompt appears to switch pictures. Hold **D** as you press **X** to draw the next picture in grayscale. Each file contains the circuit evaluator or playback data it needs and works offline.
 
-Open **`build/thumb_key.html`** to start with the picture already on screen. [Follow the keypad load](samples/thumb/README.md#trace-one-key-press) through a conditional branch to the first pixel store.
+Open **`build/thumb_key.html`** to start with the picture already on screen. [Follow the keypad load](samples/thumb/README.md#trace-one-key-press) through two calls, then [pause between the two pixel writes](samples/thumb/README.md#inspect-a-stalled-word-store) of a single store instruction.
 
 Choose **Save trace** to keep the [recent live history](source/distribution/viewer/README.md#saving-a-recording) as a binary `.ftrace` file. Drag it onto any current Fabrica viewer to inspect the same inputs, waveforms and pixels offline.
 
