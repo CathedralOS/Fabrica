@@ -31,11 +31,13 @@ function start(deviceBytes, directBytes, catalogBytes, originBytes) {
     openSource(parts.get(owner).label + ' · ' + label, sites);
   });
   const diagram = createSchematic($('diagram'), project, (id) => select(id, false));
-  const scene = createScene($('scene'), pick, (flying, speed, keys) => {
+  const scene = createScene($('scene'), pick, (looking, speed, keys) => {
+    const flying = looking || keys.size > 0;
     $('shortcuts').hidden = flying;
     $('flight').hidden = !flying;
     if (!flying) return;
-    text('speed', 'Wheel · ' + Number(speed.toFixed(2)) + '×');
+    $('speed').hidden = !looking;
+    if (looking) text('speed', 'Wheel · ' + Number(speed.toFixed(2)) + '×');
     for (const key of $('flight').querySelectorAll('kbd'))
       key.classList.toggle('active', keys.has(key.textContent.toLowerCase()));
   });

@@ -139,8 +139,11 @@ function createInspectorCamera(canvas, { changed, frame, hit, pick, navigation =
     if (keys.delete(binding(e))) report();
   });
   function cancel() {
-    mode = null;
     endLook();
+    endGesture();
+  }
+  function endGesture() {
+    mode = null;
     report();
     if (document.pointerLockElement === canvas) document.exitPointerLock();
     for (const id of pointers.keys()) if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
@@ -230,7 +233,10 @@ function createInspectorCamera(canvas, { changed, frame, hit, pick, navigation =
     if (pointers.size) return;
     const selected =
       !moved && e.button === 0 && hypot(e.clientX - p.clientX, e.clientY - p.clientY) < 4 && hit(e);
-    cancel();
+    // Trackpad flight belongs to viewport focus. Finishing an orbit or
+    // pan must leave held keys alone until keyup or focus loss.
+    if (padFlight() && (mode === 'orbit' || mode === 'pan')) endGesture();
+    else cancel();
     if (selected) pick(selected);
   });
   for (const event of ['pointercancel', 'lostpointercapture'])
