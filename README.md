@@ -16,6 +16,8 @@ Open **`build/thumb.html`** in a current browser. Choose **Live mode** and **Run
 
 Open **`build/thumb_key.html`** to start with the picture already on screen. [Follow the keypad load](samples/thumb/README.md#trace-one-key-press) through two calls, [inspect the saved registers in work RAM](samples/thumb/README.md#follow-the-two-returns), then [pause halfway through a four-pixel store](samples/thumb/README.md#inspect-a-four-pixel-store).
 
+Open **`build/train.html`** and choose **Live mode** and **Run**. The [train cartridge](samples/thumb/train.md) uses DMA3 to scroll a mountain lake past the train. Hold **X** to speed up, **D** to reverse or **Z** to stop. Open **`build/train_frame.html`** to follow the last pixel transfer and the processor resuming.
+
 Open **`build/keypad.html`** to [test all ten buttons](samples/thumb/keypad.md). Choose **Live mode** and **Run**. Hold **X** and tap **Z** to count A+B presses on the LCD. Step through **`build/keypad_frame.html`** to see why the interrupt stays pending while the bus is stalled.
 
 Open **`build/road.html`** to watch a Thumb program [draw a moving road two lines ahead of the LCD](samples/thumb/road.md). Choose **Live mode** and **Run**. Hold **D** for the right lane and **X** for boost. Open **`build/road_frame.html`** to follow the VBlank request and keypad read.

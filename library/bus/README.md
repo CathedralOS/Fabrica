@@ -149,9 +149,57 @@ With bit 15 clear, any selected key suffices. With it set, all selected keys mus
 
 This model samples the enabled match once per board clock. The one-bit `request` is high before the first edge that samples a match. A KEYCNT write takes effect on the following sample, so enabling requests while the selected keys are already down can trigger one. Clearing IF while the condition remains true does not retrigger it. The enabled match must first go low for a sample. Synchronous reset suppresses requests and clears KEYCNT and the previous match. KEYINPUT continues to follow the pins.
 
+## GBA DMA3
+
+[GbaDma3](gba_dma3.fab) performs immediate, one-shot copies on a 16-bit bus. On the [Thumb board](../../samples/thumb/board.fab), the processor programs DMA3 with accepted stores. The registered `busy` level then gives the channel ownership of the memory bus.
+
+```text
+use ../../library/bus/gba_dma3.fab as transfers
+instance dma transfers.GbaDma3 reset cpu.address cpu.byte cpu.data commit work.ready memory
+dma_address 32 mux dma.storing dma.destination dma.source
+```
+
+The first five inputs are synchronous `reset`, the CPU's raw 32-bit byte address, a byte selector, 16-bit data and an accepted store pulse. The last two are `grant` and the 16-bit memory response `read`. The board supplies the memory map and wait states.
+
+### Programming a transfer
+
+`mapped` covers addresses `0x040000D4` through `0x040000DF`. Each byte address selects its containing halfword. A byte write replaces one lane with the low eight bits of the incoming data. The channel ignores programming writes while busy.
+
+| Halfword address | Register | Behavior |
+| --- | --- | --- |
+| `040000D4`, `040000D6` | DMA3SAD | Source address, low half first. Keeps bits 0–27. |
+| `040000D8`, `040000DA` | DMA3DAD | Destination address, low half first. Keeps bits 0–27. |
+| `040000DC` | DMA3CNT_L | Number of transfer units. Zero means 65,536. |
+| `040000DE` | DMA3CNT_H | Control. Setting bit 15 launches a supported transfer. |
+
+Only the control register reads back through `value`. Other addresses return zero. The `control` output exposes the register at all times. Bits 0–4 read as zero.
+
+| Control bits | Meaning |
+| --- | --- |
+| 5–6 | Destination mode. Increment, decrement, fixed or increment and reload, in that order. |
+| 7–8 | Source mode. Increment, decrement or fixed. Code 3 is reserved. |
+| 9 | Repeat. Retained but ignored for immediate copies. |
+| 10 | Unit width. Zero selects 16 bits and one selects 32 bits. |
+| 11–13 | Game Pak DRQ and start timing. All three must be zero. |
+| 14 | Request an interrupt on completion. |
+| 15 | Enable. Clears on completion or an unsupported launch. |
+
+The controller leaves enable clear if software selects a reserved source mode, DRQ or a delayed start. The other writable bits retain their programmed values. Each launch aligns both starting addresses down to the unit width. Address updates wrap at 28 bits. Destination mode 3 increments during the copy. A new launch always starts from the programmed addresses and count.
+
+### Bus timing
+
+While `busy` is high, use `source` for reads. When `storing` is high, use `destination` and drive `payload` onto the write bus. Each granted edge accepts exactly one halfword. Without a grant the channel holds the current phase, addresses and buffered data.
+
+| Unit | Granted operations in order |
+| --- | --- |
+| 16 bits | Read, write. |
+| 32 bits | Read low, read high, write low, write high. The high half is at the unit address plus two, even in decrement mode. |
+
+The final write of each unit updates both addresses and decrements the 17-bit `remaining` count. On the last granted write, `complete` is high before the edge. With bit 14 set, `request` is high on that same edge so the interrupt controller can latch it. Synchronous reset cancels any pending transfer and clears the channel. Earlier accepted writes remain in memory. This model omits startup delays and arbitration with other DMA channels.
+
 ## GBA interrupt registers
 
-[GbaInterrupts](gba_irq.fab) collects up to 14 interrupt sources on a 16-bit bus. The [Thumb board](../../samples/thumb/board.fab) connects [VBlank, HBlank and line match](../video/README.md#display-status-and-interrupt-requests) to bits 0–2, overflow requests from [four timers](../timing/README.md#gba-timers) to bits 3–6 and the [keypad](#gba-keypad) to bit 12. Bits 7–11 and 13 are tied low.
+[GbaInterrupts](gba_irq.fab) collects up to 14 interrupt sources on a 16-bit bus. The [Thumb board](../../samples/thumb/board.fab) connects [VBlank, HBlank and line match](../video/README.md#display-status-and-interrupt-requests) to bits 0–2, overflow requests from [four timers](../timing/README.md#gba-timers) to bits 3–6, [DMA3 completion](#gba-dma3) to bit 11 and the [keypad](#gba-keypad) to bit 12. Bits 7–10 and 13 are tied low.
 
 ```text
 instance irq interrupts.GbaInterrupts reset cpu.address cpu.byte cpu.data commit requests

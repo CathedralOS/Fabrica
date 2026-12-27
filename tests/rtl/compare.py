@@ -453,6 +453,28 @@ def main():
     timer_cartridge(tools)
     display_interrupts(tools)
     keypad(tools)
+    dma3(tools)
+
+
+def dma3(tools):
+    # Two words. Deny the second read and last write, then reset during a new copy.
+    events = [(0, "write", 1)]
+    for i, value in enumerate([0xfff8, 0x800, 0x7ff8, 0x300, 2, 0xc400]):
+        events.extend([(i, "address", 0x040000d4 + 2 * i), (i, "data", value)])
+    events.extend([
+        (6, "write", 0), (6, "grant", 1), (6, "read", 0x1111), (7, "grant", 0),
+        (8, "grant", 1), (8, "read", 0x2222), (11, "read", 0x3333),
+        (12, "read", 0x4444), (14, "grant", 0), (17, "grant", 1),
+        (18, "write", 1), (19, "write", 0), (20, "reset", 1), (21, "reset", 0),
+    ])
+    compare(tools, ROOT / "tests/gba_dma3.fab", None, 22, events)
+
+    # Hold the CPU through the entire last row. Stall its final pixel
+    # and follow the interrupt through the resumed high-byte IF store.
+    thumb = ROOT / "samples/thumb"
+    compare(tools, thumb / "board.fab", thumb / "train.rom", 241168, [
+        (241130, "stall", 1), (241136, "stall", 0),
+    ], first=240632)
 
 
 def keypad(tools):
