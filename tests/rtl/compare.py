@@ -269,6 +269,21 @@ def thumb_core(tools):
         (0, 0x2102, 1, 0),
         (0, 0x468D, 1, 0),
         (0, 0xB501, 1, 0),       # unaligned SP
+        (1, 0x0000, 1, 0),
+        (0, 0x2104, 1, 0),
+        (0, 0xC103, 1, 0),       # STMIA r1!,{r0,r1} stores updated base
+        (0, 0xDE00, 1, 0),
+        (0, 0xDE00, 0, 0),       # stall between registers
+        (0, 0xDE00, 1, 0),
+        (0, 0xDE00, 1, 0),
+        (0, 0xC906, 1, 0x1234),  # LDMIA r1!,{r1,r2} keeps loaded base
+        (0, 0xC906, 1, 0x1234),
+        (0, 0xC906, 1, 0x5678),
+        (0, 0xC906, 1, 0x5678),
+        (0, 0xC905, 1, 0x5678),  # LDMIA r1!,{r0,r2} writes r2 and r1 together
+        (0, 0xC905, 1, 0x5678),
+        (0, 0xC905, 1, 0x1234),
+        (0, 0xC905, 1, 0x1234),
     ]
     for i, row in enumerate(bus):
         for j, name in enumerate(("reset", "instruction", "ready", "read_data")):

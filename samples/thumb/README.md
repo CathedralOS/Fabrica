@@ -2,9 +2,9 @@
 
 [Home](../../README.md) · [Board](board.fab) · [Processor](../../library/processors/README.md#thumb) · [Program](program.omg) · [Artwork](art.omg)
 
-The cartridge checks its work RAM, reads a compressed picture from ROM, writes 38,400 pixels to video RAM, enables the LCD and waits for a key. Its Thumb program uses a 16-bit bus to move 32-bit words. You can [stop between the two halves of a store](#inspect-a-stalled-word-store) and see one pixel change while its neighbor waits.
+The cartridge checks its work RAM, reads a compressed picture from ROM, writes 38,400 pixels to video RAM, enables the LCD and waits for a key. Its Thumb program uses a 16-bit bus to move 32-bit words. You can [stop halfway through a four-pixel store](#inspect-a-four-pixel-store) and see which pixels have reached RAM.
 
-![The startup screen and keypad load at edge 478016.](boot.png)
+![The startup screen and keypad load at edge 478018.](boot.png)
 
 ## Run it
 
@@ -44,16 +44,18 @@ Open **build/thumb_key.html** to inspect the recorded transition with the startu
 
 | Edge | Offset | What happens |
 | ---: | ---: | --- |
-| 478016 | `30` | `LDRH r4,[r1]` reads `0x03EE`. Bits 0 and 4 are low because X and D are down. |
-| 478017–18 | `32–34` | `TST r4,r7` tests bit 0 and keeps the keypad word in r4. Z is set, so `BNE` falls through. |
-| 478019–20 | `36–38` | A left shift and `EORS` toggle bit 15 of r6 to select the other picture. |
-| 478021–22 | `3A–3C` | `LSRS` copies bit 4 into C. `SBCS r7,r7` gives all ones because C is clear. With D released it would give zero. |
-| 478023–24 | `3E–40` | Adding 30 to the display setting `0x0403` gives `0x0421`. `ANDS` keeps that multiplier in r7 for the whole redraw. |
-| 478025–29 | `42–4A` | The program reads line 160, the first hidden line, and disables sampling. The panel retains its previous pixels. |
-| 478031–35 | `04–08` | Two literal loads supply the image and video addresses. Adding r6 selects the second image at `0x08008100`. |
-| 478036 | `0A` | `LDR r4,[r2]` accepts the run length, one pixel. The PC and r4 stay put. |
-| 478037 | `0A` | The second read supplies color `0x679F` from `0x08008102`. The core writes `0x679F0001` to r4 and advances the PC. |
-| 478038–42 | `0C–14` | Shifts split the word into a count in r4 and a color in r5. The pointer advances four bytes. |
+| 478018 | `30` | `LDRH r4,[r1]` reads `0x03EE`. Bits 0 and 4 are low because X and D are down. |
+| 478019–20 | `32–34` | `TST r4,r7` tests bit 0 and keeps the keypad word in r4. Z is set, so `BNE` falls through. |
+| 478021–22 | `36–38` | A left shift and `EORS` toggle bit 15 of r6 to select the other picture. |
+| 478023–24 | `3A–3C` | `LSRS` copies bit 4 into C. `SBCS r7,r7` gives all ones because C is clear. With D released it would give zero. |
+| 478025–26 | `3E–40` | Adding 30 to the display setting `0x0403` gives `0x0421`. `ANDS` keeps that multiplier in r7 for the whole redraw. |
+| 478027–31 | `42–4A` | The program reads line 160, the first hidden line, and disables sampling. The panel retains its previous pixels. |
+| 478033 | `04` | `ADR` puts the address of the pointer table, `0x0800008C`, in r1. |
+| 478034–37 | `06` | `LDMIA r1!,{r2,r3}` reads the first image address into r2 and the video address into r3. The last read advances r1 by eight. |
+| 478038 | `08` | Adding r6 selects the second image at `0x08008100`. |
+| 478039 | `0A` | `LDR r4,[r2]` accepts the run length, one pixel. The PC and r4 stay put. |
+| 478040 | `0A` | The second read supplies color `0x679F` from `0x08008102`. The core writes `0x679F0001` to r4 and advances the PC. |
+| 478041–45 | `0C–14` | Shifts split the word into a count in r4 and a color in r5. The pointer advances four bytes. |
 
 ## Follow the two returns
 
@@ -63,42 +65,45 @@ Pin `cpu.r14`, `cpu.r13` and `cpu.pc`. A [long call](../../library/processors/RE
 
 | Edge | Offset | What happens |
 | ---: | ---: | --- |
-| 478043–44 | `16–18` | `BL` calls the drawing routine at `4E`. LR holds `0x0800001B`. |
-| 478045–48 | `4E` | `PUSH {r2,lr}` saves the next run pointer and the return address. SP moves down eight bytes to `0x03007FF4`. |
-| 478049–50 | `50–52` | `TST` and `BEQ` skip conversion if r7 is zero. Here r7 holds the multiplier. |
-| 478051–52 | `54–56` | The second `BL` calls the grayscale routine at `7E`. LR now holds `0x08000059`. |
-| 478053–55 | `7E–82` | Two shifts isolate the green value, 28. `MULS r5,r7` produces `0x739C`. |
-| 478056 | `84` | `BX lr` returns to the drawing routine at `58`. |
-| 478063 | `78` | The run has only one pixel. `STRH r5,[r3]` writes it to `0x06000000`. |
-| 478065–68 | `7C` | `POP {r2,pc}` restores r2. Each halfword read takes two clocks. |
-| 478069–72 | `7C` | The same instruction loads the saved link into PC, clears bit 0 and restores SP. |
-| 478074 | `0A` | The next run starts at the address recovered in r2. |
+| 478046–47 | `16–18` | `BL` calls the drawing routine at `4E`. LR holds `0x0800001B`. |
+| 478048–51 | `4E` | `PUSH {r2,lr}` saves the next run pointer and the return address. SP moves down eight bytes to `0x03007FF4`. |
+| 478052–53 | `50–52` | `TST` and `BEQ` skip conversion if r7 is zero. Here r7 holds the multiplier. |
+| 478054–55 | `54–56` | The second `BL` calls the grayscale routine at `82`. LR now holds `0x08000059`. |
+| 478056–58 | `82–86` | Two shifts isolate the green value, 28. `MULS r5,r7` produces `0x739C`. |
+| 478059 | `88` | `BX lr` returns to the drawing routine at `58`. |
+| 478070 | `7C` | The run has only one pixel. `STRH r5,[r3]` writes it to `0x06000000`. |
+| 478072–75 | `80` | `POP {r2,pc}` restores r2. Each halfword read takes two clocks. |
+| 478076–79 | `80` | The same instruction loads the saved link into PC, clears bit 0 and restores SP. |
+| 478081 | `0A` | The next run starts at the address recovered in r2. |
 
-At edge 478072, choose **RAM**, select `work.value` and enter address `16378`. The four halfwords starting there are `8104 0800 001B 0800` in hexadecimal. Read each pair low half first to get the next run pointer (`0x08008104`) and saved link (`0x0800001B`). Switch to **After edge**. PC returns to `0x0800001A`, SP rises to `0x03007FFC` and the four halfwords remain in RAM.
+At edge 478079, choose **RAM**, select `work.value` and enter address `16378`. The four halfwords starting there are `8104 0800 001B 0800` in hexadecimal. Read each pair low half first to get the next run pointer (`0x08008104`) and saved link (`0x0800001B`). Switch to **After edge**. PC returns to `0x0800001A`, SP rises to `0x03007FFC` and the four halfwords remain in RAM.
 
 ![The final POP read with the saved pointer and return address in work RAM.](stack.png)
 
-## Inspect a stalled word store
+## Inspect a four-pixel store
 
-Set a **Before edge** breakpoint on `stall` **Rises**. Press **]** to reach edge 478106. Choose **RAM**, select `screen.color` and inspect words 2 and 3. Both will eventually hold `0x0421`, but only word 2 has changed so far.
+Set a **Before edge** breakpoint on `stall` **Rises** and press **]**. At edge 478115, choose **RAM**, select `screen.color` and inspect words 2–5. The first two already hold `0x0421`. The other two still show the startup color `0x1440`.
 
-![The second half of STR waits for three clocks before the next write pulse.](bus.png)
+![The stalled instruction has written the first two pixels. The base register still points to pixel 2.](bus.png)
 
-The second run starts at pixel 1 and contains 151 pixels. A halfword store at edge 478097 handles the odd starting pixel. That leaves 75 aligned pairs. The CPU duplicates the gray value in r5 to make `0x04210421`.
+The second run starts at pixel 1 and contains 151 pixels. A halfword store at edge 478104 handles the odd starting pixel. That leaves 37 groups of four and one pair. The program places `0x04210421` in both r1 and r5. Each [`STMIA r3!,{r1,r5}`](../../library/processors/README.md#multiple-loads-and-stores) writes four pixels in order.
 
 | Edge | What the bus does |
 | ---: | --- |
-| 478105 | `STR r5,[r3]` at offset `6C` writes the low half to `0x06000004` (pixel 2). |
-| 478106–08 | `cpu.second` and `cpu.store` stay high. The address holds at `0x06000006`. With `stall` asserted, `write` stays low and pixel 3 keeps its old value. |
-| 478109 | The bus accepts the high half. Switch to **After edge** to see pixel 3 change. The PC advances to offset `6E`. |
+| 478113–14 | Both halves of r1 reach pixels 2 and 3. The PC stays at offset `6E`. |
+| 478115–17 | The low half of r5 waits at `0x06000008`. The request stays active with `cpu.second` and `write` low. |
+| 478118 | The bus accepts the low half. Switch to **After edge** to see pixel 4 change. |
+| 478119 | Pixel 5 changes. The CPU advances r3 from `0x06000004` to `0x0600000C` and PC to offset `70`. |
 
-The LCD still shows the startup picture. The program waits for vertical blanking to reenable sampling once the entire picture is in RAM.
+The last two bits of the run length tell the program how to finish. A shift by 31 at offset `74` sets carry for a leftover pair and clears Z for a leftover single. The pair store at `78` preserves both flags.
+
+With no stalls, the program writes the last startup pixel at edge 146511. It uses 8,522 four-pixel stores, 1,091 pair stores and 2,130 singles. The LCD waits for vertical blanking before sampling the finished picture.
 
 ## Cartridge layout
 
-Run `make cartridges` to build **build/thumb.rom** from [program.omg](program.omg) and [art.omg](art.omg). The [checked-in ROM](program.rom) is 65,536 bytes. Each 32 KiB half reserves the first 256 bytes. The first half contains the drawing code at `0000–0085`, its five constants at `0088–009B`, the startup check at `009C–00BD` and three more constants at `00C0–00CB`. The two image streams start at offsets `0100` and `8100`.
+Run `make cartridges` to build **build/thumb.rom** from [program.omg](program.omg) and [art.omg](art.omg). The [checked-in ROM](program.rom) is 65,536 bytes. Each 32 KiB half reserves the first 256 bytes. The first half contains the drawing code at `0000–0089`, four constants at `008C–009B`, the startup check at `009C–00BD` and four more constants at `00C0–00CF`. The two image streams start at offsets `0100` and `8100`.
 
-Each run is a 16-bit count and a 16-bit color, both little-endian. A zero word ends the image. Adjacent rows can share a run. A single pixel advances the destination by two bytes and a pair advances it by four. The [framebuffer component](../../library/video/framebuffer.fab) addresses words, so the board drops the low address bit. Red occupies bits 0–4, green 5–9 and blue 10–14.
+Each run is a 16-bit count and a 16-bit color, both little-endian. A zero word ends the image. Adjacent rows can share a run. The destination advances two bytes per pixel. The [framebuffer component](../../library/video/framebuffer.fab) addresses words, so the board drops the low address bit. Red occupies bits 0–4, green 5–9 and blue 10–14.
 
 ## Board interface
 
@@ -113,4 +118,4 @@ Each run is a 16-bit count and a 16-bit color, both little-endian. A zero word e
 
 Unmapped data reads, including reads from the write-only video window, return zero. Unmapped stores have no effect. An out-of-range instruction fetch supplies the unsupported encoding `DE00`, which raises `cpu.fault`.
 
-The board uses a subset of ARMv4T Thumb, selected Game Boy Advance addresses and [LCD timing](../gba_lcd/README.md#timing). It starts in Thumb state at the cartridge base and has separate instruction and data ports. A long call takes two clocks. A [word transfer](../../library/processors/README.md#memory-and-faults) takes two accepted bus cycles. A push or pop takes two accepted cycles per register. Other supported instructions take one clock plus any wait states. A complete GBA boot would also require a BIOS, ARM state, more instructions and peripherals, and accurate pipeline and bus timing.
+The board uses a subset of ARMv4T Thumb, selected Game Boy Advance addresses and [LCD timing](../gba_lcd/README.md#timing). It starts in Thumb state at the cartridge base and has separate instruction and data ports. A long call takes two clocks. A [word transfer](../../library/processors/README.md#memory-and-faults) takes two accepted bus cycles. A register list takes two accepted cycles per register. Other supported instructions take one clock plus any wait states. A complete GBA boot would also require a BIOS, ARM state, more instructions and peripherals, and accurate pipeline and bus timing.

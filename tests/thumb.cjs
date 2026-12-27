@@ -37,7 +37,7 @@ assert.deepEqual(words.slice(65536, 65538), [0xa55a, 0x5aa5]);
 assert.deepEqual(words.slice(-6, -2), stack(splashEnd));
 assert.deepEqual(words.slice(-2), [0x5aa5, 0xa55a]);
 const key = edges.find(row => row.before[id.action] && row.before[id['cpu.load']] && row.before[id.at_keys]);
-assert.equal(key.edge, 478016);
+assert.equal(key.edge, 478018);
 assert.equal(key.before[id['cpu.pc']], 0x08000030);
 assert.equal(key.before[id.right], 1);
 assert.equal(key.after[id['cpu.r4']], 0x3ee);
@@ -64,9 +64,9 @@ assert.equal(test.after[id['cpu.r4']], 0x3ee);
 assert.equal(instruction(0x38).after[id['cpu.r6']], 0x8000);
 assert.equal(instruction(0x40).after[id['cpu.r7']], 0x421);
 
-// Load the two pointers from the literal pool, then the packed run.
-function loadWord(offset, address, register, value) {
-  const low = instruction(offset, offset), high = instruction(offset);
+// Every word load commits the destination only on its high half.
+function loadWord(offset, address, register, value, next = offset + 2) {
+  const low = instruction(offset, offset), high = instruction(offset, next);
   assert.equal(high.edge, low.edge + 1);
   for (const [beat, {before}] of [low, high].entries()) {
     assert.equal(before[id['cpu.load']], 1);
@@ -76,16 +76,32 @@ function loadWord(offset, address, register, value) {
   }
   assert.equal(low.after[id[register]], low.before[id[register]]);
   assert.equal(high.after[id[register]], value);
+  return [low, high];
 }
-loadWord(0x04, 0x0800008c, 'cpu.r2', 0x08000100);
-loadWord(0x08, 0x08000090, 'cpu.r3', 0x06000000);
+
+// ADR addresses the literal pool. LDMIA loads both pointers before
+// advancing r1 by eight and passing the updated r2 to the run decoder.
+const adr = instruction(0x04);
+assert.equal(adr.after[id['cpu.r1']], 0x0800008c);
+const loads = [
+  ...loadWord(0x06, 0x0800008c, 'cpu.r2', 0x08000100, 0x06),
+  ...loadWord(0x06, 0x08000090, 'cpu.r3', 0x06000000)
+];
+for (const [i, {edge, before, after}] of loads.entries()) {
+  assert.equal(edge, adr.edge + i + 1);
+  assert.equal(before[id['cpu.r1']], 0x0800008c);
+  assert.equal(after[id['cpu.r1']], i === 3 ? 0x08000094 : 0x0800008c);
+  assert.equal(after[id['cpu.r2']], i === 0 ? adr.after[id['cpu.r2']] : 0x08000100);
+  assert.equal(after[id['cpu.r3']], i < 3 ? adr.after[id['cpu.r3']] : 0x06000000);
+}
+assert.equal(instruction(0x08).after[id['cpu.r2']], 0x08008100);
 loadWord(0x0a, 0x08008100, 'cpu.r4', 0x679f0001);
 
 // PUSH saves the next run pointer and the outer link. Each POP read
 // waits one clock for synchronous work RAM. The destination changes
 // only after its high half is accepted. SP waits for the entire list.
 function stackTransfer(pop) {
-  const pc = pop ? 0x7c : 0x4e, target = pop ? 0x1a : 0x50;
+  const pc = pop ? 0x80 : 0x4e, target = pop ? 0x1a : 0x50;
   const start = pop ? 0x03007ff4 : 0x03007ffc;
   const finish = pop ? 0x03007ffc : 0x03007ff4;
   const pointer = 0x08008104, data = stack(pointer);
@@ -97,7 +113,7 @@ function stackTransfer(pop) {
     const last = cycle === clocks - 1;
     const row = instruction(pc, last ? target : pc);
     first ??= row;
-    assert.equal(row.edge, (pop ? 478065 : 478045) + cycle);
+    assert.equal(row.edge, (pop ? 478072 : 478048) + cycle);
     const {before, after} = row;
     assert.equal(before[id['cpu.address']], 0x03007ff4 + 2 * beat);
     assert.equal(before[id['cpu.second']], beat % 2);
@@ -122,41 +138,57 @@ assert.equal(instruction(0x16).after[id['cpu.r14']], 0x0800001a);
 assert.equal(instruction(0x18, 0x4e).after[id['cpu.r14']], 0x0800001b);
 stackTransfer(false);
 assert.equal(instruction(0x54).after[id['cpu.r14']], 0x08000058);
-assert.equal(instruction(0x56, 0x7e).after[id['cpu.r14']], 0x08000059);
-const multiply = instruction(0x82);
+assert.equal(instruction(0x56, 0x82).after[id['cpu.r14']], 0x08000059);
+const multiply = instruction(0x86);
 assert.equal(multiply.before[id['cpu.r5']], 0x1c);
 assert.equal(multiply.after[id['cpu.r5']], 0x739c);
-assert.equal(instruction(0x84, 0x58).before[id['cpu.r14']], 0x08000059);
+assert.equal(instruction(0x88, 0x58).before[id['cpu.r14']], 0x08000059);
 
 // A single-pixel run is followed by a run starting on an odd pixel.
-// STRH aligns the next STR. Its second half stalls for three clocks.
+// STRH aligns the next STMIA. The bus then stalls between r1 and r5.
 const stores = edges.filter(row => row.before[id.write]);
-assert.ok(stores.length >= 4);
-assert.equal(instruction(0x78).edge, stores[0].edge);
+assert.ok(stores.length >= 6);
+assert.equal(instruction(0x7c).edge, stores[0].edge);
 stackTransfer(true);
 loadWord(0x0a, 0x08008104, 'cpu.r4', rom.readUInt32LE(0x8104));
 assert.equal(instruction(0x5c).edge, stores[1].edge);
-assert.equal(instruction(0x6c, 0x6c).edge, stores[2].edge);
-assert.equal(instruction(0x6c).edge, stores[3].edge);
-assert.deepEqual(stores.slice(0, 4).map(row => row.edge), [478063, 478097, 478105, 478109]);
-const upper = stores[3].before;
-for (let edge = stores[2].edge + 1; edge < stores[3].edge; edge++) {
+assert.deepEqual(stores.slice(0, 6).map(row => row.edge), [478070, 478104, 478113, 478114, 478118, 478119]);
+assert.equal(stores[2].before[id.pc], 0x6e);
+const waiting = stores[4].before;
+for (let edge = stores[3].edge + 1; edge < stores[4].edge; edge++) {
   const {before, after} = edges[edge - edges[0].edge];
   assert.equal(before[id.stall], 1);
   assert.equal(before[id.write], 0);
   assert.equal(before[id['cpu.store']], 1);
-  for (const name of ['cpu.pc', 'cpu.address', 'cpu.data', 'cpu.second']) {
-    assert.equal(before[id[name]], upper[id[name]], name + ' before edge ' + edge);
-    assert.equal(after[id[name]], upper[id[name]], name + ' after edge ' + edge);
+  for (const name of ['cpu.pc', 'cpu.address', 'cpu.data', 'cpu.second', 'cpu.r1', 'cpu.r3', 'cpu.r5']) {
+    assert.equal(before[id[name]], waiting[id[name]], name + ' before edge ' + edge);
+    assert.equal(after[id[name]], waiting[id[name]], name + ' after edge ' + edge);
   }
 }
-for (const [i, {before}] of stores.entries()) {
-  const pair = before[id.pc] === 0x6c;
-  assert.equal(before[id['cpu.second']], pair ? i % 2 : 0);
+
+// STRH leaves r3 untouched. Both STMIA forms advance r3 exactly once,
+// when the high half of the final register reaches the display bank.
+let beat = 0;
+for (const [i, {before, after}] of stores.entries()) {
+  const pc = before[id.pc];
+  const count = {0x5c: 1, 0x6e: 4, 0x78: 2, 0x7c: 1}[pc];
+  assert.ok(count, 'unexpected pixel store at ' + pc.toString(16));
+  if (beat) assert.equal(pc, stores[i - 1].before[id.pc]);
+  const last = beat === count - 1;
+  const base = 0x06000000 + 2 * (i - beat);
+  const color = ((rocket[i] >> 5) & 31) * 0x421;
+  assert.equal(before[id['cpu.r3']], base);
+  assert.equal(after[id['cpu.r3']], last && count > 1 ? base + 2 * count : base);
+  assert.equal(after[id.pc], last ? pc + 2 : pc);
+  if (count === 4) assert.equal(before[id['cpu.r1']], color * 0x10001);
+  if (count > 1) assert.equal(before[id['cpu.r5']], color * 0x10001);
+  assert.equal(before[id['cpu.second']], beat % 2);
   assert.equal(before[id['cpu.address']], 0x06000000 + 2 * i);
   assert.equal(before[id.address], i);
-  assert.equal(before[id.color], ((rocket[i] >> 5) & 31) * 0x421);
+  assert.equal(before[id.color], color);
+  beat = last ? 0 : beat + 1;
 }
+assert.ok(stores.some(row => row.before[id.pc] === 0x78));
 
 async function panel(page, expected) {
   const actual = await page.locator('#framebuffer').evaluate(c => {
@@ -181,18 +213,24 @@ async function check(page) {
   await page.selectOption('#bpKind', 'rise');
   await page.click('#bpSet');
   await page.click('#bpNext');
-  assert.equal(await page.textContent('#cursor'), String(stores[2].edge + 1));
+  assert.equal(await page.textContent('#cursor'), String(stores[3].edge + 1));
   await page.click('#ram');
   const word = async i => Number(await page.textContent('[data-address="' + i + '"] output'));
-  assert.equal(await word(2), 0x421);
+  const group = () => Promise.all([2, 3, 4, 5].map(word));
+  const pointer = async () => Number(await page.textContent('#signal' + id['cpu.r3'] + ' output'));
   for (let i = 0; i < 3; i++) {
-    assert.equal(await word(3), splash[3]);
+    assert.deepEqual(await group(), [0x421, 0x421, splash[4], splash[5]]);
+    assert.equal(await pointer(), 0x06000004);
     await page.click('#next');
   }
-  assert.equal(await page.textContent('#memPhase'), 'Before edge ' + stores[3].edge);
-  assert.equal(await word(3), splash[3]);
+  assert.equal(await page.textContent('#memPhase'), 'Before edge ' + stores[4].edge);
+  assert.deepEqual(await group(), [0x421, 0x421, splash[4], splash[5]]);
   await page.click('#after');
-  assert.equal(await word(3), 0x421);
+  assert.deepEqual(await group(), [0x421, 0x421, 0x421, splash[5]]);
+  assert.equal(await pointer(), 0x06000004);
+  await page.click('#next');
+  assert.deepEqual(await group(), Array(4).fill(0x421));
+  assert.equal(await pointer(), 0x0600000c);
   await page.selectOption('#bank', {label: 'work.value'});
   assert.equal(await page.textContent('#memSize'), '16384 × 16 bit');
   await page.fill('#address', '16383');
