@@ -31,9 +31,10 @@ machine run(
 {
     mutable command: [u8; 16];
     let n: u64 = |io|::arg(1, @mutable command[..]);
+    let help: bool8 = n == 0 || (n <= command.length && |ir|::equal(@command[..n], "--help"));
     transition {
         n > command.length -> |io|::fail("unknown command"),
-        n == 0 || |ir|::equal(@command[..n], "--help") ->
+        help ->
             send("fabrica check BOARD_OR_LIBRARY\nfabrica build|omega|verilog|wasm BOARD\nfabrica trace FILE [--edges COUNT] [--from EDGE] [--last COUNT [--after COUNT]] [--rom PATH] [--set EDGE INPUT VALUE]... [--until SIGNAL before|after (eq VALUE|change|rise|fall)] [--panel SIGNAL WIDTH HEIGHT | --framebuffer SIGNAL WIDTH HEIGHT | --raster COLOR X Y ENABLE WIDTH HEIGHT] [--viewer TEMPLATE | --playback TEMPLATE]\n"),
         _ -> blocks? execute(@command[..n])
     }
@@ -44,7 +45,8 @@ machine send(
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError
 {
-    match bytes.length > 0 && |io|::write(bytes) {
+    let sent: bool8 = bytes.length > 0 && |io|::write(bytes);
+    transition sent {
         true -> 0i32,
         false -> |io|::fail("cannot produce output")
     }
@@ -59,34 +61,62 @@ machine execute(
 {
     mutable board: |ir|::Circuit;
     mutable plan: |ir|::Plan;
-    mutable extra: [u8; 1];
-    let opened: i32 = blocks? |reader|::open_board(|ir|::equal(command, "check"), @mutable board, @mutable plan);
+    let check: bool8 = |ir|::equal(command, "check");
+    let opened: i32 = blocks? |reader|::open_board(check, @mutable board, @mutable plan);
+    let trace: bool8 = opened == 0i32 && |ir|::equal(command, "trace");
     transition {
         opened != 0i32 -> 1i32,
-        |ir|::equal(command, "trace") -> blocks? record(@board, @plan),
-        |io|::arg(3, @mutable extra[..]) != 0 -> |io|::fail("unexpected arguments"),
-        |ir|::equal(command, "check") -> send("ok\n"),
-        |ir|::equal(command, "build") -> {
-            mutable output: [u8; 196616];
-            let n: u64 = |artifact|::encode(@board, @mutable output[..]);
-            send(@output[..n])
-        },
-        |ir|::equal(command, "omega") -> emit_omega(@board, @plan),
-        |ir|::equal(command, "wasm") -> {
-            mutable module: |wasm|::Module;
-            let ok: bool8 = |wasm|::emit(@board, @mutable module);
-            let n: u64 = module.used;
-            match ok && n <= module.bytes.length {
-                true -> send(@module.bytes[..n]),
-                false -> |io|::fail("wasm export failed")
-            }
-        },
-        |ir|::equal(command, "verilog") -> emit_verilog(@board),
-        _ -> |io|::fail("unknown command (see --help)")
+        trace -> blocks? record(@board, @plan),
+        _ -> export_board(command, @board, @plan, check)
     }
 }
 
+machine export_board(
+    command: @[u8],
+    board: @|ir|::Circuit,
+    plan: @|ir|::Plan,
+    check: bool8
+) -> i32
+    reaches |process|::ProcessArguments + |process|::StandardOutput + |process|::StandardError
+{
+    mutable extra: [u8; 1];
+    let status: i32 = match {
+        |io|::arg(3, @mutable extra[..]) != 0 -> |io|::fail("unexpected arguments"),
+        check -> send("ok\n"),
+        |ir|::equal(command, "build") -> emit_circuit(board),
+        |ir|::equal(command, "omega") -> emit_omega(board, plan),
+        |ir|::equal(command, "wasm") -> emit_wasm(board),
+        |ir|::equal(command, "verilog") -> emit_verilog(board),
+        _ -> |io|::fail("unknown command (see --help)")
+    };
+    status
+}
+
 // Keep the large export buffers off the stack while loading a project.
+machine emit_circuit(
+    board: @|ir|::Circuit
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    mutable output: [u8; 196616];
+    let n: u64 = |artifact|::encode(board, @mutable output[..]);
+    send(@output[..n])
+}
+
+machine emit_wasm(
+    board: @|ir|::Circuit
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    mutable module: |wasm|::Module;
+    let ok: bool8 = |wasm|::emit(board, @mutable module);
+    let n: u64 = module.used;
+    transition ok && n <= module.bytes.length {
+        true -> send(@module.bytes[..n]),
+        false -> |io|::fail("wasm export failed")
+    }
+}
+
 machine emit_omega(
     board: @|ir|::Circuit,
     plan: @|ir|::Plan
@@ -123,49 +153,63 @@ machine record(
     reaches |process|::ProcessArguments + |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
     mutable options: |opts|::Options;
+    let status: i32 = |opts|::parse(board, @mutable options);
+    transition status == 0i32 {
+        true -> blocks? load_cartridge(board, plan, @mutable options),
+        false -> 1i32
+    }
+}
+
+machine load_cartridge(
+    board: @|ir|::Circuit,
+    plan: @|ir|::Plan,
+    options: @mutable |opts|::Options
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
     mutable media: [u8; 65537];
+    let n: u64 = match options.rom == 0 {
+        true -> 0,
+        false -> blocks? |io|::file_arg(options.rom, @mutable media[..])
+    };
+    let readable: bool8 = n <= |ir|::MAX_ROM_BYTES && n <= media.length;
+    let fits: bool8 = readable && n == |ir|::rom_size(board);
+    transition {
+        !readable -> |io|::fail("cannot read ROM (max 65536 bytes)"),
+        !fits || (n == 0 && options.rom != 0) -> |io|::fail("ROM size must match the circuit address width"),
+        _ -> blocks? prepare(board, plan, options, @media[..n])
+    }
+}
+
+machine prepare(
+    board: @|ir|::Circuit,
+    plan: @|ir|::Plan,
+    options: @mutable |opts|::Options,
+    media: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
     mutable replay: |session|::Replay;
     mutable pixels: [u16; 65536];
-    transition |opts|::parse(board, @mutable options) {
-        0i32 -> {
-            let n: u64 = match options.rom == 0 {
-                true -> 0,
-                false -> blocks? |io|::file_arg(options.rom, @mutable media[..])
-            };
-            transition {
-                n > |ir|::MAX_ROM_BYTES || n > media.length -> |io|::fail("cannot read ROM (max 65536 bytes)"),
-                n != |ir|::rom_size(board) || (n == 0 && options.rom != 0) -> |io|::fail("ROM size must match the circuit address width"),
-                _ -> {
-                    let request: |window|::Request = |window|::Request {
-                        first: options.first,
-                        limit: options.edges,
-                        history: match options.last == 0 {
-                            true -> options.edges -| options.first,
-                            false -> options.last
-                        },
-                        after: options.after,
-                        condition: options.condition
-                    };
-                    options.edges = |window|::prepare_trace(
-                        board,
-                        plan,
-                        @media[..n],
-                        @options.inputs,
-                        @mutable replay.state,
-                        request,
-                        options.panel.pins,
-                        @mutable pixels[..]
-                    );
-                    transition {
-                        options.edges == 0 -> |io|::fail("cannot prepare trace interval"),
-                        options.viewer == 0 ->
-                            |trace|::run(board, plan, @media[..n], @options.inputs, @mutable replay, options.edges, options.panel, @pixels[..], false),
-                        _ -> blocks? embed(board, plan, @media[..n], @options, @mutable replay, @pixels[..])
-                    }
-                }
-            }
+    let request: |window|::Request = |window|::Request {
+        first: options.first,
+        limit: options.edges,
+        history: match options.last == 0 {
+            true -> options.edges -| options.first,
+            false -> options.last
         },
-        _ -> 1i32
+        after: options.after,
+        condition: options.condition
+    };
+    options.edges = |window|::prepare_trace(board, plan, media, @options.inputs, @mutable replay.state, request, options.panel.pins, @mutable pixels[..]);
+    transition {
+        options.edges == 0 -> |io|::fail("cannot prepare trace interval"),
+        options.viewer == 0 -> |trace|::run(board, plan, media, @options.inputs, @mutable replay, options.edges, options.panel, @pixels[..], false),
+        _ -> blocks? embed(board, plan, media, options, @mutable replay, @pixels[..])
     }
 }
 
@@ -177,10 +221,16 @@ machine slot(
     requires i <= html.length
     terminates by html.length - i
 {
+    let room: bool8 = i <= 131072 && i < html.length && i + 15 <= html.length;
+    let candidate: bool8 = room && html[i] == 105u8;
+    let found: bool8 = match engine {
+        true -> candidate && i + 16 <= html.length && |ir|::equal(@html[i..i + 16], "id=\"engine\">null"),
+        false -> candidate && |ir|::equal(@html[i..i + 15], "id=\"trace\">null")
+    };
     transition {
-        i >= html.length || i > 131072 || i + 15 > html.length -> |io|::ERROR,
-        engine && i + 16 <= html.length && html[i] == 105u8 && |ir|::equal(@html[i..i + 16], "id=\"engine\">null") -> i + 12,
-        !engine && html[i] == 105u8 && |ir|::equal(@html[i..i + 15], "id=\"trace\">null") -> i + 11,
+        !room -> |io|::ERROR,
+        found && engine -> i + 12,
+        found -> i + 11,
         _ -> slot(html, i + 1, engine)
     }
 }
@@ -199,12 +249,12 @@ machine embed(
 {
     mutable html: [u8; 131073];
     let n: u64 = blocks? |io|::file_arg(options.viewer, @mutable html[..]);
-    transition n <= html.length {
+    let status: i32 = match n <= html.length {
         false -> |io|::fail("cannot read viewer template (max 131072 bytes)"),
         true -> {
             let pos: u64 = slot(@html[..n], 0, false);
             let code: u64 = slot(@html[..n], 0, true);
-            transition {
+            match {
                 pos > n || n - pos < 4 -> |io|::fail("missing trace slot in viewer template"),
                 code > n || n - code < 4 || code < pos + 4 -> |io|::fail("missing engine slot in viewer template"),
                 !|io|::write(@html[..pos]) -> |io|::fail("cannot write viewer"),
@@ -214,5 +264,6 @@ machine embed(
                 _ -> send(@html[code + 4..n])
             }
         }
-    }
+    };
+    status
 }
