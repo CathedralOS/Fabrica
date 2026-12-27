@@ -26,6 +26,22 @@ The display shows committed storage after the selected edge. The `screen` signal
 
 To follow a pixel to its source, click the fourth pixel in the second row of the initial heart. RAM selects byte `0x02`. Choose **Go to write at edge 16** to inspect `cpu.a` just before the store. The accumulator holds `0x1C`. At edge 255, selecting that same word points to the new store, while **Data out** still points back to edge 16. The [viewer API](../../source/distribution/viewer/README.md#inspecting-ram) can query both values directly.
 
+## Run the button scenario
+
+Run `make handheld-scenario` with Node.js installed and open **build/handheld-scenario.html**. Choose **Play** to invert the heart. Use **Home** to watch from power-on. The viewer starts on the first complete image and plays at 64 edges per second.
+
+This recording uses the [Omega button script](scenario/button.omg). The script observes the CPU just before each edge. It checks the program counter, opcode and branch destination against the [cartridge layout](addresses.omg).
+
+| Next edge | Observation | Request |
+| ---: | --- | --- |
+| 224 | The firmware polls for a press at address 16. | Press the button. |
+| 513 | The inversion is complete and address 38 polls for release. | Release the button. |
+| 515 | The firmware has returned to address 16. | Finish before taking another step. |
+
+The recorded edges are 0 through 514. The [host](scenario/control.omg) checks the request order and owns the button latch. The browser runs the script and the circuit as separate WebAssembly modules when it opens the page. **Button scenario** appears after the input changes and every signal before and after each edge agree with the original recording. Input edits and live mode then use the regular viewer controls. **Save trace** exports the recording without executable code. The same bytes are in **build/handheld-scenario.ftrace**.
+
+Run `make test-handheld-scenario` to check the generated Omega circuit with the same provider in native code, interpreted source and saved Psi. The [verifier](scenario/verify.omg) checks the expected edges and all 32 picture bytes. The [Wasm tests](../../tests/handheld-scenario.mjs) take a one-instruction detour through spare cartridge space. This moves both button transitions one edge later. They also check the rocket, a blank cartridge and a provider that requests release first.
+
 ## Control the board
 
 At edge 219 choose **Live mode**, then **Run**. The CPU waits in its polling loop until you toggle **button**. At 512 Hz the inversion takes a little over half a second. Leave the input high to see the CPU wait for release at byte address 38. Toggle it low and high again to restore the picture.

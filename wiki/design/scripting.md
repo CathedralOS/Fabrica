@@ -32,7 +32,11 @@ The browser still publishes the checked Wasm adapter as an explicit foreign expo
 
 ### Scenario protocol
 
-Use the [counter](../../samples/counter/counter.fab) protocol for a handheld button next. The hardware host publishes a read-only observation at a completed edge. A script can request one input change or ask to wait until an edge. It never holds a mutable reference to the running simulator.
+The [handheld scenario](../../samples/handheld/README.md#run-the-button-scenario) uses a [closed requirement](../../samples/handheld/interface/scenario.omg) with one reaction. The host supplies the settled CPU instruction and button history, starting at power-on. The provider can wait one edge, request a press or release, or finish. It has no mutable reference to the simulator. The host accepts one ordered press and release before completion and limits the run to 536 edges.
+
+The verifier selects its provider at build time and embeds the cartridge. Native and Psi runs use the generated circuit with persistent RAM. In the standalone page, the script uses Omega’s Wasm backend and the board uses Fabrica’s circuit emitter. The host checks action order before driving the circuit. The browser compares each observation against the reference trace and the action list against the engine input log. The log catches redundant drives even when every signal agrees. A rejected request points to the button declaration through the [signal origin map](components.md#signal-origins). This is the affected board input. A guest crash in the embedded Psi host reports a machine and block in the artifact.
+
+The general interface can extend this bounded protocol with lifecycle operations and waits over longer intervals.
 
 | Direction | Proposed operation | Meaning |
 | --- | --- | --- |
@@ -52,10 +56,11 @@ On Linux x86-64, use a matching Omega installation and a local checkout of Cathe
 ```sh
 make test-host OMEGA_REPO=/path/to/Omega
 build/scenario-host < build/counter/verify/check.psi
+build/scenario-host < build/handheld-scenario/verify/check.psi
 echo $?
 ```
 
-To build just the executable, use `make scenario-host OMEGA_REPO=/path/to/Omega`. Supply one complete Psi program on standard input, then close the stream. The host uses the contained Linux program entry, the interpreter's default load limits, up to 16,384 identities and a 1 MiB declaration buffer. It supplies no arguments or service providers to the guest. The host reads its own options and writes its own diagnostics. The first interpreter event ends the run. Only a normal unit return succeeds. The default provider passes the 32-edge check. The same verifier with the Disabled provider must trap when the expected reset is absent.
+To build just the executable, use `make scenario-host OMEGA_REPO=/path/to/Omega`. Supply one complete Psi program on standard input, then close the stream. The host uses the contained Linux program entry, the interpreter's default load limits, up to 16,384 identities and a 1 MiB declaration buffer. It supplies no arguments or service providers to the guest. The host reads its own options and writes its own diagnostics. The first interpreter event ends the run. Only a normal unit return succeeds. The default provider passes the 32-edge check. The same verifier with the Disabled provider must trap when the expected reset is absent. The handheld verifier checks all 515 edges and traps if the provider requests release before pressing the button.
 
 | Exit | Meaning |
 | ---: | --- |
@@ -148,7 +153,7 @@ Fabrica already emits [WebAssembly from checked circuits](trace.md). Also build 
 ## Delivery order
 
 1. **Omega hosting library.** Native Omega host, independent script, shared interface, typed export call, one optional host import, bounded resume and shutdown. Prove that wrong bindings fail before the first guest effect. Keep host-generated adapters and the interpreter behind the same public API for desktop and headless consumers.
-2. **Fabrica scenario.** Run the reset trace above from source and saved Psi. Repeat with a handheld input. Verify replay and source locations on rejected commands. Store scenario recordings using Omega Wire CompactBinary.
+2. **Fabrica scenarios.** The counter and handheld exercise build-time selection, source and saved Psi. Keep the existing Omega Wire CompactBinary trace and engine input log as comparison points when moving to independently loaded providers. Link rejected commands to their script source when that evidence is available.
 3. **Description-only inspector.** Compile the host once. Load a previously unseen component with a retained action and a private helper. Display the authorized description from saved Psi without starting an instance. Compare against the producer's selected descriptors.
 4. **Checked interactive actions.** Add a deliberately exported data-only adapter. Test inaccessible actions, rejected domains, stale selections, pending host responses and replacement during active calls. Keep per-component restart as the default until a migration contract exists.
 

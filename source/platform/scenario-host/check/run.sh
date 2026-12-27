@@ -40,6 +40,8 @@ check_crash() {
 
 expect "$counter" 0 ''
 expect build/flashlight/verify/check.psi 0 ''
+expect build/handheld-scenario/verify/check.psi 0 ''
+check_crash build/handheld-scenario/rejected.psi Trap
 expect "$counter" 0 '' --psi-work-budget 18446744073709551615
 usage='^usage: scenario-host'
 expect /dev/null 11 "$usage" --unknown
@@ -97,4 +99,4 @@ for units in 1 2 3 4 5 6 7 8; do
     esac
 done
 test "$operation_seen" = yes && test "$edge_seen" = yes || exit 1
-echo "Native Psi host passed counter, flashlight, input, authority, crash site and budget checks"
+echo "Native Psi host passed counter, handheld, flashlight, input, authority, crash site and budget checks"
