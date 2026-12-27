@@ -20,9 +20,19 @@ A script may generate geometry at evaluation time, implement an event-driven per
 
 ## The first application
 
-The [counter scenario](../../samples/counter/README.md) now runs as native code, interpreted source and saved Psi, with an offline browser preview built using Omega’s WebAssembly backend. The [native host](../../source/platform/scenario-host/main.omg) also loads and executes the saved verifier through the Omega interpreter package. The verifier owns the simulation for the entire run. A typed callback into a host-owned simulation is the next boundary.
+The [counter scenario](../../samples/counter/README.md) now runs as native code, interpreted source and saved Psi, with an offline browser preview built using Omega’s WebAssembly backend. The [native host](../../source/platform/scenario-host/main.omg) also loads and executes the saved verifier through the Omega interpreter package. The verifier owns the simulation for the entire run. It and the browser adapter call the same [typed requirement](../../samples/counter/interface/scenario.omg). Build selects the provider for each target. This tests the interface and both consumers before we move provider selection into a running host.
 
-Start on the [counter](../../samples/counter/counter.fab), then use the same protocol for a handheld button. The hardware host publishes a read-only observation at a completed edge. A script can request one input change or ask to wait until an edge. It never holds a mutable reference to the running simulator.
+### From build-time selection to independent loading
+
+Keep the interface in its own package. A replacement must satisfy the same requirement even if a new type has identical fields. Rebuild neither the adapter nor the circuit to execute an independently loaded script. Check the exported requirement and its authority before the first call, then pass the observation and settings as values. The simulation applies the command only after a normal return.
+
+The current Psi loader runs a program entry. A supplier library exported with `Build::export_provider` has a provider table and can lack a selected machine entry. The interpreter's record launcher expects a bound callable. Binding needs to resolve the checked export through the admitted component description. Picking the first machine or matching a display name would bypass that contract.
+
+The browser still publishes the checked Wasm adapter as an explicit foreign export. [Omega #29350](https://github.com/CathedralOS/Omega/issues/29350) tracks missing provider exports and the decision on their public names.
+
+### Scenario protocol
+
+Use the [counter](../../samples/counter/counter.fab) protocol for a handheld button next. The hardware host publishes a read-only observation at a completed edge. A script can request one input change or ask to wait until an edge. It never holds a mutable reference to the running simulator.
 
 | Direction | Proposed operation | Meaning |
 | --- | --- | --- |
@@ -35,7 +45,9 @@ One shared closed requirement suffices. Start with a single reaction operation a
 
 ### Run the native host
 
-On Linux x86-64, use an Omega installation and a local checkout of CathedralOS/Omega containing [cb4f63542dae](https://github.com/CathedralOS/Omega/tree/cb4f63542dae). The [build script](../../source/platform/scenario-host/build.sh) stages that revision's interpreter and its dependencies under `TMPDIR` because those packages live outside the installed SDK. It leaves the checkout untouched. Only the build needs the checkout.
+Use a **Psi 329** producer for this test. The pinned interpreter reads format 329 with vocabulary 143. The Rust compiler [before the page format change](https://github.com/CathedralOS/Omega/tree/557d1a9d798) writes those markers. [Omega #29208](https://github.com/CathedralOS/Omega/pull/29208) introduced format 330 with packed pages. A 330 artifact passes in a matching CLI and returns status 3 in the current embedded host. Changing a header cannot convert the payload. The browser and `make test-counter` do not depend on this pinned interpreter.
+
+On Linux x86-64, use a matching Omega installation and a local checkout of CathedralOS/Omega containing [cb4f63542dae](https://github.com/CathedralOS/Omega/tree/cb4f63542dae). The [build script](../../source/platform/scenario-host/build.sh) stages that revision's interpreter and its dependencies under `TMPDIR` because those packages live outside the installed SDK. It leaves the checkout untouched. Only the build needs the checkout.
 
 ```sh
 make test-host OMEGA_REPO=/path/to/Omega
@@ -43,7 +55,7 @@ build/scenario-host < build/counter/verify/check.psi
 echo $?
 ```
 
-To build just the executable, use `make scenario-host OMEGA_REPO=/path/to/Omega`. Supply one complete Psi program on standard input, then close the stream. The host uses the contained Linux program entry, the interpreter's default load limits, up to 16,384 identities and a 1 MiB declaration buffer. It supplies no arguments or service providers. The first interpreter event ends the run. Only a normal unit return succeeds.
+To build just the executable, use `make scenario-host OMEGA_REPO=/path/to/Omega`. Supply one complete Psi program on standard input, then close the stream. The host uses the contained Linux program entry, the interpreter's default load limits, up to 16,384 identities and a 1 MiB declaration buffer. It supplies no arguments or service providers. The first interpreter event ends the run. Only a normal unit return succeeds. The default provider passes the 32-edge check. The same verifier with the Disabled provider must trap when the expected reset is absent.
 
 | Exit | Meaning |
 | ---: | --- |

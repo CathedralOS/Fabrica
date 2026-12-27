@@ -40,6 +40,7 @@ async function test(page, html) {
   assert.equal(await text('position'), '8 / 31');
   await page.locator('summary').click();
   assert.match(await page.locator('pre').first().textContent(), /machine request_reset/);
+  assert.equal(await text('interface-source'), readFileSync('samples/counter/interface/scenario.omg', 'utf8'));
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   assert.deepEqual(errors, []);
 }
