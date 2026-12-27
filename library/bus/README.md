@@ -131,7 +131,7 @@ Reset cancels a pending read and suppresses writes. The memory keeps previously 
 
 ## GBA interrupt registers
 
-[GbaInterrupts](gba_irq.fab) collects up to 14 interrupt sources on a 16-bit bus. The [Thumb board](../../samples/thumb/board.fab) connects the overflow requests from [four timers](../timing/README.md#gba-timers) to bits 3–6. The other ten sources are tied low.
+[GbaInterrupts](gba_irq.fab) collects up to 14 interrupt sources on a 16-bit bus. The [Thumb board](../../samples/thumb/board.fab) connects [VBlank, HBlank and line match](../video/README.md#display-status-and-interrupt-requests) to bits 0–2 and overflow requests from [four timers](../timing/README.md#gba-timers) to bits 3–6. The other seven sources are tied low.
 
 ```text
 instance irq interrupts.GbaInterrupts reset cpu.address cpu.byte cpu.data commit requests

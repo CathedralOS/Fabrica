@@ -16,7 +16,9 @@ Open **`build/thumb.html`** in a current browser. Choose **Live mode** and **Run
 
 Open **`build/thumb_key.html`** to start with the picture already on screen. [Follow the keypad load](samples/thumb/README.md#trace-one-key-press) through two calls, [inspect the saved registers in work RAM](samples/thumb/README.md#follow-the-two-returns), then [pause halfway through a four-pixel store](samples/thumb/README.md#inspect-a-four-pixel-store).
 
-Open **`build/scope.html`** to run a [second Thumb cartridge](samples/thumb/scope.md). Timer 0 sets the sampling rate as the CPU plots the other three counters on the LCD. Press **X** to change the divider or open **`build/scope_frame.html`** to see the completed plot.
+Open **`build/road.html`** to watch a Thumb program [draw a moving road two lines ahead of the LCD](samples/thumb/road.md). Choose **Live mode** and **Run**. Hold **D** for the right lane and **X** for boost. Open **`build/road_frame.html`** to follow the VBlank request and keypad read.
+
+Open **`build/scope.html`** to run a [timer cartridge](samples/thumb/scope.md). Timer 0 sets the sampling rate as the CPU plots the other three counters on the LCD. Press **X** to change the divider or open **`build/scope_frame.html`** to see the completed plot.
 
 Choose **Save trace** to keep the [recent live history](source/distribution/viewer/README.md#saving-a-recording) as a binary `.ftrace` file. Drag it onto any current Fabrica viewer to inspect the same inputs, waveforms and pixels offline.
 

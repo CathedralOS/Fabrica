@@ -12,6 +12,8 @@
 | `visible`, `pixel` | Visible region and one pulse on the last clock of each visible dot. |
 | `hblank`, `vblank`, `match` | Status flags for clocks 1006–1231, lines 160–226 and equality with `compare`. |
 | `frame` | One pulse on the final clock of line 227. |
+| `next_clock`, `next_line` | Counter values that will be loaded on this edge. |
+| `hstart`, `height` | Timing constants 1006 and 160. |
 
 Reset suppresses `visible`, `pixel` and `frame` immediately. It returns both counters to zero on the edge. The three status flags always follow the current counters.
 
@@ -19,7 +21,35 @@ Reset suppresses `visible`, `pixel` and `frame` immediately. It returns both cou
 
 [Framebuffer240x160](framebuffer.fab) combines the scanner with a 65,536-word synchronous video RAM. Connect `reset`, a 16-bit word `address`, 15-bit BGR555 `data` and a one-bit `write` in that order. Reset restarts scanning and suppresses writes while preserving RAM. The [lake example](../../samples/framebuffer/README.md) uses the rising edge of `vblank` to begin each redraw.
 
-Each visible dot reads address `240 × line + dot`. The read address remains stable for four clocks. The panel samples the registered `color` when `pixel` is high, one clock after the third read. A write on that third clock produces the old word for the current pixel. The component also exports `read`, `frame`, `vblank`, `dot` and `line`. Only the first 38,400 words are visible. The write port can reach the entire bank.
+Each visible dot reads address `240 × line + dot`. The read address remains stable for four clocks. The panel samples the registered `color` when `pixel` is high, one clock after the third read. A write on that third clock produces the old word for the current pixel. The component also exports `read`, `frame`, `hblank`, `vblank`, `dot`, `line` and `next_line`. Its one-bit outputs `hstart` and `vstart` pulse on entry into horizontal and vertical blanking. Only the first 38,400 words are visible. The write port can reach the entire bank.
+
+## Display status and interrupt requests
+
+[GbaDisplayStatus](gba_status.fab) exposes the LCD timing registers on a 16-bit bus. Connect the raw 32-bit byte address and assert `write` for each accepted store. The timing pins below come from a [Framebuffer240x160](framebuffer.fab) instance named `screen`.
+
+```text
+use ../../library/video/gba_status.fab as video
+instance lcd video.GbaDisplayStatus reset address byte data write screen.line screen.next_line screen.hblank screen.vblank screen.hstart screen.vstart
+```
+
+`mapped` is high from `0x04000004` through `0x04000007`. The 16-bit `value` returns the aligned halfword even at an odd address. Unmapped reads return zero. A byte store uses the low eight bits of `data` and updates the lane selected by address bit 0.
+
+| Address | Register | Read and write behavior |
+| --- | --- | --- |
+| `0x04000004` | DISPSTAT | `status` exposes the three live flags in bits 0–2, interrupt enables in bits 3–5 and the eight-bit `compare` target in bits 8–15. Only bits in `0xFF38` are writable. |
+| `0x04000006` | VCOUNT | The current line number, zero-extended to 16 bits. Writes have no effect. |
+
+The three bits of `requests` pulse before the edge that changes the corresponding flag. An interrupt controller can latch each event on that edge.
+
+| Flag and request bit | Enable bit | Event |
+| ---: | ---: | --- |
+| 0 | 3 | `vstart` enters VBlank on line 160. |
+| 1 | 4 | `hstart` enters HBlank at clock 1006 of each line. |
+| 2 | 5 | A mismatch becomes a match between the line number and the compare target. |
+
+The comparison uses both the upcoming line and any accepted target write. Writing the current line number midway through a line can therefore request an interrupt. All three events use the enables held before the edge. Enabling an interrupt while its flag is already high causes no request. Synchronous reset suppresses requests and clears the writable bits. Live flags continue to reflect the timing inputs.
+
+The [road cartridge](../../samples/thumb/road.md) uses all three requests to draw while scanning.
 
 ## Alpha blending
 

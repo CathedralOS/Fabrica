@@ -451,6 +451,23 @@ def main():
     thumb_core(tools)
     thumb_cartridge(tools)
     timer_cartridge(tools)
+    display_interrupts(tools)
+
+
+def display_interrupts(tools):
+    # Enable all sources, matching line 160. Clear enables with a byte
+    # store on the edge entering VBlank, then read VCOUNT.
+    compare(tools, ROOT / "tests/gba_status.fab", None, 197136, [
+        (0, "write", 1), (0, "address", 0x04000004), (0, "data", 0xa038),
+        (1, "write", 0), (197119, "write", 1), (197119, "byte", 1),
+        (197119, "data", 0), (197120, "write", 0), (197121, "address", 0x04000006),
+    ], first=196880)
+    # Follow the split at line 62, stall the first HBlank acknowledgement,
+    # then check every video store through the end of the first road row.
+    thumb = ROOT / "samples/thumb"
+    compare(tools, thumb / "board.fab", thumb / "road.rom", 78048, [
+        (77394, "stall", 1), (77403, "stall", 0),
+    ], first=76376)
 
 
 def timer_cartridge(tools):

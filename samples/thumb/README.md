@@ -6,7 +6,7 @@ The cartridge checks its work RAM, reads a compressed picture from ROM, writes 3
 
 ![The startup screen and keypad load at edge 478018.](boot.png)
 
-The same board can [plot its four hardware timers](scope.md) with a different cartridge.
+Two more cartridges use the same board to [plot its four hardware timers](scope.md) and [draw a road during each scan](road.md).
 
 ## Run it
 
@@ -129,7 +129,8 @@ Each run is a 16-bit count and a 16-bit color, both little-endian. A zero word e
 | --- | --- |
 | `03000000–03007FFF` | Read or write work RAM. Reads and byte writes take two clocks. Halfword writes take one. |
 | `04000000–04000001` | Read or write display control. A byte write preserves the other byte. The board samples pixels only for `0403`, mode 3 with BG2 enabled. |
-| `04000006–04000007` | Read the current LCD line, 0–227. |
+| `04000004–04000005` | Read live [LCD flags](../../library/video/README.md#display-status-and-interrupt-requests) and configure interrupt enables and the compare line (DISPSTAT). |
+| `04000006–04000007` | Read the current LCD line, 0–227 (VCOUNT). |
 | `04000100–0400010F` | Read counts and configure the [four timers](../../library/timing/README.md#gba-timers). |
 | `04000130–04000131` | Read the active-low keypad. X drives the A button on bit 0. D drives Right on bit 4. The other eight buttons stay released. |
 | `04000200–04000203`, `04000208–04000209` | Read or write [IE, IF and IME](../../library/bus/README.md#gba-interrupt-registers). |
