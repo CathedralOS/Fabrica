@@ -42,6 +42,8 @@ The recorded edges are 0 through 514. The [host](scenario/control.omg) checks th
 
 Run `make test-handheld-scenario` to check the generated Omega circuit with the same provider in native code, interpreted source and saved Psi. The [verifier](scenario/verify.omg) checks the expected edges and all 32 picture bytes. The [Wasm tests](../../tests/handheld-scenario.mjs) take a one-instruction detour through spare cartridge space. This moves both button transitions one edge later. They also check the rocket, a blank cartridge and a provider that requests release first.
 
+Use `make handheld-component` to [export the button script](scenario/component_build.omg) without the verifier, cartridge or board. [Inspect the export](../../wiki/design/scripting.md#export-the-scripts) in `build/handheld-scenario/component.psi`. The playable example still selects the script when it builds.
+
 ## Control the board
 
 At edge 219 choose **Live mode**, then **Run**. The CPU waits in its polling loop until you toggle **button**. At 512 Hz the inversion takes a little over half a second. Leave the input high to see the CPU wait for release at byte address 38. Toggle it low and high again to restore the picture.

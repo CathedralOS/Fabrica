@@ -72,11 +72,37 @@ check-format:
 COUNTER = samples/counter
 SCENARIO = $(COUNTER)/scenario
 COUNTER_OUT = build/counter
+BUTTON = $(HANDHELD)/scenario
+BUTTON_OUT = build/handheld-scenario
+
+.PHONY: scenario-components counter-interface handheld-interface counter-component handheld-component
+scenario-components: counter-component handheld-component
+
+# A local package's identity includes its location. Stage each interface once
+# for the independent supplier, the verifier and the browser adapter.
+counter-interface:
+	mkdir -p $(COUNTER_OUT)/interface
+	cp $(COUNTER)/interface/*.omg $(COUNTER_OUT)/interface/
+
+handheld-interface:
+	mkdir -p $(BUTTON_OUT)/interface
+	cp $(HANDHELD)/interface/*.omg $(BUTTON_OUT)/interface/
+
+counter-component: counter-interface
+	mkdir -p $(COUNTER_OUT)/component
+	cp $(SCENARIO)/scenario.omg $(COUNTER_OUT)/component/
+	cp $(SCENARIO)/component_build.omg $(COUNTER_OUT)/component/build.omg
+	"$(OMEGA)" --target linux_x86_64 --emit-psi $(COUNTER_OUT)/component.psi $(COUNTER_OUT)/component/build.omg
+
+handheld-component: handheld-interface
+	mkdir -p $(BUTTON_OUT)/component
+	cp $(HANDHELD)/addresses.omg $(BUTTON)/button.omg $(BUTTON_OUT)/component/
+	cp $(BUTTON)/component_build.omg $(BUTTON_OUT)/component/build.omg
+	"$(OMEGA)" --target linux_x86_64 --emit-psi $(BUTTON_OUT)/component.psi $(BUTTON_OUT)/component/build.omg
 
 # Stage the generated source beside each independent Omega build root.
-counter-preview: all
-	mkdir -p $(COUNTER_OUT)/verify $(COUNTER_OUT)/probe $(COUNTER_OUT)/scenario $(COUNTER_OUT)/interface
-	cp $(COUNTER)/interface/*.omg $(COUNTER_OUT)/interface/
+counter-preview: all counter-interface
+	mkdir -p $(COUNTER_OUT)/verify $(COUNTER_OUT)/probe $(COUNTER_OUT)/scenario
 	cp $(SCENARIO)/probe_build.omg $(COUNTER_OUT)/probe/build.omg
 	cp $(SCENARIO)/scenario_build.omg $(COUNTER_OUT)/scenario/build.omg
 	cp $(SCENARIO)/verify_build.omg $(COUNTER_OUT)/verify/build.omg
@@ -90,7 +116,7 @@ counter-preview: all
 	"$(OMEGA)" build --target wasm32_freestanding --build-dir $(COUNTER_OUT)/scenario/out $(COUNTER_OUT)/scenario/build.omg
 	node $(COUNTER)/publish.mjs $(COUNTER_OUT) > build/counter.html
 
-test-counter: counter-preview
+test-counter: counter-preview counter-component
 	"$(OMEGA)" build --target linux_x86_64 --build-dir $(COUNTER_OUT)/verify/out $(COUNTER_OUT)/verify/build.omg
 	$(COUNTER_OUT)/verify/out/omega-program
 	"$(OMEGA)" run $(COUNTER_OUT)/verify/build.omg
@@ -99,14 +125,10 @@ test-counter: counter-preview
 	node tests/counter.mjs $(FABRICA) $(COUNTER_OUT)
 	node tests/counter-binding.mjs "$(OMEGA)" $(COUNTER_OUT)
 
-BUTTON = $(HANDHELD)/scenario
-BUTTON_OUT = build/handheld-scenario
-
 .PHONY: handheld-scenario test-handheld-scenario
 
-handheld-scenario: all
-	mkdir -p $(BUTTON_OUT)/interface $(BUTTON_OUT)/browser $(BUTTON_OUT)/verify
-	cp $(HANDHELD)/interface/*.omg $(BUTTON_OUT)/interface/
+handheld-scenario: all handheld-interface
+	mkdir -p $(BUTTON_OUT)/browser $(BUTTON_OUT)/verify
 	cp $(HANDHELD)/addresses.omg $(BUTTON)/button.omg $(BUTTON)/control.omg $(BUTTON_OUT)/browser/
 	cp $(BUTTON)/browser_build.omg $(BUTTON_OUT)/browser/build.omg
 	$(FABRICA) origins $(HANDHELD)/board.fab > $(BUTTON_OUT)/board.fso
@@ -114,7 +136,7 @@ handheld-scenario: all
 	"$(OMEGA)" build --target wasm32_freestanding --build-dir $(BUTTON_OUT)/browser/out $(BUTTON_OUT)/browser/build.omg
 	node $(BUTTON)/publish.mjs $(FABRICA) $(BUTTON_OUT) $(HANDHELD)/board.fab $(HANDHELD)/program.rom
 
-test-handheld-scenario: handheld-scenario
+test-handheld-scenario: handheld-scenario handheld-component
 	cp $(HANDHELD)/addresses.omg $(BUTTON)/button.omg $(BUTTON)/control.omg $(BUTTON)/verify.omg $(BUTTON_OUT)/verify/
 	cp $(BUTTON)/verify_build.omg $(BUTTON_OUT)/verify/build.omg
 	$(FABRICA) omega $(HANDHELD)/board.fab > $(BUTTON_OUT)/verify/handheld.omg

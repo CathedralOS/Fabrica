@@ -34,8 +34,10 @@ assert.deepEqual(blink, Uint8Array.of(...header, 0, 1, 1, 1, 2, 0, 3, 9,
 assert.equal(native(blink), 'Verified 3 steps. Selected step 2, observation 30.\n');
 const explain = (bytes) => native(bytes, 0, ['--explain']);
 assert.match(explain(blink), /LED on.*Step 2.*Slot 1 Hold.*Pin high[.]\nIncoming pin from Step 1.*Slot 0 Set/);
-assert.match(native(blink, 3, ['--explain', 'extra']), /Usage/);
-assert.match(native(blink, 3, ['--invalid']), /Usage/);
+// Invalid arguments exit before reading stdin. Sending a recording here
+// races the child's exit and can make spawnSync report EPIPE.
+assert.match(native(undefined, 3, ['--explain', 'extra']), /Usage/);
+assert.match(native(undefined, 3, ['--invalid']), /Usage/);
 const held = run.explainLed();
 assert.ok(Object.isFrozen(held) && Object.isFrozen(held.cause) && Object.isFrozen(held.prior));
 assert.equal(held.lit, true);

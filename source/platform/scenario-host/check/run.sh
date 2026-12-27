@@ -41,6 +41,9 @@ check_crash() {
 expect "$counter" 0 ''
 expect build/flashlight/verify/check.psi 0 ''
 expect build/handheld-scenario/verify/check.psi 0 ''
+# A supplier has a callable export but no program entry.
+expect build/counter/component.psi 4 '^missing Linux x86-64 program entry$'
+expect build/handheld-scenario/component.psi 4 '^missing Linux x86-64 program entry$'
 check_crash build/handheld-scenario/rejected.psi Trap
 expect "$counter" 0 '' --psi-work-budget 18446744073709551615
 usage='^usage: scenario-host'

@@ -28,6 +28,8 @@ The [interface package](interface/scenario.omg) defines one operation, `Scenario
 
 The [verifier build](scenario/verify_build.omg) and [browser build](scenario/scenario_build.omg) each select [ResetAtThreshold](scenario/scenario.omg) with `Build::select_provider`. Neither consumer imports the concrete script. The [Disabled provider](scenario/disabled.omg) implements the same interface and never requests a reset. The binding test swaps providers at build time while keeping the consumers unchanged.
 
+Run `make counter-component` to [export the provider](scenario/component_build.omg) alone. Inspect `build/counter/component.psi` with [these commands](../../wiki/design/scripting.md#export-the-scripts). The binding test also exports `Disabled` against the same interface.
+
 ## What executes
 
 The build stages source files under `build/counter/` so the generated evaluator stays out of version control. Edit [scenario.omg](scenario/scenario.omg) or [counter.fab](counter.fab), then rebuild.

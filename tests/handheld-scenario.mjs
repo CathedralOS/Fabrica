@@ -2,11 +2,14 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync, mkdtempSync, rmSync, copyFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { checkComponent } from './scenario-component.mjs';
 import wire from './wire.cjs';
 import origins from '../source/distribution/inspector/origins.js';
 import runner from '../samples/handheld/scenario/run.js';
 
 const [omega, cli, root] = process.argv.slice(2);
+checkComponent(omega, join(root, 'component.psi'), join(root, 'verify/check.psi'),
+  'InvertPicture', 'react', ['Observation']);
 const image = 'samples/handheld/program.rom';
 const board = 'samples/handheld/board.fab';
 const rom = readFileSync(image);
