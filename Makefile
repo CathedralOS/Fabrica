@@ -57,9 +57,17 @@ LIFE_DRIVES = --edges 96 --set 32 pause 1 --set 48 pause 0 --set 76 reset 1 --se
 PACKAGES = circuit compiler/source-to-circuit simulation platform/session platform/trace platform/projects \
     compiler/circuit-to-omega compiler/circuit-to-rtl compiler/circuit-to-wasm
 
-.PHONY: all cartridges demo test test-viewer compare-omega compare-rtl
+.PHONY: all format check-format cartridges demo test test-viewer compare-omega compare-rtl
 all:
 	"$(OMEGA)" build --target linux_x86_64 --build-dir build build.omg
+
+OMEGA_SOURCES = build.omg source samples
+
+format:
+	"$(OMEGA)" source format $(OMEGA_SOURCES)
+
+check-format:
+	"$(OMEGA)" source format --check $(OMEGA_SOURCES)
 
 cartridges:
 	"$(OMEGA)" build --target linux_x86_64 --build-dir build/cartridges $(HANDHELD)/build.omg
