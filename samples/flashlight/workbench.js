@@ -18,7 +18,14 @@ function start(deviceBytes, directBytes) {
   const outline = createOutliner($('outline'), [root], select);
   const details = createDetails($('details'), dispatch);
   const diagram = createSchematic($('diagram'), project, (id) => select(id, false));
-  const scene = createScene($('scene'), pick);
+  const scene = createScene($('scene'), pick, (flying, speed, keys) => {
+    $('shortcuts').hidden = flying;
+    $('flight').hidden = !flying;
+    if (!flying) return;
+    text('speed', 'Wheel · ' + Number(speed.toFixed(2)) + '×');
+    for (const key of $('flight').querySelectorAll('kbd'))
+      key.classList.toggle('active', keys.has(key.textContent.toLowerCase()));
+  });
   let locked = false,
     notice = '';
   let cursor = -1,

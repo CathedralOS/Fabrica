@@ -65,11 +65,20 @@ async function test(page, html) {
     await click('home');
   }
   await page.mouse.move(x, y);
+  assert.ok(await el('shortcuts').isVisible());
+  await page.keyboard.press('w');
+  assert.ok((await frame()).equals(first));
   await page.mouse.down({ button: 'right' });
+  assert.ok(await el('flight').isVisible());
+  await page.mouse.wheel(0, -120);
+  await page.waitForFunction(() => document.getElementById('speed').textContent.includes('1.41'));
+  assert.ok((await frame()).equals(first), 'wheel changes fly speed without moving the camera');
   await page.keyboard.down('w');
+  assert.equal(await page.locator('#flight .active').textContent(), 'W');
   await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
   await page.mouse.up({ button: 'right' });
   await page.keyboard.up('w');
+  assert.ok(await el('flight').isHidden());
   assert.ok(!(await frame()).equals(first));
   await click('home');
   assert.ok((await frame()).equals(first));
@@ -122,6 +131,7 @@ async function test(page, html) {
   assert.match(await text('reason'), /rear cell removed, front cell reversed/);
   await click('circuit');
   assert.equal(await scope(), 'supply');
+  assert.ok(await el('shortcuts').isHidden());
   await page.locator('[data-crumb="flashlight"]').click();
   assert.equal(await scope(), 'flashlight');
   await page.locator('#diagram [data-part="controller"]').first().click();

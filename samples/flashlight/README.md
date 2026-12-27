@@ -18,16 +18,19 @@ The **Outliner** lists the component instances. Search by name, use the arrow ke
 
 | Gesture | Action |
 | --- | --- |
-| Right drag | Look around |
+| Right drag | Look around continuously where pointer lock is available |
+| Hold right button and scroll | Adjust flight speed |
+| Hold right button and use R or F | Move up or down relative to the camera |
+| Hold right button and use Z or C | Widen or narrow the field of view until release |
 | Hold right button and use W A S D, Q or E | Fly, descend or rise |
 | Left drag | Turn and move forward or back |
-| Middle drag | Pan |
+| Middle drag or left and right together | Pan |
 | Alt + left drag | Orbit the pivot |
 | Wheel or Alt + right drag | Dolly |
 | F | Frame the selection from the viewport or focused tree |
 | Touch drag or pinch | Orbit or zoom |
 
-Use the home icon to reset the camera. **X-ray** and **Explode** reveal internal parts without moving any simulated contact. **Controls** lists the gestures in the preview.
+Hold the right mouse button over the assembly to fly. The viewport shows the current speed and highlights movement keys. Release the button to stop flying. Use the home icon to reset the camera. **X-ray** and **Explode** reveal internal parts without moving any simulated contact. **Controls** lists the gestures in the preview.
 
 ## Follow a power loss
 
