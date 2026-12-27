@@ -99,6 +99,33 @@ test-counter: counter-preview
 	node tests/counter.mjs $(FABRICA) $(COUNTER_OUT)
 	node tests/counter-binding.mjs "$(OMEGA)" $(COUNTER_OUT)
 
+BUTTON = $(HANDHELD)/scenario
+BUTTON_OUT = build/handheld-scenario
+
+.PHONY: handheld-scenario test-handheld-scenario
+
+handheld-scenario: all
+	mkdir -p $(BUTTON_OUT)/interface $(BUTTON_OUT)/browser $(BUTTON_OUT)/verify
+	cp $(HANDHELD)/interface/*.omg $(BUTTON_OUT)/interface/
+	cp $(HANDHELD)/addresses.omg $(BUTTON)/button.omg $(BUTTON)/control.omg $(BUTTON_OUT)/browser/
+	cp $(BUTTON)/browser_build.omg $(BUTTON_OUT)/browser/build.omg
+	$(FABRICA) origins $(HANDHELD)/board.fab > $(BUTTON_OUT)/board.fso
+	$(FABRICA) wasm $(HANDHELD)/board.fab > $(BUTTON_OUT)/direct.wasm
+	"$(OMEGA)" build --target wasm32_freestanding --build-dir $(BUTTON_OUT)/browser/out $(BUTTON_OUT)/browser/build.omg
+	node $(BUTTON)/publish.mjs $(FABRICA) $(BUTTON_OUT) $(HANDHELD)/board.fab $(HANDHELD)/program.rom
+
+test-handheld-scenario: handheld-scenario
+	cp $(HANDHELD)/addresses.omg $(BUTTON)/button.omg $(BUTTON)/control.omg $(BUTTON)/verify.omg $(BUTTON_OUT)/verify/
+	cp $(BUTTON)/verify_build.omg $(BUTTON_OUT)/verify/build.omg
+	$(FABRICA) omega $(HANDHELD)/board.fab > $(BUTTON_OUT)/verify/handheld.omg
+	node $(BUTTON)/prepare.mjs $(BUTTON_OUT) $(HANDHELD)/program.rom
+	"$(OMEGA)" build --target linux_x86_64 --build-dir $(BUTTON_OUT)/verify/out $(BUTTON_OUT)/verify/build.omg
+	$(BUTTON_OUT)/verify/out/omega-program
+	"$(OMEGA)" run $(BUTTON_OUT)/verify/build.omg
+	"$(OMEGA)" --emit-psi $(BUTTON_OUT)/verify/check.psi $(BUTTON_OUT)/verify/build.omg
+	"$(OMEGA)" run $(BUTTON_OUT)/verify/check.psi
+	node tests/handheld-scenario.mjs "$(OMEGA)" $(FABRICA) $(BUTTON_OUT)
+
 FLASHLIGHT = samples/flashlight
 FLASHLIGHT_OUT = build/flashlight
 
@@ -152,7 +179,7 @@ test-flashlight: flashlight-preview flashlight-replay
 scenario-host:
 	OMEGA="$(OMEGA)" OMEGA_REPO="$(OMEGA_REPO)" sh source/platform/scenario-host/build.sh
 
-test-host: test-counter test-flashlight scenario-host
+test-host: test-counter test-handheld-scenario test-flashlight scenario-host
 	OMEGA="$(OMEGA)" sh source/platform/scenario-host/check/run.sh
 
 cartridges:
@@ -304,12 +331,13 @@ test: all cartridges
 	    "$(OMEGA)" build --compare-tests --target linux_x86_64 --build-dir "build/tests/$$package" "source/$$package/build.omg"; \
 	done
 
-test-viewer: demo test-counter test-flashlight
+test-viewer: demo test-counter test-handheld-scenario test-flashlight
 	node tests/inspector.cjs
 	node tests/flashlight.cjs build/flashlight.html
 	node tests/flashlight-replay.cjs build/flashlight.html
 	node tests/trackpad.cjs build/flashlight.html
 	node tests/counter.cjs build/counter.html
+	node tests/handheld-scenario.cjs $(BUTTON_OUT)
 	FABRICA="$(FABRICA)" node tests/viewer.cjs
 	node tests/breakpoints.cjs build/sprites.html $(FABRICA)
 	node tests/sprites.cjs build/sprites.html
