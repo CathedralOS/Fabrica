@@ -1,3 +1,5 @@
+use diagnostics.omg as diag;
+use arguments.omg;
 use {system}/virtual_memory/virtual_memory.omg as vm;
 use {system}/virtual_memory/pages.omg;
 use {system}/console/console.omg;
@@ -47,18 +49,19 @@ machine read_artifact(
 }
 
 machine execute(
+    budget: u64,
     space: @mutable Workspace,
     vm_state: @mutable |st|::InterpreterState,
     catalog_bufs: @mutable |st|::CatalogBuffers
-) -> i32
+) -> |diag|::Outcome
     blocks?
     terminates?
     reaches |process|::StandardInput + |vm|::OsPageMemory
 {
     let length: u64 = blocks? read_artifact(@mutable space.artifact[..], 0);
     let invalid: bool8 = length == 0 || length >= space.artifact.length;
-    let code: i32 = match invalid {
-        true -> 2i32,
+    let code: |diag|::Outcome = match invalid {
+        true -> |diag|::Outcome::Input,
         false -> {
             // A contained program gets no CLI arguments, providers or resumption.
             let spans: [|views|::FieldSpan; 0] = [];
@@ -72,7 +75,7 @@ machine execute(
                 "",
                 @spans[..],
                 "",
-                10000000,
+                budget,
                 @mutable space.identities[..],
                 @mutable space.scratch[..],
                 @mutable space.metadata,
@@ -82,17 +85,7 @@ machine execute(
                 @bindings[..],
                 vm_state
             );
-            match result {
-                |engine|::RunEvent::CompleteUnit -> 0i32,
-                |engine|::RunEvent::InvalidArtifact -> 3i32,
-                |engine|::RunEvent::NoTargetEntry -> 4i32,
-                |engine|::RunEvent::SynchronizationRefused -> 5i32,
-                |engine|::RunEvent::Crashed { cause as _ } -> 6i32,
-                |engine|::RunEvent::WorkExhausted { .. } -> 7i32,
-                |engine|::RunEvent::Unavailable -> 8i32,
-                |engine|::RunEvent::Malformed { .. } -> 10i32,
-                _ -> 9i32
-            }
+            |diag|::capture(result, vm_state)
         }
     };
     code
@@ -100,18 +93,19 @@ machine execute(
 
 // Keep each allocation and its matching release in the same scope.
 machine with_catalog(
+    budget: u64,
     space: @mutable Workspace,
     runtime: @mutable |st|::InterpreterState
-) -> i32
+) -> |diag|::Outcome
     blocks?
     terminates?
     reaches |process|::StandardInput + |vm|::OsPageMemory
 {
-    let result: i32 = match |st|::create_catalog_buffers() {
-        |st|::CatalogBuffersOutcome::Failed -> 1i32,
+    let result: |diag|::Outcome = match |st|::create_catalog_buffers() {
+        |st|::CatalogBuffersOutcome::Failed -> |diag|::Outcome::Storage,
         |st|::CatalogBuffersOutcome::Ok { buffers as owned } -> {
             mutable buffers: |st|::CatalogBuffers = move owned;
-            let code: i32 = blocks? execute(space, runtime, @mutable buffers);
+            let code: |diag|::Outcome = blocks? execute(budget, space, runtime, @mutable buffers);
             |st|::release_catalog_buffers(move buffers);
             code
         }
@@ -120,17 +114,18 @@ machine with_catalog(
 }
 
 machine run(
+    budget: u64,
     space: @mutable Workspace
-) -> i32
+) -> |diag|::Outcome
     blocks?
     terminates?
     reaches |process|::StandardInput + |vm|::OsPageMemory
 {
-    let status: i32 = match |st|::create_interpreter_state() {
-        |st|::CreateStateOutcome::Failed -> 1i32,
+    let status: |diag|::Outcome = match |st|::create_interpreter_state() {
+        |st|::CreateStateOutcome::Failed -> |diag|::Outcome::Storage,
         |st|::CreateStateOutcome::Ok { vm as state } -> {
             mutable runtime: |st|::InterpreterState = move state;
-            let code: i32 = blocks? with_catalog(space, @mutable runtime);
+            let code: |diag|::Outcome = blocks? with_catalog(budget, space, @mutable runtime);
             |st|::release_interpreter_state(move runtime);
             code
         }
@@ -139,31 +134,46 @@ machine run(
 }
 
 machine start(
+    budget: u64,
     spaces: @mutable [Workspace]
-) -> i32
+) -> |diag|::Outcome
     blocks?
     terminates?
     reaches |process|::StandardInput + |vm|::OsPageMemory
 {
     transition spaces.length == 1 {
-        true -> blocks? run(@mutable spaces[0]),
-        false -> 1i32
+        true -> blocks? run(budget, @mutable spaces[0]),
+        false -> |diag|::Outcome::Storage
     }
 }
 
 public machine main()
     blocks?
     terminates?
-    reaches |process|::StandardInput + |vm|::OsPageMemory + |exit|::ProcessExit
+    reaches |process|::StandardInput + |process|::StandardError + |process|::ProcessArguments + |vm|::OsPageMemory + |exit|::ProcessExit
 {
-    let code: i32 = match |pages|::allocate_zeroed::<Workspace>(1) {
+    let budget: u64 = |arguments|::budget();
+    let outcome: |diag|::Outcome = match budget > 0 {
+        true -> blocks? launch(budget),
+        false -> |diag|::Outcome::Usage
+    };
+    |exit|::ProcessExit::exit_process(|diag|::report(outcome));
+}
+
+machine launch(
+    budget: u64
+) -> |diag|::Outcome
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |vm|::OsPageMemory
+{
+    match |pages|::allocate_zeroed::<Workspace>(1) {
         |pages|::ZeroedAllocation::Ready { storage as owned } -> {
             mutable storage: |pages|::PageBuffer<Workspace> = move owned;
-            let status: i32 = blocks? start(|pages|::as_mut_slice::<Workspace>(@mutable storage));
+            let status: |diag|::Outcome = blocks? start(budget, |pages|::as_mut_slice::<Workspace>(@mutable storage));
             |pages|::release_plain::<Workspace>(move storage);
             status
         },
-        |pages|::ZeroedAllocation::Failed -> 1i32
-    };
-    |exit|::ProcessExit::exit_process(code);
+        |pages|::ZeroedAllocation::Failed -> |diag|::Outcome::Storage
+    }
 }
