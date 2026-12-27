@@ -20,6 +20,8 @@ A script may generate geometry at evaluation time, implement an event-driven per
 
 ## The first application
 
+The [counter scenario](../../samples/counter/README.md) now runs as native code, interpreted source and saved Psi, with an offline browser preview built using Omega’s WebAssembly backend. The two programs share the scenario source. Independently loading a script into a running native host is still a separate milestone.
+
 Start on the [counter](../../samples/counter/counter.fab), then use the same protocol for a handheld button. The hardware host publishes a read-only observation at a completed edge. A script can request one input change or ask to wait until an edge. It never holds a mutable reference to the running simulator.
 
 | Direction | Proposed operation | Meaning |

@@ -14,6 +14,8 @@ On **x86-64 Linux**, install [Omega](https://github.com/CathedralOS/Omega/blob/m
 make demo
 ```
 
+For a first look at a single register, run `make counter-preview` with Node.js installed and open **`build/counter.html`**. The [counter scenario](samples/counter/README.md) runs an Omega script and checks two WebAssembly implementations on every edge.
+
 Open **`build/thumb.html`** in a current browser. Choose **Live mode** and **Run**. The [Thumb cartridge](samples/thumb/README.md) [checks both ends of work RAM](samples/thumb/README.md#check-work-ram-at-startup), [tests byte writes](samples/thumb/README.md#watch-a-byte-write), fills video RAM and turns on the LCD. Press **X** when the prompt appears to switch pictures. Hold **D** as you press **X** to draw the next picture in grayscale. Each file contains the circuit evaluator or playback data it needs and works offline.
 
 Open **`build/thumb_key.html`** to start with the picture already on screen. [Follow the keypad load](samples/thumb/README.md#trace-one-key-press) through two calls, [inspect the saved registers in work RAM](samples/thumb/README.md#follow-the-two-returns), then [pause halfway through a four-pixel store](samples/thumb/README.md#inspect-a-four-pixel-store).
@@ -112,6 +114,7 @@ Run `make format` to apply Omega's built-in formatter to the build plan, source 
 | --- | --- | --- |
 | `make check-format` | Check Omega source formatting without changing files | Omega |
 | `make test` | Native and Psi package tests, cartridge builds, CLI diagnostics, library imports, artifact round trips, display timing, memory behavior and WebAssembly comparisons | Node.js 18+ |
+| `make test-counter` | Check the scripted counter across native code, source and saved Psi, both Wasm compilers and reference traces | Omega, Node.js |
 | `make compare-omega` | Compile the generated Omega evaluator and compare every signal with the reference simulator | Omega |
 | `make compare-rtl` | Compare both clock phases for the sample boards, two ROM ports and operator fixtures | Python 3.10+, Verilator 5 and a C++ toolchain |
 | `make test-viewer` | Browser navigation, input edits, cartridge changes, playback and live simulation against the CLI | Node.js and Playwright with Chromium, optionally set `CHROMIUM` to the browser path |
