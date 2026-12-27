@@ -49,9 +49,9 @@ One shared closed requirement suffices. Start with a single reaction operation a
 
 ### Run the native host
 
-Use a **Psi 329** producer for this test. The pinned interpreter reads format 329 with vocabulary 143. The Rust compiler [before the page format change](https://github.com/CathedralOS/Omega/tree/557d1a9d798) writes those markers. [Omega #29208](https://github.com/CathedralOS/Omega/pull/29208) introduced format 330 with packed pages. A 330 artifact passes in a matching CLI and returns status 3 in the current embedded host. Changing a header cannot convert the payload. The browser and `make test-counter` do not depend on this pinned interpreter.
+Use a **Psi 330** producer with vocabulary 143. [Omega #29394](https://github.com/CathedralOS/Omega/pull/29394) added packed tables to the Omega interpreter. The reader validates any appended proof ledger before launch. The ledger carries proof candidates for the compiler and grants no execution authority. Rebuild older saved programs from source. Changing the format marker leaves their contents incompatible. Browser previews run Wasm and do not load Psi.
 
-On Linux x86-64, use a matching Omega installation and a local checkout of CathedralOS/Omega containing [cb4f63542dae](https://github.com/CathedralOS/Omega/tree/cb4f63542dae). The [build script](../../source/platform/scenario-host/build.sh) stages that revision's interpreter and its dependencies under `TMPDIR` because those packages live outside the installed SDK. It leaves the checkout untouched. Only the build needs the checkout.
+On Linux x86-64, use a matching Omega installation and a local checkout of CathedralOS/Omega containing [39cc2cbf0df3](https://github.com/CathedralOS/Omega/tree/39cc2cbf0df3). The [build script](../../source/platform/scenario-host/build.sh) stages that revision's interpreter and its dependencies under `TMPDIR` because those packages live outside the installed SDK. It leaves the checkout untouched. Only the build needs the checkout.
 
 ```sh
 make test-host OMEGA_REPO=/path/to/Omega
@@ -60,7 +60,9 @@ build/scenario-host < build/handheld-scenario/verify/check.psi
 echo $?
 ```
 
-To build just the executable, use `make scenario-host OMEGA_REPO=/path/to/Omega`. Supply one complete Psi program on standard input, then close the stream. The host uses the contained Linux program entry, the interpreter's default load limits, up to 16,384 identities and a 1 MiB declaration buffer. It supplies no arguments or service providers to the guest. The host reads its own options and writes its own diagnostics. The first interpreter event ends the run. Only a normal unit return succeeds. The default provider passes the 32-edge check. The same verifier with the Disabled provider must trap when the expected reset is absent. The handheld verifier checks all 515 edges and traps if the provider requests release before pressing the button.
+To build just the executable, use `make scenario-host OMEGA_REPO=/path/to/Omega`. Supply one complete Psi program on standard input, then close the stream. Fabrica enforces a 1 MiB input limit, reads host options and writes diagnostics. It passes the saved bytes, Linux x86-64 target, default load limits and execution budget to [Omega’s contained runner](https://github.com/CathedralOS/Omega/blob/39cc2cbf0df3/source/subsystems/interpreter/contained.omg). The runner sizes decoding storage from the artifact and creates a fresh interpreter with no guest arguments or service providers. It releases the instance on the first event. Only a normal unit return succeeds.
+
+The default provider passes the 32-edge check. The same verifier with the Disabled provider must trap when the expected reset is absent. The handheld verifier checks all 515 edges and traps if the provider requests release before pressing the button.
 
 | Exit | Meaning |
 | ---: | --- |
@@ -84,7 +86,7 @@ build/scenario-host < build/counter/disabled.psi
 omega psi inspect --artifact build/counter/disabled.psi | grep 'kind=Crash'
 ```
 
-Find the terminator with the reported machine and block IDs. These IDs belong to one build and can change on recompilation. The host copies them before releasing the interpreter and does not infer a source path or line number.
+Find the terminator with the reported machine and block IDs. These IDs belong to one build and can change on recompilation. The runner copies them from the active frame before releasing the interpreter. The host cannot infer a source path or line number from these IDs.
 
 Use `--psi-work-budget` to reproduce an execution limit. The default is 10,000,000 work units. The option accepts one positive decimal `u64` of up to 20 digits. Invalid options fail before the host reads standard input. The limit applies to the entire guest run. An exhausted budget reports the work used, units remaining, cost of the refused charge, schedule marker and operation or edge ID.
 
@@ -92,7 +94,7 @@ Use `--psi-work-budget` to reproduce an execution limit. The default is 10,000,0
 build/scenario-host --psi-work-budget 1 < build/flashlight/verify/check.psi
 ```
 
-The [tests](../../source/platform/scenario-host/check/run.sh) compile additional guests after the host is built. A guest requesting process exit with status zero must produce status 5. The host has that authority and never passes it to a guest. Other tests exercise a deliberate trap, budget exhaustion, truncation and both sides of the input limit. Use trusted builds for this experiment. The work meter covers guest execution and places no deadline on reading the stream or loading the artifact.
+The [tests](../../source/platform/scenario-host/check/run.sh) compile additional guests after the host is built. The host must reject a Windows build with status 4 before execution. A Linux build of the same source must reach the trap and return status 6. A guest requesting process exit with status zero must produce status 5. The host has that authority and never passes it to a guest. Other tests exercise a deliberate trap, budget exhaustion, truncation and both sides of the input limit. Use trusted builds for this experiment. The work meter covers guest execution and places no deadline on reading the stream or loading the artifact.
 
 ### Example trace
 

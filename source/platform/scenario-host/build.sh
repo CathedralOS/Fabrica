@@ -2,7 +2,7 @@
 # The interpreter is a source package in Omega, outside the installed SDK.
 set -eu
 : "${OMEGA_REPO:?Set OMEGA_REPO to a local CathedralOS/Omega checkout}"
-revision=cb4f63542dae5c8d5f4fb455b7a10c3f09143155
+revision=39cc2cbf0df3f408fbf9e6613be200b1bdfa16ae
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 git -C "$OMEGA_REPO" archive "$revision" source/subsystems source/library source/foundation |
