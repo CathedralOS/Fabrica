@@ -2,7 +2,7 @@
 # The interpreter and inspection packages live outside the installed SDK.
 set -eu
 : "${OMEGA_REPO:?Set OMEGA_REPO to a local CathedralOS/Omega checkout}"
-revision=6f4b3690761c21ce7b034daf53d7aab0c0a77e94
+revision=1b1c89440bb0c5dfac4b47e430251fcb7057b60f
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 git -C "$OMEGA_REPO" archive "$revision" source/subsystems source/library source/foundation |

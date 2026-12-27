@@ -41,7 +41,7 @@ Look for `entry=none` and a single `provider_export`. Each supplier and its veri
 
 [Omega checks each explicit export](https://github.com/CathedralOS/Omega/pull/29450) against its service schema when reading the component. Every method must resolve to one implementation from the named provider and match the declaring interface. A private implementation alone exposes no action.
 
-The [native host](#run-the-native-host) can also inspect a supplier directly through [Omega’s inspection library](https://github.com/CathedralOS/Omega/tree/6f4b3690761c/source/subsystems/compiler/psi/artifact/inspection). After building the host, try both counter scripts.
+The [native host](#run-the-native-host) can also inspect a supplier directly through [Omega’s inspection library](https://github.com/CathedralOS/Omega/tree/1b1c89440bb0/source/subsystems/compiler/psi/artifact/inspection). After building the host, try both counter scripts.
 
 ```sh
 build/scenario-host --inspect < build/counter/component.psi
@@ -85,7 +85,7 @@ Use a **Psi 330** producer with vocabulary 143. [Omega #29394](https://github.co
 
 For a source build, use the release compiler from the same revision as the pinned interpreter. It includes [Omega #29443](https://github.com/CathedralOS/Omega/pull/29443), which fixes a regression that caused valid interpreter memory operations to fail proof checking.
 
-On Linux x86-64, use a matching Omega installation and a local checkout of CathedralOS/Omega containing [6f4b3690761c](https://github.com/CathedralOS/Omega/tree/6f4b3690761c). The [build script](../../source/platform/scenario-host/build.sh) stages that revision's interpreter, inspection package and dependencies under `TMPDIR` because those packages live outside the installed SDK. It leaves the checkout untouched. Only the build needs the checkout.
+On Linux x86-64, use a matching Omega installation and a local checkout of CathedralOS/Omega containing [1b1c89440bb0](https://github.com/CathedralOS/Omega/tree/1b1c89440bb0). The [build script](../../source/platform/scenario-host/build.sh) stages that revision's interpreter, inspection package and dependencies under `TMPDIR` because those packages live outside the installed SDK. It leaves the checkout untouched. Only the build needs the checkout.
 
 ```sh
 make test-host OMEGA_REPO=/path/to/Omega
@@ -94,7 +94,7 @@ build/scenario-host < build/handheld-scenario/verify/check.psi
 echo $?
 ```
 
-To build just the executable, use `make scenario-host OMEGA_REPO=/path/to/Omega`. Supply one complete saved Psi artifact on standard input, then close the stream. Both modes enforce a 1 MiB input limit. Use `--inspect` alone for a read-only report on standard output. Control bytes, backslashes and non-ASCII bytes in names appear as hex escapes. In execution mode the host passes the saved bytes, Linux x86-64 target, default load limits and execution budget to [Omega’s contained runner](https://github.com/CathedralOS/Omega/blob/6f4b3690761c/source/subsystems/interpreter/contained.omg). The runner sizes decoding storage from the artifact and creates a fresh interpreter with no guest arguments or service providers. It releases the instance on the first event. Only a normal unit return succeeds.
+To build just the executable, use `make scenario-host OMEGA_REPO=/path/to/Omega`. Supply one complete saved Psi artifact on standard input, then close the stream. Both modes enforce a 1 MiB input limit. Use `--inspect` alone for a read-only report on standard output. Control bytes, backslashes and non-ASCII bytes in names appear as hex escapes. In execution mode the host passes the saved bytes, Linux x86-64 target, default load limits and execution budget to [Omega’s contained runner](https://github.com/CathedralOS/Omega/blob/1b1c89440bb0/source/subsystems/interpreter/contained.omg). The runner sizes decoding storage from the artifact and creates a fresh interpreter with no guest arguments or service providers. It releases the instance on the first event. Only a normal unit return succeeds.
 
 The default provider passes the 32-edge check. The same verifier with the Disabled provider must trap when the expected reset is absent. The handheld verifier checks all 515 edges and traps if the provider requests release before pressing the button.
 
