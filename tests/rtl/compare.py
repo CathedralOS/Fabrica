@@ -276,6 +276,15 @@ def main():
         events.extend((i, "module", n) for i, n in enumerate(counts))
         compare(tools, ROOT / "tests/rtl/operators.fab", rom, len(counts), events)
 
+    # Deny a pending write, reset mid-copy and complete the night bank
+    # with more stalls while LCD fetches take priority on visible dots.
+    dma = ROOT / "samples/dma"
+    compare(tools, dma / "board.fab", dma / "scene.rom", 7000, [
+        (2, "stall", 1), (9, "stall", 0),
+        (25, "reset", 1), (26, "reset", 0), (26, "night", 1),
+        (48, "night", 0), (57, "stall", 1), (113, "stall", 0),
+    ])
+
 
 if __name__ == "__main__":
     main()

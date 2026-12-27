@@ -2,7 +2,7 @@
 
 Fabrica is a digital hardware workbench written in [Omega](https://github.com/CathedralOS/Omega). Describe a circuit, simulate it one edge at a time, and inspect the results in a browser. Change an input or swap a ROM to see which signals and pixels change.
 
-![A ship and a diamond on the hardware sprite board, with the live controls and collision signals below the screen.](samples/sprites/display.png)
+![A lighthouse scene on the 240 × 160 LCD with DMA and display waveforms below.](samples/dma/display.png)
 
 ## Run the samples
 
@@ -12,9 +12,13 @@ On **x86-64 Linux**, install [Omega](https://github.com/CathedralOS/Omega/blob/m
 make demo
 ```
 
-Open **`build/sprites.html`** in a current browser. The file contains the circuit evaluator, cartridge and recorded signals. It works offline. Choose **Display**, **Live mode** and **Run**. Hold **WASD** to steer the ship through five diamonds. **X** restarts the board.
+Open **`build/dma.html`** in a current browser. Choose **Live mode** and **Run** to watch a lighthouse appear as the [DMA controller](samples/dma/README.md) copies the picture from cartridge ROM into video RAM. Toggle **night** to switch scenes at the next frame. The file contains the circuit evaluator, cartridge and recorded signals. It works offline.
 
 Choose **Save trace** to keep the [recent live history](source/distribution/viewer/README.md#saving-a-recording) as a binary `.ftrace` file. Drag it onto any current Fabrica viewer to inspect the same inputs, waveforms and pixels offline.
+
+Open **`build/dma_frame.html`** to start with the day scene already on screen. Press **End** and select a pixel on the first line to inspect the signal that supplied its night color.
+
+Open **`build/sprites.html`** and choose **Display**, **Live mode** and **Run**. Hold **WASD** to steer the ship through five diamonds. **X** restarts the board.
 
 To see how the [sprite hardware](library/video/README.md) detects contact, choose **Back to recording** and press **B**. Set a [breakpoint](source/distribution/viewer/README.md#signal-breakpoints) on `collision` with **Before edge** and **Rises**. Press **]** to jump to edge 890. The [sprite guide](samples/sprites/README.md) follows that pixel through the frame flag, CPU read and score update.
 
