@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
+import {checkComponent} from './scenario-component.mjs';
 
 const [omega, root] = process.argv.slice(2);
 const stage = mkdtempSync(join(root, 'binding-'));
@@ -27,7 +28,16 @@ function compile(target, ...args) {
 }
 
 try {
+  const verifier = join(root, 'verify/check.psi');
+  const parameters = ['Observation', 'Settings'];
+  checkComponent(omega, join(root, 'component.psi'), verifier, 'ResetAtThreshold', 'request_reset', parameters);
   copyFileSync('samples/counter/scenario/disabled.omg', provider);
+  selectDisabled('component', []);
+  const replacement = join(stage, 'disabled-component.psi');
+  const supplier = compile('linux_x86_64', '--emit-psi', replacement);
+  assert.equal(supplier.status, 0, supplier.stderr);
+  checkComponent(omega, replacement, verifier, 'Disabled', 'request_reset', parameters);
+
   // The verifier expects a pulse at edge 8. This valid alternative should
   // compile and then trap in the embedded host at that edge.
   selectDisabled('verify', ['verify.omg', 'counter.omg']);

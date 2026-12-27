@@ -22,6 +22,25 @@ A script may generate geometry at evaluation time, implement an event-driven per
 
 The [counter scenario](../../samples/counter/README.md) now runs as native code, interpreted source and saved Psi, with an offline browser preview built using Omega’s WebAssembly backend. The [native host](../../source/platform/scenario-host/main.omg) also loads and executes the saved verifier through the Omega interpreter package. The verifier owns the simulation for the entire run. It and the browser adapter call the same [typed requirement](../../samples/counter/interface/scenario.omg). Build selects the provider for each target. This tests the interface and both consumers before we move provider selection into a running host.
 
+### Export the scripts
+
+Run these commands at the repository root. Only the Omega compiler and Make are needed. The packages contain the suppliers and their interface dependencies. They have no program entry, circuit or verifier.
+
+```sh
+make scenario-components
+omega psi inspect --artifact build/counter/component.psi
+omega psi inspect --artifact build/handheld-scenario/component.psi
+```
+
+| Build plan | Exported provider | Operation |
+| --- | --- | --- |
+| [Counter](../../samples/counter/scenario/component_build.omg) | `ResetAtThreshold` | `Scenario::request_reset` |
+| [Handheld](../../samples/handheld/scenario/component_build.omg) | `InvertPicture` | `Scenario::react` |
+
+Look for `entry=none` and a single `provider_export`. Each supplier and its verifier share one staged interface directory. A second local copy can have a different package identity even when its files are identical. The [regression test](../../tests/scenario-component.mjs) compares the exported requirement's package with the parameter and command types in both builds. It reads the CLI report only for testing.
+
+The standalone packages are ready for inspection. The running examples still use build-time selection. Feeding a component to `build/scenario-host` returns status 4 because the program runner needs an entry.
+
 ### From build-time selection to independent loading
 
 Keep the interface in its own package. A replacement must satisfy the same requirement even if a new type has identical fields. Rebuild neither the adapter nor the circuit to execute an independently loaded script. Check the exported requirement and its authority before the first call, then pass the observation and settings as values. The simulation applies the command only after a normal return.
@@ -51,7 +70,9 @@ One shared closed requirement suffices. Start with a single reaction operation a
 
 Use a **Psi 330** producer with vocabulary 143. [Omega #29394](https://github.com/CathedralOS/Omega/pull/29394) added packed tables to the Omega interpreter. The reader validates any appended proof ledger before launch. The ledger carries proof candidates for the compiler and grants no execution authority. Rebuild older saved programs from source. Changing the format marker leaves their contents incompatible. Browser previews run Wasm and do not load Psi.
 
-On Linux x86-64, use a matching Omega installation and a local checkout of CathedralOS/Omega containing [39cc2cbf0df3](https://github.com/CathedralOS/Omega/tree/39cc2cbf0df3). The [build script](../../source/platform/scenario-host/build.sh) stages that revision's interpreter and its dependencies under `TMPDIR` because those packages live outside the installed SDK. It leaves the checkout untouched. Only the build needs the checkout.
+For a source build, use the release compiler from the same revision as the pinned interpreter. It includes [Omega #29443](https://github.com/CathedralOS/Omega/pull/29443), which fixes a regression that caused valid interpreter memory operations to fail proof checking.
+
+On Linux x86-64, use a matching Omega installation and a local checkout of CathedralOS/Omega containing [04962dc0a150](https://github.com/CathedralOS/Omega/tree/04962dc0a150). The [build script](../../source/platform/scenario-host/build.sh) stages that revision's interpreter and its dependencies under `TMPDIR` because those packages live outside the installed SDK. It leaves the checkout untouched. Only the build needs the checkout.
 
 ```sh
 make test-host OMEGA_REPO=/path/to/Omega
@@ -60,7 +81,7 @@ build/scenario-host < build/handheld-scenario/verify/check.psi
 echo $?
 ```
 
-To build just the executable, use `make scenario-host OMEGA_REPO=/path/to/Omega`. Supply one complete Psi program on standard input, then close the stream. Fabrica enforces a 1 MiB input limit, reads host options and writes diagnostics. It passes the saved bytes, Linux x86-64 target, default load limits and execution budget to [Omega’s contained runner](https://github.com/CathedralOS/Omega/blob/39cc2cbf0df3/source/subsystems/interpreter/contained.omg). The runner sizes decoding storage from the artifact and creates a fresh interpreter with no guest arguments or service providers. It releases the instance on the first event. Only a normal unit return succeeds.
+To build just the executable, use `make scenario-host OMEGA_REPO=/path/to/Omega`. Supply one complete Psi program on standard input, then close the stream. Fabrica enforces a 1 MiB input limit, reads host options and writes diagnostics. It passes the saved bytes, Linux x86-64 target, default load limits and execution budget to [Omega’s contained runner](https://github.com/CathedralOS/Omega/blob/04962dc0a150/source/subsystems/interpreter/contained.omg). The runner sizes decoding storage from the artifact and creates a fresh interpreter with no guest arguments or service providers. It releases the instance on the first event. Only a normal unit return succeeds.
 
 The default provider passes the 32-edge check. The same verifier with the Disabled provider must trap when the expected reset is absent. The handheld verifier checks all 515 edges and traps if the provider requests release before pressing the button.
 
