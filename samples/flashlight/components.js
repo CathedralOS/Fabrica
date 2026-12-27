@@ -55,7 +55,25 @@ function flashlightComponents(records, properties) {
     on: 'Closed',
     off: 'Open',
   };
-  const cause = note('reason', (s) => (s.powered ? s.instruction : s.blocked));
+  const cause = {
+    ...note('reason', (s) => (s.powered ? s.instruction : s.blocked)),
+    command: 'follow',
+    link: (s) => {
+      const { cause, prior } = s.explanation;
+      if (prior?.tick) {
+        return { caption: 'Go to ' + prior.action + ' at step ' + prior.tick, destination: { tick: prior.tick } };
+      }
+      if (prior) return;
+      if (!cause.blockers.length) {
+        const field = descriptor('firmware', 'slot' + cause.slot);
+        return { caption: 'Inspect firmware slot ' + cause.slot, destination: field };
+      }
+      if (cause.blockers.length > 1)
+        return { caption: 'Inspect power supply', destination: descriptor('supply', 'powered') };
+      const { owner, key } = cause.blockers[0];
+      return { caption: 'Inspect ' + contactNames[owner], destination: descriptor(owner, key) };
+    },
+  };
   const path = note('reason', (s) =>
     s.powered ? 'Both cells are seated correctly and the switch is closed.' : s.blocked,
   );
@@ -209,19 +227,25 @@ function flashlightComponents(records, properties) {
   return root;
 }
 
-function flashlightObservation(edge, programs, notice) {
+const contactNames = { switch: 'switch', cellA: 'rear cell', cellB: 'front cell' };
+
+function flashlightObservation(edge, programs, notice, explanation) {
   const { values } = edge;
   const cellA = values.cellA.position, cellB = values.cellB.position;
   const switchOn = !!values.switch.closed, image = values.firmware.image;
-  const codes = ['Hold', 'Set', 'Clear', 'Toggle'];
-  const slots = [0, 1, 2, 3].map((index) => codes[values.firmware['slot' + index]]);
-  const causes = [];
-  if (!switchOn) causes.push('switch open');
-  for (const [name, value] of [
-    ['rear', cellA],
-    ['front', cellB],
-  ]) {
-    if (value !== 1) causes.push(name + ' cell ' + (value === 0 ? 'removed' : 'reversed'));
+  const slots = [0, 1, 2, 3].map((index) => pinActions[values.firmware['slot' + index]]);
+  const { cause, prior } = explanation;
+  const causes = cause.blockers.map(({ owner, reason }) => contactNames[owner] + ' ' + reason);
+  let instruction = '';
+  if (!cause.blockers.length) {
+    const level = cause.pin ? 'high' : 'low';
+    const incoming = cause.before ? 'high' : 'low';
+    const effect = cause.action === 'Toggle' ? 'Pin changed from ' + incoming + ' to ' + level :
+      cause.action === 'Hold' ? 'Pin stayed ' + level : 'Pin is ' + level;
+    instruction = 'Slot ' + cause.slot + ' executed ' + cause.action + '. ' + effect + '.';
+    if (prior?.action === 'Initial') instruction += ' The pin started low.';
+    if (prior?.action === 'Checkpoint')
+      instruction += ' The incoming pin comes from a checkpoint. Earlier steps are unavailable.';
   }
   const { pin, pc } = values.controller;
   return {
@@ -234,8 +258,8 @@ function flashlightObservation(edge, programs, notice) {
     powered: !!values.supply.powered,
     lit: !!values.led.lit,
     hex: '0x' + image.toString(16).padStart(2, '0').toUpperCase(),
-    instruction:
-      'Slot ' + edge.executed + ' executed ' + slots[edge.executed] + '. Pin is ' + (pin ? 'high.' : 'low.'),
+    instruction,
+    explanation,
     blocked: 'Power blocked — ' + causes.join(', ') + '. Reset clears the pin and PC.',
   };
 }

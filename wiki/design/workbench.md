@@ -134,6 +134,8 @@ Use a native Omega renderer with software rendering as a design target. Share ev
 
 ## Inspecting a failure
 
+The [flashlight LED query](../../samples/flashlight/README.md#explain-the-led) follows the output pin across verified clock edges. Each query gives the sampled action and its incoming dependency. Each link in Details can reveal a component property or seek a recorded step. A power loss reports all blocking contacts. At a truncated history boundary the query reports the saved pin and stops. The native verifier retains the preceding write while scanning the recording and publishes an explanation only after checking every step.
+
 If a powered handheld has a black screen, select a pixel and follow the last sample to the display enable, framebuffer write, executing instruction and firmware location. If no write exists, inspect reset and the power rail. Trace it through the regulator and switch to each cell. Display unavailable evidence rather than inventing a causal link. If a model lacks electrical detail, end the explanation at its documented boundary.
 
 Each step must also be available as a query without rendering. Return revision, instance path, time, measurement or failure, and related source locations. For example, a clearance diagnostic names both overlapping parts, the measured overlap, the required gap and both construction sites. Let an agent render a requested section and compare it with the underlying measurements. See [physical design](physical_design.md) and [scripts](scripting.md).

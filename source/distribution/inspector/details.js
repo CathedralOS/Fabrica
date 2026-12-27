@@ -17,6 +17,7 @@ function createDetails(container, dispatch, openSource) {
   body.className = 'property-body';
   const collapsed = new Set();
   let current, refresh;
+  const targets = new Map();
 
   function mount(group, field) {
     const row = element(group, 'div');
@@ -40,6 +41,7 @@ function createDetails(container, dispatch, openSource) {
       kind === 'choice' ? 'select' : editable || kind === 'action' ? 'button' : 'span',
     );
     control.id = field.key;
+    if (field.property) targets.set(field.property, { group, control });
     if (editable && linked) control.setAttribute('aria-label', field.label);
     control.className = 'property-control';
     if (kind === 'toggle') control.setAttribute('role', 'switch');
@@ -51,8 +53,23 @@ function createDetails(container, dispatch, openSource) {
         );
     }
     if (kind === 'choice') control.onchange = () => dispatch(field.command, control.value);
+    let follow, destination;
+    if (kind === 'note' && field.link) {
+      follow = element(row, 'button');
+      follow.type = 'button';
+      follow.className = 'property-link';
+      follow.onclick = () => dispatch(field.command, destination);
+    }
     return (state, locked) => {
       const value = field.read(state);
+      if (follow) {
+        const link = field.link(state);
+        follow.hidden = !link;
+        follow.disabled = locked;
+        destination = link?.destination;
+        const caption = link?.caption ?? '';
+        if (follow.textContent !== caption) follow.textContent = caption;
+      }
       if (kind === 'choice') {
         const options = field.options(state);
         if (
@@ -77,13 +94,14 @@ function createDetails(container, dispatch, openSource) {
     };
   }
 
-  return (component, state, locked = false) => {
+  return (component, state, locked = false, reveal) => {
     if (component !== current) {
       current = component;
       container.dataset.selection = component.id;
       title.textContent = component.label;
       body.replaceChildren();
       refresh = [];
+      targets.clear();
       for (const { label, fields } of component.groups) {
         const key = component.id + '/' + label;
         const group = element(body, 'details');
@@ -95,5 +113,10 @@ function createDetails(container, dispatch, openSource) {
       body.scrollTop = 0;
     }
     for (const update of refresh) update(state, locked);
+    const target = targets.get(reveal);
+    if (target) {
+      target.group.open = true;
+      target.control.scrollIntoView({ block: 'nearest' });
+    }
   };
 }

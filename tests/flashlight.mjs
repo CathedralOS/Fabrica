@@ -12,7 +12,7 @@ function load(file) {
   assert.deepEqual(WebAssembly.Module.imports(module), []);
   return new WebAssembly.Instance(module).exports;
 }
-const { advance, read } = load('browser/out/flashlight.wasm');
+const { advance, capture, read } = load('browser/out/flashlight.wasm');
 const { properties } = readInspectionCatalog(readFileSync(join(root, 'components.fic')));
 assert.equal(properties.length, 18);
 const registerGroups = propertyGroups(properties, 'controller');
@@ -47,6 +47,7 @@ for (const args of [
   [0, 1, 1, 1, 256],
 ]) {
   assert.equal(advance(...args), 256);
+  assert.equal(capture(...args), -1);
 }
 
 // Independent instruction semantics for every valid request, including
@@ -66,6 +67,8 @@ for (let image = 0; image < 256; ++image) {
           const power = +(closed && !missing && !reversed);
           const expected = power ? 16 + next * 12 + ((pc + 1) % 4) : 128 + missing * 32 + reversed * 64;
           assert.equal(advance(state, a, b, closed, image), expected);
+          const action = power ? opcode : 4;
+          assert.equal(capture(state, a, b, closed, image), expected | (action << 8));
           const values = readProperties(properties, (selector) => read(selector, expected, a, b, closed, image));
           assert.equal(values.cellA.position, a);
           assert.equal(values.cellB.position, b);
@@ -86,6 +89,8 @@ for (let image = 0; image < 256; ++image) {
           direct.init();
           after.set([power, image, pc, pin]);
           direct.step();
+          assert.equal(before[2], pc);
+          assert.equal(before[13], opcode);
           assert.deepEqual(
             [...after.slice(2, 6)],
             [expected & 3, (expected >> 2) & 1, (expected >> 3) & 1, 1 - power],
@@ -112,12 +117,14 @@ assert.deepEqual(
   nodes.slice(0, 6).map((n) => n.name),
   ['power', 'image', 'pc', 'pin', 'led', 'reset'],
 );
+assert.equal(nodes[13].name, 'opcode');
 assert.equal(edges.length, 18);
 direct.init();
 let retained = 0;
 for (const edge of edges) {
   const [power, image] = edge.before;
   const result = advance(retained, 1, 1, power, image);
+  assert.equal(capture(retained, 1, 1, power, image) >> 8, power ? edge.before[13] : 4);
   retained = result & 7;
   after.set([power, image]);
   direct.step();

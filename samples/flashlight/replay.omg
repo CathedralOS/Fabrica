@@ -5,12 +5,31 @@ use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/wire/compact_binary.omg as compact;
 use {omega}/language/core/wire/wire.omg;
 
+// A Hold or Toggle reads the incoming pin. Follow it to the most recent
+// non-Hold action, or to the register state at the start of this window.
+public const INITIAL: u32 = 5u32;
+public const CHECKPOINT: u32 = 6u32;
+public const NONE: u32 = 7u32;
+public const NO_SLOT: u32 = 4u32;
+
+public data Cause [copy] {
+    tick: u64;
+    action: u32;
+    contacts: u32;
+    image: u32;
+    slot: u32;
+    before: u32;
+    pin: u32;
+}
+
 public data Result [copy] {
     valid: bool8;
     failed_tick: u64;
     tick: u64;
     word: u32;
     count: u64;
+    cause: Cause;
+    prior: Cause;
 }
 
 const LAST_TICK: u64 = 4294967295u64;
@@ -50,11 +69,22 @@ public machine verify(
         _ -> ""
     };
     let count: u64 = edges.length / 3;
-    let complete: bool8 = edges.length % 3 == 0 && edges.length >= 3 && count <= 4096 && cursor.value < 4096 && cursor.value < count;
+    let aligned: bool8 = edges.length % 3 == 0 && edges.length >= 3;
+    let complete: bool8 = aligned && count <= 4096 && cursor.value < 4096 && cursor.value < count;
     let initial: bool8 = retained.value < 8 && (first.value != 1 || retained.value == 0);
     let verified: Result = match header && complete && initial && first.value > 0 && first.value <= LAST_TICK {
         true -> {
+            let boundary: u32 = match first.value == 1 {
+                true -> INITIAL,
+                false -> CHECKPOINT
+            };
             let result: Result = Result {
+                prior: Cause {
+                    action: boundary,
+                    slot: NO_SLOT,
+                    pin: (retained.value as u32) >> 2u32,
+                    ..
+                },
                 valid: true,
                 tick: first.value + cursor.value,
                 count: count,
@@ -82,17 +112,53 @@ machine replay(
     let packed: u32 = edges[0] as u32;
     // The switch receives every upper bit. A reserved bit or cell code 3
     // therefore fails device validation instead of silently losing data.
-    let word: u32 = |device|::advance(retained, packed & 3u32, (packed >> 2u32) & 3u32, packed >> 4u32, edges[1] as u32);
+    let image: u32 = edges[1] as u32;
+    let capture: u32 = |device|::capture(retained, packed & 3u32, (packed >> 2u32) & 3u32, packed >> 4u32, image);
+    let word: u32 = capture & 255u32;
+    let action: u32 = capture >> 8u32;
+    let cause: Cause = Cause {
+        tick: tick,
+        action: action,
+        contacts: packed,
+        image: image,
+        slot: match action == |device|::RESET {
+            true -> NO_SLOT,
+            false -> retained & 3u32
+        },
+        before: retained >> 2u32,
+        pin: (word >> 2u32) & 1u32
+    };
     // Keep the first mismatch, but check the rest of the window for malformed
     // inputs. A failed result never exposes an unverified cursor or prefix.
     let next: Result = match {
         !result.valid -> result,
         word != (edges[2] as u32) -> Result { failed_tick: tick, .. },
-        tick == result.tick -> Result { valid: true, tick: tick, word: word, count: result.count, .. },
+        tick == result.tick -> {
+            let prior: Cause = match action == |device|::HOLD || action == |device|::TOGGLE {
+                true -> result.prior,
+                false -> Cause { action: NONE, slot: NO_SLOT, .. }
+            };
+            Result {
+                valid: true,
+                tick: tick,
+                word: word,
+                count: result.count,
+                cause: cause,
+                prior: prior,
+                ..
+            }
+        },
+        tick < result.tick && action != |device|::HOLD -> Result {
+                valid: true,
+                tick: result.tick,
+                count: result.count,
+                prior: cause,
+                ..
+            },
         _ -> result
     };
     transition {
-        word == |device|::INVALID -> Result { .. },
+        capture == |device|::REJECTED -> Result { .. },
         edges.length == 3 -> next,
         edges.length < 6 || tick == LAST_TICK -> Result { .. },
         _ -> replay(@edges[3..], tick + 1, word & 7u32, next)
