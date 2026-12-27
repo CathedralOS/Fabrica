@@ -1,6 +1,6 @@
 # Fabrica
 
-Fabrica is a digital hardware workbench written in [Omega](https://github.com/CathedralOS/Omega). Describe a circuit, simulate it one edge at a time, and inspect the results in a browser. Change an input or swap a ROM to see which signals and pixels change.
+Fabrica is a digital hardware workbench written in [Omega](https://github.com/CathedralOS/Omega). Describe a circuit, simulate it one edge at a time, and inspect the results on the desktop or in a portable preview. Change an input or swap a ROM to see which signals and pixels change.
 
 The [project architecture](wiki/architecture/projects.md) describes the planned physical workbench, from programmable devices and [Omega scripting](wiki/design/scripting.md) to [3D inspection](wiki/design/workbench.md#visibility-and-interaction) and [manufacturing](wiki/design/physical_design.md). The examples below run today on the digital simulator.
 
@@ -13,6 +13,8 @@ On **x86-64 Linux**, install [Omega](https://github.com/CathedralOS/Omega/blob/m
 ```sh
 make demo
 ```
+
+Run `make flashlight-desktop` and launch **`build/flashlight-desktop`** on Linux x86-64. The [native flashlight](samples/flashlight/README.md#desktop) draws the 3D assembly in Omega and presents pixels through Omega’s window library. Drag to orbit, scroll to zoom, and click the orange switch. Press **C** for a cutaway and **X** to separate the parts.
 
 Run `make flashlight-preview` with Node.js installed and open **`build/flashlight.html`**. Operate the [programmable flashlight](samples/flashlight/README.md) in 3D, remove a cell, follow the reset in the schematic and load a different program. Open **Replay** to [save a run or reopen a recording](samples/flashlight/README.md#save-and-verify-a-replay). Select **Housing → Check fit** to inspect worst-case clearance and [export a barrel and cap](samples/flashlight/README.md#print-a-fit-prototype) for a mechanical fit test.
 

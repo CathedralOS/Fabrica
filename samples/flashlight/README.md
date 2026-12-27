@@ -1,5 +1,32 @@
 # Programmable flashlight
 
+## Desktop
+
+![Native Omega desktop rendering of the open flashlight with two AA cells, its board, switch and illuminated lens.](desktop.png)
+
+Build and run the native window on Linux x86-64 with Omega and Make.
+
+```sh
+make flashlight-desktop
+build/flashlight-desktop
+```
+
+The [window](desktop.omg), [interaction and simulation](view.omg), [camera](../../source/viewport/camera.omg), [projection](projection.omg), [ray intersections](ray.omg) and [assembly](assembly.omg) all run in Omega. No browser, Node.js or GPU is required. Click the orange switch to change the circuit. The rendered front lens shows the new LED state.
+
+| Input | Action |
+| --- | --- |
+| Left drag, right or middle drag, wheel | Orbit, pan, zoom |
+| W A S D, Q E | Move the camera horizontally, forward and back, or vertically |
+| Click a part, F, R | Select, frame selection, return home |
+| Space, T | Flip the switch, step the controller |
+| 1, 2 | Cycle the rear or front cell through seated, reversed and removed |
+| C, X | Toggle the cutaway or exploded view |
+| Esc | Close the window |
+
+The desktop uses the blink firmware and advances on physical changes or **T**. Navigation never advances the clock. The current drawing area is bounded at 1280 × 800. Run `make test-flashlight-view` without a display to exercise rendering, switch picking, power and camera movement.
+
+## Offline preview
+
 Run `make flashlight-preview` at the repository root with Omega, Make and Node.js installed. Open **build/flashlight.html** offline. The file contains both WebAssembly modules, a software renderer and the exact project sources shown by **Source**.
 
 ## Inspect the project
@@ -205,7 +232,7 @@ For example, `printf '\041' > blink.bin` writes the built-in blink image (0x21).
 
 The [Omega adapter](device.omg) evaluates the [series contacts](../../source/electrical/contacts.omg). Each cell holder has ideal reverse-polarity protection. Either an absent cell, a reversed cell or an open switch removes power. At that edge the LED goes dark and both controller registers clear. The next powered edge executes slot zero. A switch or cell action takes one edge.
 
-The browser calls Omega's freestanding Wasm build with the retained PC and pin, two cell positions, switch state and image. It feeds the resulting power flag into Fabrica's independent circuit-to-Wasm module. It compares the PC, pin, LED and reset before committing an observation. Both modules run locally. The browser owns presentation, input history and scheduling.
+The browser calls Omega's freestanding Wasm build with the retained PC and pin, two cell positions, switch state and image. It feeds the resulting power flag into Fabrica's independent circuit-to-Wasm module. It compares the PC, pin, LED and reset before committing an observation. Both modules run locally. The browser presents the same Omega software renderer through Wasm. Each ray yields a part ID and RGB from the same visible surface. The existing browser panels, input history and scheduling still use JavaScript. The native window runs independently of these panels.
 
 The adapter accepts previous state 0–7, rear and front cell codes 0–2 (absent, seated, reversed), switch 0–1 and image 0–255. Its result packs PC in bits 0–1, then pin, LED, power, missing cell, reversed cell and reset. The error result 256 is outside the valid range. Only the low three bits carry over. The `capture` export returns the same observation in the low byte and the sampled action above it (0–3 for the opcode, 4 for reset). Rejection returns the maximum `u32`. The verifier derives this evidence from the model on every replay.
 

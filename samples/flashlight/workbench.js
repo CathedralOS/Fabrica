@@ -31,7 +31,8 @@ function start(deviceBytes, directBytes, catalogBytes, originBytes) {
     openSource(parts.get(owner).label + ' · ' + label, sites);
   });
   const diagram = createSchematic($('diagram'), project, (id) => select(id, false));
-  const scene = createScene($('scene'), pick, (looking, speed, keys) => {
+  const device = load(deviceBytes);
+  const scene = createScene(device, $('scene'), pick, (looking, speed, keys) => {
     const flying = looking || keys.size > 0;
     $('shortcuts').hidden = flying;
     $('flight').hidden = !flying;
@@ -210,7 +211,6 @@ function start(deviceBytes, directBytes, catalogBytes, originBytes) {
   $('help').onclick = () => $('controls').showModal();
   $('dismiss').onclick = () => $('controls').close();
   try {
-    const device = load(deviceBytes);
     setupFit($('fit'), (gap) => evaluateHousing(device.measure, gap), print3mf);
     $('fit').addEventListener('click', pause);
     $('fit').disabled = false;
