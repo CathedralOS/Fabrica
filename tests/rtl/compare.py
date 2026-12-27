@@ -53,16 +53,24 @@ def read_trace(data, count, first=0):
         raise ValueError("unexpected trace version")
     circuit, edges, _, _, _ = record(stream, blob, uint, uint, uint, uint)
     size = int.from_bytes(circuit[4:8], "little")
+    large = size > 1024
     versions = (b"FAB1", b"FAB2") if size <= 256 else (b"FAB3",)
+    if large:
+        versions = (b"FAB4",)
     if edges != count - first or circuit[:4] not in versions:
         raise ValueError("unexpected trace header")
-    if not 1 <= size <= 1024 or len(circuit) != 8 + 44 * size:
+    if not 1 <= size <= 4096 or len(circuit) != 8 + (48 if large else 44) * size:
         raise ValueError("invalid circuit size")
-    # All artifact versions share these fields. Only tag 1 is an input.
-    nodes = [
-        (name[:length].decode("ascii"), width, kind == 1)
-        for length, kind, width, name in iter_unpack("<BBB9x32s", circuit[8:])
-    ]
+    nodes, ports = [], []
+    layout = "<BBB1xHH8x32s" if large else "<BBBBB2xB4x32s"
+    for length, kind, width, read, write, *extra, name in iter_unpack(layout, circuit[8:]):
+        nodes.append((name[:length].decode("ascii"), width, kind == 1))
+        if kind == 18:
+            # FAB3 packs the high two bits of each index into byte 7.
+            if circuit[:4] == b"FAB3":
+                read |= (extra[0] & 3) << 8
+                write |= ((extra[0] >> 2) & 3) << 8
+            ports.append((read, write))
     if first:
         # The RTL clocks the whole prefix itself. Consume the FTR2
         # predecessor and RAM snapshot without loading them into the DUT.
@@ -70,14 +78,11 @@ def read_trace(data, count, first=0):
         if previous != first - 1:
             raise ValueError("wrong trace predecessor")
         depth = 0
-        for kind, low, write_low, high in iter_unpack("<xBxBB2xB36x", circuit[8:]):
-            if kind == 18:
-                addr = low | ((high & 3) << 8)
-                write = write_low | (((high >> 2) & 3) << 8)
-                if (addr >= size or write >= size or not 1 <= nodes[addr][1] <= 16
-                        or nodes[addr][1] != nodes[write][1]):
-                    raise ValueError("invalid RAM address width")
-                depth += 1 << nodes[addr][1]
+        for addr, write in ports:
+            if (addr >= size or write >= size or not 1 <= nodes[addr][1] <= 16
+                    or nodes[addr][1] != nodes[write][1]):
+                raise ValueError("invalid RAM address width")
+            depth += 1 << nodes[addr][1]
         if depth > 262144:
             raise ValueError("invalid combined RAM depth")
         for offset in range(0, max(1, depth), 4096):
@@ -438,6 +443,11 @@ def main():
     compare(tools, framebuffer / "board.fab", framebuffer / "lake.rom",
             38416, [], first=38368)
 
+    # An injected increment error must prevent the write on the next edge.
+    compare(tools, ROOT / "samples/lockstep/board.fab", None, 40, [
+        (5, "stall", 1), (8, "stall", 0), (15, "inject", 1), (16, "inject", 0),
+        (20, "reset", 1), (21, "reset", 0),
+    ], first=4)
     thumb_core(tools)
     thumb_cartridge(tools)
 

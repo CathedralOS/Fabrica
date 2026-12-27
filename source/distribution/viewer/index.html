@@ -563,6 +563,7 @@ document.querySelectorAll('[data-icon]').forEach(el => el.innerHTML = icon(el.da
 function check(ok,reason='Invalid Fabrica wire record.') {
   if(!ok)throw new Error(reason);
 }
+const frameLimit=200704,engineFrameLimit=466944;
 class Reader {
   constructor(bytes) {this.bytes=bytes;this.pos=0}
   take(n) {
@@ -585,8 +586,10 @@ class Reader {
     }
     throw new Error('Unsigned integer exceeds 32 bits.');
   }
-  frame() {
-    const row=new Reader(this.take(this.uint()));
+  frame(limit=frameLimit) {
+    const start=this.pos,length=this.uint();
+    check(length+this.pos-start<=limit,'Oversized Fabrica record.');
+    const row=new Reader(this.take(length));
     check(row.uint()===0,'Unsupported CompactBinary era.');
     return row;
   }
@@ -604,24 +607,28 @@ function circuit(bytes) {
   const reader=new Reader(bytes),version=reader.magic();
   const sizeBytes=reader.take(4);
   const count=new DataView(sizeBytes.buffer,sizeBytes.byteOffset,4).getUint32(0,true);
-  const wide=count>256;
-  check(count>0 && count<=1024 && bytes.length===8+44*count &&
-    (wide ? version==='FAB3' : version==='FAB1'||version==='FAB2'),'Invalid FAB circuit header.');
+  const extended=count>1024,wide=count>256;
+  const recordSize=extended?48:44,nameOffset=recordSize-32;
+  check(count>0 && count<=4096 && bytes.length===8+recordSize*count &&
+    (extended?version==='FAB4':wide?version==='FAB3':version==='FAB1'||version==='FAB2'),
+    'Invalid FAB circuit header.');
   const operations=['','input','const','reg','rom','buf','not','and','or','xor','add','sub','shl','shr','eq','lt','mux','bit','ram','slice','concat','mul'];
   const arity=[0,0,0,1,1,1,1,2,2,2,2,2,2,2,2,2,3,1,4,1,2,2];
   const nodes=[],names=new Set();
   for(let i=0;i<count;i++) {
-    const row=reader.take(44),[size,kind,width]=row,op=operations[kind];
-    const literal=new DataView(row.buffer,row.byteOffset+8,4).getUint32(0,true);
-    // FAB3 uses the formerly reserved byte for the two high bits of
-    // each operand, starting with operand A in bits 1:0. Unused bits stay zero.
-    const args=Array.from(row.subarray(3,3+arity[kind]),
-      (low,slot)=>low|(((row[7]>>>(2*slot))&3)<<8));
-    const name=String.fromCharCode(...row.subarray(12,12+size));
+    const row=reader.take(recordSize),[size,kind,width]=row,op=operations[kind];
+    const fields=new DataView(row.buffer,row.byteOffset,recordSize);
+    const literal=fields.getUint32(nameOffset-4,true);
+    // FAB3 packs two high bits per operand in byte 7. FAB4 instead
+    // aligns four little-endian 16-bit indices after a reserved byte.
+    const operands=Array.from({length:4},(_,slot)=>extended?
+      fields.getUint16(4+2*slot,true):row[3+slot]|(((row[7]>>>(2*slot))&3)<<8));
+    const args=operands.slice(0,arity[kind]);
+    const name=String.fromCharCode(...row.subarray(nameOffset,nameOffset+size));
     check(op && size<=32 && /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(name) && !names.has(name)
       && width>=1 && width<=32 && args.every(index=>index<count)
-      && (row[7]>>>(wide?2*args.length:0))===0 && !row.subarray(3+args.length,7).some(Boolean)
-      && !row.subarray(12+size).some(Boolean)
+      && (extended?row[3]===0:wide||row[7]===0) && !operands.slice(args.length).some(Boolean)
+      && !row.subarray(nameOffset+size).some(Boolean)
       && (op==='bit'||op==='slice'||(['reg','const'].includes(op)?literal<2**width:literal===0)),
       'Invalid circuit signal at index '+i+'.');
     names.add(name);
@@ -789,12 +796,16 @@ function decodeTrace(bytes) {
 function decodeEngine(bytes) {
   const stream=new Reader(bytes);
   check(stream.magic()==='FEN1');
-  const record=stream.frame();
+  const record=stream.frame(engineFrameLimit);
   const wasm=record.blob(0),media=record.blob(1),packed=new Reader(record.blob(2));
+  check(wasm.length<=393216 && media.length<=65536);
   record.end();
   stream.end();
   const inputs=[];
-  while(packed.pos<packed.bytes.length)inputs.push([packed.uint(),packed.uint(),packed.uint()]);
+  while(packed.pos<packed.bytes.length) {
+    check(inputs.length<256);
+    inputs.push([packed.uint(),packed.uint(),packed.uint()]);
+  }
   return {wasm,media,inputs};
 }
 function unpack(text) {
@@ -899,13 +910,13 @@ function readTrace(raw,name) {
 
 // Emit the same era-zero CompactBinary records as platform/trace/record.omg.
 // Reuse one frame for the header, each sample and each snapshot chunk.
-// The largest payload is the 45,064-byte circuit. Three bytes suffice for
+// The largest payload is the 196,616-byte circuit. Three bytes suffice for
 // every length prefix. Batch frames to avoid thousands of tiny Blobs.
 function encodeTrace(data) {
   const {artifact,panel,edges,previous}=data;
   const raster=panel?.raster;
   const chunks=[raster?'FTR3':previous?'FTR2':'FTR1'];
-  const bytes=new Uint8Array(49152),batch=new Uint8Array(1024*1024);
+  const bytes=new Uint8Array(frameLimit),batch=new Uint8Array(1024*1024);
   let pos=0,used=0;
   function flush() {
     chunks.push(new Blob([batch.subarray(0,used)]));
@@ -1012,7 +1023,9 @@ $('open').onclick=$('choose').onclick=openPicker;
 async function loadFile(file) {
   if(!file) return;
   const v=++loadVersion;
-  if (file.size>100*1024*1024) return notify('Choose a trace up to 100 MiB.');
+  // Two 4,096-signal samples per edge, up to five bytes per value,
+  // plus the circuit and the optional RAM and raster snapshots.
+  if(file.size>400*1024*1024)return notify('Choose a trace up to 400 MiB.');
   try {
     const raw=new Uint8Array(await file.arrayBuffer());
     if(v===loadVersion) readTrace(raw,file.name);
@@ -1050,7 +1063,7 @@ async function enableEngine(raw,original) {
     // The compiled module reserves two equal signal regions, then ROM.
     // Only expose the actual signal count so replay and live snapshots
     // cannot accidentally include padding between regions.
-    const count=original.nodes.length,stride=count>256?1024:256;
+    const count=original.nodes.length,stride=count>1024?4096:count>256?1024:256;
     const after=new Uint32Array(memory.buffer,0,count);
     const before=new Uint32Array(memory.buffer,4*stride,count);
     const rom=new Uint8Array(memory.buffer,8*stride,original.romBytes);

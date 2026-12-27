@@ -144,7 +144,7 @@ Each record is one length-prefixed blob. Its body begins with era zero followed 
 
 | Record | Field | Encoding | Meaning |
 | --- | ---: | --- | --- |
-| Header | 0 | Blob | Exact [FAB1, FAB2 or FAB3 artifact](artifact.md#binary-layout), including its magic |
+| Header | 0 | Blob | Exact [FAB1, FAB2, FAB3 or FAB4 artifact](artifact.md#binary-layout), including its magic |
 | Header | 1 | Scalar | Visible edge count, 1–10,000 |
 | Header | 2 | Scalar | Display signal index plus one, or zero for no display |
 | Header | 3, 4 | Scalars | Display width and height in pixels, both zero when absent |
@@ -183,8 +183,9 @@ These are byte offsets in exported `memory`. Each page contains 65,536 bytes. Ro
 | 1–256 | 0–256 | 1–17 | 0 | 1024 | 2048 | 2304 |
 | 1–256 | 512–65,536 | 2–18 | 0 | 1024 | 2048 | 67584 |
 | 257–1,024 | 0–65,536 | 2–18 | 0 | 4096 | 8192 | 73728 |
+| 1,025–4,096 | 0–65,536 | 2–18 | 0 | 16384 | 32768 | 98304 |
 
-Current and pre-edge values are little-endian unsigned 32-bit words in declaration order. The pre-edge copy is valid after `step()` or `stepHeld()`. RAM banks are packed in declaration order with one little-endian 32-bit word per address. The last two layouts reserve the full ROM range even for smaller cartridges. All three layouts leave the ROM in place when resetting RAM.
+Current and pre-edge values are little-endian unsigned 32-bit words in declaration order. The pre-edge copy is valid after `step()` or `stepHeld()`. RAM banks are packed in declaration order with one little-endian 32-bit word per address. Only the first layout reserves a smaller ROM range. Resetting RAM leaves the ROM in place in every layout.
 
 Each call to `init()` clears all RAM words and registered read outputs. Each `ram` node exposes its registered output in the trace. Its four operands are read address, write address, data and enable. A write uses the **before** values. The output after that edge is the old contents of the sampled read address. [The RAM example](../../samples/ram/README.md) shows how these observations differ.
 

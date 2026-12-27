@@ -1,4 +1,4 @@
-// All three versions use fixed-width records. A file's exact length is known as soon as
+// Each version uses fixed-width records. The file length is known once
 // the header has been checked. The derived schedule never crosses this boundary.
 use circuit.omg as ir;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
@@ -7,9 +7,11 @@ use {omega}/language/core/collections/slice.omg;
 const FAB1: u8 = 49u8;
 const FAB2: u8 = 50u8;
 const FAB3: u8 = 51u8;
+const FAB4: u8 = 52u8;
 const HEADER: u64 = 8;
 const RECORD: u64 = 44;
-public const MAX_BYTES: u64 = 45064;
+const LARGE_RECORD: u64 = 48;
+public const MAX_BYTES: u64 = 196616;
 
 const BAD_HEADER: u8 = 200u8;
 const BAD_VERSION: u8 = 201u8;
@@ -28,6 +30,15 @@ public machine reason(
     }
 }
 
+machine record_size(
+    count: u64
+) -> u64 {
+    match count > 1024 {
+        true -> LARGE_RECORD,
+        false -> RECORD
+    }
+}
+
 // The count alone determines when wide indices are required. For smaller
 // boards a RAM requires FAB2, including when its enable refers to node 0.
 machine version(
@@ -38,6 +49,7 @@ machine version(
     requires index <= board.nodes.length
     terminates by board.nodes.length - index {
     transition {
+        count > 1024 -> FAB4,
         count > 256 -> FAB3,
         index >= count || index >= board.nodes.length -> FAB1,
         board.nodes[index].kind == |ir|::OP_RAM -> FAB2,
@@ -52,7 +64,7 @@ public machine encode(
     output: @mutable [u8]
 ) -> u64
     ensures result <= output.length {
-    let length: u64 = HEADER +| RECORD *| board.count;
+    let length: u64 = HEADER +| record_size(board.count) *| board.count;
     mutable plan: |ir|::Plan;
     transition {
         board.count == 0 || board.count > |ir|::MAX_NODES || length > output.length || output.length < HEADER -> 0,
@@ -79,11 +91,12 @@ machine write_rows(
 ) -> bool8
     requires index <= board.nodes.length
     terminates by board.nodes.length - index {
+    let size: u64 = record_size(board.count);
     transition {
         index == board.count -> true,
-        index >= board.nodes.length || start > output.length || output.length - start < RECORD -> false,
-        !write_node(board.nodes[index], @mutable output[start..start + RECORD]) -> false,
-        _ -> write_rows(board, output, index + 1, start + RECORD)
+        index >= board.nodes.length || start > output.length || output.length - start < size -> false,
+        !write_node(board.nodes[index], @mutable output[start..start + size]) -> false,
+        _ -> write_rows(board, output, index + 1, start + size)
     }
 }
 
@@ -92,23 +105,41 @@ machine write_node(
     row: @mutable [u8]
 ) -> bool8 {
     transition {
-        row.length != RECORD || node.name.length > 32 || node.width > 32u32 -> false,
-        node.a > 1023 || node.b > 1023 || node.c > 1023 || node.d > 1023 || node.literal > 4294967295 -> false,
+        (row.length != RECORD && row.length != LARGE_RECORD) || node.name.length > 32 || node.width > 32u32 -> false,
+        node.a >= |ir|::MAX_NODES || node.b >= |ir|::MAX_NODES || node.c >= |ir|::MAX_NODES || node.d >= |ir|::MAX_NODES || node.literal > 4294967295 -> false,
+        row.length == RECORD && (node.a > 1023 || node.b > 1023 || node.c > 1023 || node.d > 1023) -> false,
         _ -> {
             row[0] = node.name.length as u8;
             row[1] = node.kind;
             row[2] = node.width as u8;
-            row[3] = (node.a & 255) as u8;
-            row[4] = (node.b & 255) as u8;
-            row[5] = (node.c & 255) as u8;
-            row[6] = (node.d & 255) as u8;
-            // The high two bits of each FAB3 operand fit in the old
-            // reserved byte. They are all zero in smaller circuits.
-            row[7] = (((node.a >> 8) | ((node.b >> 8) <<% 2) | ((node.c >> 8) <<% 4) | ((node.d >> 8) <<% 6)) & 255) as u8;
-            |bytes|::store_u32_le(row, 8, node.literal as u32);
+            match row.length == LARGE_RECORD {
+                true -> {
+                    // FAB4 stores four little-endian u16 indices as two pairs.
+                    row[3] = 0u8;
+                    |bytes|::store_u32_le(row, 4, (node.a as u32) | ((node.b as u32) <<% 16));
+                    |bytes|::store_u32_le(row, 8, (node.c as u32) | ((node.d as u32) <<% 16));
+                    |bytes|::store_u32_le(row, 12, node.literal as u32);
+                },
+                false -> {
+                    row[3] = (node.a & 255) as u8;
+                    row[4] = (node.b & 255) as u8;
+                    row[5] = (node.c & 255) as u8;
+                    row[6] = (node.d & 255) as u8;
+                    // The high two bits of each FAB3 operand fit in the old
+                    // reserved byte. They are all zero in smaller circuits.
+                    row[7] = (((node.a >> 8) | ((node.b >> 8) <<% 2) | ((node.c >> 8) <<% 4) | ((node.d >> 8) <<% 6)) & 255) as u8;
+                    |bytes|::store_u32_le(row, 8, node.literal as u32);
+                }
+            };
             // The caller's unused name bytes are never part of a published circuit.
             mutable name: [u8; 32];
-            |slice|::copy_range::<u8>(@node.name.bytes[..], @mutable name[..], 0, 0, node.name.length) && |slice|::copy_range::<u8>(@name[..], row, 0, 12, 32)
+            |slice|::copy_range::<u8>(@node.name.bytes[..], @mutable name[..], 0, 0, node.name.length) && |slice|::copy_range::<u8>(
+                @name[..],
+                row,
+                0,
+                row.length - 32,
+                32
+            )
         }
     }
 }
@@ -122,12 +153,14 @@ public machine decode(
     $plan = |ir|::Plan { .. };
     transition {
         bytes.length < HEADER || bytes[0] != 70u8 || bytes[1] != 65u8 || bytes[2] != 66u8 -> |ir|::Issue { code: BAD_HEADER, .. },
-        bytes[3] != FAB1 && bytes[3] != FAB2 && bytes[3] != FAB3 -> |ir|::Issue { code: BAD_VERSION, .. },
+        bytes[3] != FAB1 && bytes[3] != FAB2 && bytes[3] != FAB3 && bytes[3] != FAB4 -> |ir|::Issue { code: BAD_VERSION, .. },
         _ -> {
             let count: u64 = |bytes|::load_u32_le(bytes, 4) as u64;
-            transition count == 0 || count > board.nodes.length || bytes.length != HEADER +| RECORD *| count {
-                true -> |ir|::Issue { code: BAD_SIZE, .. },
-                false -> {
+            transition {
+                count == 0 || count > board.nodes.length -> |ir|::Issue { code: BAD_SIZE, .. },
+                (count > 1024) != (bytes[3] == FAB4) -> |ir|::Issue { code: BAD_VERSION, .. },
+                bytes.length != HEADER +| record_size(count) *| count -> |ir|::Issue { code: BAD_SIZE, .. },
+                _ -> {
                     let read: |ir|::Issue = read_rows(bytes, board, 0, HEADER, count);
                     transition {
                         read.code != 0 -> read,
@@ -160,14 +193,15 @@ machine read_rows(
 ) -> |ir|::Issue
     requires index <= board.nodes.length
     terminates by board.nodes.length - index {
+    let size: u64 = record_size(count);
     transition {
         index == count -> |ir|::Issue { .. },
-        index >= board.nodes.length || start > bytes.length || bytes.length - start < RECORD -> |ir|::Issue { code: BAD_SIZE, index: index },
+        index >= board.nodes.length || start > bytes.length || bytes.length - start < size -> |ir|::Issue { code: BAD_SIZE, index: index },
         _ -> {
-            let code: u8 = read_node(@bytes[start..start + RECORD], @mutable board.nodes[index], count > 256);
+            let code: u8 = read_node(@bytes[start..start + size], @mutable board.nodes[index], count > 256);
             transition code != 0 {
                 true -> |ir|::Issue { code: code, index: index },
-                false -> read_rows(bytes, board, index + 1, start + RECORD, count)
+                false -> read_rows(bytes, board, index + 1, start + size, count)
             }
         }
     }
@@ -179,25 +213,40 @@ machine read_node(
     wide: bool8
 ) -> u8 {
     transition {
-        row.length != RECORD -> BAD_SIZE,
-        !wide && row[7] != 0u8 -> BAD_PADDING,
-        row[1] != |ir|::OP_RAM && (row[6] != 0u8 || (row[7] & 192u8) != 0u8) -> BAD_PADDING,
+        row.length != RECORD && row.length != LARGE_RECORD -> BAD_SIZE,
+        row.length == LARGE_RECORD && row[3] != 0u8 -> BAD_PADDING,
+        row.length == RECORD && !wide && row[7] != 0u8 -> BAD_PADDING,
+        row.length == RECORD && row[1] != |ir|::OP_RAM && (row[6] != 0u8 || (row[7] & 192u8) != 0u8) -> BAD_PADDING,
         _ -> {
             let size: u64 = row[0] as u64;
+            let name: u64 = row.length - 32;
             transition {
                 size > 32 -> BAD_SIZE,
-                !zero_tail(@row[12..], size) -> BAD_PADDING,
-                !|slice|::copy_range::<u8>(row, @mutable node.name.bytes[..], 12, 0, 32) -> BAD_SIZE,
+                !zero_tail(@row[name..], size) -> BAD_PADDING,
+                !|slice|::copy_range::<u8>(row, @mutable node.name.bytes[..], name, 0, 32) -> BAD_SIZE,
                 _ -> {
                     node.name.length = size;
                     node.kind = row[1];
                     node.width = row[2] as u32;
-                    let high: u64 = row[7] as u64;
-                    node.a = (row[3] as u64) | ((high & 3) <<% 8);
-                    node.b = (row[4] as u64) | ((high & 12) <<% 6);
-                    node.c = (row[5] as u64) | ((high & 48) <<% 4);
-                    node.d = (row[6] as u64) | ((high & 192) <<% 2);
-                    node.literal = |bytes|::load_u32_le(row, 8) as u64;
+                    match row.length == LARGE_RECORD {
+                        true -> {
+                            let ab: u64 = |bytes|::load_u32_le(row, 4) as u64;
+                            let cd: u64 = |bytes|::load_u32_le(row, 8) as u64;
+                            node.a = ab & 65535;
+                            node.b = ab >> 16;
+                            node.c = cd & 65535;
+                            node.d = cd >> 16;
+                            node.literal = |bytes|::load_u32_le(row, 12) as u64;
+                        },
+                        false -> {
+                            let high: u64 = row[7] as u64;
+                            node.a = (row[3] as u64) | ((high & 3) <<% 8);
+                            node.b = (row[4] as u64) | ((high & 12) <<% 6);
+                            node.c = (row[5] as u64) | ((high & 48) <<% 4);
+                            node.d = (row[6] as u64) | ((high & 192) <<% 2);
+                            node.literal = |bytes|::load_u32_le(row, 8) as u64;
+                        }
+                    };
                     0u8
                 }
             }

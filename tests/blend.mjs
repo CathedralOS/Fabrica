@@ -4,7 +4,7 @@ import {execFileSync} from 'node:child_process';
 import {copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {readTrace} from './wire.cjs';
+import {readTrace, signalSlots} from './wire.cjs';
 
 const cli = process.argv[2] || 'build/omega-program';
 function machine(board, rom) {
@@ -14,7 +14,7 @@ function machine(board, rom) {
   const id = Object.fromEntries(nodes.map((n, i) => [n.name, i]));
   const module = new WebAssembly.Module(execFileSync(cli, ['wasm', board]));
   const {memory, init, step, stepHeld} = new WebAssembly.Instance(module).exports;
-  const stride = nodes.length <= 256 ? 256 : 1024;
+  const stride = signalSlots(nodes.length);
   const after = new Uint32Array(memory.buffer, 0, nodes.length);
   const before = new Uint32Array(memory.buffer, stride * 4, nodes.length);
   if (rom) new Uint8Array(memory.buffer, stride * 8, 65536).set(readFileSync(rom));

@@ -5,7 +5,7 @@ import {execFileSync} from 'node:child_process';
 import {copyFileSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {readTrace} from './wire.cjs';
+import {readTrace, signalSlots} from './wire.cjs';
 
 const cli = process.argv[2] || 'build/omega-program';
 function outputs(pending, pins) {
@@ -30,7 +30,7 @@ function run(board, wasm, cycles) {
   const {nodes, edges} = readTrace(execFileSync(cli, args));
   const index = Object.fromEntries(nodes.map((n, i) => [n.name, i]));
   const values = new Uint32Array(wasm.memory.buffer);
-  const stride = nodes.length <= 256 ? 256 : 1024;
+  const stride = signalSlots(nodes.length);
   function check(samples, expected, phase, base) {
     for (const [name, value] of Object.entries(expected)) {
       assert.equal(samples[index[name]], value, 'trace ' + phase + ' ' + name);

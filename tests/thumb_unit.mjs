@@ -2,7 +2,7 @@
 // integer sums in both signed and unsigned ranges, independently of the ALU.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {readTrace} from './wire.cjs';
+import {readTrace, signalSlots} from './wire.cjs';
 
 const cli = process.argv[2] || 'build/omega-program';
 const board = 'tests/thumb_unit.fab';
@@ -271,7 +271,7 @@ const {nodes, edges} = trace(cycles);
 const index = Object.fromEntries(nodes.map((node, i) => [node.name, i]));
 const module = new WebAssembly.Module(execFileSync(cli, ['wasm', board]));
 const {memory, init, step} = new WebAssembly.Instance(module).exports;
-const slots = nodes.length <= 256 ? 256 : 1024;
+const slots = signalSlots(nodes.length);
 const after = new Uint32Array(memory.buffer, 0, slots);
 const before = new Uint32Array(memory.buffer, slots * 4, slots);
 

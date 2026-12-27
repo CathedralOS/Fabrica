@@ -48,6 +48,7 @@ For a shorter introduction, open **`build/cartridge_boot.html`** and follow the 
 
 The same command also builds these examples.
 
+- **`build/lockstep.html`** runs [two Thumb processors in lockstep](samples/lockstep/README.md). At edge 16 the cores disagree. Check which store reaches RAM.
 - **`build/blend.html`** mixes the [day and dusk lake palettes](samples/blend/README.md). Choose **Live mode** and **Run**. Hold **A** or **D** to move the transition, or hold **X** to add both layers at full strength. Open **`build/blend_frame.html`** to trace a pixel through the multipliers.
 - **`build/gba_lcd.html`** shows the [Game Boy Advance LCD timing](samples/gba_lcd/README.md) around a frame boundary. Choose **Display** to see a 240 × 160 test card. Break on `lcd.frame` rising **Before edge** and follow the first 16 pixels of the next frame.
 - **`build/interrupts.html`** runs an [interrupt-driven display](samples/interrupts/README.md). Choose **Display**, **Live mode** and **Run**. Pan with **WASD** and toggle **hide** to suppress the interrupt that draws the coordinates.
@@ -76,7 +77,7 @@ Run `build/omega-program check library/timing/timer.fab` to check a library by i
 
 ## Run another circuit
 
-`make` builds the CLI at `build/omega-program`. Each command accepts [text source or a saved FAB1, FAB2 or FAB3 circuit](wiki/design/artifact.md). Diagnostics go to standard error. Redirect standard output to save a result.
+`make` builds the CLI at `build/omega-program`. Each command accepts [text source or a saved FAB1, FAB2, FAB3 or FAB4 circuit](wiki/design/artifact.md). Diagnostics go to standard error. Redirect standard output to save a result.
 
 ```sh
 fabrica=build/omega-program
@@ -89,7 +90,7 @@ $fabrica verilog build/counter.fabc > build/counter.sv
 $fabrica wasm build/counter.fabc > build/counter.wasm
 ```
 
-The compiler expands [nested components](wiki/design/components.md) into single-clock circuits with up to 1,024 named 1–32 bit signals, registers, [wrapping multiplication](wiki/design/artifact.md#multiply-two-signals), [bit slicing and concatenation](wiki/design/artifact.md#split-and-join-a-bus), up to 64 KiB of asynchronous ROM and up to 262,144 words of synchronous RAM across banks of up to 65,536 words each. The browser can replay edits or continue executing a verified WebAssembly module with [live inputs](source/distribution/viewer/README.md#live-mode). The [cartridge example](samples/cartridge_boot/) is a small custom computer. Multiple clocks, component parameters, schematic editing and console-scale hardware remain open work.
+The compiler expands [nested components](wiki/design/components.md) into single-clock circuits with up to 4,096 named 1–32 bit signals, registers, [wrapping multiplication](wiki/design/artifact.md#multiply-two-signals), [bit slicing and concatenation](wiki/design/artifact.md#split-and-join-a-bus), up to 64 KiB of asynchronous ROM and up to 262,144 words of synchronous RAM across banks of up to 65,536 words each. The browser can replay edits or continue executing a verified WebAssembly module with [live inputs](source/distribution/viewer/README.md#live-mode). The [cartridge example](samples/cartridge_boot/) is a small custom computer. Multiple clocks, component parameters, schematic editing and console-scale hardware remain open work.
 
 ## Verify a build
 

@@ -1,7 +1,7 @@
 // Compare a byte-copy model against both phases of the native and Wasm buses.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {readTrace} from './wire.cjs';
+import {readTrace, signalSlots} from './wire.cjs';
 
 const cli = process.argv[2] || 'build/omega-program';
 const board = 'tests/dma_unit.fab';
@@ -37,10 +37,10 @@ const {nodes, edges} = readTrace(execFileSync(cli, args));
 const index = Object.fromEntries(nodes.map((n, i) => [n.name, i]));
 const wasm = new WebAssembly.Module(execFileSync(cli, ['wasm', board]));
 const {memory, init, step} = new WebAssembly.Instance(wasm).exports;
-const stride = nodes.length <= 256 ? 256 : 1024;
+const stride = signalSlots(nodes.length);
 const after = new Uint32Array(memory.buffer, 0, stride);
 const before = new Uint32Array(memory.buffer, stride * 4, stride);
-const ram = new Uint32Array(memory.buffer, stride > 256 ? 8192 + 65536 : 2304, 256);
+const ram = new Uint32Array(memory.buffer, stride > 256 ? stride * 8 + 65536 : 2304, 256);
 init();
 
 // The copy holds one byte from each accepted read until its write succeeds.

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
-import {readTrace} from './wire.cjs';
+import {readTrace, signalSlots} from './wire.cjs';
 
 const cli = process.argv[2] || 'build/omega-program';
 const board = 'samples/thumb/board.fab', path = 'samples/thumb/program.rom';
@@ -39,7 +39,7 @@ const {nodes, edges} = native('--edges', 256, ...events.flatMap(e => ['--set', .
 const id = Object.fromEntries(nodes.map(({name}, i) => [name, i]));
 const module = new WebAssembly.Module(execFileSync(cli, ['wasm', board]));
 const {memory, init, step, stepHeld} = new WebAssembly.Instance(module).exports;
-const stride = nodes.length > 256 ? 1024 : 256;
+const stride = signalSlots(nodes.length);
 const before = new Uint32Array(memory.buffer, stride * 4, nodes.length);
 const after = new Uint32Array(memory.buffer, 0, nodes.length);
 const media = new Uint8Array(memory.buffer, stride * 8, 65536);

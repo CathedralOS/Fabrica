@@ -24,7 +24,7 @@ The compiler expands [component instances](components.md) into a flat circuit. A
 
 A path contains one or more identifiers separated by single dots. The **entire path fits in 32 ASCII bytes**, including dots. Empty segments and segments beginning with a digit are invalid. For example, `.count`, `left.`, `left..count` and `left.2count` all fail verification.
 
-All three versions store the path directly in the existing name field. The dot is a literal byte (`0x2E`). The compiled file contains the expanded nodes and their connections. See the [dual timer sample](../../samples/dual_timer/README.md) for an example.
+All versions store the path directly in the existing name field. The dot is a literal byte (`0x2E`). The compiled file contains the expanded nodes and their connections. See the [dual timer sample](../../samples/dual_timer/README.md) for an example.
 
 ## Operations
 
@@ -84,7 +84,7 @@ swapped 16 concat destination frame
 
 The result width gives the length of a slice. For example, `row 5 slice address 3` reads bits 7 through 3, inclusive. For a one-bit field, `flag 1 slice address 15` and `flag 1 bit address 15` have the same value. The two operations retain distinct tags in the saved circuit.
 
-Concatenation preserves the declared width of each operand, including leading zeros. Both operations are combinational and use the existing record layout in all three file versions. Earlier readers reject the new tags.
+Concatenation preserves the declared width of each operand, including leading zeros. Both operations are combinational and use the record layout of each file version. Earlier readers reject the new tags.
 
 ## Synchronous RAM
 
@@ -102,15 +102,18 @@ On each rising edge, `q` receives the previous byte at address `r`. If `enable` 
 
 ## Binary layout
 
-The first four bytes are the ASCII version. The next four hold the little-endian unsigned node count `N`. Exactly `N` records follow. The file length is `8 + 44 × N` bytes, at most 45,064. Record `i` begins at offset `8 + 44 × i`.
+The first four bytes are the ASCII version. The next four hold the little-endian unsigned node count `N`. Exactly `N` records follow. Each record uses 44 bytes in FAB1–3 and 48 bytes in FAB4. The file length is `8 + record_size × N` bytes, at most 196,616. Record `i` begins at offset `8 + record_size × i`.
 
 | Version | Node count | RAM | Operand indices |
 | --- | ---: | --- | --- |
 | `FAB1` | 1–256 | None | 8 bits |
 | `FAB2` | 1–256 | At least one bank | 8 bits |
 | `FAB3` | 257–1,024 | Optional | 10 bits |
+| `FAB4` | 1,025–4,096 | Optional | 16 bits |
 
-A board has exactly one canonical version. For example, a board with 257 constant signals uses FAB3 even though it has no operands. Existing small circuits keep their original encodings.
+A board has exactly one canonical version. For example, a board with 257 constant signals uses FAB3 even though it has no operands. Existing circuits keep their original encodings.
+
+### FAB1–3 records
 
 | Byte offset in record | Size in bytes | Contents |
 | ---: | ---: | --- |
@@ -126,6 +129,22 @@ A board has exactly one canonical version. For example, a board with 257 constan
 | 12 | 32 | Signal path bytes followed by zero padding to 32 bytes |
 
 In FAB3, byte 7 holds bits 8 and 9 of each index. The pairs from least to most significant belong to `a`, `b`, `c` and `d`. For operands 255, 256, 513 and 1023, bytes 3–7 are `FF 00 01 FF E4`. Unused operands must be zero, including their high bits. Every operand must refer to an existing node.
+
+### FAB4 records
+
+| Byte offset in record | Size in bytes | Contents |
+| ---: | ---: | --- |
+| 0 | 1 | Full signal path length in bytes |
+| 1 | 1 | Operation tag |
+| 2 | 1 | Output width in bits |
+| 3 | 1 | Reserved, always zero |
+| 4, 6, 8, 10 | 2 each | Unsigned little-endian indices `a`, `b`, `c`, `d` |
+| 12 | 4 | Unsigned little-endian literal `n` |
+| 16 | 32 | Signal path bytes padded with zeros |
+
+For a 4,096-signal board, RAM operands 1024, 2048, 3072 and 4095 encode as `00 04 00 08 00 0C FF 0F`. Unused operands must be zero. Every index must be less than the declared signal count. The [lockstep sample](../../samples/lockstep/README.md) uses this layout.
+
+### Validation
 
 Canonical encoding depends on declaration order. Modifying comments or spacing leaves the bytes unchanged. Reordering declarations can change the bytes and indices. The file omits the derived evaluation order, RAM offsets, source lines, visual layout and active session state, including RAM contents.
 

@@ -1,7 +1,10 @@
 // Optional browser checks for the standalone files produced by make demo.
 const {chromium} = require('playwright');
 const assert = require('node:assert/strict');
-const {readFileSync} = require('node:fs');
+const {execFileSync} = require('node:child_process');
+const {mkdtempSync, readFileSync, rmSync, writeFileSync} = require('node:fs');
+const {tmpdir} = require('node:os');
+const {join} = require('node:path');
 const {readTrace, readEngine, encodeTrace, encodeEngine, embedded, base64} = require('./wire.cjs');
 
 function upload(page, buffer) {
@@ -563,6 +566,105 @@ async function checkWideImports(page) {
   }
 }
 
+// Exercise a full FAB4 circuit with a high-index RAM, a cartridge and two
+// editable inputs. The four RAM operands use different high index bits.
+async function checkFab4(browser) {
+  const dir = mkdtempSync(join(tmpdir(), 'fabrica-viewer-'));
+  const page = await browser.newPage();
+  const errors = [];
+  page.on('pageerror', error => errors.push(error));
+  page.setDefaultTimeout(20000);
+  try {
+    const board = join(dir, 'board.fab'), rom = join(dir, 'chip.rom');
+    const rows = Array.from({length: 4096}, (_, i) => 'n' + i + ' 1 const 0');
+    rows[1024] = 'read 2 const 3';
+    rows[2048] = 'write 2 const 3';
+    rows[3072] = 'address 8 input';
+    rows[3584] = 'data 8 rom address';
+    rows[4093] = 'tag 32 const 4294967295';
+    rows[4094] = 'storage 8 ram read write data enable';
+    rows[4095] = 'enable 1 input';
+    writeFileSync(board, rows.join('\n'));
+    const media = Buffer.alloc(256);
+    media.set([0xa5, 0x5a], 254);
+    writeFileSync(rom, media);
+    const html = execFileSync(process.env.FABRICA || 'build/omega-program', [
+      'trace', board, '--edges', '2', '--set', '0', 'address', '254', '--set', '0', 'enable', '1',
+      '--rom', rom, '--viewer', join(__dirname, '../source/distribution/viewer/index.html')
+    ], {encoding: 'utf8', maxBuffer: 2 * 1024 * 1024});
+    const raw = embedded(html, 'trace'), fab = raw.indexOf('FAB4');
+    assert.ok(fab > 0);
+    const {nodes, edges} = readTrace(raw);
+    assert.deepEqual(nodes[4094].args, [1024, 2048, 3584, 4095]);
+    await page.setContent(html);
+    await page.waitForSelector('#startLive');
+    const signal = i => page.textContent('#signal' + i + ' output');
+    assert.equal(await page.textContent('#count'), '4096');
+    assert.equal(await page.textContent('#source'), 'RAM read write data enable');
+    assert.equal(await signal(4093), '0xFFFFFFFF');
+    assert.equal(await signal(3584), '0xA5');
+    await page.fill('#search', '#4095');
+    assert.equal(await page.locator('.signal:visible').count(), 1);
+    await page.click('#signal4095 [data-select]');
+    assert.equal(await page.textContent('#probe'), 'enable');
+    await page.click('#editInputs');
+    await page.fill('[data-input="3072"]', '255');
+    await page.click('#applyInputs');
+    assert.equal(await signal(3584), '0x5A');
+    await page.click('#next');
+    assert.equal(await signal(4094), '0x5A');
+    await page.click('#startLive');
+    const toggle = () => page.click('[data-live-input="4095"]');
+    await toggle();
+    await page.fill('[data-live-input="3072"]', '254');
+    await page.press('[data-live-input="3072"]', 'Enter');
+    await page.click('#next');
+    assert.equal(await signal(3584), '0xA5');
+    assert.equal(await signal(4095), '0');
+    await toggle();
+    await page.click('#next');
+    assert.equal(await signal(4094), '0x5A');
+    await page.click('#next');
+    assert.equal(await signal(4094), '0xA5');
+
+    // Rejected headers, padding and out-of-range operands must leave the
+    // machine running. In particular the high byte of an unused slot counts.
+    for (const [offset, value, reason] of [
+      [3, 51, 'header'], [8 + 3, 1, 'index 0.'], [8 + 48 + 11, 1, 'index 1.'],
+      [8 + 2 * 48 + 47, 1, 'index 2.'], [8 + 4094 * 48 + 11, 16, 'index 4094.'],
+      [4, 1, 'header']
+    ]) {
+      const bad = Buffer.from(raw);
+      bad[fab + offset] = value;
+      await upload(page, bad);
+      await page.waitForFunction(text => document.getElementById('notice').textContent.includes(text), reason);
+      assert.ok(await page.isVisible('#liveControls'));
+    }
+    await page.click('#exitLive');
+    assert.equal(await signal(4094), '0x5A');
+    await page.click('#restore');
+    const [file] = await Promise.all([page.waitForEvent('download'), page.click('#save')]);
+    assert.ok(readFileSync(await file.path()).equals(raw), 'FAB4 export differs from native trace');
+    await upload(page, raw);
+    await page.waitForSelector('#startLive', {state: 'hidden'});
+    await page.click('#ram');
+    assert.equal(await page.textContent('[data-address="3"] output'), '0xA5');
+
+    // The first FAB4 size uses the same format even without a RAM bank.
+    const values = edges[0].before.slice(0, 1025);
+    await upload(page, encodeTrace({nodes: nodes.slice(0, 1025),
+      edges: [{edge: 0, before: values, after: values}]}));
+    await page.waitForFunction(() => document.getElementById('count').textContent === '1025');
+    assert.equal(await page.isVisible('#ram'), false);
+    assert.equal(await signal(1024), '0x3');
+    assert.deepEqual(errors, []);
+    console.log('Passed FAB4 limits, high-index editing, ROM and RAM, live replay, export and validation.');
+  } finally {
+    await page.close();
+    rmSync(dir, {recursive: true, force: true});
+  }
+}
+
 async function checkLife(browser, file) {
   const html = readFileSync(file, 'utf8');
   const trace = readTrace(embedded(html, 'trace'));
@@ -759,6 +861,7 @@ async function check() {
     await checkBusImport(page);
     assert.deepEqual(errors, []);
     console.log('Passed browser input, ROM, reset, bus wiring and playback-only checks.');
+    await checkFab4(browser);
     const ram = process.argv[3] || (!process.argv[2] && 'build/ram.html');
     if (ram) await checkRam(browser, ram);
     const timers = process.argv[4] || (!process.argv[2] && 'build/dual_timer.html');

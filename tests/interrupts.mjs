@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
-import {readTrace} from './wire.cjs';
+import {readTrace, signalSlots} from './wire.cjs';
 
 const cli = process.argv[2] || 'build/omega-program';
 function board(sample) {
@@ -14,7 +14,7 @@ function board(sample) {
   const {nodes, edges} = readTrace(execFileSync(cli,
     ['trace', file, '--rom', base + '/program.rom', '--edges', '512']));
   const index = Object.fromEntries(nodes.map((n, i) => [n.name, i]));
-  const stride = nodes.length > 256 ? 1024 : 256;
+  const stride = signalSlots(nodes.length);
   const words = new Uint32Array(memory.buffer);
   const rom = new Uint8Array(memory.buffer, stride * 8, 65536);
   rom.set(media);

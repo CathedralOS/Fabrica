@@ -2,7 +2,7 @@
 
 [Home](../../README.md) · [Circuit operations and file formats](artifact.md) · [Clock edge rules](simulation.md#one-clock-edge) · [Cartridge sample](../../samples/cartridge_boot/)
 
-Run `build/omega-program verilog FILE` to write a single SystemVerilog module to standard output. The [exporter](../../source/compiler/circuit-to-rtl/verilog.omg) accepts the same verified circuit as the simulator. Compiling a source file to FAB1, FAB2 or FAB3 and exporting the saved file produces identical RTL.
+Run `build/omega-program verilog FILE` to write a single SystemVerilog module to standard output. The [exporter](../../source/compiler/circuit-to-rtl/verilog.omg) accepts the same verified circuit as the simulator. Compiling a source file to FAB1, FAB2, FAB3 or FAB4 and exporting the saved file produces identical RTL.
 
 ## Port mapping
 
@@ -58,6 +58,8 @@ python3 tests/rtl/compare.py build/omega-program
 The script accepts a path to the CLI and an optional `--verilator` executable path. It generates a testbench in a temporary directory, drives the same events in both engines and checks every signal before and after each recorded edge. The [16 × 16 Game of Life board](../../samples/life/board.fab) exercises FAB3 signal indices across all sixteen rows over 96 edges, including pause and reset. The [two-port circuit](../../tests/rtl/two_ports.fab) reads opposite ends of a 64 KiB image while writing RAM. The animation test runs 520 edges, scrolling frames 0 and 255 across both row and byte boundaries before wrapping back to frame 0.
 
 Both [GBA LCD boards](../../samples/gba_lcd/README.md) run for 282,128 clocks. Verilator advances from power-on without loading a snapshot. The test compares all 72 monochrome or 114 color signals against an FTR2 recording of edges 279664 through 282127. This covers the final hidden line and the next visible line without printing the entire run.
+
+The [lockstep board](../../samples/lockstep/README.md) exercises FAB4. Both cores run from power-on through a stalled store, an injected disagreement and reset. The comparison starts at edge 4 and includes the history RAM output.
 
 The [Thumb core](../../tests/thumb_unit.fab) starts with 160 edges with the memory bus held unready. The first 144 exercise the 16 register operations, including shifts at word and byte boundaries, carry and borrow. The next 16 cover nested calls, high registers, a write to PC and a fault on an ARM-state target. A separate 84-edge recording keeps the number of input changes below the CLI limit. Its first 22 edges exercise all four word addressing modes, including a changed instruction during a stall, a wrapped stack address, reset between halves and an unaligned store. The next 30 edges cover PC and SP address calculations, a three-register push and pop across address zero, stalls, a partial push at reset and invalid stack requests. Another 15 edges exercise `STMIA` and `LDMIA`, including a wait between registers, a base register in the transfer list and two register writes on the same clock. The final 17 check byte selection, sign extension, stalled stores and loads, and an unaligned signed halfword fault.
 

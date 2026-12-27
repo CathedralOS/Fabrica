@@ -4,7 +4,7 @@ import {execFileSync, spawnSync} from 'node:child_process';
 import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {encodeTrace, readTrace} from './wire.cjs';
+import {encodeTrace, readTrace, signalSlots} from './wire.cjs';
 
 const cli = process.argv[2] || 'build/omega-program';
 const dir = mkdtempSync(join(tmpdir(), 'fabrica-ram-'));
@@ -39,7 +39,7 @@ function layout(widths, romBits, wide, pages) {
   const {memory, init, step} = new WebAssembly.Instance(module).exports;
   assert.equal(memory.buffer.byteLength, pages * 65536);
   assert.throws(() => memory.grow(1), RangeError);
-  const slots = wide ? 1024 : 256;
+  const slots = signalSlots(rows.length);
   const signals = new Uint32Array(memory.buffer, 0, slots);
   const rom = new Uint8Array(memory.buffer, slots * 8, wide || romBits > 8 ? 65536 : 256);
   const words = widths.reduce((n, bits) => n + 2 ** bits, 0);
