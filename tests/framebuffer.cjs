@@ -45,6 +45,24 @@ async function check(browser) {
 
   await page.goto('about:blank');
   await page.setContent(live);
+  await page.click('#last');
+  const rect = await page.locator('#framebuffer').boundingBox();
+  // Pixel 34 is sampled at edge 139 from the synchronous read at 138.
+  // The write at 137 was to a different address with the same color.
+  await page.mouse.click(rect.x + rect.width * 34.5 / 240, rect.y + rect.height * 0.5 / 160);
+  assert.equal(await page.textContent('#cursor'), '139');
+  await page.click('#ram');
+  assert.equal(await page.textContent('#wordSource'), 'Data out · read 0x0022 at edge 138');
+  assert.match(await page.textContent('#lastWrite'), /edge 138$/);
+  assert.equal(await page.textContent('#writer'), 'Go to write at edge 34');
+  const color = await page.textContent('#readData');
+  await page.click('#writer');
+  assert.equal(await page.textContent('#cursor'), '34');
+  assert.equal(await page.getAttribute('#before', 'aria-pressed'), 'true');
+  assert.equal(await page.textContent('#probe'), 'screen.data');
+  assert.equal(parseInt(await page.textContent('#bits'), 2), Number(color));
+  await page.click('#display');
+  await page.click('#last');
   await page.click('#startLive');
   const change = Number(await page.textContent('#cursor')) + 1;
   const input = nodes.findIndex(n => n.name === 'dusk');

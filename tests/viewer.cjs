@@ -98,13 +98,23 @@ async function checkRam(browser, file) {
   assert.equal(await text('readData'), '0x00');
   assert.equal(await word(3), '0xA5');
   assert.equal(await text('lastWrite'), '0x3 ← 0xA5 · edge 0');
+  assert.equal(await text('wordSource'), 'Data out · read 0x3 at edge 0 · Initial zero');
+  assert.equal(await page.isVisible('#writer'), false);
+  await page.click('[data-address="3"]');
+  assert.equal(await text('wordSource'), 'Word 0x3');
+  assert.equal(await text('writer'), 'Go to write at edge 0');
   await click('before');
+  assert.equal(await text('wordSource'), 'Word 0x3 · Initial zero');
+  await click('dataOut');
+  assert.equal(await text('wordSource'), 'Data out · Initial zero');
   assert.equal(await word(3), '0x00');
   assert.equal(await text('lastWrite'), 'None recorded');
   await click('after');
   await click('next');
   assert.equal(await text('readData'), '0xA5');
+  assert.equal(await text('writer'), 'Go to write at edge 0');
   await bank('memory_b');
+  assert.equal(await page.isVisible('#writer'), false);
   assert.equal(await word(3), '0x00');
   await click('next');
   assert.equal(await text('readData'), '0x00');
@@ -159,6 +169,8 @@ async function checkRam(browser, file) {
   await click('before');
   assert.equal(await word(3), '0xDE');
   assert.equal(await text('lastWrite'), '0x3 ← 0xDE · edge 8');
+  assert.match(await text('wordSource'), /Write at edge 8 outside recording/);
+  assert.equal(await page.isVisible('#writer'), false);
   await bank('memory_b');
   assert.equal(await word(3), '0x5A');
   assert.equal(await text('lastWrite'), '0x3 ← 0x5A · edge 2');
@@ -176,11 +188,30 @@ async function checkRam(browser, file) {
   await load({...trace, edges: trace.edges.slice(1)});
   await click('before');
   assert.equal(await word(3), '?');
+  assert.equal(await text('wordSource'), 'Data out · Origin unavailable');
   await click('after');
+  assert.equal(await text('wordSource'), 'Data out · read 0x3 at edge 1 · Origin unavailable');
   assert.equal(await word(3), '0xA5');
   assert.equal(await word(2), '?');
   assert.equal(await text('lastWrite'), 'None recorded');
   assert.equal(await page.locator('#editInputs').isVisible(), false);
+
+  // A checkpoint includes the predecessor's write but that write cannot
+  // supply its own synchronous read. The predecessor isn't a seek target.
+  const words = Array(32).fill(0);
+  words[3] = 0xA5;
+  const segment = {...trace, previous: trace.edges[0], words, edges: trace.edges.slice(1)};
+  await load(segment);
+  await click('before');
+  assert.equal(await text('wordSource'), 'Data out · read 0x3 at edge 0 · Initial zero');
+  await click('after');
+  assert.match(await text('wordSource'), /Write at edge 0 outside recording/);
+  assert.equal(await page.isVisible('#writer'), false);
+  const broken = structuredClone(segment);
+  broken.edges[0].after[index('memory_a')] = 42;
+  await load(broken);
+  assert.match(await text('wordSource'), /Inconsistent recording/);
+  assert.equal(await page.isVisible('#writer'), false);
 
   // Exercise the full address and word widths without a large fixture.
   const wide = structuredClone(trace);
@@ -378,9 +409,37 @@ async function checkHandheld(browser, file) {
   assert.deepEqual(await frame(), [0, 0, heart[2], ...Array(29).fill(0)]);
   const lcd = await page.locator('#framebuffer').boundingBox();
   await page.mouse.click(lcd.x + lcd.width * 0.25, lcd.y + lcd.height * 1.5 / 16);
-  assert.equal(await page.textContent('.word.target output'), '0x00');
-  await click('after');
+  assert.equal(await page.getAttribute('#after', 'aria-pressed'), 'true');
   assert.equal(await page.textContent('.word.target output'), '0x1C');
+  assert.equal(await page.textContent('#writer'), 'Go to write at edge 16');
+  await click('before');
+  assert.equal(await page.textContent('.word.target output'), '0x00');
+  assert.equal(await page.isVisible('#writer'), false);
+  // The store at 255 inverts byte 2. The port still reads the original
+  // value, even though dozens of other writes followed the one at 16.
+  const origin = (...args) => page.evaluate(args => ramOrigin(...args), args);
+  assert.deepEqual(await origin('screen', 255, 'after'), {
+    address: 2, value: 0x1C, readEdge: 255, writeEdge: 16, dataSignal: 'cpu.a', kind: 'write'
+  });
+  assert.deepEqual(await origin('screen', 255, 'after', 2), {
+    address: 2, value: 0xE3, readEdge: null, writeEdge: 255, dataSignal: 'cpu.a', kind: 'write'
+  });
+  assert.equal((await origin('screen', 256, 'before')).readEdge, 255);
+  await assert.rejects(origin('screen', 536, 'after'), /retained edge/);
+  await assert.rejects(origin('screen', 0, 'after', 256), /Invalid RAM address/);
+  await assert.rejects(origin('cpu.a', 0, 'after'), /RAM signal/);
+  assert.equal(await cursor(), 16);
+  await page.evaluate(() => seek(255));
+  await click('after');
+  assert.equal(await page.textContent('#writer'), 'Go to write at edge 255');
+  await click('dataOut');
+  assert.equal(await page.textContent('#writer'), 'Go to write at edge 16');
+  await click('writer');
+  assert.equal(await cursor(), 16);
+  assert.equal(await page.getAttribute('#before', 'aria-pressed'), 'true');
+  assert.equal(await page.textContent('#probe'), 'cpu.a');
+  assert.equal(await page.textContent('#bits'), '00011100');
+  assert.equal(await page.isVisible('#memory'), false);
   await click('overview');
 
   const rocket = readFileSync(require('node:path').join(__dirname, '../samples/handheld/rocket.rom'));
