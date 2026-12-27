@@ -88,7 +88,7 @@ Concatenation preserves the declared width of each operand, including leading ze
 
 ## Synchronous RAM
 
-Each `ram` declaration creates independent storage. An address width of `w` gives `2^w` words. The declared width sets the bits per word. A circuit may contain up to 65,536 words in total across all RAMs. Every word and the registered read output start at zero.
+Each `ram` declaration creates independent storage. An address width of `w` gives `2^w` words. The declared width sets the bits per word. A circuit may contain up to 262,144 words of RAM in total. Each bank has at most 65,536 words. The verifier calculates the combined depth from the address widths, including when loading a saved circuit. Every word and the registered read output start at zero.
 
 ```text
 r 4 input

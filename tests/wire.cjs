@@ -126,9 +126,14 @@ function readTrace(bytes) {
   }
   if (magic === 'FTR2' || first) {
     result.previous = readEdge();
-    const words = nodes.reduce((total, node) =>
-      total + (node.op === 'ram' ? 2 ** nodes[node.args[0]].width : 0), 0);
-    assert(words <= 65536);
+    let words = 0;
+    for (const node of nodes) {
+      if (node.op !== 'ram') continue;
+      const bits = nodes[node.args[0]].width;
+      assert(bits >= 1 && bits <= 16 && nodes[node.args[1]].width === bits);
+      words += 2 ** bits;
+    }
+    assert(words <= 262144);
     result.words = [];
     do {
       const block = unpack(r.record('b')[0]);

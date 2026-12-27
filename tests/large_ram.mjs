@@ -15,7 +15,8 @@ function file(name, bytes) {
 }
 
 function snapshot(board, first, ...flags) {
-  const bytes = execFileSync(cli, ['trace', board, '--from', String(first), '--edges', String(first + 2), ...flags]);
+  const bytes = execFileSync(cli, ['trace', board, '--from', String(first), '--edges', String(first + 2), ...flags],
+    {maxBuffer: 2 * 1024 * 1024});
   const trace = readTrace(bytes);
   assert.equal(trace.previous.edge, first - 1);
   assert.deepEqual(trace.edges.map(row => row.edge), [first, first + 1]);
@@ -27,9 +28,9 @@ function snapshot(board, first, ...flags) {
 // therefore writes the last word of every bank, including the last page.
 function layout(widths, romBits, wide, pages) {
   const rows = ['address 16 input', 'data 32 input', 'write 1 input'];
-  for (const bits of widths) {
-    rows.push('a' + bits + ' ' + bits + ' slice address 0',
-      'bank' + bits + ' 32 ram a' + bits + ' a' + bits + ' data write');
+  for (const [i, bits] of widths.entries()) {
+    rows.push('a' + i + ' ' + bits + ' slice address 0',
+      'bank' + i + ' 32 ram a' + i + ' a' + i + ' data write');
   }
   if (romBits) rows.push('lookup ' + romBits + ' slice address 0', 'byte 8 rom lookup');
   if (wide) while (rows.length <= 256) rows.push('extra' + rows.length + ' 1 const 0');
@@ -99,9 +100,37 @@ try {
   assert.ok(segment.words.slice(8, -4).every((word, i) => word === (i % 8) * 8192 + i));
   assert.deepEqual(segment.words.slice(-4), [0, 1, 0, 1]);
 
-  // The second bank must be checked even when loading a saved circuit.
+  // Each bank contains a distinct five-byte varuint at every address.
+  // The FTR3 snapshot has 64 RAM blocks, then 16 display blocks.
+  const four = file('four.fab', [
+    'address 16 reg 0 next', 'one 16 const 1', 'next 16 add address one',
+    'enable 1 const 1', 'x 8 slice address 0', 'y 8 slice address 8', 'color 15 slice address 0',
+    ...Array.from({length: 4}, (_, i) => [
+      'prefix' + i + ' 16 const ' + (65532 + i),
+      'data' + i + ' 32 concat prefix' + i + ' address',
+      'bank' + i + ' 32 ram address address data' + i + ' enable'
+    ]).flat()
+  ].join('\n'));
+  const all = snapshot(four, 65536, '--raster', 'color', 'x', 'y', 'enable', '256', '256');
+  assert.equal(all.words.length, 262144);
+  assert.ok(all.words.every((word, i) => word === 0xfffc0000 + i));
+  assert.deepEqual(all.pixels, image.pixels);
+
+  // A final bank of two words already exceeds the budget.
+  const over = file('over.fab', 'a 16 input\nb 1 input\n' +
+    [0, 1, 2, 3].map(i => 'bank' + i + ' 1 ram a a b b').join('\n') +
+    '\nextra 1 ram b b b b\n');
+  const rejected = spawnSync(cli, ['build', over]);
+  assert.equal(rejected.status, 1);
+  assert.equal(rejected.stdout.length, 0);
+  assert.match(rejected.stderr.toString(), /combined RAM capacity exceeds 262144 words/);
+
+  // Expand one of the two half-sized banks in a saved circuit. The
+  // three full banks following them still count towards the limit.
   const pair = file('pair.fab', [
-    'a 15 input', 'b 15 input', 'e 1 input', 'left 1 ram a a e e', 'right 1 ram b b e e'
+    'a 15 input', 'b 15 input', 'e 1 input', 'c 16 input',
+    'left 1 ram a a e e', 'right 1 ram b b e e',
+    'one 1 ram c c e e', 'two 1 ram c c e e', 'three 1 ram c c e e'
   ].join('\n'));
   const artifact = execFileSync(cli, ['build', pair]);
   for (const [bits, reason] of [[16, /combined RAM capacity/], [17, /RAM requires matching/]]) {
@@ -121,8 +150,9 @@ try {
     layout(widths, bits, wide, pages);
     layout([...widths, 1], bits, wide, pages + 1);
     layout([16], bits, wide, wide || bits > 8 ? 6 : 5);
+    layout([16, 16, 16, 16], bits, wide, wide || bits > 8 ? 18 : 17);
   }
-  console.log('Passed 65,536-word RAM, mixed-bank snapshots, page limits and high-address replay.');
+  console.log('Passed 262,144 words across four RAM banks, mixed-bank snapshots, page limits and high-address replay.');
 } finally {
   rmSync(dir, {recursive: true, force: true});
 }

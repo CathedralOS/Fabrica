@@ -183,8 +183,6 @@ async function checkRam(browser, file) {
   const wide = structuredClone(trace);
   for (const name of ['bus_read', 'bus_write']) wide.nodes[index(name)].width = 16;
   for (const name of ['bus_data', 'memory_a', 'memory_b', 'display_pixels']) wide.nodes[index(name)].width = 32;
-  // A 16-bit address uses the full 65,536-word budget, so mirror the bank.
-  Object.assign(wide.nodes[index('memory_b')], {op: 'buf', args: [index('memory_a')]});
   wide.panel.height = 8;
   wide.edges = wide.edges.slice(0, 1);
   for (const phase of ['before', 'after']) {
@@ -200,6 +198,10 @@ async function checkRam(browser, file) {
   assert.equal(await word(3), '0x00000000');
   await click('seekWrite');
   assert.equal(await word(65535), '0xFFFFFFFF');
+  await bank('memory_b');
+  await page.fill('#address', '0xFFFF');
+  await page.press('#address', 'Enter');
+  assert.equal(await word(65535), '0x00000000');
   await click('overview');
   assert.equal(await page.locator('#board').isVisible(), true);
   assert.deepEqual(errors, []);

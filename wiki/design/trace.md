@@ -158,7 +158,7 @@ Each record is one length-prefixed blob. Its body begins with era zero followed 
 | Engine | 1 | Blob | ROM bytes, up to 65,536, empty when absent |
 | Engine | 2 | Packed | Ordered triples of edge, zero-based input index and value |
 
-The RAM snapshot contains exactly the combined depth of all RAM banks, at most 65,536 words. Concatenate the banks in declaration order, with addresses increasing within each bank. Write one Snapshot record per 4,096 words. Only the last block can be shorter. The circuit determines how many records to read, including one empty record if there is no RAM. For example, an eight-word bank followed by an 8,192-word bank occupies three records of 4,096, 4,096 and eight values. The first record holds all eight words from the first bank and addresses 0–4087 of the second. Older circuits with at most 4,096 words keep the same single-record encoding.
+The RAM snapshot contains exactly the combined depth of all RAM banks, at most 262,144 words (64 full blocks). Concatenate the banks in declaration order, with addresses increasing within each bank. Write one Snapshot record per 4,096 words. Only the last block can be shorter. The circuit determines how many records to read, including one empty record if there is no RAM. For example, an eight-word bank followed by an 8,192-word bank occupies three records of 4,096, 4,096 and eight values. The first record holds all eight words from the first bank and addresses 0–4087 of the second. Older circuits with at most 4,096 words keep the same single-record encoding.
 
 Each value fits its bank's word width. A bank written on the preceding edge contains that write at the sampled address, even when its registered output still shows the old word. Apply visible writes starting with the first visible edge. Each absolute edge number fits an unsigned 32-bit integer.
 
@@ -180,9 +180,9 @@ These are byte offsets in exported `memory`. Each page contains 65,536 bytes. Ro
 
 | Signals | ROM bytes | Pages | Current values | Pre-edge values | ROM | RAM |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1–256 | 0–256 | 1–5 | 0 | 1024 | 2048 | 2304 |
-| 1–256 | 512–65,536 | 2–6 | 0 | 1024 | 2048 | 67584 |
-| 257–1,024 | 0–65,536 | 2–6 | 0 | 4096 | 8192 | 73728 |
+| 1–256 | 0–256 | 1–17 | 0 | 1024 | 2048 | 2304 |
+| 1–256 | 512–65,536 | 2–18 | 0 | 1024 | 2048 | 67584 |
+| 257–1,024 | 0–65,536 | 2–18 | 0 | 4096 | 8192 | 73728 |
 
 Current and pre-edge values are little-endian unsigned 32-bit words in declaration order. The pre-edge copy is valid after `step()` or `stepHeld()`. RAM banks are packed in declaration order with one little-endian 32-bit word per address. The last two layouts reserve the full ROM range even for smaller cartridges. All three layouts leave the ROM in place when resetting RAM.
 

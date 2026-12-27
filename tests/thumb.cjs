@@ -28,6 +28,9 @@ const splash = image(0x100), rocket = image(0x8100);
 const grayscale = splash.map(pixel => ((pixel >> 5) & 31) * 0x421);
 assert.deepEqual(pixels, splash);
 assert.deepEqual(words.slice(0, 38400), splash);
+assert.equal(words.length, 65536 + 16384);
+assert.deepEqual(words.slice(65536, 65538), [0xa55a, 0x5aa5]);
+assert.deepEqual(words.slice(-2), [0x5aa5, 0xa55a]);
 const key = edges.find(row => row.before[id.action] && row.before[id['cpu.load']] && row.before[id.at_keys]);
 assert.equal(key.edge, 478018);
 assert.equal(key.before[id['cpu.pc']], 0x08000030);
@@ -148,6 +151,12 @@ async function check(page) {
   assert.equal(await word(3), splash[3]);
   await page.click('#after');
   assert.equal(await word(3), 0x421);
+  await page.selectOption('#bank', {label: 'work.value'});
+  assert.equal(await page.textContent('#memSize'), '16384 × 16 bit');
+  await page.fill('#address', '16383');
+  await page.press('#address', 'Enter');
+  assert.equal(await word(16382), 0x5aa5);
+  assert.equal(await word(16383), 0xa55a);
   await page.click('#display');
   await page.click('#last');
   // The CPU has written part of the rocket, but sampling is disabled.
@@ -183,6 +192,7 @@ async function check(page) {
   const capture = readTrace(saved);
   assert.ok(saved.equals(encodeTrace(capture)));
   assert.deepEqual(capture.words.slice(0, 38400), rocket);
+  assert.deepEqual(capture.words.slice(65536), words.slice(65536));
   assert.equal(capture.edges.at(-1).after[id['cpu.fault']], 0);
 
   // D and X drive active-low bits 4 and 0. The previous frame stays

@@ -30,9 +30,9 @@ const native = (...flags) => readTrace(execFileSync(cli,
   ['trace', board, '--rom', path, ...flags.map(String)], {maxBuffer: 8 * 1024 * 1024}));
 // Stall each half of the first run load and the first paired store.
 // Reset between the two writes of the next pair.
-const events = [[8, 'stall', 1], [11, 'stall', 0], [12, 'stall', 1], [15, 'stall', 0],
-  [21, 'stall', 1], [35, 'stall', 0], [36, 'stall', 1], [39, 'stall', 0],
-  [44, 'reset', 1], [45, 'reset', 0]];
+const events = [[35, 'stall', 1], [38, 'stall', 0], [39, 'stall', 1], [42, 'stall', 0],
+  [48, 'stall', 1], [62, 'stall', 0], [63, 'stall', 1], [66, 'stall', 0],
+  [71, 'reset', 1], [72, 'reset', 0]];
 const {nodes, edges} = native('--edges', 256, ...events.flatMap(e => ['--set', ...e]));
 const id = Object.fromEntries(nodes.map(({name}, i) => [name, i]));
 const module = new WebAssembly.Module(execFileSync(cli, ['wasm', board]));
@@ -42,12 +42,35 @@ const before = new Uint32Array(memory.buffer, stride * 4, nodes.length);
 const after = new Uint32Array(memory.buffer, 0, nodes.length);
 const media = new Uint8Array(memory.buffer, stride * 8, 65536);
 const ram = new Uint32Array(memory.buffer, stride * 8 + 65536, 65536);
+const work = new Uint32Array(memory.buffer, ram.byteOffset + ram.byteLength, 16384);
+const patterns = new Uint32Array(work.length);
+patterns.set([0xa55a, 0x5aa5]);
+patterns.set([0x5aa5, 0xa55a], 16382);
 media.set(rom);
+
+// Hold the high store and delay the first read even after RAM is ready.
+// No accepted store can be repeated while the bus is stopped.
+const check = native('--edges', 36, '--set', 9, 'stall', 1, '--set', 12, 'stall', 0,
+  '--set', 19, 'stall', 1, '--set', 22, 'stall', 0);
+assert.deepEqual(check.edges.filter(row => row.before[id['work.write']]).map(row =>
+  [row.edge, row.before[id['work.index']], row.before[id['cpu.data']]]),
+  [[8, 16382, 0x5aa5], [12, 16383, 0xa55a], [16, 0, 0xa55a], [17, 1, 0x5aa5]]);
+assert.deepEqual(check.edges.filter(row => row.before[id['work.mapped']] &&
+  row.before[id['cpu.load']] && row.before[id.ready]).map(row => row.edge), [22, 24, 28, 30]);
+assert.equal(check.edges[24].after[id['cpu.r3']], 0xa55a5aa5);
+assert.equal(check.edges[30].after[id['cpu.r3']], 0x5aa5a55a);
+
+const snapshot = native('--from', 25, '--edges', 26);
+assert.equal(snapshot.words.length, 81920);
+assert.ok(snapshot.words.slice(0, 65536).every(value => value === 0));
+assert.deepEqual(snapshot.words.slice(65536), [...patterns]);
+
 // First replay entirely with step. Then use stepHeld from the first
 // settled sample after init, returning to step whenever an input changes.
 for (const unchanged of [step, stepHeld]) {
   init();
   const expected = new Uint32Array(ram.length);
+  assert.ok(work.every(value => value === 0));
   for (const row of edges) {
     let tick = unchanged;
     for (const [edge, name, value] of events) {
@@ -67,29 +90,30 @@ for (const unchanged of [step, stepHeld]) {
       assert.equal(after[i], row.after[i]);
     }
     const tickIndex = row.edge;
-    if (tickIndex >= 8 && tickIndex <= 15) {
-      const high = Number(tickIndex >= 12);
+    if (tickIndex === 24) assert.deepEqual(work, patterns);
+    if (tickIndex >= 35 && tickIndex <= 42) {
+      const high = Number(tickIndex >= 39);
       assert.equal(before[id['cpu.load']], 1);
       assert.equal(before[id['cpu.second']], high);
       assert.equal(before[id['cpu.address']], 0x08000100 + high * 2);
       assert.equal(before[id.read_data], rom.readUInt16LE(256 + high * 2));
-      assert.equal(after[id.pc], tickIndex === 15 ? 0x0c : 0x0a);
-      assert.equal(after[id['cpu.r4']], tickIndex === 15 ? rom.readUInt32LE(256) : 0);
+      assert.equal(after[id.pc], tickIndex === 42 ? 0x0c : 0x0a);
+      assert.equal(after[id['cpu.r4']], tickIndex === 42 ? rom.readUInt32LE(256) : 0);
     }
     // Ready is low during both halves of the call. Only the store waits.
-    if (tickIndex === 21) assert.equal(after[id['cpu.r14']], 0x0800001a);
-    if (tickIndex === 22) assert.equal(after[id.pc], 0x4e);
-    if (tickIndex >= 32 && tickIndex <= 39) {
-      const high = Number(tickIndex >= 36);
+    if (tickIndex === 48) assert.equal(after[id['cpu.r14']], 0x0800001a);
+    if (tickIndex === 49) assert.equal(after[id.pc], 0x4e);
+    if (tickIndex >= 59 && tickIndex <= 66) {
+      const high = Number(tickIndex >= 63);
       assert.equal(before[id['cpu.store']], 1);
       assert.equal(before[id['cpu.second']], high);
-      assert.equal(before[id.write], +(tickIndex === 35 || tickIndex === 39));
+      assert.equal(before[id.write], +(tickIndex === 62 || tickIndex === 66));
       assert.equal(before[id.address], high);
-      assert.equal(after[id.pc], tickIndex === 39 ? 0x6e : 0x6c);
-      assert.equal(ram[0], tickIndex >= 35 ? splash[0] : 0);
-      assert.equal(ram[1], tickIndex === 39 ? splash[1] : 0);
+      assert.equal(after[id.pc], tickIndex === 66 ? 0x6e : 0x6c);
+      assert.equal(ram[0], tickIndex >= 62 ? splash[0] : 0);
+      assert.equal(ram[1], tickIndex === 66 ? splash[1] : 0);
     }
-    if (tickIndex === 44) {
+    if (tickIndex === 71) {
       assert.equal(before[id['cpu.second']], 1);
       assert.equal(before[id.write], 0);
       assert.equal(after[id['cpu.second']], 0);
@@ -98,6 +122,7 @@ for (const unchanged of [step, stepHeld]) {
       assert.equal(after[id['cpu.r14']], 0);
       assert.equal(ram[2], splash[2]);
       assert.equal(ram[3], 0);
+      assert.deepEqual(work, patterns);
     }
   }
   assert.deepEqual(ram, expected);
@@ -177,6 +202,23 @@ for (let edge = 0; edge < 9 * frame; edge++) {
 assert.deepEqual([fills, writes, scans, samples], [4, 0, 5, 0]);
 assert.ok(ram.subarray(38400).every(v => v === 0));
 
+assert.deepEqual(work, patterns);
+
+// Point SP at the first word instead of the last, then just beyond the
+// mapped window. The cartridge must detect both errors before drawing.
+for (const low of [0, 0x8000]) {
+  media[0xc0] = 0;
+  media[0xc1] = low >> 8;
+  init();
+  for (let i = 0; i < 40; i++) {
+    step();
+    assert.equal(before[id.write], 0);
+  }
+  assert.equal(after[id.pc], 0xb6);
+  assert.equal(after[id['cpu.fault']], 1);
+}
+media.set(rom);
+
 // Replace the first halfword with the reserved conditional branch.
 // Fetching it must stop at the cartridge base without a display write.
 media[0] = 0; media[1] = 0xde;
@@ -187,4 +229,4 @@ for (let i = 0; i < 16; i++) {
   assert.equal(after[id['cpu.pc']], 0x08000000);
   assert.equal(before[id.commit], 0);
 }
-console.log('Passed Thumb boot, stalled word transfers, partial writes, four software fills, five visible scans, grayscale selection, held key and invalid instruction.');
+console.log('Passed Thumb work RAM check, alias detection, stalled word transfers, partial writes, four software fills, five visible scans, grayscale selection, held key and invalid instruction.');

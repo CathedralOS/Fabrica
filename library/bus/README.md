@@ -100,3 +100,17 @@ The read response belongs to the previous grant, even if another master wins the
 Both addresses wrap from `FFFF` to `0000`. Copies proceed forward, so a write to a later source address changes what a subsequent read will return. The engine never buffers the whole transfer.
 
 **Completion and reset.** The final write clears `busy` and raises `done` for one cycle. A zero count raises `done` immediately after the start edge without requesting the bus. Reset suppresses requests and writes immediately. The reset edge clears the transfer state, including any buffered byte, `remaining` and `done`. Earlier writes stay in memory.
+
+## 32 KiB work RAM
+
+[WorkRam32K](work_ram.fab) connects a 16-bit data bus to synchronous RAM at byte addresses `0x03000000–0x03007FFF`. The [Thumb board](../../samples/thumb/board.fab) uses the following connections.
+
+```text
+instance work bus.WorkRam32K reset cpu.address cpu.load cpu.store cpu.data stall
+```
+
+Use `work.mapped` to select `work.value` in the read multiplexer. Only even halfword addresses in the window match. There are no mirrors. The low 14 halfword address bits select one of 16,384 words. Drive at most one of `load` and `store` at once.
+
+Connect `work.ready` to the master. A store completes on the first unstalled edge. A read needs one edge to address the RAM and a second edge to accept its registered output. Hold the request and address steady while waiting. `stall` blocks acceptance on the whole bus, including accesses outside this window. External devices that need more time can hold `stall` high.
+
+Reset cancels a pending read and suppresses writes. The memory keeps previously written data. See the [startup check](../../samples/thumb/README.md#check-work-ram-at-startup) for the two halves of a stack-relative load.
