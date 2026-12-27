@@ -12,4 +12,5 @@ process.stdout.write(read('preview.html.in')
   .replace('@probeModule', wasm('probe/out/probe.wasm'))
   .replace('@directModule', wasm('direct.wasm'))
   .replace('@circuitSource', () => escape(read('counter.fab')))
-  .replace('@scenarioSource', () => escape(read('scenario/scenario.omg'))));
+  .replace('@interfaceSource', () => escape(readFileSync(join(root, 'interface/scenario.omg'), 'utf8')))
+  .replace('@scenarioSource', () => escape(readFileSync(join(root, 'scenario/scenario.omg'), 'utf8'))));

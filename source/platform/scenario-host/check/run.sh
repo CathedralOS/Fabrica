@@ -10,11 +10,16 @@ expect() {
     timeout 30 build/scenario-host < "$1" || status=$?
     if [ "$status" -ne "$2" ]; then
         echo "Host returned $status for $1, expected $2" >&2
+        if [ "$1" = "$counter" ] && [ "$status" -eq 3 ]; then
+            echo "Check the Psi producer version. The embedded interpreter requires format 329 (see wiki/design/scripting.md)." >&2
+        fi
         exit 1
     fi
 }
 
 expect "$counter" 0
+# The alternate provider never pulses, so the unmodified verifier must trap.
+expect build/counter/disabled.psi 6
 expect /dev/null 2
 head -c 64 "$counter" > "$stage/truncated"
 expect "$stage/truncated" 3

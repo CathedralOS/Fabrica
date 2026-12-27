@@ -75,7 +75,8 @@ COUNTER_OUT = build/counter
 
 # Stage the generated source beside each independent Omega build root.
 counter-preview: all
-	mkdir -p $(COUNTER_OUT)/verify $(COUNTER_OUT)/probe $(COUNTER_OUT)/scenario
+	mkdir -p $(COUNTER_OUT)/verify $(COUNTER_OUT)/probe $(COUNTER_OUT)/scenario $(COUNTER_OUT)/interface
+	cp $(COUNTER)/interface/*.omg $(COUNTER_OUT)/interface/
 	cp $(SCENARIO)/probe_build.omg $(COUNTER_OUT)/probe/build.omg
 	cp $(SCENARIO)/scenario_build.omg $(COUNTER_OUT)/scenario/build.omg
 	cp $(SCENARIO)/verify_build.omg $(COUNTER_OUT)/verify/build.omg
@@ -96,6 +97,7 @@ test-counter: counter-preview
 	"$(OMEGA)" --emit-psi $(COUNTER_OUT)/verify/check.psi $(COUNTER_OUT)/verify/build.omg
 	"$(OMEGA)" run $(COUNTER_OUT)/verify/check.psi
 	node tests/counter.mjs $(FABRICA) $(COUNTER_OUT)
+	node tests/counter-binding.mjs "$(OMEGA)" $(COUNTER_OUT)
 
 scenario-host:
 	OMEGA="$(OMEGA)" OMEGA_REPO="$(OMEGA_REPO)" sh source/platform/scenario-host/build.sh
