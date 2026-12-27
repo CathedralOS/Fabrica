@@ -48,6 +48,7 @@ For a shorter introduction, open **`build/cartridge_boot.html`** and follow the 
 
 The same command also builds these examples.
 
+- **`build/blend.html`** mixes the [day and dusk lake palettes](samples/blend/README.md). Choose **Live mode** and **Run**. Hold **A** or **D** to move the transition, or hold **X** to add both layers at full strength. Open **`build/blend_frame.html`** to trace a pixel through the multipliers.
 - **`build/gba_lcd.html`** shows the [Game Boy Advance LCD timing](samples/gba_lcd/README.md) around a frame boundary. Choose **Display** to see a 240 × 160 test card. Break on `lcd.frame` rising **Before edge** and follow the first 16 pixels of the next frame.
 - **`build/interrupts.html`** runs an [interrupt-driven display](samples/interrupts/README.md). Choose **Display**, **Live mode** and **Run**. Pan with **WASD** and toggle **hide** to suppress the interrupt that draws the coordinates.
 - **`build/tiles.html`** scrolls through a [256 × 256 village](samples/tiles/README.md) one pixel at a time. Choose **Display**, **Live mode** and **Run**. Use **WASD** to move and hold **X** for winter. Open **`build/tiles_overview.html`** to inspect the entire map.
@@ -88,7 +89,7 @@ $fabrica verilog build/counter.fabc > build/counter.sv
 $fabrica wasm build/counter.fabc > build/counter.wasm
 ```
 
-The compiler expands [nested components](wiki/design/components.md) into single-clock circuits with up to 1,024 named 1–32 bit signals, registers, combinational logic, [bit slicing and concatenation](wiki/design/artifact.md#split-and-join-a-bus), up to 64 KiB of asynchronous ROM and up to 65,536 words of synchronous RAM. The browser can replay edits or continue executing a verified WebAssembly module with [live inputs](source/distribution/viewer/README.md#live-mode). The [cartridge example](samples/cartridge_boot/) is a small custom computer. Multiple clocks, component parameters, schematic editing and console-scale hardware remain open work.
+The compiler expands [nested components](wiki/design/components.md) into single-clock circuits with up to 1,024 named 1–32 bit signals, registers, [wrapping multiplication](wiki/design/artifact.md#multiply-two-signals), [bit slicing and concatenation](wiki/design/artifact.md#split-and-join-a-bus), up to 64 KiB of asynchronous ROM and up to 65,536 words of synchronous RAM. The browser can replay edits or continue executing a verified WebAssembly module with [live inputs](source/distribution/viewer/README.md#live-mode). The [cartridge example](samples/cartridge_boot/) is a small custom computer. Multiple clocks, component parameters, schematic editing and console-scale hardware remain open work.
 
 ## Verify a build
 

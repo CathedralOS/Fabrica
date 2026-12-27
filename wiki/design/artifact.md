@@ -52,8 +52,24 @@ All three versions store the path directly in the existing name field. The dot i
 | 18 | `ram a b c d` | Synchronous memory. Read address `a` and write address `b` have equal widths of 1–16 bits. Data `c` matches the output width and write enable `d` is one bit. |
 | 19 | `slice a n` | Copy the declared number of bits from `a`, starting at bit `n`. The entire field must fit inside `a`. |
 | 20 | `concat a b` | Join `a` above `b`. The result width must equal the sum of their widths, at most 32. |
+| 21 | `mul a b` | Low bits of the product. Both operands match the output width. |
 
 Shifts discard bits outside the output width. A shift count at or above that width yields zero. Registers and RAM break feedback paths. A cycle entirely through combinational nodes is invalid. Every ROM reads the same supplied byte array. All ROM addresses therefore have the same width `w`, and the supplied array must contain exactly `2^w` bytes, up to 65,536. The [animation sample](../../samples/animation/README.md) reads the full range of a 16-bit address.
+
+## Multiply two signals
+
+`mul` is combinational. At width `w` it keeps the low `w` bits of the product. Signed two’s complement and unsigned multiplication have the same low bits. For example, at eight bits, `255 × 255` produces 1. To keep the full product of two eight-bit values, widen both inputs first.
+
+```text
+a 8 input
+b 8 input
+pad 8 const 0
+wide_a 16 concat pad a
+wide_b 16 concat pad b
+product 16 mul wide_a wide_b
+```
+
+The [color mixer](../../library/video/blend.fab) widens its five-bit channels and weights to ten bits. Each weight is at most 16, so both products and their sum fit before rounding.
 
 ## Split and join a bus
 

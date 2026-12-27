@@ -49,7 +49,7 @@ compare=source/compiler/circuit-to-omega/check/compare.sh
 "$compare" samples/cartridge_boot/board.fab samples/cartridge_boot/program.rom
 ```
 
-Together with the [operator fixture](../../tests/rtl/operators.fab), these circuits cover all 20 operations. The fixture uses a 256-byte ROM and checks field extraction and concatenation at both ends of a 32-bit word.
+Together with the [operator fixture](../../tests/rtl/operators.fab), these circuits cover all 21 operations. Products use wrapping Omega multiplication followed by a mask at the declared width. The fixture uses a 256-byte ROM and checks field extraction and concatenation at both ends of a 32-bit word.
 
 ```sh
 "$compare" tests/rtl/operators.fab samples/handheld/program.rom

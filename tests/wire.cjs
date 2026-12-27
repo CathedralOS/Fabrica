@@ -70,8 +70,8 @@ function record(...fields) {
 }
 
 // The header embeds the exact FAB1, FAB2 or FAB3 circuit, with 44 bytes per node.
-const ops = ' input const reg rom buf not and or xor add sub shl shr eq lt mux bit ram slice concat'.split(' ');
-const arity = [0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 1, 4, 1, 2];
+const ops = ' input const reg rom buf not and or xor add sub shl shr eq lt mux bit ram slice concat mul'.split(' ');
+const arity = [0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 1, 4, 1, 2, 2];
 
 function circuit(nodes) {
   const bytes = Buffer.alloc(8 + 44 * nodes.length);

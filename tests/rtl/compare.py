@@ -288,6 +288,10 @@ def main():
         events.extend((i, "module", n) for i, n in enumerate(counts))
         compare(tools, ROOT / "tests/rtl/operators.fab", rom, len(counts), events)
 
+    # Check both palettes, six products and saturation across a frame latch.
+    compare(tools, ROOT / "samples/blend/board.fab", ROOT / "samples/framebuffer/lake.rom",
+            282128, [(280895, "action", 1), (280895, "left", 1)], first=279664)
+
     # Deny a pending write, reset mid-copy and complete the night bank
     # with more stalls while LCD fetches take priority on visible dots.
     dma = ROOT / "samples/dma"

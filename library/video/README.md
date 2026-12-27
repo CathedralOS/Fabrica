@@ -21,6 +21,23 @@ Reset suppresses `visible`, `pixel` and `frame` immediately. It returns both cou
 
 Each visible dot reads address `240 × line + dot`. The read address remains stable for four clocks. The panel samples the registered `color` when `pixel` is high, one clock after the third read. A write on that third clock produces the old word for the current pixel. The component also exports `read`, `frame`, `vblank`, `dot` and `line`. Only the first 38,400 words are visible. The write port can reach the entire bank.
 
+## Alpha blending
+
+[GbaAlphaBlend](blend.fab) takes two 15-bit BGR555 pixels and a 16-bit `alpha` value in GBA `BLDALPHA` format. Bits 0–4 select the first coefficient and bits 8–12 select the second. The other bits are ignored. Outputs `eva` and `evb` expose the coefficients clamped independently to 16.
+
+Each channel computes `min(31, (first × eva + second × evb) >> 4)`. Both products and the sum use ten bits. The output `color` packs red in bits 0–4, green in bits 5–9 and blue in bits 10–14. All three channels are combinational. The caller selects the two layers and supplies the sampling clock.
+
+```text
+use ../../library/video/blend.fab as video
+day 15 input
+dusk 15 input
+half 16 const 2056
+instance mix video.GbaAlphaBlend day dusk half
+color 15 buf mix.color
+```
+
+The [lake example](../../samples/blend/README.md) changes the weights every two dots and latches the controls once per LCD frame.
+
 ## Color output
 
 [ColorRamp](color_ramp.fab) maps an eight-bit position to a 15-bit BGR555 `color`. Its red, green and blue channels use the same four-part waveform with offsets of 0, −85 and +85. Each channel stays at 31 for 64 positions, falls to zero over 64, stays at zero for 64 and rises to 31 over the final 64. The cycle wraps at 256.

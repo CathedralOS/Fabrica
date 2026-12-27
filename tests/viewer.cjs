@@ -633,15 +633,21 @@ async function checkBusImport(page) {
     {name: 'data', op: 'input', width: 8, args: [], literal: 0},
     {name: 'field', op: 'slice', width: 4, args: [256], literal: 3},
     {name: 'lo', op: 'slice', width: 3, args: [256], literal: 0},
-    {name: 'joined', op: 'concat', width: 7, args: [257, 258], literal: 0}
+    {name: 'joined', op: 'concat', width: 7, args: [257, 258], literal: 0},
+    {name: 'factor', op: 'const', width: 7, args: [], literal: 3},
+    {name: 'product', op: 'mul', width: 7, args: [259, 260], literal: 0}
   );
-  const values = [...Array(256).fill(0), 0xD5, 0xA, 5, 0x55];
+  const values = [...Array(256).fill(0), 0xD5, 0xA, 5, 0x55, 3, 0x7F];
   const edges = [{edge: 0, before: values, after: values}];
   await upload(page, encodeTrace({nodes, edges}));
-  await page.waitForSelector('#signal259');
+  await page.waitForSelector('#signal261');
   assert.equal(await page.isVisible('#startLive'), false);
-  await page.click('#signal259 [data-select]');
+  await page.click('#signal261 [data-select]');
   await page.click('#logic');
+  assert.equal(await page.textContent('#source'), 'MUL joined factor');
+  assert.match(await page.textContent('#scene'), /MUL · 7 BIT/);
+  assert.equal(await page.textContent('#bits'), '1111111');
+  await page.click('#source [data-select="259"]');
   assert.equal(await page.textContent('#source'), 'CONCAT field lo');
   assert.match(await page.textContent('#scene'), /CONCAT · 7 BIT · 4 \+ 3/);
   await page.click('#source [data-select="257"]');
@@ -652,9 +658,13 @@ async function checkBusImport(page) {
   assert.equal(await page.textContent('#probe'), 'data');
 
   for (const [index, edit, message] of [
+    [261, {args: [257, 260]}, 'Invalid multiplication width'],
     [257, {literal: 5}, 'Slice exceeds'],
+    [261, {args: [259, 258]}, 'Invalid multiplication width'],
     [259, {width: 8}, 'Invalid concatenation width'],
-    [259, {literal: 1}, 'Invalid circuit signal']
+    [259, {literal: 1}, 'Invalid circuit signal'],
+    [261, {width: 8}, 'Invalid multiplication width'],
+    [261, {literal: 1}, 'Invalid circuit signal']
   ]) {
     const malformed = structuredClone(nodes);
     Object.assign(malformed[index], edit);
