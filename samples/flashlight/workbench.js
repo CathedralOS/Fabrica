@@ -6,8 +6,8 @@ function start(deviceBytes, directBytes, catalogBytes) {
   const hex = (n) => '0x' + n.toString(16).padStart(2, '0').toUpperCase();
   const edges = [];
   const decode = (bytes) => Uint8Array.from(atob(bytes), (ch) => ch.charCodeAt(0));
-  const components = readComponentCatalog(decode(catalogBytes));
-  const root = flashlightComponents(components);
+  const { components, properties } = readInspectionCatalog(decode(catalogBytes));
+  const root = flashlightComponents(components, properties);
   const project = indexComponents(root, flashlightSchematics());
   const parts = project.components;
   const programs = new Map([
@@ -33,6 +33,7 @@ function start(deviceBytes, directBytes, catalogBytes) {
   let cursor = -1,
     timer,
     advance,
+    read,
     direct,
     signals;
 
@@ -60,29 +61,43 @@ function start(deviceBytes, directBytes, catalogBytes) {
 
   // Commit only when both compilers agree. Restore the selected edge's
   // two registers before stepping so a new event can fork the recording.
-  function commit(changes) {
+  function commit(changes, restart = false) {
     if (locked) return;
     notice = '';
-    const previous = edges[cursor];
+    const previous = restart ? undefined : edges[cursor];
+    const tick = (previous?.tick ?? 0) + 1;
     const inputs = { ...previous?.inputs, ...changes };
     const { cellA, cellB, switchOn, image } = inputs;
-    const retained = (previous?.word ?? 0) & 7;
-    let word;
+    const prior = previous?.values.controller;
+    const retained = prior ? prior.pc | (prior.pin << 2) : 0;
+    let word, values;
     try {
       word = advance(retained, cellA, cellB, +switchOn, image);
       if (word < 0 || word > 255) return fail('The device rejected this edge.');
-      signals.set([(word >> 4) & 1, image, retained & 3, retained >> 2]);
+      values = readProperties(properties, (selector) => read(selector, word, cellA, cellB, +switchOn, image));
+      signals.set([values.supply.powered, image, retained & 3, retained >> 2]);
       direct.step();
       const [power, , pc, pin, led, reset] = signals;
-      // Bits 5 and 6 describe contacts, which live outside the circuit.
+      // Keep the independent circuit comparison against the original word
+      // even if a property descriptor points to a different valid selector.
       const observed = pc | (pin << 2) | (led << 3) | (power << 4) | (reset << 7);
-      if (observed !== (word & 0x9f)) return fail('Controller mismatch at edge ' + (cursor + 2));
-    } catch {
-      return fail('WebAssembly execution failed.');
+      if (observed !== (word & 0x9f)) return fail('Controller mismatch at edge ' + tick);
+      const controller = values.controller;
+      const inputsMatch =
+        values.cellA.position === cellA && values.cellB.position === cellB &&
+        values.firmware.image === image && values.switch.closed === +switchOn;
+      const outputsMatch =
+        pc === controller.pc && pin === controller.pin && led === values.led.lit &&
+        reset === controller.reset && power === values.supply.powered;
+      const registersMatch =
+        values.pcRegister.pc === pc && values.pinRegister.pin === pin && values.pcRegister.reset === reset;
+      if (!inputsMatch || !outputsMatch || !registersMatch) return fail('Property mismatch at edge ' + tick);
+    } catch (error) {
+      return fail('Observation failed at edge ' + tick + '. ' + error.message);
     }
-    ++cursor;
+    cursor = restart ? 0 : cursor + 1;
     edges.length = cursor;
-    edges.push({ inputs, word, executed: retained & 3, tick: (previous?.tick ?? 0) + 1 });
+    edges.push({ inputs, values, executed: retained & 3, tick });
     text('status', 'Wasm outputs agree');
     if (edges.length > 4096) {
       edges.shift();
@@ -171,9 +186,9 @@ function start(deviceBytes, directBytes, catalogBytes) {
     if (!open && edges.length) seek(edges.length - 1);
   }
   function restart() {
-    replay(false);
-    cursor = -1;
-    commit({ cellA: 1, cellB: 1, switchOn: true, image: 33 });
+    pause();
+    commit({ cellA: 1, cellB: 1, switchOn: true, image: 33 }, true);
+    if (!locked) replay(false);
   }
   function replace(image) {
     // Changing the image is a power cycle. Keep both events for inspection.
@@ -199,6 +214,7 @@ function start(deviceBytes, directBytes, catalogBytes) {
   try {
     const device = load(deviceBytes);
     advance = device.advance;
+    read = device.read;
     setupFit($('fit'), (gap) => evaluateHousing(device.measure, gap), print3mf);
     $('fit').addEventListener('click', pause);
     $('fit').disabled = false;
@@ -256,20 +272,23 @@ function start(deviceBytes, directBytes, catalogBytes) {
     timer = setInterval(next, 380);
   };
   restart();
+  if (locked) return;
   // Programmatic inspection is a snapshot. It exposes no mutable storage
   // or commands and never changes selection or moves the time cursor.
   return Object.freeze({
     components,
+    properties,
     inspect() {
-      const { tick, inputs, word } = edges[cursor];
+      const { tick, inputs, values } = edges[cursor];
       return Object.freeze({
         tick,
         ...inputs,
-        pc: word & 3,
-        pin: (word >> 2) & 1,
-        led: !!(word & 8),
-        powered: !!(word & 16),
-        reset: word >> 7,
+        values,
+        pc: values.controller.pc,
+        pin: values.controller.pin,
+        led: !!values.led.lit,
+        powered: !!values.supply.powered,
+        reset: values.controller.reset,
       });
     },
   });

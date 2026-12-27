@@ -4,13 +4,32 @@ Run `make flashlight-preview` at the repository root with Omega, Make and Node.j
 
 ## Inspect the project
 
-The [Omega catalog](catalog/main.omg) declares the placements, labels and kinds in the Outliner. The build writes [Omega Wire records](../../wiki/design/workbench.md#component-catalog) to `build/flashlight/components.fic` and embeds those same bytes in the offline page. Select **Source** to see the declarations.
+The [Omega catalog](catalog/main.omg) declares the placements, labels, component kinds and 18 read-only properties. The build writes [Omega Wire records](../../wiki/design/workbench.md#component-catalog) to `build/flashlight/components.fic` and embeds those same bytes in the offline page. Select **Source** to see the declarations.
 
 In the browser console, `flashlight.components` returns the frozen inventory. Try `flashlight.components.filter(part => part.parent === 'controller')` to list the controller's children. From the repository root, run the following command to read the same inventory without a browser.
 
 ```sh
 node -e "const {readComponentCatalog} = require('./source/distribution/inspector/catalog.js'); console.table(readComponentCatalog(require('node:fs').readFileSync('build/flashlight/components.fic')))"
 ```
+
+In the browser, `flashlight.properties` lists the available fields. Inspect `flashlight.inspect().values.controller` to see the selected step's program counter, reset and pin. The [Omega reader](readings/reading.omg) also works headlessly. This example evaluates the first step using two seated cells, a closed switch and the Blink image.
+
+```sh
+node <<'JS'
+const { readFileSync } = require('node:fs');
+const { readInspectionCatalog } = require('./source/distribution/inspector/catalog.js');
+const { readProperties } = require('./source/distribution/inspector/properties.js');
+const { properties } = readInspectionCatalog(readFileSync('build/flashlight/components.fic'));
+const moduleBytes = readFileSync('build/flashlight/browser/out/flashlight.wasm');
+const { advance, read } = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes)).exports;
+const inputs = [1, 1, 1, 33];
+const word = advance(0, ...inputs);
+const values = readProperties(properties, (selector) => read(selector, word, ...inputs));
+console.table(values.controller);
+JS
+```
+
+The first step sets the output pin and advances the program counter to 1. Reset is 0. Querying another property leaves the step unchanged.
 
 ## Navigate the workbench
 

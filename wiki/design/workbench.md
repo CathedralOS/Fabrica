@@ -8,7 +8,7 @@ The current [browser workbench](../../source/distribution/viewer/) can inspect t
 
 ## Component inspection
 
-The [browser inspector](../../source/distribution/inspector/) shares selection between a searchable Outliner, a Details panel, the 3D viewport and scoped schematics. The [Omega project](../../samples/flashlight/catalog/main.omg) supplies the component tree. Its [viewer adapter](../../samples/flashlight/components.js) supplies icons, property groups and commands for each kind. The generic controls display observations. Each property that accepts changes names an explicit command. The device host dispatches that command and publishes the next observation. View navigation alone issues no device commands.
+The [browser inspector](../../source/distribution/inspector/) shares selection between a searchable Outliner, a Details panel, the 3D viewport and scoped schematics. The [Omega project](../../samples/flashlight/catalog/main.omg) supplies the component tree and read-only property descriptions. Its [viewer adapter](../../samples/flashlight/components.js) supplies icons, display formatting and commands for each kind. The generic controls display observations. Each property that accepts changes names an explicit command. The device host dispatches that command and publishes the next observation. View navigation alone issues no device commands.
 
 A project can define diagrams at several levels. A top-level diagram shows component boundaries and the signals crossing them. Opening a child reveals its local circuitry. Signal direction and identity must survive the transition between sheets. A processor package can supply its own diagram, with different placements of that processor bound to distinct instance paths and state. Keep navigation history, camera pose and per-sheet layout outside the simulated state.
 
@@ -20,7 +20,7 @@ The [flashlight sheets](../../samples/flashlight/schematics.js) show the assembl
 
 The [inspection package](../../source/platform/inspection/catalog.omg) accepts a parent-first slice of components. Every placement has a stable ID. The first placement has no parent and every subsequent parent ID must already exist. Two instances can share a label and a kind. Reordering siblings changes their presentation order while preserving references by ID.
 
-The catalog starts with the four ASCII bytes `FIC1`, followed by an Omega Wire CompactBinary unsigned component count. Each component is a length-prefixed era-zero CompactBinary message. The four blob fields occur once each, in order.
+The catalog starts with the four ASCII bytes `FIC1` (components only) or `FIC2` (components and properties), followed by an Omega Wire CompactBinary unsigned component count. Each component is a length-prefixed era-zero CompactBinary message. The four blob fields occur once each, in order.
 
 | Field | Meaning |
 | --- | --- |
@@ -29,7 +29,26 @@ The catalog starts with the four ASCII bytes `FIC1`, followed by an Omega Wire C
 | 2 | Component kind used to choose the presentation |
 | 3 | Display label |
 
-Each field contains up to 96 UTF-8 bytes, without NUL. Only the root parent may be empty. An oversized name fails encoding. The project chooses the output capacity and publishes only a nonzero returned prefix. The [browser and Node reader](../../source/distribution/inspector/catalog.js) checks records, references and complete consumption before exposing a frozen inventory. This version carries identity and containment. The host still provides property bindings, commands, circuit routes and layout.
+Each field contains up to 96 UTF-8 bytes, without NUL. Only the root parent may be empty. An oversized name fails encoding. The project chooses the output capacity and publishes only a nonzero returned prefix. The [browser and Node reader](../../source/distribution/inspector/catalog.js) checks records, references and complete consumption before exposing a frozen inventory. The component-only reader accepts both versions and validates the entire file.
+
+### Read-only properties
+
+After the component records, `FIC2` includes an unsigned property count, even for zero properties. Each property is a length-prefixed era-zero CompactBinary message with all six fields in order.
+
+| Field | Meaning |
+| --- | --- |
+| 0 | Owner component ID |
+| 1 | Property key, unique within this component |
+| 2 | Group label in Details |
+| 3 | Display label |
+| 4 | Unsigned 32-bit selector understood by this project |
+| 5 | Unsigned reading width from 1 through 31 bits |
+
+Fields 0 through 3 are nonempty text blobs under the same limits as the component fields. The remaining fields are unsigned integers. A selector is scoped to a project evaluator and its matching catalog. Reading grants no command authority. Bind actions separately. Component IDs and property keys identify fields across observations. Labels can repeat.
+
+The [shared reader](../../source/distribution/inspector/properties.js) queries each distinct selector once per observation and checks each binding's width, including aliases. The current Wasm interface reserves negative signed results for errors. A failed reading rejects the whole observation. The [flashlight](../../samples/flashlight/readings/reading.omg) reads the edge result and inputs without advancing the device. Its controller and register views share selectors. Replay holds the original immutable values so that inspecting an earlier step never executes a query against a newer state.
+
+The workbench supplies default grouped numeric fields and accepts presentation overrides such as named instructions and command-backed choices. The host still provides circuit routes and layout. The catalog does not yet carry unit conversions, arbitrary structured values, edits or command bindings.
 
 ## Running to a breakpoint
 

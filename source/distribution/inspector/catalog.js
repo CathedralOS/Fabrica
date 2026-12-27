@@ -1,8 +1,7 @@
-// FIC1 is a count followed by length-delimited Omega Wire CompactBinary
-// messages. Validate a complete catalog before exposing any records.
-function readComponentCatalog(bytes) {
+// FIC2 extends the FIC1 component table with a second table of properties.
+// Validate every CompactBinary frame before exposing either table.
+function readInspectionCatalog(bytes) {
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-  const records = [];
   const seen = new Set();
   let cursor = 0;
   let limit = bytes.length;
@@ -28,37 +27,79 @@ function readComponentCatalog(bytes) {
     }
     throw new Error('Component catalog integer exceeds the addressable input');
   }
-  function field(tag) {
+  function tagNumber(tag) {
     requireField(uint() === tag, 'expected field ' + tag);
+  }
+  function text(tag, optional = false) {
+    tagNumber(tag);
     const length = uint();
-    requireField(length <= 96 && (length || tag === 1), 'invalid text length');
+    requireField(length <= 96 && (length || optional), 'invalid text length');
     const value = decoder.decode(take(length));
     requireField(!value.includes('\0'), 'NUL in text');
     return value;
   }
 
-  requireField(decoder.decode(take(4)) === 'FIC1', 'unknown format');
-  const count = uint();
-  // Each row needs a frame prefix, era, four tags and lengths, and at least three text bytes.
-  requireField(count > 0 && count <= (limit - cursor) / 13, 'invalid component count');
-  for (let index = 0; index < count; index++) {
+  function frame(max, read) {
     const size = uint();
-    requireField(size <= 393 && size <= bytes.length - cursor, 'invalid frame length');
+    requireField(size <= max && size <= bytes.length - cursor, 'invalid frame length');
     limit = cursor + size;
     requireField(uint() === 0, 'unsupported CompactBinary era');
-    const id = field(0);
-    const parent = field(1);
-    const kind = field(2);
-    const label = field(3);
+    const record = read();
     requireField(cursor === limit, 'unexpected field');
-    requireField(!seen.has(id), 'duplicate component ' + id);
-    requireField(index === 0 ? !parent : seen.has(parent), 'invalid parent for ' + id);
-    seen.add(id);
-    records.push(Object.freeze({ id, parent, kind, label }));
     limit = bytes.length;
+    return Object.freeze(record);
+  }
+
+  function component() {
+    const id = text(0);
+    const parent = text(1, true);
+    const kind = text(2);
+    const label = text(3);
+    requireField(!seen.has(id), 'duplicate component ' + id);
+    requireField(seen.size === 0 ? !parent : seen.has(parent), 'invalid parent for ' + id);
+    seen.add(id);
+    return { id, parent, kind, label };
+  }
+  const keys = new Set();
+  function property() {
+    const owner = text(0);
+    const key = text(1);
+    const group = text(2);
+    const label = text(3);
+    tagNumber(4);
+    const selector = uint();
+    tagNumber(5);
+    const bits = uint();
+    requireField(selector <= 0xffffffff, 'invalid selector');
+    requireField(bits >= 1 && bits <= 31, 'invalid bit width');
+    requireField(seen.has(owner), 'unknown owner ' + owner);
+    // NUL cannot occur in either field.
+    const identity = owner + '\0' + key;
+    requireField(!keys.has(identity), 'duplicate property ' + key + ' on ' + owner);
+    keys.add(identity);
+    return { owner, key, group, label, selector, bits };
+  }
+
+  const format = decoder.decode(take(4));
+  requireField(format === 'FIC1' || format === 'FIC2', 'unknown format');
+  const count = uint();
+  // A component needs 13 bytes including framing, with only the root parent empty.
+  requireField(count > 0 && count <= (limit - cursor) / 13, 'invalid component count');
+  const components = [];
+  for (let i = 0; i < count; i++) components.push(frame(393, component));
+  const properties = [];
+  if (format === 'FIC2') {
+    const total = uint();
+    // Four required text fields and two tagged scalars (up to 5 + 1 value bytes).
+    requireField(total <= (limit - cursor) / 18, 'invalid property count');
+    for (let i = 0; i < total; i++) properties.push(frame(401, property));
   }
   requireField(cursor === limit, 'trailing bytes');
-  return Object.freeze(records);
+  return Object.freeze({ components: Object.freeze(components), properties: Object.freeze(properties) });
 }
 
-if (typeof module !== 'undefined') module.exports = { readComponentCatalog };
+function readComponentCatalog(bytes) {
+  return readInspectionCatalog(bytes).components;
+}
+
+if (typeof module !== 'undefined') module.exports = { readComponentCatalog, readInspectionCatalog };
