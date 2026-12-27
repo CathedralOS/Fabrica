@@ -151,6 +151,21 @@ test-handheld-scenario: handheld-scenario handheld-component
 FLASHLIGHT = samples/flashlight
 FLASHLIGHT_OUT = build/flashlight
 
+FLASHLIGHT_VIEW = $(addprefix $(FLASHLIGHT)/,device.omg assembly.omg ray.omg projection.omg)
+.PHONY: flashlight-desktop test-flashlight-view
+
+flashlight-desktop: FLASHLIGHT_ENTRY = desktop
+test-flashlight-view: FLASHLIGHT_ENTRY = view_check
+flashlight-desktop test-flashlight-view: all
+	mkdir -p $(FLASHLIGHT_OUT)/$@
+	$(FABRICA) omega $(FLASHLIGHT)/controller.fab > $(FLASHLIGHT_OUT)/$@/controller.omg
+	cp $(FLASHLIGHT_VIEW) $(FLASHLIGHT)/view.omg $(FLASHLIGHT_OUT)/$@/
+	cp $(FLASHLIGHT)/$(FLASHLIGHT_ENTRY).omg $(FLASHLIGHT_OUT)/$@/
+	cp $(FLASHLIGHT)/$(FLASHLIGHT_ENTRY)_build.omg $(FLASHLIGHT_OUT)/$@/build.omg
+	"$(OMEGA)" build --target linux_x86_64 --build-dir $(FLASHLIGHT_OUT)/$@/out $(FLASHLIGHT_OUT)/$@/build.omg
+	cp $(FLASHLIGHT_OUT)/$@/out/omega-program build/$@
+	$(if $(filter test-flashlight-view,$@),build/$@)
+
 .PHONY: flashlight-preview flashlight-catalog flashlight-replay test-catalog-psi test-flashlight
 
 flashlight-catalog:
@@ -168,7 +183,7 @@ flashlight-preview: all flashlight-catalog
 	$(FABRICA) origins $(FLASHLIGHT)/controller.fab > $(FLASHLIGHT_OUT)/controller.fso
 	$(FABRICA) omega $(FLASHLIGHT)/controller.fab > $(FLASHLIGHT_OUT)/browser/controller.omg
 	$(FABRICA) wasm $(FLASHLIGHT)/controller.fab > $(FLASHLIGHT_OUT)/direct.wasm
-	cp $(FLASHLIGHT)/device.omg $(FLASHLIGHT)/housing.omg $(FLASHLIGHT_OUT)/browser/
+	cp $(FLASHLIGHT_VIEW) $(FLASHLIGHT)/viewport_host.omg $(FLASHLIGHT)/housing.omg $(FLASHLIGHT_OUT)/browser/
 	cp $(FLASHLIGHT)/browser_build.omg $(FLASHLIGHT_OUT)/browser/build.omg
 	"$(OMEGA)" build --target wasm32_freestanding --build-dir $(FLASHLIGHT_OUT)/browser/out $(FLASHLIGHT_OUT)/browser/build.omg
 	node $(FLASHLIGHT)/print.mjs $(FLASHLIGHT_OUT)/browser/out/flashlight.wasm build/flashlight.3mf
@@ -181,7 +196,7 @@ flashlight-replay: all
 	cp $(FLASHLIGHT)/replay_build.omg $(FLASHLIGHT_OUT)/replay/build.omg
 	"$(OMEGA)" build --target linux_x86_64 --build-dir $(FLASHLIGHT_OUT)/replay/out $(FLASHLIGHT_OUT)/replay/build.omg
 
-test-flashlight: flashlight-preview flashlight-replay
+test-flashlight: flashlight-preview flashlight-replay test-flashlight-view
 	"$(OMEGA)" run $(FLASHLIGHT)/catalog/build.omg > $(FLASHLIGHT_OUT)/interpreted.fic
 	cmp $(FLASHLIGHT_OUT)/components.fic $(FLASHLIGHT_OUT)/interpreted.fic
 	node tests/catalog.cjs $(FLASHLIGHT_OUT)/components.fic

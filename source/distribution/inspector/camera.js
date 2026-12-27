@@ -1,62 +1,9 @@
-// Perspective camera in a Y-up stage. The view axis points down local -Z.
-// Keep a pivot distance so orbit and free navigation share the same pose.
-function createInspectorCamera(canvas, { changed, frame, hit, pick, navigation = () => {} }) {
-  const { sin, cos, hypot, exp, min, max } = Math;
-  let eye, right, up, back, distance, yaw, pitch, focal;
-  function orient() {
-    const c = cos(yaw),
-      s = sin(yaw),
-      t = sin(pitch),
-      h = cos(pitch);
-    right = [c, 0, s];
-    up = [-s * t, h, c * t];
-    back = [-s * h, -t, c * h];
-  }
-  function place(center, range, lens, reset = true) {
-    if (reset) yaw = pitch = 0;
-    orient();
-    distance = range;
-    focal = lens;
-    eye = center.map((value, i) => value + back[i] * range);
-  }
-  function view(point) {
-    const x = point[0] - eye[0],
-      y = point[1] - eye[1],
-      z = point[2] - eye[2];
-    const dot = (axis) => axis[0] * x + axis[1] * y + axis[2] * z;
-    return [dot(right), -dot(up), dot(back)];
-  }
-  function move(x, y, z) {
-    for (let i = 0; i < 3; i++) eye[i] += right[i] * x + up[i] * y + back[i] * z;
-  }
-  function dolly(factor) {
-    const next = min(250, max(0.2, distance * factor));
-    move(0, 0, next - distance);
-    distance = next;
-    changed();
-  }
-  function drag(mode, dx, dy) {
-    const speed = distance / focal;
-    if (mode === 'dolly') return dolly(exp(dy * 0.01));
-    if (mode === 'pan') move(-dx * speed, dy * speed, 0);
-    else {
-      if (mode === 'orbit') move(0, 0, -distance);
-      yaw += dx * (mode === 'orbit' ? -0.008 : 0.0018);
-      if (mode !== 'walk') pitch = max(-1.55, min(1.55, pitch + dy * (mode === 'orbit' ? 0.008 : -0.0018)));
-      orient();
-      if (mode === 'orbit') move(0, 0, distance);
-      if (mode === 'walk') {
-        eye[0] -= dy * speed * 2 * sin(yaw);
-        eye[2] += dy * speed * 2 * cos(yaw);
-      }
-    }
-    changed();
-  }
-
+// Browser event adapter for the Omega viewport. No camera math lives here.
+function createInspectorCamera(canvas, { send, ready, speed, frame, hit, pick, navigation }) {
+  const { hypot, max } = Math;
   const pointers = new Map(),
     keys = new Set();
   let mode, moved, animation, previous, locked;
-  let speed = 1, lensScale = 1;
   let trackpad = false;
   const padFlight = () => trackpad && document.activeElement === canvas;
   function setTrackpad(enabled) {
@@ -68,14 +15,11 @@ function createInspectorCamera(canvas, { changed, frame, hit, pick, navigation =
     return trackpad || event.altKey ? 'orbit' : 'walk';
   }
   function report() {
-    navigation(mode === 'look', speed, keys);
+    navigation(mode === 'look', speed(), keys);
   }
   function endLook() {
     stop();
-    if (lensScale !== 1) {
-      lensScale = 1;
-      changed();
-    }
+    send(8);
   }
   const active = () =>
     canvas.clientWidth &&
@@ -90,19 +34,9 @@ function createInspectorCamera(canvas, { changed, frame, hit, pick, navigation =
   }
   function fly(now) {
     if ((mode !== 'look' && !padFlight()) || !active() || !keys.size) return stop();
-    const elapsed = max(0, min(0.08, (now - previous) / 1000));
-    const step = elapsed * distance * 0.53 * speed;
-    previous = now;
     const axis = (positive, negative) => Number(keys.has(positive)) - Number(keys.has(negative));
-    const x = axis('d', 'a'),
-      y = axis('e', 'q'),
-      z = axis('s', 'w'),
-      local = axis('r', 'f');
-    const amount = step / max(1, hypot(x, y, z, local));
-    move(x * amount, local * amount, z * amount);
-    lensScale = min(4, max(0.25, lensScale * exp(axis('c', 'z') * elapsed)));
-    eye[1] += y * amount;
-    changed();
+    send(6, (now - previous) / 1000, axis('d', 'a'), axis('e', 'q'), axis('s', 'w'), axis('r', 'f'), axis('c', 'z'));
+    previous = now;
     animation = requestAnimationFrame(fly);
   }
   const aliases = new Map([
@@ -176,7 +110,7 @@ function createInspectorCamera(canvas, { changed, frame, hit, pick, navigation =
     return max(1, hypot(a.clientX - b.clientX, a.clientY - b.clientY));
   };
   canvas.addEventListener('pointerdown', (e) => {
-    if (!eye || e.button > 2 || pointers.size >= 2 || (pointers.size && e.pointerType !== 'touch')) return;
+    if (!ready() || e.button > 2 || pointers.size >= 2 || (pointers.size && e.pointerType !== 'touch')) return;
     e.preventDefault();
     canvas.focus({ preventScroll: true });
     canvas.setPointerCapture(e.pointerId);
@@ -204,7 +138,7 @@ function createInspectorCamera(canvas, { changed, frame, hit, pick, navigation =
     if (pointers.size === 2) {
       const old = separation();
       pointers.set(e.pointerId, e);
-      dolly(old / separation());
+      send(5, old / separation());
       return;
     }
     // Additional buttons on the same pointer produce pointermove events.
@@ -224,7 +158,7 @@ function createInspectorCamera(canvas, { changed, frame, hit, pick, navigation =
     moved = true;
     canvas.style.cursor = 'grabbing';
     pointers.set(e.pointerId, e);
-    drag(mode, dx, dy);
+    send({ orbit: 1, walk: 2, look: 3, pan: 4, dolly: 9 }[mode], dx, dy);
   });
   canvas.addEventListener('pointerup', (e) => {
     const p = pointers.get(e.pointerId);
@@ -248,12 +182,10 @@ function createInspectorCamera(canvas, { changed, frame, hit, pick, navigation =
     'wheel',
     (e) => {
       e.preventDefault();
-      if (mode === 'look') {
-        speed = min(8, max(0.125, speed * 2 ** (-Math.sign(e.deltaY) / 2)));
-        report();
-      } else if (eye) dolly(exp(e.deltaY * (e.deltaMode ? 0.035 : 0.0015)));
+      send(7, e.deltaY, e.deltaMode, Number(mode === 'look'));
+      if (mode === 'look') report();
     },
     { passive: false },
   );
-  return { place, view, cancel, setTrackpad, lens: () => lensScale };
+  return { cancel, setTrackpad };
 }

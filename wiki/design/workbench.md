@@ -130,7 +130,9 @@ Use a single selection and time cursor across interchangeable views. Let someone
 | Follow a signal, current or instruction | Show the model used, units, clock domain, phase and contributing events |
 | Pause, step or rewind | Inspect a consistent observation and identify missing evidence explicitly |
 
-Use a native Omega renderer with software rendering as a design target. Share evaluated geometry, selection identities and overlays with web previews where practical. Derive level of detail from the available model. Mark conceptual chip diagrams, simplified electrical models and measured geometry distinctly. A camera change cannot change simulated time.
+Implement the workbench in Omega, including controls, widgets, layout, navigation, picking and software rendering. A web host may load Wasm, forward platform events and present its output. Keep application logic in the shared Omega packages. Migrate the existing browser-only panels to those packages as the desktop gains them.
+
+The [native flashlight](../../samples/flashlight/desktop.omg) uses Omega’s window service. A frame is an owned buffer of 32-bit pixels. The renderer evaluates the assembly once per ray and returns a visible part ID together with its color. The desktop presents the colors and samples the same scene for a click. The Wasm host copies colors to its display and retains the IDs of the frame it showed. Both paths use the same camera and assembly. Derive level of detail from the available model. Mark conceptual chip diagrams, simplified electrical models and measured geometry distinctly. A camera change cannot change simulated time.
 
 ## Inspecting a failure
 

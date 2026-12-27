@@ -1,0 +1,274 @@
+use {window}/window.omg;
+use {window}/input.omg as keys;
+use view.omg as scene;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/native_execution_authority.omg as native_exec;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/authority/process_authority.omg as streams;
+use {omega}/language/core/process/process_exit.omg as process;
+use {omega}/language/core/authority/time_authority.omg as time;
+use {omega}/language/core/memory/unsafe.omg;
+
+// Window coordinates and rendered pixels are one-to-one. Bound the largest
+// software surface so dragging a resize handle never reallocates our frame.
+const START_WIDTH: u32 = 640;
+const START_HEIGHT: u32 = 400;
+const MAX_WIDTH: u32 = 1280;
+const MAX_HEIGHT: u32 = 800;
+
+data Drag {
+    button: u32;
+    moved: bool8;
+    x: f64;
+    y: f64;
+}
+
+data Session {
+    window: |window|::Window;
+    state: |scene|::View;
+    width: u32;
+    height: u32;
+    drag: Drag;
+    dirty: bool8;
+}
+
+machine apply(
+    session: @mutable Session,
+    kind: u32,
+    x: f64,
+    y: f64
+) {
+    |scene|::input(@mutable session.state, kind, x, y, session.width, session.height);
+    session.dirty = true;
+}
+
+machine shortcut(
+    key: u32
+) -> u32 {
+    // USB key positions. Ignore text events so a key cannot trigger twice.
+    transition key {
+        21u32 -> 12, // R: reset view
+        44u32 -> 13, // Space: power
+        6u32 -> 14, // C: cutaway
+        27u32 -> 15, // X: explode
+        30u32 -> 16, // 1: rear cell
+        31u32 -> 17, // 2: front cell
+        23u32 -> 18, // T: tick
+        9u32 -> 19, // F: focus
+        26u32 -> 20, // W
+        22u32 -> 21, // S
+        4u32 -> 22, // A
+        7u32 -> 23, // D
+        20u32 -> 24, // Q
+        8u32 -> 25, // E
+        _ -> 0
+    }
+}
+
+machine button(
+    session: @mutable Session,
+    input: @|keys|::Details
+) {
+    let x: f64 = input.horizontal;
+    let y: f64 = input.vertical;
+    let left: bool8 = input.button == |keys|::LEFT;
+    let pan: bool8 = input.button == |keys|::MIDDLE || input.button == |keys|::RIGHT;
+    match {
+        input.pressed && (left || pan) -> {
+            session.drag = Drag { button: input.button, x: x, y: y, .. };
+        },
+        !input.pressed && input.button == session.drag.button -> {
+            session.drag.button = 0;
+            match left && !session.drag.moved {
+                true -> apply(session, 11, x, y),
+                false -> {}
+            };
+        },
+        _ -> {}
+    };
+}
+
+machine motion(
+    session: @mutable Session,
+    input: @|keys|::Details
+) {
+    let dx: f64 = input.horizontal - session.drag.x;
+    let dy: f64 = input.vertical - session.drag.y;
+    let orbit: bool8 = session.drag.button == |keys|::LEFT;
+    let moving: bool8 = session.drag.moved || dx * dx + dy * dy >= 9.0;
+    let mode: u32 = match orbit {
+        true -> 1,
+        false -> 4
+    };
+    match session.drag.button != 0 && moving {
+        true -> {
+            session.drag.x = input.horizontal;
+            session.drag.y = input.vertical;
+            session.drag.moved = true;
+            apply(session, mode, dx, dy);
+        },
+        false -> {}
+    };
+}
+
+machine update(
+    session: @mutable Session,
+    event: @|window|::Event
+) {
+    let kind: u32 = event.kind;
+    let cancel: bool8 = kind == |keys|::CANCEL || kind == |keys|::CAPTURE_LOST || (kind == |keys|::FOCUS && !event.input.focused);
+    match {
+        cancel -> {
+            session.drag.button = 0;
+        },
+        kind == |window|::REDRAW || kind == |window|::RESIZED -> {
+            session.dirty = true;
+        },
+        kind == |keys|::KEY && event.input.pressed -> {
+            let action: u32 = shortcut(event.input.physical);
+            match action != 0 && (!event.input.repeated || action >= 20) {
+                true -> apply(session, action, 0.0, 0.0),
+                false -> {}
+            };
+        },
+        kind == |keys|::BUTTON -> button(session, @event.input),
+        kind == |keys|::MOTION -> motion(session, @event.input),
+        kind == |keys|::SCROLL -> {
+            let scale: f64 = match event.input.unit == |keys|::STEPS {
+                true -> 120.0,
+                false -> 1.0
+            };
+            apply(session, 7, 0.0 - event.input.vertical * scale, 0.0);
+        },
+        _ -> {}
+    };
+}
+
+machine dimensions(
+    session: @mutable Session
+) {
+    let width: u32 = session.window.client_width;
+    let height: u32 = session.window.client_height;
+    session.width = match width < MAX_WIDTH {
+        true -> width,
+        false -> MAX_WIDTH
+    };
+    session.height = match height < MAX_HEIGHT {
+        true -> height,
+        false -> MAX_HEIGHT
+    };
+}
+
+// Drain motion events in bounded batches, retaining every input delta but
+// drawing at most once per batch. A busy Wayland surface wakes us on release.
+data Pump [copy] {
+    case More;
+    case Wait;
+    case Closed;
+    case Failed;
+}
+
+machine poll(
+    session: @mutable Session,
+    remaining: u64
+) -> Pump
+    terminates?
+{
+    mutable event: |window|::Event;
+    let ready: bool8 = |window|::WindowHost::poll(@mutable session.window, @mutable event);
+    let escape: bool8 = event.kind == |keys|::KEY && event.input.pressed && event.input.physical == 41;
+    match ready {
+        true -> {
+            match event.kind == |window|::RESIZED {
+                true -> dimensions(session),
+                false -> {}
+            };
+            update(session, @event);
+        },
+        false -> {}
+    };
+    transition {
+        !ready -> Pump::Wait,
+        event.kind == |window|::DISCONNECTED -> Pump::Failed,
+        event.kind == |window|::CLOSE_REQUESTED || escape -> Pump::Closed,
+        remaining == 0 -> Pump::More,
+        _ -> poll(session, remaining - 1)
+    }
+}
+
+machine paint(
+    session: @mutable Session,
+    pixels: @mutable [u32]
+) -> bool8
+    terminates?
+{
+    let width: u32 = session.width;
+    let height: u32 = session.height;
+    let count: u64 = (width as u64) * (height as u64);
+    let ok: bool8 = match {
+        !session.dirty -> true,
+        count == 0 || count > pixels.length -> false,
+        !|window|::WindowHost::resize_surface(@mutable session.window, width, height) -> false,
+        !|scene|::frame(@session.state, width, height, @mutable pixels[..count]) -> false,
+        _ -> {
+            session.dirty = !|window|::WindowHost::present(@mutable session.window, @pixels[..count]);
+            !session.dirty || session.window.backend == 1
+        }
+    };
+    ok
+}
+
+machine frames(
+    session: @mutable Session,
+    pixels: @mutable [u32]
+) -> bool8
+    blocks?
+    terminates?
+{
+    let result: Pump = poll(session, 63);
+    let active: bool8 = match result {
+        Pump::Wait -> paint(session, pixels) && (blocks? |window|::WindowHost::wait(@session.window)),
+        Pump::More -> paint(session, pixels),
+        _ -> false
+    };
+    transition {
+        active -> blocks? frames(session, pixels),
+        _ -> result in Pump::Closed
+    }
+}
+
+machine start(
+    session: @mutable Session
+) -> bool8
+    blocks?
+    terminates?
+{
+    mutable pixels: [u32; 1024000];
+    session.state = |scene|::initial();
+    dimensions(session);
+    session.dirty = true;
+    blocks? frames(session, @mutable pixels[..])
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit
+{
+    mutable session: Session;
+    let bounds: |window|::WindowBounds = |window|::WindowBounds { left: 60, top: 60, width: START_WIDTH, height: START_HEIGHT };
+    session.window.minimum_width = START_WIDTH;
+    session.window.minimum_height = START_HEIGHT;
+    let code: i32 = match |window|::WindowHost::open_hidden(@mutable session.window, "Fabrica - Flashlight", bounds) {
+        false -> 1i32,
+        true -> {
+            let closed: bool8 = |window|::WindowHost::show(@mutable session.window) && (blocks? start(@mutable session));
+            |window|::WindowHost::close(@mutable session.window);
+            match closed {
+                true -> 0i32,
+                false -> 1i32
+            }
+        }
+    };
+    |process|::ProcessExit::exit_process(code);
+}
