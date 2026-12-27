@@ -128,3 +128,23 @@ Connect `work.ready` to the master. Keep the request and address steady while wa
 `ByteLanes16` takes a byte enable, a high-byte selector, a 16-bit input and a previous halfword. With the enable set it replaces the selected byte with bits 0–7 of the input. Otherwise it passes the entire input through. The same component can update a register without an extra clock when its previous value is already available.
 
 Reset cancels a pending read and suppresses writes. The memory keeps previously written data. See the [startup check](../../samples/thumb/README.md#check-work-ram-at-startup) for the two halves of a stack-relative load.
+
+## GBA interrupt registers
+
+[GbaInterrupts](gba_irq.fab) collects up to 14 interrupt sources on a 16-bit bus. The [Thumb board](../../samples/thumb/board.fab) connects the overflow requests from [four timers](../timing/README.md#gba-timers) to bits 3–6. The other ten sources are tied low.
+
+```text
+instance irq interrupts.GbaInterrupts reset cpu.address cpu.byte cpu.data commit requests
+```
+
+Supply the raw 32-bit address, a byte selector, 16-bit data, a one-edge accepted store and a 14-bit request vector. The output `mapped` covers both byte addresses of each register. The 16-bit `value` is zero outside those addresses and otherwise returns the aligned halfword. The master selects the byte on reads. Byte stores use the low eight bits of the incoming data and the address selects the lane.
+
+| Halfword address | Register | Effect of a write |
+| --- | --- | --- |
+| `04000200` | IE | Replace the selected bits of `enabled` (bits 0–13). |
+| `04000202` | IF | Clear each flag in `pending` (bits 0–13) whose corresponding data bit is one. |
+| `04000208` | IME | Replace `master` (bit 0). An upper byte write has no effect. |
+
+Reserved bits read as zero. A byte write leaves the other lane unchanged. An incoming request sets its flag even when disabled or acknowledged on the same edge. Synchronous reset clears all three registers and takes priority over requests. The output `line` is high while IME is set and at least one enabled request is pending.
+
+The [timer cartridge](../../samples/thumb/scope.md) reads IF directly. The board exposes `irq.line` for inspection. Entering an ARM exception handler remains outside this Thumb core.
