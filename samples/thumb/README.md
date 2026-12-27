@@ -6,17 +6,17 @@ The cartridge checks its work RAM, reads a compressed picture from ROM, writes 3
 
 ![The startup screen and keypad load at edge 478018.](boot.png)
 
-Two more cartridges use the same board to [plot its four hardware timers](scope.md) and [draw a road during each scan](road.md).
+Three more cartridges use the same board to [test all ten buttons](keypad.md), [plot its four hardware timers](scope.md) and [draw a road during each scan](road.md).
 
 ## Run it
 
 Run `make demo` and open **build/thumb.html** in a current browser. Choose **Live mode**, leave the clock on **Fast** and press **Run**. The screen starts black. The program checks work RAM and fills video RAM before the first visible scan. Give it a few seconds.
 
-Press **X** when the prompt appears. A rocket replaces the startup picture. Release and press **X** again to switch back. Holding the key through a redraw has no extra effect. The on-screen **action** switch latches, so switch it off to release it.
+Press **X** when the prompt appears. A rocket replaces the startup picture. Release and press **X** again to switch back. Holding the key through a redraw has no extra effect. The on-screen **Button A** switch latches, so switch it off to release it.
 
 ![The second picture after the cartridge has handled X and redrawn the screen.](rocket.png)
 
-Hold **D** as you press **X** for a [grayscale redraw](grayscale.png). The program checks D once, when it detects X. D alone does nothing. Release both keys and press X again for color. To use the on-screen controls, set **right** before **action**.
+Hold **D** as you press **X** for a [grayscale redraw](grayscale.png). The program checks D once, when it detects X. D alone does nothing. Release both keys and press X again for color. To use the on-screen controls, set **Right** before **Button A**.
 
 The cartridge takes the five green bits of each color and multiplies them by `0x0421` (1 + 32 + 1024). This copies green into all three channels. The CPU does the conversion once per run of pixels, before writing video RAM.
 
@@ -132,7 +132,8 @@ Each run is a 16-bit count and a 16-bit color, both little-endian. A zero word e
 | `04000004–04000005` | Read live [LCD flags](../../library/video/README.md#display-status-and-interrupt-requests) and configure interrupt enables and the compare line (DISPSTAT). |
 | `04000006–04000007` | Read the current LCD line, 0–227 (VCOUNT). |
 | `04000100–0400010F` | Read counts and configure the [four timers](../../library/timing/README.md#gba-timers). |
-| `04000130–04000131` | Read the active-low keypad. X drives the A button on bit 0. D drives Right on bit 4. The other eight buttons stay released. |
+| `04000130–04000131` | Read the ten active-low [buttons](keypad.md#controls) in KEYINPUT. |
+| `04000132–04000133` | Select buttons and configure [keypad interrupts](../../library/bus/README.md#gba-keypad) in KEYCNT. |
 | `04000200–04000203`, `04000208–04000209` | Read or write [IE, IF and IME](../../library/bus/README.md#gba-interrupt-registers). |
 | `06000000–06012BFF` | Write one halfword per pixel, in row order. A byte store repeats the byte across the pixel. Bit 15 is ignored. |
 | `08000000–0800FFFF` | Fetch instructions or read cartridge data. |

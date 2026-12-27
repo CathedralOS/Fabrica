@@ -452,6 +452,23 @@ def main():
     thumb_cartridge(tools)
     timer_cartridge(tools)
     display_interrupts(tools)
+    keypad(tools)
+
+
+def keypad(tools):
+    # Build KEYCNT with byte writes. Hold A+B through IF acknowledgement.
+    compare(tools, ROOT / "tests/gba_keypad.fab", None, 14, [
+        (0, "address", 0x04000132), (0, "byte", 1), (0, "data", 3), (0, "write", 1),
+        (1, "address", 0x04000133), (1, "data", 0xc0), (2, "write", 0),
+        (2, "pressed", 1), (3, "pressed", 0x203), (4, "address", 0x04000203),
+        (4, "write", 1), (4, "data", 0x10), (5, "write", 0),
+        (7, "pressed", 2), (8, "pressed", 3), (9, "reset", 1), (10, "reset", 0),
+    ])
+    thumb = ROOT / "samples/thumb"
+    compare(tools, thumb / "board.fab", thumb / "keypad.rom", 245128, [
+        (245000, "action", 1), (245000, "button_b", 1), (245000, "right", 1),
+        (245000, "shoulder_l", 1), (245017, "stall", 1), (245023, "stall", 0),
+    ], first=244992)
 
 
 def display_interrupts(tools):

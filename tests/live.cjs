@@ -367,6 +367,85 @@ async function checkLiveKeys(browser) {
   }
 }
 
+// The full keypad is grouped by role. Drives must still follow the circuit's
+// input indices, even if its declarations are in a different order.
+async function checkKeypad(browser) {
+  const directory = mkdtempSync(join(tmpdir(), 'fabrica-'));
+  const page = await browser.newPage({viewport: {width: 1440, height: 900}});
+  try {
+    const inputs = [
+      ['reset', '', 'Reset'], ['action', 'X', 'Button A'], ['right', 'D', 'Right'],
+      ['stall', '', 'Stall'], ['button_b', 'Z', 'Button B'], ['button_select', 'C', 'Select'],
+      ['button_start', 'V', 'Start'], ['left', 'A', 'Left'], ['up', 'W', 'Up'],
+      ['down', 'S', 'Down'], ['shoulder_r', 'E', 'Shoulder R'], ['shoulder_l', 'Q', 'Shoulder L']
+    ];
+    const source = join(directory, 'keypad.fab');
+    writeFileSync(source, inputs.map(([name]) => name + ' 1 input\n').join(''));
+    const template = join(__dirname, '../source/distribution/viewer/index.html');
+    const demo = execFileSync(binary, ['trace', source, '--edges', '1', '--viewer', template]);
+    page.setDefaultTimeout(5000);
+    await page.setContent(demo.toString());
+    await page.click('#startLive');
+    const pin = i => page.locator('[data-live-input="' + i + '"]');
+    for (const [i, [name, key, label]] of inputs.entries()) {
+      assert.equal(await pin(i).locator('.inputName').textContent(), label);
+      assert.equal(await pin(i).getAttribute('aria-keyshortcuts'), key || null);
+      assert.deepEqual(await pin(i).locator('kbd').allTextContents(), key ? [key] : []);
+      assert((await pin(i).getAttribute('title')).includes(name));
+    }
+    for (const width of [1440, 1024, 768, 390]) {
+      await page.setViewportSize({width, height: 900});
+      const layout = await page.locator('#liveInputs').evaluate(el => ({
+        fits: el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight,
+        rows: new Set([...el.children].map(button => button.offsetTop)).size
+      }));
+      assert(layout.fits, 'all keypad buttons fit at width ' + width);
+      assert(layout.rows <= (width === 1440 ? 2 : 4));
+    }
+    await page.setViewportSize({width: 1440, height: 900});
+    const {keyboard} = page;
+    const step = async held => {
+      await page.click('#next');
+      const actual = await page.evaluate(() => trace.edges.at(-1).before.join(''));
+      assert.equal(actual, inputs.map(([, k]) => k && held.includes(k) ? 1 : 0).join(''), 'held ' + held);
+    };
+    for (const key of 'zcvqe') await keyboard.down(key);
+    await step('ZCVQE');
+    await keyboard.up('z');
+    await keyboard.up('q');
+    await step('CVE');
+    await pin(6).click(); // Latch Start while V is held.
+    await keyboard.up('v');
+    await keyboard.down('x');
+    await step('CVEX');
+    await page.click('#help');
+    const help = await page.locator('#liveShortcuts p').allTextContents();
+    assert.deepEqual(help.sort(), inputs.flatMap(([, key, label]) => key ? ['Hold ' + label + key] : []).sort());
+    await keyboard.down('q');
+    await page.click('#dismiss');
+    await step('V');
+    for (const key of 'cexq') await keyboard.up(key);
+    await pin(6).click();
+    await keyboard.down('q');
+    await keyboard.down('z');
+    await step('QZ');
+    await page.focus('#search');
+    await keyboard.down('v');
+    await step('');
+    for (const key of 'qzv') await keyboard.up(key);
+    await keyboard.down('e');
+    await step('E');
+    await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+    await step('');
+    await keyboard.up('e');
+    await page.click('#exitLive');
+    assert.equal(await page.locator('#liveShortcuts kbd').count(), 0);
+  } finally {
+    await page.close();
+    rmSync(directory, {recursive: true, force: true});
+  }
+}
+
 async function main() {
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM});
   try {
@@ -382,7 +461,8 @@ async function main() {
     await checkOscillator(browser);
     await checkBusWiring(browser);
     await checkLiveKeys(browser);
-    console.log('Passed handheld live replay, rolling RAM and display, bus wiring, momentary keys, edits and recording restoration.');
+    await checkKeypad(browser);
+    console.log('Passed handheld live replay, rolling RAM and display, bus wiring, momentary keys, keypad, edits and recording restoration.');
   } finally {
     await browser.close();
   }

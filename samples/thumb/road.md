@@ -6,7 +6,7 @@ Run `make demo` and open **build/road.html**. Choose **Live mode** and **Run**. 
 
 - Hold **D** to move right. Release to move back to the left lane.
 - Hold **X** for boost. The exhaust lights up and the road markings advance three steps per frame.
-- Hold both to boost in the right lane. The program checks the keys once per frame, so keep them down until you see the change. The on-screen **right** and **action** switches also work.
+- Hold both to boost in the right lane. The program checks the keys once per frame, so keep them down until you see the change. The on-screen **Right** and **Button A** switches also work.
 
 ![The first visible scan. The next VBlank will let the CPU read the keys and change lanes.](road.png)
 
