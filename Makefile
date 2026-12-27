@@ -296,6 +296,7 @@ test: all cartridges
 test-viewer: demo test-counter test-flashlight
 	node tests/inspector.cjs
 	node tests/flashlight.cjs build/flashlight.html
+	node tests/trackpad.cjs build/flashlight.html
 	node tests/counter.cjs build/counter.html
 	FABRICA="$(FABRICA)" node tests/viewer.cjs
 	node tests/breakpoints.cjs build/sprites.html $(FABRICA)

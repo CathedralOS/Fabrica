@@ -57,6 +57,16 @@ function createInspectorCamera(canvas, { changed, frame, hit, pick, navigation =
     keys = new Set();
   let mode, moved, animation, previous, locked;
   let speed = 1, lensScale = 1;
+  let trackpad = false;
+  const padFlight = () => trackpad && document.activeElement === canvas;
+  function setTrackpad(enabled) {
+    cancel();
+    trackpad = enabled;
+  }
+  function primaryDrag(event) {
+    if (trackpad && event.shiftKey) return 'pan';
+    return trackpad || event.altKey ? 'orbit' : 'walk';
+  }
   function report() {
     navigation(mode === 'look', speed, keys);
   }
@@ -79,7 +89,7 @@ function createInspectorCamera(canvas, { changed, frame, hit, pick, navigation =
     animation = 0;
   }
   function fly(now) {
-    if (mode !== 'look' || !active() || !keys.size) return stop();
+    if ((mode !== 'look' && !padFlight()) || !active() || !keys.size) return stop();
     const elapsed = max(0, min(0.08, (now - previous) / 1000));
     const step = elapsed * distance * 0.53 * speed;
     previous = now;
@@ -111,8 +121,12 @@ function createInspectorCamera(canvas, { changed, frame, hit, pick, navigation =
     ) {
       e.preventDefault();
       if (!e.repeat) frame();
-    } else if (mode === 'look' && ['a', 's', 'd', 'w', 'q', 'e', 'r', 'f', 'z', 'c'].includes(key)) {
+    } else if (
+      (mode === 'look' && ['a', 's', 'd', 'w', 'q', 'e', 'r', 'f', 'z', 'c'].includes(key)) ||
+      (padFlight() && ['a', 's', 'd', 'w', 'q', 'e'].includes(e.key.toLowerCase()))
+    ) {
       e.preventDefault();
+      if (e.repeat && !keys.has(key)) return;
       keys.add(key);
       if (!e.repeat) report();
       if (!animation) {
@@ -144,6 +158,7 @@ function createInspectorCamera(canvas, { changed, frame, hit, pick, navigation =
       cancel();
     }
   });
+  canvas.addEventListener('blur', cancel);
   window.addEventListener('blur', cancel);
   document.addEventListener('visibilitychange', cancel);
   new ResizeObserver(() => {
@@ -167,7 +182,7 @@ function createInspectorCamera(canvas, { changed, frame, hit, pick, navigation =
     if (e.pointerType === 'touch') mode = 'orbit';
     else if (e.button === 1) mode = 'pan';
     else if (e.button === 2) mode = e.altKey ? 'dolly' : 'look';
-    else mode = e.altKey ? 'orbit' : 'walk';
+    else mode = primaryDrag(e);
     if (mode === 'look' && e.pointerType === 'mouse' && canvas.requestPointerLock) {
       try {
         canvas.requestPointerLock()?.catch(() => {});
@@ -191,7 +206,7 @@ function createInspectorCamera(canvas, { changed, frame, hit, pick, navigation =
     }
     // Additional buttons on the same pointer produce pointermove events.
     if (e.pointerType === 'mouse' && !e.altKey && e.buttons) {
-      const next = e.buttons & 4 || (e.buttons & 3) === 3 ? 'pan' : e.buttons & 2 ? 'look' : 'walk';
+      const next = e.buttons & 4 || (e.buttons & 3) === 3 ? 'pan' : e.buttons & 2 ? 'look' : primaryDrag(e);
       if (next !== mode) {
         if (mode === 'look') endLook();
         mode = next;
@@ -234,5 +249,5 @@ function createInspectorCamera(canvas, { changed, frame, hit, pick, navigation =
     },
     { passive: false },
   );
-  return { place, view, cancel, lens: () => lensScale };
+  return { place, view, cancel, setTrackpad, lens: () => lensScale };
 }

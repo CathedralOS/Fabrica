@@ -717,6 +717,13 @@ function createScene(canvas, onPick, navigation) {
     pick: onPick,
     navigation,
   });
+  const trackpad = document.getElementById('trackpad');
+  trackpad.onclick = () => {
+    const enabled = trackpad.getAttribute('aria-pressed') !== 'true';
+    camera.setTrackpad(enabled);
+    trackpad.setAttribute('aria-pressed', enabled);
+    if (enabled) canvas.focus({ preventScroll: true });
+  };
   new ResizeObserver(draw).observe(canvas);
   resetView();
   function update(changes) {

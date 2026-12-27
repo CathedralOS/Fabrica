@@ -26,6 +26,10 @@ The **Outliner** lists the component instances. Search by name, use the arrow ke
 
 ### 3D viewport
 
+On a laptop, select **Trackpad** in the lower left. Drag to orbit, hold Shift while dragging to pan, and scroll with two fingers to zoom. The viewport takes focus immediately. Move with WASD and rise or descend with E or Q without holding a mouse button. Clicking another panel stops keyboard movement. Click the viewport to focus it again. A short click still picks a part or operates the physical switch.
+
+With Trackpad off, the viewport uses the following controls.
+
 | Gesture | Action |
 | --- | --- |
 | Right drag | Look around continuously where pointer lock is available |
