@@ -28,6 +28,9 @@ Try the [Thumb cartridge](../../samples/thumb/README.md) to trace a memory-mappe
 | 9 | `6000–6FFF` | `STR`, `LDR` with scaled 5-bit immediate | None |
 | 10 | `8000–8FFF` | `STRH`, `LDRH` with scaled 5-bit immediate | None |
 | 11 | `9000–9FFF` | SP-relative `STR`, `LDR` | None |
+| 12 | `A000–AFFF` | Form an address with `ADD Rd,pc,#offset` or `ADD Rd,sp,#offset` | None |
+| 13 | `B000–B0FF` | `ADD sp,#offset`, `SUB sp,#offset` | None |
+| 14 | `B400–B5FF`, `BC00–BDFF` | `PUSH`, `POP` | None |
 | 16 | `D000–DDFF` | Conditional `B` from EQ through LE | None |
 | 18 | `E000–E7FF` | Unconditional `B` | None |
 | 19 | `F000–F7FF`, `F800–FFFF` | `BL` prefix and suffix | None |
@@ -56,7 +59,20 @@ A long call works in two steps, each with its own visible effect on LR.
 1. The prefix writes `pc + 4 + (signed_imm11 << 12)` to LR and advances PC by two.
 2. The suffix adds twice its unsigned 11-bit field to the old LR, clears bit 0 and jumps there. It replaces LR with `(pc + 2) | 1` using the suffix address as PC.
 
-All addresses wrap at 32 bits. The suffix always uses the current LR, even if the previous instruction was something else. A nested call overwrites LR. The [cartridge](../../samples/thumb/README.md#follow-the-two-returns) keeps the outer link in r8 and returns with `BX r8`.
+All addresses wrap at 32 bits. The suffix always uses the current LR, even if the previous instruction was something else. A nested call overwrites LR. The [cartridge](../../samples/thumb/README.md#follow-the-two-returns) saves the outer link with `PUSH {r2,lr}` and returns with `POP {r2,pc}`.
+
+### Stack and address calculations
+
+Format 12 adds four times the unsigned 8-bit immediate to SP or to `pc + 4` rounded down to a multiple of four. The result goes to a low register. Format 13 adjusts SP by four times the unsigned 7-bit immediate, subtracting when bit 7 is set. Neither operation touches memory or changes flags.
+
+For `PUSH` and `POP`, bits 0–7 select r0–r7. Bit 8 adds LR to a push or PC to a pop. An empty list or a misaligned SP faults before the first request. For a list of N registers the core needs 2N accepted halfwords.
+
+| Instruction | First byte address | SP after the last transfer |
+| --- | --- | --- |
+| `PUSH` | SP − 4N | SP − 4N |
+| `POP` | SP | SP + 4N |
+
+Registers transfer in ascending order at increasing word addresses. Each popped low register changes on acceptance of its high halfword. SP and PC hold until the last high halfword. A pop into PC clears bit 0 and stays in Thumb state. All other stack transfers advance PC by two when the list completes. Flags stay unchanged.
 
 ### Memory and faults
 
@@ -73,7 +89,7 @@ Connect the inputs in order as `reset` (1 bit), `instruction` (16), `ready` (1) 
 Supply the same instruction while the first request waits. `STRH` writes the low 16 bits of the source register. `LDRH` zero-extends one halfword. A word uses two accepted transfers in little-endian order.
 
 1. With `second = 0`, transfer bits 0–15 at the starting address. The core captures the instruction and any loaded data. PC, flags and general registers stay unchanged.
-2. With `second = 1`, transfer bits 16–31 two bytes higher. The captured instruction controls the bus even if the fetch input changes. The core holds this request through any stalls. On acceptance, a load writes the full register and either operation advances PC by two.
+2. With `second = 1`, transfer bits 16–31 two bytes higher. The captured instruction controls the bus even if the fetch input changes. The core holds this request through any stalls. On acceptance, a load writes the full register. A single-word instruction advances PC by two. For a list, the core keeps the captured instruction between words and restarts at `second = 0` for the next register.
 
 Each store half takes effect independently. Reset cancels a pending transfer and suppresses both requests. A write already accepted by memory remains visible. See the [stalled pixel pair](../../samples/thumb/README.md#inspect-a-stalled-word-store).
 

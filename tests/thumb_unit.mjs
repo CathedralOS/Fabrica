@@ -16,6 +16,19 @@ const reg = n => 'r' + (n & 7);
 const signed = (word, bits) => (word << (32 - bits)) >> (32 - bits);
 
 function transfer(s, op) {
+  if ((op & 0xf600) === 0xb400) {
+    // The lowest register occupies the lowest address for either direction.
+    const load = !!(op & 0x800), list = [];
+    for (let r = 0; r < 8; ++r) if (op & (1 << r)) list.push(reg(r));
+    if (op & 256) list.push(load ? 'pc' : 'r14');
+    const offset = s.pending?.offset ?? 0;
+    const nextSp = (s.r13 + (load ? 4 : -4) * list.length) >>> 0;
+    return {
+      rd: list[offset], word: true, load, nextSp, more: offset + 1 < list.length,
+      aligned: list.length !== 0 && s.r13 % 4 === 0,
+      address: ((load ? s.r13 : nextSp) + 4 * offset) >>> 0
+    };
+  }
   const base = s[reg(op >> 3)];
   const word = (op >> 12) !== 8;
   let address, rd = reg(op);
@@ -144,12 +157,26 @@ function execute(s, {instruction, reset, ready, read_data}) {
       return;
     }
     if (!ready) return;
-    if (bus.word && !s.pending) {
-      s.pending = {op, low: read_data};
+    if (bus.word && s.pending?.low === undefined) {
+      s.pending = {op, offset: s.pending?.offset ?? 0, low: read_data};
       return;
     }
-    if (bus.load) s[bus.rd] = bus.word ? s.pending.low + 65536 * read_data : read_data;
+    if (bus.load) {
+      const result = bus.word ? s.pending.low + 65536 * read_data : read_data;
+      if (bus.rd === 'pc') next = result & ~1;
+      else s[bus.rd] = result;
+    }
+    if (bus.more) {
+      s.pending = {op, offset: s.pending.offset + 1};
+      return;
+    }
+    if (bus.nextSp !== undefined) s.r13 = bus.nextSp;
     s.pending = null;
+  } else if ((op >> 12) === 0xa) {
+    const base = op & 0x800 ? s.r13 : Math.floor((s.pc + 4) / 4) * 4;
+    s[reg(op >> 8)] = (base + 4 * (op & 255)) >>> 0;
+  } else if ((op >> 8) === 0xb0) {
+    s.r13 = (s.r13 + (op & 128 ? -4 : 4) * (op & 127)) >>> 0;
   } else if (op >= 0xd000 && op < 0xde00) {
     const {n, z, c, v} = s;
     const conditions = [
@@ -240,12 +267,14 @@ function check(values, s, pins, phase) {
   for (const name of registers) expect(name, s[name]);
   const bus = transfer(s, op);
   const valid = bus?.aligned && !pins.reset && !s.fault;
-  expect('second', Number(!!s.pending));
+  const second = s.pending?.low !== undefined;
+  expect('second', Number(second));
   expect('load', valid && bus.load ? 1 : 0);
   expect('store', valid && !bus.load ? 1 : 0);
-  if (bus) {
-    expect('address', (bus.address + (s.pending ? 2 : 0)) >>> 0);
-    expect('data', s.pending ? s[bus.rd] >>> 16 : s[bus.rd] & 65535);
+  if (bus?.rd) {
+    const value = bus.rd === 'pc' ? (s.pc + 4) >>> 0 : s[bus.rd];
+    expect('address', (bus.address + (second ? 2 : 0)) >>> 0);
+    expect('data', second ? value >>> 16 : value & 65535);
   }
 }
 
@@ -324,6 +353,51 @@ assert.equal(busTrace[8].before[index.address], 0);
 assert.equal(busTrace[8].before[index.data], 0x5678);
 assert.equal(busTrace[10].before[index.data], 0x1234);
 
+const stack = [
+  // PC is halfword aligned here. SP subtracts 508 through zero and adds it back.
+  issue(0x2001), issue(0xa0ff), issue(0xb0ff), issue(0xa9ff), issue(0xb07f),
+  issue(0x2000), issue(0x3802), issue(high(2, 15, 0)), issue(0xa200),
+  restart, issue(0x3801), issue(0x2181), issue(0x0609), issue(0x2705),
+  issue(0x2203), issue(high(2, 14, 2)), issue(0xb001), issue(0x2801)
+];
+function listTransfer(op, halves) {
+  for (const [i, data] of halves.entries()) {
+    stack.push(issue(i ? 0x8000 : op, 0, 0xbad), issue(i ? 0xde00 : op, 1, data));
+  }
+}
+// Push r0, r1, r7 and LR across address zero. Clobber them and pop into
+// the same low registers and PC. The saved return address is odd.
+listTransfer(0xb583, Array(8).fill(0));
+stack.push(issue(0x2000), issue(0x2100), issue(0x2700), issue(high(2, 14, 0)));
+listTransfer(0xbd83, [0xffff, 0xffff, 0, 0x8100, 5, 0, 3, 0]);
+const returned = stack.length - 1;
+// Reset after only one accepted store. A later POP reads that halfword.
+stack.push(restart, issue(0x207b), issue(0xb005), issue(0xb405), restart, issue(0xb003));
+listTransfer(0xbc02, [123, 0]);
+const resumed = stack.length - 1;
+// Reset also cancels the low half of a subsequent register in a list.
+stack.push(restart, issue(0xbc03, 1, 3), issue(0xde00), restart, issue(0x2401));
+for (const bad of [0xb400, 0xbc00, 0xb501, 0xbd01]) {
+  stack.push(restart, issue(bad & 511 ? 0x2002 : 0x2000), issue(high(2, 13, 0)),
+    issue(bad, 0), issue(0x2209));
+}
+const stackTrace = trace(stack).edges;
+compare(stack, stackTrace);
+assert.equal(stackTrace[1].after[index.r0], initial.pc + 1024);
+assert.equal(stackTrace[3].after[index.r1], 512);
+assert.equal(stackTrace[8].after[index.r2], 0);
+assert.equal(stackTrace[returned].after[index.pc], 2);
+assert.equal(stackTrace[returned].after[index.r13], 4);
+assert.equal(stackTrace[resumed].after[index.r1], 123);
+const stores = new Map();
+for (const {before: values} of stackTrace) {
+  if (!values[index.ready]) continue;
+  const address = values[index.address];
+  if (values[index.store]) stores.set(address, values[index.data]);
+  if (values[index.load]) assert.equal(values[index.read_data], stores.get(address) ?? 0);
+}
+assert.equal(stores.size, 9);
+
 // Save the entire Wasm signal array after real instructions have seeded
 // the registers. Restore it before each opcode so a fault cannot mask the next.
 const even = [0x3802, 0x2101, 0x07c9, 0x22fe, 0x237e, 0x061b,
@@ -344,12 +418,12 @@ for (const program of [even, odd]) {
     after.set(saved);
     const state = {...seed};
     tick(state, issue(op, Number(program === even), op ^ 0x5a5a));
-    if (state.pending) tick(state, issue(0xde00, 1, op));
+    while (state.pending) tick(state, issue(0xde00, 1, op));
     if (transfer(seed, op)) {
       after.set(saved);
       const other = {...seed};
       tick(other, issue(op, Number(program === odd), 0xffff));
-      if (other.pending) tick(other, issue(0x8000, 1, 0x8765));
+      while (other.pending) tick(other, issue(0x8000, 1, 0x8765));
     }
   }
 }
@@ -375,6 +449,25 @@ for (let op = 0x4800; op < 0xa000; ++op) {
 }
 assert.equal(words, 11264);
 
+// Every nonempty list in both directions. Start at +4 for PUSH and -4
+// for POP, so multi-register lists cross zero. Deny each half once.
+for (const pop of [false, true]) {
+  for (let mask = 1; mask < 512; ++mask) {
+    after.set(alignedState);
+    const state = {...aligned};
+    if (!pop) tick(state, issue(high(2, 13, 1)));
+    tick(state, issue(0x2a01)); // CMP seeds C and V
+    const op = (pop ? 0xbc00 : 0xb400) | mask;
+    const count = mask.toString(2).split('1').length - 1;
+    for (let half = 0; half < count * 2; ++half) {
+      tick(state, issue(half ? 0x6000 : op, 0, 0xdead));
+      tick(state, issue(half ? 0xde00 : op, 1, half & 1 ? 0x8000 + half : mask + half));
+    }
+    assert.ok(!state.pending && !state.fault);
+    assert.equal(state.r13, ((pop ? -4 : 4) + count * (pop ? 4 : -4)) >>> 0);
+  }
+}
+
 // Load all 256 shift counts with high bits set. INT_MIN - 1 sets C and V,
 // but the result has a clear sign bit. ROR by 0 preserves C, ROR by 32 clears it.
 init();
@@ -399,4 +492,4 @@ for (let i = 0; i <= Math.floor(initial.pc / 2044); ++i) tick(wrap, backward);
 assert.ok(wrap.pc >= 0xfffff800);
 tick(wrap, issue(0xe3ff));
 assert.ok(wrap.pc < 2048);
-console.log('Passed Thumb flags, nested calls, 11,264 two-phase word transfers and all 65,536 encodings in two states.');
+console.log('Passed Thumb flags, calls, 1,022 stack lists, 11,264 word transfers and all 65,536 encodings in two states.');

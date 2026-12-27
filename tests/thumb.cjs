@@ -17,22 +17,27 @@ function image(offset) {
   const result = [];
   for (let i = offset; i + 3 < rom.length; i += 4) {
     const count = rom.readUInt16LE(i);
-    if (!count) break;
+    if (!count) {
+      assert.equal(result.length, 38400);
+      return {picture: result, end: 0x08000000 + i};
+    }
     assert(result.length + count <= 38400);
     result.push(...Array(count).fill(rom.readUInt16LE(i + 2)));
   }
-  assert.equal(result.length, 38400);
-  return result;
+  assert.fail('Missing end of picture');
 }
-const splash = image(0x100), rocket = image(0x8100);
+const {picture: splash, end: splashEnd} = image(0x100);
+const {picture: rocket, end: rocketEnd} = image(0x8100);
 const grayscale = splash.map(pixel => ((pixel >> 5) & 31) * 0x421);
+const stack = pointer => [pointer & 0xffff, pointer >>> 16, 0x001b, 0x0800];
 assert.deepEqual(pixels, splash);
 assert.deepEqual(words.slice(0, 38400), splash);
 assert.equal(words.length, 65536 + 16384);
 assert.deepEqual(words.slice(65536, 65538), [0xa55a, 0x5aa5]);
+assert.deepEqual(words.slice(-6, -2), stack(splashEnd));
 assert.deepEqual(words.slice(-2), [0x5aa5, 0xa55a]);
 const key = edges.find(row => row.before[id.action] && row.before[id['cpu.load']] && row.before[id.at_keys]);
-assert.equal(key.edge, 478018);
+assert.equal(key.edge, 478016);
 assert.equal(key.before[id['cpu.pc']], 0x08000030);
 assert.equal(key.before[id.right], 1);
 assert.equal(key.after[id['cpu.r4']], 0x3ee);
@@ -76,10 +81,46 @@ loadWord(0x04, 0x0800008c, 'cpu.r2', 0x08000100);
 loadWord(0x08, 0x08000090, 'cpu.r3', 0x06000000);
 loadWord(0x0a, 0x08008100, 'cpu.r4', 0x679f0001);
 
-// The outer BL saves its link in r8 before the grayscale call reuses LR.
+// PUSH saves the next run pointer and the outer link. Each POP read
+// waits one clock for synchronous work RAM. The destination changes
+// only after its high half is accepted. SP waits for the entire list.
+function stackTransfer(pop) {
+  const pc = pop ? 0x7c : 0x4e, target = pop ? 0x1a : 0x50;
+  const start = pop ? 0x03007ff4 : 0x03007ffc;
+  const finish = pop ? 0x03007ffc : 0x03007ff4;
+  const pointer = 0x08008104, data = stack(pointer);
+  const clocks = pop ? 8 : 4;
+  let first;
+  for (let cycle = 0; cycle < clocks; cycle++) {
+    const beat = pop ? Math.floor(cycle / 2) : cycle;
+    const ready = !pop || cycle % 2 === 1;
+    const last = cycle === clocks - 1;
+    const row = instruction(pc, last ? target : pc);
+    first ??= row;
+    assert.equal(row.edge, (pop ? 478065 : 478045) + cycle);
+    const {before, after} = row;
+    assert.equal(before[id['cpu.address']], 0x03007ff4 + 2 * beat);
+    assert.equal(before[id['cpu.second']], beat % 2);
+    assert.equal(before[id['cpu.r13']], start);
+    assert.equal(after[id['cpu.r13']], last ? finish : start);
+    assert.equal(before[id.ready], +ready);
+    assert.equal(before[id['cpu.load']], +pop);
+    assert.equal(before[id['cpu.store']], +!pop);
+    assert.equal(before[id['work.write']], +!pop);
+    if (ready) assert.equal(before[id[pop ? 'read_data' : 'cpu.data']], data[beat]);
+    if (pop) {
+      const scratch = first.before[id['cpu.r2']];
+      if (!cycle) assert.notEqual(scratch, pointer);
+      assert.equal(before[id['cpu.r2']], cycle < 4 ? scratch : pointer);
+      assert.equal(after[id['cpu.r2']], cycle < 3 ? scratch : pointer);
+    }
+  }
+}
+
+// The grayscale call reuses LR while the outer link is in work RAM.
 assert.equal(instruction(0x16).after[id['cpu.r14']], 0x0800001a);
 assert.equal(instruction(0x18, 0x4e).after[id['cpu.r14']], 0x0800001b);
-assert.equal(instruction(0x4e).after[id['cpu.r8']], 0x0800001b);
+stackTransfer(false);
 assert.equal(instruction(0x54).after[id['cpu.r14']], 0x08000058);
 assert.equal(instruction(0x56, 0x7e).after[id['cpu.r14']], 0x08000059);
 const multiply = instruction(0x82);
@@ -92,11 +133,12 @@ assert.equal(instruction(0x84, 0x58).before[id['cpu.r14']], 0x08000059);
 const stores = edges.filter(row => row.before[id.write]);
 assert.ok(stores.length >= 4);
 assert.equal(instruction(0x78).edge, stores[0].edge);
-assert.equal(instruction(0x7c, 0x1a).before[id['cpu.r8']], 0x0800001b);
+stackTransfer(true);
+loadWord(0x0a, 0x08008104, 'cpu.r4', rom.readUInt32LE(0x8104));
 assert.equal(instruction(0x5c).edge, stores[1].edge);
 assert.equal(instruction(0x6c, 0x6c).edge, stores[2].edge);
 assert.equal(instruction(0x6c).edge, stores[3].edge);
-assert.deepEqual(stores.slice(0, 4).map(row => row.edge), [478062, 478086, 478094, 478098]);
+assert.deepEqual(stores.slice(0, 4).map(row => row.edge), [478063, 478097, 478105, 478109]);
 const upper = stores[3].before;
 for (let edge = stores[2].edge + 1; edge < stores[3].edge; edge++) {
   const {before, after} = edges[edge - edges[0].edge];
@@ -139,7 +181,7 @@ async function check(page) {
   await page.selectOption('#bpKind', 'rise');
   await page.click('#bpSet');
   await page.click('#bpNext');
-  assert.equal(await page.textContent('#cursor'), '478095');
+  assert.equal(await page.textContent('#cursor'), String(stores[2].edge + 1));
   await page.click('#ram');
   const word = async i => Number(await page.textContent('[data-address="' + i + '"] output'));
   assert.equal(await word(2), 0x421);
@@ -147,7 +189,7 @@ async function check(page) {
     assert.equal(await word(3), splash[3]);
     await page.click('#next');
   }
-  assert.equal(await page.textContent('#memPhase'), 'Before edge 478098');
+  assert.equal(await page.textContent('#memPhase'), 'Before edge ' + stores[3].edge);
   assert.equal(await word(3), splash[3]);
   await page.click('#after');
   assert.equal(await word(3), 0x421);
@@ -155,8 +197,12 @@ async function check(page) {
   assert.equal(await page.textContent('#memSize'), '16384 × 16 bit');
   await page.fill('#address', '16383');
   await page.press('#address', 'Enter');
+  const stackWords = () => Promise.all([0x3ffa, 0x3ffb, 0x3ffc, 0x3ffd].map(word));
+  assert.deepEqual(await stackWords(), stack(0x08008108));
   assert.equal(await word(16382), 0x5aa5);
   assert.equal(await word(16383), 0xa55a);
+  await page.click('#first');
+  assert.deepEqual(await stackWords(), stack(splashEnd));
   await page.click('#display');
   await page.click('#last');
   // The CPU has written part of the rocket, but sampling is disabled.
@@ -192,7 +238,9 @@ async function check(page) {
   const capture = readTrace(saved);
   assert.ok(saved.equals(encodeTrace(capture)));
   assert.deepEqual(capture.words.slice(0, 38400), rocket);
-  assert.deepEqual(capture.words.slice(65536), words.slice(65536));
+  const work = words.slice(65536);
+  work.splice(0x3ffa, 4, ...stack(rocketEnd));
+  assert.deepEqual(capture.words.slice(65536), work);
   assert.equal(capture.edges.at(-1).after[id['cpu.fault']], 0);
 
   // D and X drive active-low bits 4 and 0. The previous frame stays

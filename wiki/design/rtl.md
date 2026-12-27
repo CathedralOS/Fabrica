@@ -59,7 +59,7 @@ The script accepts a path to the CLI and an optional `--verilator` executable pa
 
 Both [GBA LCD boards](../../samples/gba_lcd/README.md) run for 282,128 clocks. Verilator advances from power-on without loading a snapshot. The test compares all 72 monochrome or 114 color signals against an FTR2 recording of edges 279664 through 282127. This covers the final hidden line and the next visible line without printing the entire run.
 
-The [Thumb core](../../tests/thumb_unit.fab) starts with 160 edges with the memory bus held unready. The first 144 exercise the 16 register operations, including shifts at word and byte boundaries, carry and borrow. The next 16 cover nested calls, high registers, a write to PC and a fault on an ARM-state target. A further 22 edges exercise all four word addressing modes, including a changed instruction during a stall, a wrapped stack address, reset between halves and an unaligned store.
+The [Thumb core](../../tests/thumb_unit.fab) starts with 160 edges with the memory bus held unready. The first 144 exercise the 16 register operations, including shifts at word and byte boundaries, carry and borrow. The next 16 cover nested calls, high registers, a write to PC and a fault on an ARM-state target. A further 22 edges exercise all four word addressing modes, including a changed instruction during a stall, a wrapped stack address, reset between halves and an unaligned store. The last 30 edges cover PC and SP address calculations, a three-register push and pop across address zero, stalls, a partial push at reset and invalid stack requests.
 
 The [Thumb board](../../samples/thumb/README.md) runs for 1,024 edges. A delayed data transfer, a reset during the draw loop and a keypad change exercise the core and its bus connections.
 
