@@ -1,5 +1,5 @@
 // The catalog owns placement and names. Each kind binds an icon and inspector controls.
-function flashlightComponents(records) {
+function flashlightComponents(records, properties) {
   const group = (label, ...fields) => ({ label, fields });
   const value = (key, label, read, tone) => ({ key, label, read, tone });
   const note = (key, read) => ({ key, kind: 'note', read });
@@ -19,27 +19,32 @@ function flashlightComponents(records) {
     read: () => caption,
   });
   const positive = (active) => (active ? 'good' : '');
+  const descriptor = (owner, key) => {
+    const field = properties.find((p) => p.owner === owner && p.key === key);
+    if (!field) throw new Error('Missing property ' + owner + '.' + key);
+    return field;
+  };
   const rail = value(
     'rail',
-    'Supply',
+    descriptor('supply', 'powered').label,
     (s) => (s.powered ? 'Available' : 'Blocked'),
     (s) => (s.powered ? 'good' : 'warn'),
   );
   const output = value(
     'led',
-    'LED',
+    descriptor('led', 'lit').label,
     (s) => (s.lit ? 'On' : 'Off'),
     (s) => positive(s.lit),
   );
   const pin = value(
     'pin',
-    'Output pin',
+    descriptor('pinRegister', 'pin').label,
     (s) => s.pin,
     (s) => positive(s.pin),
   );
   const power = {
     key: 'power',
-    label: 'Switch',
+    label: descriptor('switch', 'closed').label,
     kind: 'toggle',
     command: 'power',
     read: (s) => s.switchOn,
@@ -75,7 +80,7 @@ function flashlightComponents(records) {
           value('type', 'Format', () => 'AA'),
           choice(
             id === 'cellA' ? 'rear' : 'front',
-            'Position',
+            descriptor(id, 'position').label,
             id,
             (s) => s[id],
             () => [
@@ -89,57 +94,51 @@ function flashlightComponents(records) {
         group('Circuit', rail, path),
       ],
     }),
-    contacts: () => ({
+    contacts: (id) => ({
       icon: 'M2 12h4l2-6 4 12 4-12 2 6h4',
       groups: [
-        group(
-          'Series path',
-          value('missing', 'Missing cell', (s) => (s.word & 32 ? 'Yes' : 'No')),
-          value('reversed', 'Reversed cell', (s) => (s.word & 64 ? 'Yes' : 'No')),
-          rail,
-          path,
-        ),
+        ...propertyGroups(properties, id, (field) => ({
+          ...field,
+          read: (s) => (field.read(s) ? 'Yes' : 'No'),
+        })),
+        group('Supply', rail, path),
       ],
     }),
     switch: () => ({
       icon: 'M12 2v10M6 5a9 9 0 1 0 12 0',
       groups: [supply],
     }),
-    controller: () => ({
+    controller: (id) => ({
       icon: 'M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3M19 9h3m-3 6h3',
       groups: [
         group('Firmware', action('program', 'Image', 'firmware', 'Inspect program ›')),
-        group(
-          'Registers',
-          value('pc', 'Program counter', (s) => s.word & 3),
-          value('reset', 'Reset', (s) => s.word >> 7),
-          pin,
-          cause,
+        ...propertyGroups(properties, id, (field) =>
+          field.key === 'pin' ? { ...field, tone: (s) => positive(field.read(s)) } : field,
         ),
+        group('Execution', cause),
       ],
     }),
-    pcRegister: () => ({
+    pcRegister: (id) => ({
       icon: 'M4 5h16v14H4zM7 9h2v6M13 9h4v6h-4z',
       groups: [
+        ...propertyGroups(properties, id),
         group(
-          'Register',
-          value('pc', 'Value', (s) => s.word & 3),
-          value('width', 'Width', () => '2 bits'),
-          value('reset', 'Reset', (s) => s.word >> 7),
+          'Counter',
+          value('width', 'Width', () => descriptor(id, 'pc').bits + ' bits'),
           note('reason', (s) =>
             s.powered ? 'Advances one slot per powered edge and wraps after slot 3.' : s.blocked,
           ),
         ),
       ],
     }),
-    firmware: () => ({
+    firmware: (id) => ({
       icon: 'M5 3h14v18H5zM9 7h6M9 12h6M9 17h4',
       groups: [
         group(
           'Image',
           choice(
             'image',
-            'Program',
+            descriptor(id, 'image').label,
             'image',
             (s) => s.image,
             (s) => [...s.programs],
@@ -148,17 +147,15 @@ function flashlightComponents(records) {
           action('load', 'Local file', 'load', 'Load byte…'),
           note('result', (s) => s.notice),
         ),
-        group(
-          'Instructions',
-          ...[0, 1, 2, 3].map((index) =>
-            value(
-              'slot' + index,
-              'Slot ' + index,
-              (s) => s.slots[index],
-              (s) => positive(s.powered && index === s.executed),
-            ),
-          ),
-        ),
+        ...propertyGroups(properties.filter((field) => field.key !== 'image'), id, (field) => {
+          const index = ['slot0', 'slot1', 'slot2', 'slot3'].indexOf(field.key);
+          if (index < 0) return field;
+          return {
+            ...field,
+            read: (s) => s.slots[index],
+            tone: (s) => positive(s.powered && index === s.executed),
+          };
+        }),
       ],
     }),
     pinRegister: () => ({
@@ -167,7 +164,7 @@ function flashlightComponents(records) {
         group(
           'Register',
           pin,
-          value('width', 'Width', () => '1 bit'),
+          value('width', 'Width', () => descriptor('pinRegister', 'pin').bits + ' bit'),
           output,
           cause,
         ),
@@ -197,8 +194,10 @@ function flashlightComponents(records) {
   const nodes = new Map();
   let root;
   for (const { id, label, kind, parent } of records) {
-    if (!Object.hasOwn(presentation, kind)) throw new Error('Unknown flashlight component kind ' + kind);
-    const node = { id, label, ...presentation[kind](id) };
+    const panel = Object.hasOwn(presentation, kind)
+      ? presentation[kind](id)
+      : { groups: propertyGroups(properties, id) };
+    const node = { id, label, ...panel };
     nodes.set(id, node);
     if (parent) (nodes.get(parent).children ??= []).push(node);
     else root = node;
@@ -207,9 +206,11 @@ function flashlightComponents(records) {
 }
 
 function flashlightObservation(edge, programs, notice) {
-  const { cellA, cellB, switchOn, image } = edge.inputs;
+  const { values } = edge;
+  const cellA = values.cellA.position, cellB = values.cellB.position;
+  const switchOn = !!values.switch.closed, image = values.firmware.image;
   const codes = ['Hold', 'Set', 'Clear', 'Toggle'];
-  const slots = [0, 1, 2, 3].map((index) => codes[(image >> (2 * index)) & 3]);
+  const slots = [0, 1, 2, 3].map((index) => codes[values.firmware['slot' + index]]);
   const causes = [];
   if (!switchOn) causes.push('switch open');
   for (const [name, value] of [
@@ -218,16 +219,16 @@ function flashlightObservation(edge, programs, notice) {
   ]) {
     if (value !== 1) causes.push(name + ' cell ' + (value === 0 ? 'removed' : 'reversed'));
   }
-  const pin = (edge.word >> 2) & 1;
+  const { pin, pc } = values.controller;
   return {
     ...edge,
-    ...edge.inputs,
+    cellA, cellB, switchOn, image, pc,
     pin,
     slots,
     programs,
     notice,
-    powered: !!(edge.word & 16),
-    lit: !!(edge.word & 8),
+    powered: !!values.supply.powered,
+    lit: !!values.led.lit,
     hex: '0x' + image.toString(16).padStart(2, '0').toUpperCase(),
     instruction:
       'Slot ' + edge.executed + ' executed ' + slots[edge.executed] + '. Pin is ' + (pin ? 'high.' : 'low.'),

@@ -13,6 +13,7 @@ const sources = [
   'controller.fab',
   'catalog/main.omg',
   'device.omg',
+  'readings/reading.omg',
   '../../source/electrical/contacts.omg',
   'verify.omg',
   'housing.omg',
@@ -28,7 +29,7 @@ process.stdout.write(
     .replace('@housing', () => read('housing.js'))
     .replace('@fitView', () => read('fit.js'))
     .replace('@inspectorStyle', () => shared('details.css', 'outliner.css', 'schematic.css'))
-    .replace('@inspector', () => shared('catalog.js', 'components.js', 'details.js', 'outliner.js', 'camera.js', 'schematic.js'))
+    .replace('@inspector', () => shared('catalog.js', 'properties.js', 'components.js', 'details.js', 'outliner.js', 'camera.js', 'schematic.js'))
     .replace('@components', () => read('components.js'))
     .replace('@schematics', () => read('schematics.js'))
     .replace('@scene', () => read('scene.js'))

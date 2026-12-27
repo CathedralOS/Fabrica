@@ -43,6 +43,15 @@ async function test(page, html) {
   });
   assert.deepEqual(catalog, { immutable: true, matches: true, count: 12 });
   assert.equal(await snapshot(), '0 1 1 On 1 / 1');
+  const values = () => page.evaluate(() => flashlight.inspect().values);
+  const initial = await values();
+  assert.deepEqual(initial.controller, { pc: 1, reset: 0, pin: 1 });
+  assert.deepEqual(initial.firmware, { image: 33, slot0: 1, slot1: 0, slot2: 2, slot3: 0 });
+  assert.ok(await page.evaluate(() => {
+    const { values } = flashlight.inspect();
+    return Object.isFrozen(values) && Object.isFrozen(values.controller) &&
+      Object.isFrozen(flashlight.properties) && flashlight.properties.length === 18;
+  }));
   await page.waitForFunction(() => document.getElementById('scene').width > 300);
   const scene = el('scene');
   // Sample just the rendered model. Hovering a toolbar button over the
@@ -142,6 +151,10 @@ async function test(page, html) {
   await choose('cellB');
   await el('front').selectOption('2');
   assert.match(await text('reason'), /rear cell removed, front cell reversed/);
+  const faulty = await values();
+  assert.deepEqual(faulty.contacts, { missing: 1, reversed: 1 });
+  assert.equal(faulty.cellA.position, 0);
+  assert.equal(faulty.cellB.position, 2);
   await click('circuit');
   assert.equal(await scope(), 'supply');
   assert.ok(await el('shortcuts').isHidden());
@@ -150,6 +163,8 @@ async function test(page, html) {
   await page.locator('#diagram [data-part="controller"]').first().click();
   assert.equal(await selection(), 'controller');
   assert.equal(await text('reset'), '1');
+  assert.equal(await text('pc'), String(faulty.controller.pc));
+  assert.equal(await text('pin'), String(faulty.controller.pin));
   await page.locator('[data-open="controller"]').click();
   assert.equal(await scope(), 'controller');
   const beforeTrace = await snapshot();
@@ -202,6 +217,7 @@ async function test(page, html) {
   await el('seek').fill('4');
   assert.equal(await snapshot(), '1 0 0 Off 4 / 17');
   assert.equal(await el('image').inputValue(), '33');
+  assert.deepEqual(await values(), faulty);
   await choose('switch');
   await click('power');
   assert.equal(await snapshot(), '1 0 0 Off 5 / 5');
@@ -256,6 +272,21 @@ async function test(page, html) {
     assert.ok(await el('fitDialog').evaluate((d) => d.scrollWidth <= d.clientWidth));
     await click('fitClose');
   }
+  // A failed query must not clear history, even on a restart from an older step.
+  await click('step');
+  await click('replay');
+  await click('back');
+  const lastGood = await page.evaluate(() => flashlight.inspect());
+  await page.evaluate(() => {
+    const original = readProperties;
+    readProperties = (properties) => original(properties, () => -1);
+  });
+  await click('restart');
+  assert.match(await text('error'), /Invalid reading for supply.powered/);
+  assert.deepEqual(await page.evaluate(() => flashlight.inspect()), lastGood);
+  assert.ok(await el('play').isDisabled());
+  await click('latest');
+  assert.equal(await page.evaluate(() => flashlight.inspect().tick), lastGood.tick + 1);
   assert.deepEqual(errors, []);
 }
 

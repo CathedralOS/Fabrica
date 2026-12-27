@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { readInspectionCatalog } from '../source/distribution/inspector/catalog.js';
+import { readProperties, propertyGroups } from '../source/distribution/inspector/properties.js';
 import { readTrace, signalSlots } from './wire.cjs';
 
 const [cli, root] = process.argv.slice(2);
@@ -10,7 +12,28 @@ function load(file) {
   assert.deepEqual(WebAssembly.Module.imports(module), []);
   return new WebAssembly.Instance(module).exports;
 }
-const { advance } = load('browser/out/flashlight.wasm');
+const { advance, read } = load('browser/out/flashlight.wasm');
+const { properties } = readInspectionCatalog(readFileSync(join(root, 'components.fic')));
+assert.equal(properties.length, 18);
+const registerGroups = propertyGroups(properties, 'controller');
+assert.deepEqual(registerGroups.map(({ label }) => label), ['Registers']);
+assert.deepEqual(registerGroups[0].fields.map(({ label }) => label), ['Program counter', 'Reset', 'Output pin']);
+const seen = new Set();
+const initial = readProperties(properties, (selector) => {
+  assert.ok(!seen.has(selector), 'shared selectors only need one query');
+  seen.add(selector);
+  return read(selector, 29, 1, 1, 1, 33);
+});
+assert.equal(seen.size, 15);
+assert.ok(Object.isFrozen(initial) && Object.values(initial).every(Object.isFrozen));
+assert.deepEqual(registerGroups[0].fields.map((field) => field.read({ values: initial })), [1, 0, 1]);
+assert.throws(() => readProperties(properties, () => 2), /supply.powered/);
+assert.throws(() => readProperties(properties, () => -1), /supply.powered/);
+assert.throws(() => readProperties(properties, () => 0.5), /supply.powered/);
+assert.throws(() => readProperties(properties, () => NaN), /supply.powered/);
+assert.equal(read(0xffffffff, 29, 1, 1, 1, 33), -1);
+for (const args of [[256, 1, 1, 1, 0], [0, 3, 1, 1, 0], [0, 1, 3, 1, 0], [0, 1, 1, 2, 0], [0, 1, 1, 1, 256]])
+  assert.equal(read(0, ...args), -1);
 const direct = load('direct.wasm');
 const count = 22;
 const before = new Uint32Array(direct.memory.buffer, signalSlots(count) * 4, count);
@@ -43,6 +66,23 @@ for (let image = 0; image < 256; ++image) {
           const power = +(closed && !missing && !reversed);
           const expected = power ? 16 + next * 12 + ((pc + 1) % 4) : 128 + missing * 32 + reversed * 64;
           assert.equal(advance(state, a, b, closed, image), expected);
+          const values = readProperties(properties, (selector) => read(selector, expected, a, b, closed, image));
+          assert.equal(values.cellA.position, a);
+          assert.equal(values.cellB.position, b);
+          assert.equal(values.switch.closed, closed);
+          assert.equal(values.supply.powered, power);
+          assert.equal(values.contacts.missing, +missing);
+          assert.equal(values.contacts.reversed, +reversed);
+          assert.equal(values.controller.pc, power ? (pc + 1) % 4 : 0);
+          assert.equal(values.controller.reset, 1 - power);
+          assert.equal(values.controller.pin, power * next);
+          assert.equal(values.pcRegister.pc, values.controller.pc);
+          assert.equal(values.pcRegister.reset, values.controller.reset);
+          assert.equal(values.pinRegister.pin, values.controller.pin);
+          assert.equal(values.led.lit, power * next);
+          assert.equal(values.firmware.image, image);
+          for (let index = 0; index < 4; ++index)
+            assert.equal(values.firmware['slot' + index], (image >> (2 * index)) & 3);
           direct.init();
           after.set([power, image, pc, pin]);
           direct.step();

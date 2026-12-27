@@ -4,7 +4,7 @@ function flashlightSchematics() {
   const pin = (s) => s.pin;
   const seated = (id) => (s) => s[id] === 1;
   const position = (id) => (s) => ['Removed', 'Seated', 'Reversed'][s[id]];
-  const protectedPath = (s) => !(s.word & 96);
+  const protectedPath = (s) => !s.values.contacts.missing && !s.values.contacts.reversed;
   const block = (id, x, y, w, read, active) => ({ id, x, y, w, read, active });
   const supplyNet = { net: 'flashlight.power', active: power };
   const pinNet = { net: 'flashlight.pin', active: pin };
@@ -32,7 +32,7 @@ function flashlightSchematics() {
           295,
           40,
           190,
-          (s) => (s.powered ? 'PC ' + (s.word & 3) + '  ·  Pin ' + s.pin : 'Reset'),
+          (s) => (s.powered ? 'PC ' + s.pc + '  ·  Pin ' + s.pin : 'Reset'),
           power,
         ),
         block(
@@ -121,8 +121,8 @@ function flashlightSchematics() {
       width: 780,
       height: 266,
       blocks: [
-        block('pcRegister', 16, 26, 188, (s) => 'Index ' + (s.word & 3), power),
-        block('firmware', 286, 26, 168, (s) => s.hex + ' · ' + s.slots[s.word & 3], power),
+        block('pcRegister', 16, 26, 188, (s) => 'Index ' + s.pc, power),
+        block('firmware', 286, 26, 168, (s) => s.hex + ' · ' + s.slots[s.pc], power),
         block('pinRegister', 544, 26, 160, (s) => (s.pin ? 'High · 1' : 'Low · 0'), pin),
       ],
       ports: [

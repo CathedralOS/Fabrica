@@ -17,6 +17,17 @@ public data Component [copy] {
     # 3 label: Text;
 }
 
+// FIC2 appends descriptions of read-only values. A selector is interpreted
+// by the project. The owner and key identify a property in the inspector.
+public data Property [copy] {
+    # 0 owner: Text;
+    # 1 key: Text;
+    # 2 group: Text;
+    # 3 label: Text;
+    # 4 selector: u64;
+    # 5 bits: u64;
+}
+
 public machine component(
     id: @[u8],
     parent: @[u8],
@@ -28,6 +39,24 @@ public machine component(
         parent: text(parent),
         kind: text(kind),
         label: text(label)
+    }
+}
+
+public machine property(
+    owner: @[u8],
+    key: @[u8],
+    group: @[u8],
+    label: @[u8],
+    selector: u64,
+    bits: u64
+) -> Property {
+    Property {
+        owner: text(owner),
+        key: text(key),
+        group: text(group),
+        label: text(label),
+        selector: selector,
+        bits: bits
     }
 }
 
@@ -87,14 +116,65 @@ machine accepted(
     named && placed && keys && description && linked(earlier, value, root, 0)
 }
 
+machine known_owner(
+    components: @[Component],
+    owner: @Text,
+    i: u64
+) -> bool8
+    terminates by components.length -| i
+{
+    let found: bool8 = i < components.length && equal(@components[i].id, owner);
+    transition {
+        i >= components.length -> false,
+        found -> true,
+        _ -> known_owner(components, owner, i + 1)
+    }
+}
+
+machine unique_key(
+    earlier: @[Property],
+    value: @Property,
+    i: u64
+) -> bool8
+    terminates by earlier.length -| i
+{
+    let same_owner: bool8 = i < earlier.length && equal(@earlier[i].owner, @value.owner);
+    let duplicate: bool8 = same_owner && equal(@earlier[i].key, @value.key);
+    transition {
+        i >= earlier.length -> true,
+        duplicate -> false,
+        _ -> unique_key(earlier, value, i + 1)
+    }
+}
+
+machine required(
+    value: @Text
+) -> bool8 {
+    value.used > 0 && valid(value)
+}
+
+machine accepted_property(
+    components: @[Component],
+    earlier: @[Property],
+    value: @Property
+) -> bool8 {
+    let query: bool8 = value.selector <= 4294967295u64 && value.bits > 0 && value.bits <= 31;
+    let identity: bool8 = required(@value.owner) && required(@value.key);
+    let description: bool8 = required(@value.group) && required(@value.label);
+    query && identity && description && known_owner(components, @value.owner, 0) && unique_key(earlier, value, 0)
+}
+
 machine member<Kind>(
     context: @mutable |wire|::EncodeContext,
     info: @|reflect|::FieldInfo,
     value: @Kind
 )
-    requires Kind == Text
+    requires Kind == Text || Kind == u64
 {
-    write_text(context, info, value)
+    transition {
+        Kind == Text -> write_text(context, info, value),
+        _ -> |compact|::scalar_field::<Kind>(context, info, value)
+    }
 }
 
 machine write_text(
@@ -118,6 +198,13 @@ machine fields(
     |reflect|::visit_runtime_fields::<Component, member>(value, context);
 }
 
+machine property_fields(
+    value: @Property,
+    context: @mutable |wire|::EncodeContext
+) {
+    |reflect|::visit_runtime_fields::<Property, member>(value, context);
+}
+
 machine cursor(
     result: |wire|::EncodeResult
 ) -> u64 {
@@ -127,16 +214,17 @@ machine cursor(
     }
 }
 
-machine append(
-    value: @Component,
+machine append<T, const Visit: |compact|::EncodeVisitor<T>>(
+    value: @T,
     output: @mutable [u8],
     start: u64
 ) -> u64 {
-    // Era byte and four fields, each with one-byte tag and length.
-    mutable record: [u8; 393];
-    mutable scratch: [u8; 393];
-    mutable slots: [|wire|::EncodedField; 4];
-    let size: u64 = cursor(|compact|::encode::<Component, fields>(value, @mutable record[..], @mutable scratch[..], @mutable slots[..], 4096));
+    // One era byte and four 96-byte blobs with one-byte tags and lengths.
+    // Properties add a five-byte selector, one-byte width and two tags.
+    mutable record: [u8; 401];
+    mutable scratch: [u8; 401];
+    mutable slots: [|wire|::EncodedField; 6];
+    let size: u64 = cursor(|compact|::encode::<T, Visit>(value, @mutable record[..], @mutable scratch[..], @mutable slots[..], 4096));
     let end: u64 = match size > 0 && size <= record.length {
         true -> cursor(|compact|::write_blob(output, start, @record[..size], 4096)),
         false -> 0
@@ -155,11 +243,47 @@ machine records(
     let next: u64 = match {
         start == 0 || i >= components.length -> start,
         !accepted(@components[..i], @components[i]) -> 0,
-        _ -> append(@components[i], output, start)
+        _ -> {
+            append::<Component, fields>(@components[i], output, start)
+        }
     };
     transition {
         next == 0 || i >= components.length -> next,
         _ -> records(components, output, next, i + 1)
+    }
+}
+
+machine component_section(
+    magic: @[u8],
+    components: @[Component],
+    output: @mutable [u8]
+) -> u64 {
+    let start: u64 = match components.length > 0 && |slice|::copy_range::<u8>(magic, output, 0, 0, magic.length) {
+        true -> cursor(|compact|::write_unsigned(output, magic.length, components.length)),
+        false -> 0
+    };
+    records(components, output, start, 0)
+}
+
+machine property_records(
+    components: @[Component],
+    properties: @[Property],
+    output: @mutable [u8],
+    start: u64,
+    i: u64
+) -> u64
+    terminates by properties.length -| i
+{
+    let next: u64 = match {
+        start == 0 || i >= properties.length -> start,
+        !accepted_property(components, @properties[..i], @properties[i]) -> 0,
+        _ -> {
+            append::<Property, property_fields>(@properties[i], output, start)
+        }
+    };
+    transition {
+        next == 0 || i >= properties.length -> next,
+        _ -> property_records(components, properties, output, next, i + 1)
     }
 }
 
@@ -168,9 +292,19 @@ public machine encode(
     components: @[Component],
     output: @mutable [u8]
 ) -> u64 {
-    let start: u64 = match components.length > 0 && |slice|::copy_range::<u8>("FIC1", output, 0, 0, 4) {
-        true -> cursor(|compact|::write_unsigned(output, 4, components.length)),
+    component_section("FIC1", components, output)
+}
+
+// FIC2 always carries the second count, including when it is zero.
+public machine encode_properties(
+    components: @[Component],
+    properties: @[Property],
+    output: @mutable [u8]
+) -> u64 {
+    let end: u64 = component_section("FIC2", components, output);
+    let start: u64 = match end > 0 {
+        true -> cursor(|compact|::write_unsigned(output, end, properties.length)),
         false -> 0
     };
-    records(components, output, start, 0)
+    property_records(components, properties, output, start, 0)
 }
