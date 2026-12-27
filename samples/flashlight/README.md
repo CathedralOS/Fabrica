@@ -10,6 +10,42 @@ Run `make flashlight-preview` at the repository root with Omega, Make and Node.j
 4. Pause and drag the timeline to inspect earlier inputs and outputs. Stepping forward follows recorded edges and then continues execution. Changing a control in the past replaces the later history. The preview keeps the last 4,096 observations in memory.
 5. Switch back to **3D**, drag to orbit and scroll to zoom. Try **X-ray** and **Explode**. These change the camera or displayed surfaces only. Click a component or use **Inspect** to see its state. Clicking the physical switch also operates it.
 
+## Print a fit prototype
+
+Select **Fit** in the preview. The axial section shows the two shells seated together and the maximum cell envelopes used in the calculation. Change the nominal cap clearance in micrometres. Try 250 and 400 to see why an apparently open gap on the drawing can leave too little room after printing. **Download 3MF** exports both pieces only when the model passes. Camera position, current cell orientation and playback history have no effect on the drawing or the print.
+
+`make flashlight-preview` also creates **build/flashlight.3mf** at the default 400 µm gap. To produce a different fit from the same build, run these commands at the repository root.
+
+```sh
+node samples/flashlight/print.mjs build/flashlight/browser/out/flashlight.wasm build/loose.3mf 550
+python3 tests/flashlight_print.py build/loose.3mf 550
+```
+
+The final argument is the **radial** cap gap. Acceptable inputs are 0–600 µm in 50 µm steps. Only 350–600 pass the current clearance and wall checks. Rejected inputs leave an existing output file unchanged.
+
+### Design assumptions
+
+The [Omega housing model](housing.omg) defines a barrel with a through hole and a flat internal stop, plus a slip-on cap with a smaller through hole. The outer faces sit flat for printing. Flip the cap over to slide it onto the straight end of the barrel. Its inner face rests on the rim, giving 12 mm of overlap. The cap has no retention feature.
+
+The [turning library](../../source/geometry/turning.omg) checks the radial profiles in integer micrometres. The design assumes two cylindrical envelopes up to Ø14.5 × 50.5 mm each, 4 mm total for contacts and up to 0.12 mm error on each printed surface. These are prototype inputs. Verify the actual parts and process separately. The 0.01 mm chord allowance covers the inward deviation from circular surfaces at 96 sides for these radii.
+
+| Check | Nominal calculation in mm | Remaining at worst case | Required |
+| --- | --- | --- | --- |
+| Radial cell clearance | 7.80 − 7.25 | 0.42 | 0.10 |
+| Axial clearance | 106 − 2 × 50.5 − 4 | 0.76 | 0.10 |
+| Radial cap clearance | 10.60 − 10.20 | 0.15 | 0.10 |
+| Thinnest radial wall | 12.80 − 10.60 | 1.95 | 1.60 |
+
+The axial calculation assumes the cap seats flush. The model also checks both stop thicknesses and that the sleeve stays on the cylindrical part of the barrel. The [3MF writer](../../source/manufacturing/three-mf.js) revolves each profile separately and places the pieces upright with a 6 mm gap. The included checks use an 80 × 40 × 120 mm print envelope.
+
+### Check a print
+
+1. Open the 3MF in a slicer at 100% scale in millimetres. Verify two upright parts, barrel height 108.4 mm and cap height 14.4 mm. Check first-layer adhesion for the tall barrel and choose process settings for your machine.
+2. Measure the actual barrel OD and cap ID at multiple heights and angles. Half the difference between the smallest ID and largest OD should leave at least 0.10 mm. Check the cap seats without forcing it.
+3. Check the barrel bore with an inert gauge and measure the depth from the rim to the internal stop. Record the measured dimensions, chosen gap, material, orientation and print settings alongside the design revision. Investigate any mismatch with the assumed error budget.
+
+This is an unpowered mechanical fit test. It omits fasteners, circuit mounts, switch access, insulation and thermal design. The separate 3D flashlight illustrates operation. Its cosmetic geometry is excluded from the manufacturing file.
+
 ## Program the controller
 
 The [controller](controller.fab) has a two-bit program counter and one output register. Each powered edge executes the selected pair of bits, then advances modulo four. Slot zero occupies the two least significant bits. The image is a fixed input during execution. **Load byte** accepts a local file of exactly one byte. A replacement inserts an open-switch edge and then restores the prior switch position. An invalid length leaves the running image and history intact.
@@ -31,11 +67,11 @@ The browser calls Omega's freestanding Wasm build with the retained PC and pin, 
 
 The adapter accepts previous state 0–7, rear and front cell codes 0–2 (absent, seated, reversed), switch 0–1 and image 0–255. Its result packs PC in bits 0–1, then pin, LED, power, missing cell, reversed cell and reset. The error result 256 is outside the valid range. Only the low three bits carry over.
 
-The cutaway and schematic illustrate this specific assembly. Dimensions, fit, cell chemistry, regulator behavior, current limiting, optical output and thermal behavior remain unverified. This example cannot establish safe wiring or produce printable parts. See [physical design](../../wiki/design/physical_design.md) for those requirements.
+The cutaway and schematic illustrate this specific assembly. Dimensions, fit, cell chemistry, regulator behavior, current limiting, optical output and thermal behavior remain unverified. Only the dimensioned barrel and cap in **Fit** are available for printing. See [physical design](../../wiki/design/physical_design.md) for those requirements.
 
 ## Check agreement
 
-- `make test-flashlight` runs the [power-loss scenario](verify.omg) natively, from source and from saved Psi. It checks 36,864 transitions against independent instruction semantics and compares a reference trace with Wasm.
+- `make test-flashlight` runs the [power-loss scenario](verify.omg) natively, from source and from saved Psi. It checks 36,864 transitions against independent instruction semantics and compares a reference trace with Wasm. Python 3 independently verifies the printed mesh dimensions, edge pairing, winding, volume and placement. When available, lib3mf also reopens the package in strict mode.
 - `make test-host OMEGA_REPO=/path/to/Omega` includes the same saved verifier in the [native Psi host](../../wiki/design/scripting.md#run-the-native-host). That interpreter currently needs a format 329 producer. The other tests can use a newer matching CLI and reader.
 - `make compare-rtl` includes the controller's SystemVerilog differential test.
 - After building the preview, run `node tests/flashlight.cjs build/flashlight.html` with Playwright and Chromium installed. Set `CHROMIUM` to use a system browser.

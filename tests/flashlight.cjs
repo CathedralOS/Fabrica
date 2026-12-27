@@ -1,5 +1,7 @@
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
+const { print3mf } = require('../source/manufacturing/three-mf.js');
+const { evaluateHousing } = require('../samples/flashlight/housing.js');
 const { chromium } = require('playwright');
 
 async function test(page, html) {
@@ -77,6 +79,31 @@ async function test(page, html) {
   await page.waitForFunction(() => document.getElementById('led').textContent === 'Off');
   await click('play');
   assert.equal(await text('play'), 'Run');
+  const last = await snapshot();
+  await click('fit');
+  assert.equal(await text('fitStatus'), 'Fit passes');
+  await el('fitGap').fill('0');
+  assert.equal(await text('fitStatus'), 'Fit fails');
+  assert.ok(await el('fitDownload').isDisabled());
+  await el('fitGap').fill('375');
+  assert.equal(await text('fitStatus'), 'Invalid input');
+  assert.ok(await el('fitDownload').isDisabled());
+  const { measure } = new WebAssembly.Instance(
+    new WebAssembly.Module(readFileSync('build/flashlight/browser/out/flashlight.wasm')),
+  ).exports;
+  for (const gap of [400, 600]) {
+    await el('fitGap').fill(String(gap));
+    assert.equal(await text('fitStatus'), 'Fit passes');
+    const event = page.waitForEvent('download');
+    await click('fitDownload');
+    const download = await event;
+    const bytes = readFileSync(await download.path());
+    assert.equal(download.suggestedFilename(), 'flashlight.3mf');
+    if (gap === 400) assert.deepEqual(bytes, readFileSync('build/flashlight.3mf'));
+    assert.deepEqual(bytes, Buffer.from(print3mf(evaluateHousing(measure, gap).parts)));
+  }
+  await click('fitClose');
+  assert.equal(await snapshot(), last);
   await click('source');
   assert.equal(
     await page.locator('pre').first().textContent(),
@@ -86,6 +113,9 @@ async function test(page, html) {
   for (const width of [360, 768, 1024]) {
     await page.setViewportSize({ width, height: 820 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await click('fit');
+    assert.ok(await el('fitDialog').evaluate((d) => d.scrollWidth <= d.clientWidth));
+    await click('fitClose');
   }
   assert.deepEqual(errors, []);
 }
@@ -97,7 +127,7 @@ async function test(page, html) {
     await page.context().setOffline(true);
     await test(page, readFileSync(process.argv[2], 'utf8'));
     console.log(
-      'Offline flashlight passed assembly, schematic, power, firmware, replay and responsive layout checks.',
+      'Offline flashlight passed assembly, schematic, power, firmware, replay, 3MF download and responsive layout checks.',
     );
   } finally {
     await browser.close();

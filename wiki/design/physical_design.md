@@ -6,7 +6,7 @@ This is the target model. The current digital workbench has a single implicit cl
 
 ## First device
 
-The [flashlight sample](../../samples/flashlight/README.md) implements ideal contacts, power loss, a programmable digital controller and linked assembly and schematic views. Its geometry is illustrative. The steps below also cover electrical measurements and physical checks still to come.
+The [flashlight sample](../../samples/flashlight/README.md) implements ideal contacts, power loss, a programmable digital controller and linked assembly and schematic views. Its 3D assembly is illustrative. The [fit prototype](../../samples/flashlight/README.md#print-a-fit-prototype) provides a dimensioned barrel and cap with tolerance checks and a 3MF export. Physical measurements, retention, switch access, circuit mounting and electrical validation remain open.
 
 Build a flashlight from two removable AA cells, contacts, a switch, a current-limited LED, a small programmable controller and a printable two-piece housing. Choose real part specifications and an appropriate supply circuit before making quantitative claims.
 

@@ -103,7 +103,7 @@ function start(deviceBytes, directBytes) {
       cellB: ['Front · ' + cells[cellB], powered ? path : why],
       housing: [
         'Two-piece enclosure',
-        'Concept geometry. X-ray and exploded views leave the contact state unchanged.',
+        'Concept geometry. Open Fit for the dimensioned barrel and cap prototype.',
       ],
     };
     const [reading, reason] = details[view.selected];
@@ -225,7 +225,11 @@ function start(deviceBytes, directBytes) {
   $('source').onclick = () => document.querySelector('dialog').showModal();
   $('close').onclick = () => document.querySelector('dialog').close();
   try {
-    ({ advance } = load(deviceBytes));
+    const device = load(deviceBytes);
+    advance = device.advance;
+    setupFit($('fit'), (gap) => evaluateHousing(device.measure, gap), print3mf);
+    $('fit').addEventListener('click', pause);
+    $('fit').disabled = false;
     direct = load(directBytes);
     direct.init();
     signals = new Uint32Array(direct.memory.buffer, 0, 6);
