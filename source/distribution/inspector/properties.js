@@ -22,7 +22,7 @@ function propertyGroups(properties, owner, decorate = () => {}) {
     if (property.owner !== owner) continue;
     const { key, label, group } = property;
     if (!groups.has(group)) groups.set(group, { label: group, fields: [] });
-    const field = { key, label, read: (state) => state.values[owner][key] };
+    const field = { key, label, property, read: (state) => state.values[owner][key] };
     groups.get(group).fields.push(decorate(field, property) ?? field);
   }
   return [...groups.values()];

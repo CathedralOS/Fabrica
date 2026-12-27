@@ -116,6 +116,7 @@ test-catalog-psi: flashlight-catalog
 
 flashlight-preview: all flashlight-catalog
 	mkdir -p $(FLASHLIGHT_OUT)/browser $(FLASHLIGHT_OUT)/verify
+	$(FABRICA) origins $(FLASHLIGHT)/controller.fab > $(FLASHLIGHT_OUT)/controller.fso
 	$(FABRICA) omega $(FLASHLIGHT)/controller.fab > $(FLASHLIGHT_OUT)/browser/controller.omg
 	$(FABRICA) wasm $(FLASHLIGHT)/controller.fab > $(FLASHLIGHT_OUT)/direct.wasm
 	cp $(FLASHLIGHT)/device.omg $(FLASHLIGHT)/housing.omg $(FLASHLIGHT_OUT)/browser/
@@ -128,6 +129,7 @@ test-flashlight: flashlight-preview
 	"$(OMEGA)" run $(FLASHLIGHT)/catalog/build.omg > $(FLASHLIGHT_OUT)/interpreted.fic
 	cmp $(FLASHLIGHT_OUT)/components.fic $(FLASHLIGHT_OUT)/interpreted.fic
 	node tests/catalog.cjs $(FLASHLIGHT_OUT)/components.fic
+	node tests/flashlight-locations.cjs $(FLASHLIGHT_OUT)
 	cp $(FLASHLIGHT_OUT)/browser/controller.omg $(FLASHLIGHT)/device.omg $(FLASHLIGHT)/housing.omg $(FLASHLIGHT)/verify.omg $(FLASHLIGHT_OUT)/verify/
 	cp $(FLASHLIGHT)/verify_build.omg $(FLASHLIGHT_OUT)/verify/build.omg
 	"$(OMEGA)" build --target linux_x86_64 --build-dir $(FLASHLIGHT_OUT)/verify/out $(FLASHLIGHT_OUT)/verify/build.omg

@@ -1,11 +1,13 @@
 // The catalog owns placement and names. Each kind binds an icon and inspector controls.
 function flashlightComponents(records, properties) {
   const group = (label, ...fields) => ({ label, fields });
-  const value = (key, label, read, tone) => ({ key, label, read, tone });
+  const value = (key, label, read) => ({ key, label, read });
+  const reading = (key, property, read, tone) => ({ key, property, label: property.label, read, tone });
   const note = (key, read) => ({ key, kind: 'note', read });
-  const choice = (key, label, command, read, options) => ({
+  const choice = (key, property, command, read, options) => ({
     key,
-    label,
+    property,
+    label: property.label,
     kind: 'choice',
     command,
     read,
@@ -24,27 +26,29 @@ function flashlightComponents(records, properties) {
     if (!field) throw new Error('Missing property ' + owner + '.' + key);
     return field;
   };
-  const rail = value(
+  const rail = reading(
     'rail',
-    descriptor('supply', 'powered').label,
+    descriptor('supply', 'powered'),
     (s) => (s.powered ? 'Available' : 'Blocked'),
     (s) => (s.powered ? 'good' : 'warn'),
   );
-  const output = value(
+  const output = reading(
     'led',
-    descriptor('led', 'lit').label,
+    descriptor('led', 'lit'),
     (s) => (s.lit ? 'On' : 'Off'),
     (s) => positive(s.lit),
   );
-  const pin = value(
+  const pin = reading(
     'pin',
-    descriptor('pinRegister', 'pin').label,
+    descriptor('pinRegister', 'pin'),
     (s) => s.pin,
     (s) => positive(s.pin),
   );
+  const closed = descriptor('switch', 'closed');
   const power = {
     key: 'power',
-    label: descriptor('switch', 'closed').label,
+    property: closed,
+    label: closed.label,
     kind: 'toggle',
     command: 'power',
     read: (s) => s.switchOn,
@@ -80,7 +84,7 @@ function flashlightComponents(records, properties) {
           value('type', 'Format', () => 'AA'),
           choice(
             id === 'cellA' ? 'rear' : 'front',
-            descriptor(id, 'position').label,
+            descriptor(id, 'position'),
             id,
             (s) => s[id],
             () => [
@@ -138,7 +142,7 @@ function flashlightComponents(records, properties) {
           'Image',
           choice(
             'image',
-            descriptor(id, 'image').label,
+            descriptor(id, 'image'),
             'image',
             (s) => s.image,
             (s) => [...s.programs],

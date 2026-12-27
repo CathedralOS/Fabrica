@@ -146,6 +146,15 @@ async function test(page, html) {
   assert.equal(await selection(), 'cellA');
   await search.press('Escape');
   assert.equal(await el('front').count(), 0);
+  const highlight = page.locator('#sources pre:visible [aria-current]');
+  const jump = (label) => page.getByRole('button', { name: 'Show source for ' + label }).click();
+  const past = await snapshot();
+  await jump('Position');
+  assert.match(await highlight.textContent(), /selector == REAR -> rear/);
+  assert.equal(await page.locator('.source-jumps button').count(), 1);
+  await page.keyboard.press('Escape');
+  assert.equal(await snapshot(), past);
+  assert.equal(await selection(), 'cellA');
   await el('rear').selectOption('0');
   assert.equal(await snapshot(), '1 0 0 Off 3 / 3');
   await choose('cellB');
@@ -165,6 +174,28 @@ async function test(page, html) {
   assert.equal(await text('reset'), '1');
   assert.equal(await text('pc'), String(faulty.controller.pc));
   assert.equal(await text('pin'), String(faulty.controller.pin));
+  const atFault = await snapshot();
+  const pcSite = await page.evaluate(() => flashlight.locate('controller', 'pc'));
+  await jump('Program counter');
+  assert.equal(await el('sourceFile').inputValue(), pcSite.signal.file);
+  assert.equal(await highlight.getAttribute('data-line'), String(pcSite.signal.line));
+  assert.equal(await highlight.textContent(), 'pc 2 reg 0 next_pc');
+  await page.getByRole('button', { name: 'Omega reading' }).click();
+  assert.equal(await highlight.getAttribute('data-line'), String(pcSite.reader.line));
+  assert.match(await highlight.textContent(), /selector == PC ->/);
+  assert.ok(await highlight.evaluate((line) => {
+    const box = line.parentElement.getBoundingClientRect();
+    const rect = line.getBoundingClientRect();
+    return rect.top >= box.top && rect.bottom <= box.bottom;
+  }));
+  await el('sourceFile').selectOption('catalog/main.omg');
+  assert.equal(await highlight.count(), 0);
+  await page.getByRole('button', { name: 'Signal', exact: true }).click();
+  assert.equal(await highlight.textContent(), 'pc 2 reg 0 next_pc');
+  await click('close');
+  assert.equal(await selection(), 'controller');
+  assert.equal(await scope(), 'flashlight');
+  assert.equal(await snapshot(), atFault);
   await page.locator('[data-open="controller"]').click();
   assert.equal(await scope(), 'controller');
   const beforeTrace = await snapshot();
@@ -257,7 +288,12 @@ async function test(page, html) {
   await click('help');
   assert.match(await text('controls'), /Alt/);
   await click('dismiss');
+  await click('play');
+  assert.equal(await text('play'), 'Pause');
   await click('source');
+  assert.equal(await text('play'), 'Run');
+  assert.equal(await highlight.count(), 0);
+  assert.equal(await el('sourceFile').inputValue(), 'controller.fab');
   assert.equal(
     await page.locator('pre').first().textContent(),
     readFileSync('samples/flashlight/controller.fab', 'utf8'),
@@ -267,6 +303,11 @@ async function test(page, html) {
   for (const width of [360, 768, 1024]) {
     await page.setViewportSize({ width, height: 820 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await choose('flashlight');
+    await jump('Switch');
+    assert.ok(await el('sources').evaluate((d) => d.scrollWidth <= d.clientWidth));
+    assert.match(await highlight.textContent(), /selector == CLOSED/);
+    await click('close');
     await choose('housing');
     await click('openFit');
     assert.ok(await el('fitDialog').evaluate((d) => d.scrollWidth <= d.clientWidth));
@@ -297,7 +338,7 @@ async function test(page, html) {
     await page.context().setOffline(true);
     await test(page, readFileSync(process.argv[2], 'utf8'));
     console.log(
-      'Offline flashlight passed camera, Outliner, scoped schematic, properties, replay, firmware, 3MF download and layout checks.',
+      'Offline flashlight passed camera, Outliner, scoped schematic, properties, source locations, replay, firmware, 3MF download and layout checks.',
     );
   } finally {
     await browser.close();
