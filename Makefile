@@ -57,7 +57,7 @@ LIFE_DRIVES = --edges 96 --set 32 pause 1 --set 48 pause 0 --set 76 reset 1 --se
 PACKAGES = circuit compiler/source-to-circuit simulation platform/session platform/trace platform/projects \
     compiler/circuit-to-omega compiler/circuit-to-rtl compiler/circuit-to-wasm
 
-.PHONY: all format check-format cartridges demo test test-viewer compare-omega compare-rtl
+.PHONY: all format check-format cartridges demo test test-viewer compare-omega compare-rtl counter-preview test-counter
 all:
 	"$(OMEGA)" build --target linux_x86_64 --build-dir build build.omg
 
@@ -68,6 +68,34 @@ format:
 
 check-format:
 	"$(OMEGA)" source format --check $(OMEGA_SOURCES)
+
+COUNTER = samples/counter
+SCENARIO = $(COUNTER)/scenario
+COUNTER_OUT = build/counter
+
+# Stage the generated source beside each independent Omega build root.
+counter-preview: all
+	mkdir -p $(COUNTER_OUT)/verify $(COUNTER_OUT)/probe $(COUNTER_OUT)/scenario
+	cp $(SCENARIO)/probe_build.omg $(COUNTER_OUT)/probe/build.omg
+	cp $(SCENARIO)/scenario_build.omg $(COUNTER_OUT)/scenario/build.omg
+	cp $(SCENARIO)/verify_build.omg $(COUNTER_OUT)/verify/build.omg
+	cp $(SCENARIO)/probe.omg $(COUNTER_OUT)/probe/
+	cp $(SCENARIO)/scenario.omg $(SCENARIO)/browser.omg $(COUNTER_OUT)/scenario/
+	cp $(SCENARIO)/scenario.omg $(SCENARIO)/verify.omg $(COUNTER_OUT)/verify/
+	$(FABRICA) omega $(COUNTER)/counter.fab > $(COUNTER_OUT)/probe/counter.omg
+	cp $(COUNTER_OUT)/probe/counter.omg $(COUNTER_OUT)/verify/
+	$(FABRICA) wasm $(COUNTER)/counter.fab > $(COUNTER_OUT)/direct.wasm
+	"$(OMEGA)" build --target wasm32_freestanding --build-dir $(COUNTER_OUT)/probe/out $(COUNTER_OUT)/probe/build.omg
+	"$(OMEGA)" build --target wasm32_freestanding --build-dir $(COUNTER_OUT)/scenario/out $(COUNTER_OUT)/scenario/build.omg
+	node $(COUNTER)/publish.mjs $(COUNTER_OUT) > build/counter.html
+
+test-counter: counter-preview
+	"$(OMEGA)" build --target linux_x86_64 --build-dir $(COUNTER_OUT)/verify/out $(COUNTER_OUT)/verify/build.omg
+	$(COUNTER_OUT)/verify/out/omega-program
+	"$(OMEGA)" run $(COUNTER_OUT)/verify/build.omg
+	"$(OMEGA)" --emit-psi $(COUNTER_OUT)/verify/check.psi $(COUNTER_OUT)/verify/build.omg
+	"$(OMEGA)" run $(COUNTER_OUT)/verify/check.psi
+	node tests/counter.mjs $(FABRICA) $(COUNTER_OUT)
 
 cartridges:
 	"$(OMEGA)" build --target linux_x86_64 --build-dir build/cartridges $(HANDHELD)/build.omg
@@ -217,7 +245,8 @@ test: all cartridges
 	    "$(OMEGA)" build --compare-tests --target linux_x86_64 --build-dir "build/tests/$$package" "source/$$package/build.omg"; \
 	done
 
-test-viewer: demo
+test-viewer: demo test-counter
+	node tests/counter.cjs build/counter.html
 	FABRICA="$(FABRICA)" node tests/viewer.cjs
 	node tests/breakpoints.cjs build/sprites.html $(FABRICA)
 	node tests/sprites.cjs build/sprites.html
