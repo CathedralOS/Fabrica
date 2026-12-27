@@ -9,8 +9,8 @@ function createScene(canvas, onPick) {
   const tau = 2 * PI;
   const clamp = (x, a, b) => min(b, max(a, x));
   const state = { cellA: 1, cellB: 1, xray: true };
-  let yaw, roll, tilt, zoom, drag, frame, width, height, depth, hits, image;
-  let scale, pixels, project, part, texture;
+  let frame, width, height, depth, hits, image, framing, tilt, yaw;
+  let pixels, project, part, texture, focal, centerY;
   let reflector = false,
     moving = false,
     settle;
@@ -71,7 +71,31 @@ function createScene(canvas, onPick) {
   }
   const labels = [jacket(false), jacket(true)];
 
-  // Orthographic projection makes depth and texture coordinates affine.
+  // Clip in view space before dividing by depth. Interpolate UV/depth and
+  // reciprocal depth across each span for perspective-correct labels.
+  const near = -0.05;
+  function screen(v) {
+    if (v.projected) return v.projected;
+    const q = -1 / v[2];
+    const p = [width / 2 + focal * q * v[0], centerY + focal * q * v[1], q];
+    if (v.length > 3) p.push(v[3] * q, v[4] * q);
+    v.projected = p;
+    return p;
+  }
+  function clip(vertices) {
+    const result = [];
+    let a = vertices.at(-1);
+    for (const b of vertices) {
+      if (a[2] <= near !== b[2] <= near) {
+        const t = (near - a[2]) / (b[2] - a[2]);
+        result.push(screen(a.map((v, i) => v + t * (b[i] - v))));
+      }
+      if (b[2] <= near) result.push(screen(b));
+      a = b;
+    }
+    return result;
+  }
+
   // Scan each triangle with incremental barycentric coordinates.
   function triangle(a, b, c, color, light, shine) {
     const ux = b[0] - a[0],
@@ -84,6 +108,7 @@ function createScene(canvas, onPick) {
       x1 = min(width - 1, Math.floor(max(a[0], b[0], c[0])));
     const y0 = max(0, Math.ceil(min(a[1], b[1], c[1]))),
       y1 = min(height - 1, Math.floor(max(a[1], b[1], c[1])));
+    if (x0 > x1 || y0 > y1) return;
     const dx = vy / det,
       dy = -vx / det,
       ex = -uy / det,
@@ -130,7 +155,7 @@ function createScene(canvas, onPick) {
         }
         const u = a[3] + s * (b[3] - a[3]) + t * (c[3] - a[3]);
         const v = a[4] + s * (b[4] - a[4]) + t * (c[4] - a[4]);
-        const tex = texture[(v & 1023) * 800 + clamp(u | 0, 0, 799)];
+        const tex = texture[((v / z) & 1023) * 800 + clamp((u / z) | 0, 0, 799)];
         pixels[i] =
           0xff000000 |
           (min(255, (tex & 255) * light + shine) | 0) |
@@ -177,8 +202,13 @@ function createScene(canvas, onPick) {
       light = 0.51 + 0.27 * reflection + 0.16 * sin(17 * z + x * 40);
       spec = 125 * max(0, reflection) ** 10 + 38;
     }
-    triangle(a, b, c, color, light, spec);
-    triangle(a, c, d, color, light, spec);
+    if (max(a[2], b[2], c[2], d[2]) <= near) {
+      triangle(screen(a), screen(b), screen(c), color, light, spec);
+      triangle(screen(a), screen(c), screen(d), color, light, spec);
+    } else if (min(a[2], b[2], c[2], d[2]) <= near) {
+      const poly = clip([a, b, c, d]);
+      for (let i = 2; i < poly.length; i++) triangle(poly[0], poly[i - 1], poly[i], color, light, spec);
+    }
   }
 
   // Revolve a profile of [axial position, radius, finish] about a chosen axis.
@@ -549,34 +579,49 @@ function createScene(canvas, onPick) {
     depth.fill(-Infinity);
     hits.fill(0);
     pixels.fill(0);
-    // Draw the beam behind the toolbar, framing the assembly below it.
+    // Stage the assembly diagonally, then transform it into the camera's
+    // coordinate frame. Resizing keeps a framed part inside the usable area.
     const top = parseFloat(getComputedStyle(canvas).getPropertyValue('--overhead')) || 0;
-    const angle = tilt + clamp((1.4 - w / (h - top)) * 0.63, 0, 0.66);
+    const usable = max(h - top, 1);
+    const gap = Number(!!state.exploded);
+    centerY = (height + top * dpr) / 2;
+    focal = 1.85 * max(width, usable * dpr);
+    if (framing) {
+      tilt = 0.415 + clamp((1.4 - w / usable) * 0.63, 0, 0.66);
+      yaw = framing === 'led' ? 1.21 : 0.51;
+    }
     const cy = cos(yaw),
       sy = sin(yaw),
-      cr = cos(roll),
-      sr = sin(roll),
-      ct = cos(angle),
-      st = sin(angle);
-    const extent = state.exploded ? 17.43 : 13.23;
-    scale =
-      0.933 *
-      zoom *
-      min(
-        width / (extent * Math.abs(ct) * 0.89 + 2.35),
-        (height - top * dpr) / (extent * Math.abs(st) * 0.89 + 3.05),
-      );
-    project = ([x, y, z]) => {
-      x -= 0.8;
+      cr = cos(0.355),
+      sr = sin(0.355),
+      ct = cos(tilt),
+      st = sin(tilt);
+    function stage([x, y, z]) {
       const a = y * cr - z * sr,
-        b = y * sr + z * cr;
-      const u = x * cy - b * sy;
-      return [
-        width * 0.5 + scale * (ct * u - st * a),
-        (height + top * dpr) * 0.5 - scale * (st * u + ct * a),
-        scale * (x * sy + b * cy),
+        b = y * sr + z * cr,
+        u = x * cy - b * sy;
+      return [ct * u - st * a, st * u + ct * a, x * sy + b * cy];
+    }
+    if (framing) {
+      const extent = gap ? 17.43 : 13.23;
+      const targets = {
+        cellA: [-2.91 - gap * 1.22, 0, 0, 4.7, 4.3],
+        cellB: [0.87 + gap * 0.08, 0, 0, 4.7, 4.3],
+        contacts: [-1.1 - gap * 0.56, 0, 0, 3.6, 3.5],
+        controller: [3.38 + gap * 1.35, 0, 0.2, 3.4, 3.1],
+        switch: [3.355 + gap * 1.35, 1.15 + gap * 0.58, 0, 2.9, 2.45],
+        led: [6.95 + gap * 2, 0, 0, 5.2, 5.0],
+      };
+      const [x, y, z, sx, sy] = targets[framing] || [
+        1.42 + gap * 0.18,
+        0,
+        0,
+        (extent * Math.abs(ct) * 0.89 + 2.35) / 0.933,
+        (extent * Math.abs(st) * 0.89 + 3.05) / 0.933,
       ];
-    };
+      camera.place(stage([x, y, z]), focal * max(sx / width, sy / (usable * dpr)), focal / dpr);
+    }
+    project = (p) => camera.view(stage(p));
     const lamp = model();
     const selected = parts.indexOf(state.selected);
     if (selected > 0) {
@@ -598,11 +643,14 @@ function createScene(canvas, onPick) {
     ctx.shadowBlur = 16 * dpr;
     ctx.drawImage(surface, 0, 0);
     ctx.shadowColor = 'transparent';
-    if (state.lit && sy > 0) {
-      const [x, y] = lamp;
+    const front = project([6.39 + offset, 0, 0]);
+    if (state.lit && lamp[2] < near && front[2] > lamp[2] && front[2] < near) {
+      const [x, y, q] = screen(lamp);
+      const [fx, fy] = screen(front);
+      const scale = min(focal * q, height * 0.31);
       ctx.save();
       ctx.translate(x, y);
-      ctx.rotate(-angle);
+      ctx.rotate(Math.atan2(fy - y, fx - x));
       ctx.globalCompositeOperation = 'lighter';
       const length = scale * 7;
       const beam = ctx.createLinearGradient(0, 0, length, 0);
@@ -629,7 +677,8 @@ function createScene(canvas, onPick) {
   function draw() {
     if (!frame) frame = requestAnimationFrame(render);
   }
-  function orbit() {
+  function navigate() {
+    framing = null;
     moving = true;
     clearTimeout(settle);
     settle = setTimeout(() => {
@@ -638,13 +687,18 @@ function createScene(canvas, onPick) {
     }, 130);
     draw();
   }
-  function resetView() {
+  function framePart(part) {
+    camera.cancel();
+    clearTimeout(settle);
     moving = false;
-    yaw = 0.51;
-    roll = 0.355;
-    tilt = 0.415;
-    zoom = 1;
+    framing = part;
     draw();
+  }
+  function resetView() {
+    framePart('all');
+  }
+  function focusSelection() {
+    framePart(state.selected || 'all');
   }
   function hit(e) {
     if (!hits) return '';
@@ -656,66 +710,12 @@ function createScene(canvas, onPick) {
       ]
     ];
   }
-  canvas.style.touchAction = 'none';
-  const touches = new Map();
-  const distance = () => {
-    const [a, b] = touches.values();
-    return max(1, hypot(a.clientX - b.clientX, a.clientY - b.clientY));
-  };
-  canvas.addEventListener('pointerdown', (e) => {
-    if (e.button || touches.size === 2) return;
-    canvas.setPointerCapture(e.pointerId);
-    touches.set(e.pointerId, e);
-    if (drag) {
-      drag.moved = true;
-      drag.start = distance();
-      drag.zoom = zoom;
-    } else drag = { x: e.clientX, y: e.clientY, yaw, roll };
+  const camera = createInspectorCamera(canvas, {
+    changed: navigate,
+    frame: focusSelection,
+    hit,
+    pick: onPick,
   });
-  canvas.addEventListener('pointermove', (e) => {
-    if (!drag) {
-      canvas.style.cursor = hit(e) ? 'pointer' : 'grab';
-      return;
-    }
-    if (!touches.has(e.pointerId)) return;
-    touches.set(e.pointerId, e);
-    if (touches.size === 2) {
-      zoom = clamp((drag.zoom * distance()) / drag.start, 0.52, 2.6);
-      orbit();
-      return;
-    }
-    const x = e.clientX - drag.x,
-      y = e.clientY - drag.y;
-    if (!drag.moved && hypot(x, y) < 4) return;
-    drag.moved = true;
-    canvas.style.cursor = 'grabbing';
-    yaw = drag.yaw + x * 0.009;
-    roll = drag.roll + y * 0.012;
-    orbit();
-  });
-  function release(e) {
-    if (!touches.delete(e.pointerId)) return;
-    if (touches.size) {
-      const [p] = touches.values();
-      drag = { x: p.clientX, y: p.clientY, yaw, roll, moved: true };
-      return;
-    }
-    const picked = e.type === 'pointerup' && !drag.moved && hit(e);
-    drag = null;
-    canvas.style.cursor = picked ? 'pointer' : 'grab';
-    if (picked) onPick(picked);
-  }
-  canvas.addEventListener('pointerup', release);
-  canvas.addEventListener('lostpointercapture', release);
-  canvas.addEventListener(
-    'wheel',
-    (e) => {
-      e.preventDefault();
-      zoom = clamp(zoom * Math.exp(-e.deltaY * (e.deltaMode ? 0.035 : 0.0015)), 0.52, 2.6);
-      orbit();
-    },
-    { passive: false },
-  );
   new ResizeObserver(draw).observe(canvas);
   resetView();
   function update(changes) {
@@ -724,5 +724,5 @@ function createScene(canvas, onPick) {
       draw();
     }
   }
-  return { update, resetView };
+  return { update, resetView, focusSelection };
 }

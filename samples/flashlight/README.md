@@ -2,17 +2,45 @@
 
 Run `make flashlight-preview` at the repository root with Omega, Make and Node.js installed. Open **build/flashlight.html** offline. The file contains both WebAssembly modules, a software renderer and the exact project sources shown by **Source**.
 
+## Navigate the workbench
+
+The **Outliner** lists the component instances. Search by name, use the arrow keys to navigate and press Enter to select. The **Details** panel displays the selected component's properties. Expand a property group to see its values and commands. Selecting a component preserves the current simulation edge.
+
+- Select **Power supply → Rear cell** or **Front cell** to change its position.
+- Select **Controller → Firmware** to change the program, load a local byte or inspect the instruction slots.
+- Select **Controller** to see the registers and the last instruction. The highlighted instruction in **Firmware** executed on the current edge. The PC points to the next slot.
+- Select **Housing → Check fit** for the dimensioned barrel and cap.
+- Select **Flashlight** to return to the device summary.
+
+**Schematic** opens the diagram for the selected component or its nearest ancestor with a diagram. At the top level, open **Power supply** or **Controller** with its corner arrow or a double-click. Select a block to see its properties. Click a boundary port to trace its signal on the parent sheet. The thicker lines show every branch of the signal, even while it is low. Use the breadcrumbs to go up without tracing. These diagrams trace logical dependencies at the current edge. The contacts and switch control a single ideal power signal.
+
+### 3D viewport
+
+| Gesture | Action |
+| --- | --- |
+| Right drag | Look around |
+| Hold right button and use W A S D, Q or E | Fly, descend or rise |
+| Left drag | Turn and move forward or back |
+| Middle drag | Pan |
+| Alt + left drag | Orbit the pivot |
+| Wheel or Alt + right drag | Dolly |
+| F | Frame the selection from the viewport or focused tree |
+| Touch drag or pinch | Orbit or zoom |
+
+Use the home icon to reset the camera. **X-ray** and **Explode** reveal internal parts without moving any simulated contact. **Controls** lists the gestures in the preview.
+
 ## Follow a power loss
 
-1. The first edge has already run. The switch is closed and both AA cells are seated. The controller just set the output pin. Click the side switch to cut power and click it again to start at slot zero.
-2. Choose **Run**. Watch the highlighted instruction and the LED. Under **Rear**, select **Removed** while the light is on. The next observation shows reset asserted, PC zero and pin low.
-3. Choose **Reversed**. The protected holder still blocks power. Select **Schematic** to inspect the contacts. Select **Seated** to restart the program.
-4. Pause and drag the timeline to inspect earlier inputs and outputs. Stepping forward follows recorded edges and then continues execution. Changing a control in the past replaces the later history. The preview keeps the last 4,096 observations in memory.
-5. Switch back to **3D**, drag to orbit and scroll to zoom. Try **X-ray** and **Explode**. These change the camera or displayed surfaces only. Click a component or use **Inspect** to see its state. Clicking the physical switch also operates it.
+1. The first edge has already run. Click the physical switch in **3D** to cut power. Click it again to execute slot zero. Selecting the switch in the Outliner or schematic only inspects it. Use **Details → Switch** to operate it there.
+2. Select **Rear cell**. Choose **Run**, then change **Position** to **Removed** while the light is on. The next observation shows power blocked. Select **Controller** to confirm reset, PC zero and pin low.
+3. Select the cell again and choose **Reversed**. The protected holder still blocks power. Switch to **Schematic** to see the cell, contacts and switch. Choose **Seated** to restart the program.
+4. Pause and drag the timeline to review earlier inputs and outputs. Stepping forward follows recorded edges and then continues execution. Changing an input in the past replaces later history. The preview keeps the last 4,096 observations in memory.
+
+In the browser console, `flashlight.inspect()` returns a frozen snapshot of the current edge, physical inputs, image byte, PC, reset, pin, power and LED. This read does not issue commands.
 
 ## Print a fit prototype
 
-Select **Fit** in the preview. The axial section shows the two shells seated together and the maximum cell envelopes used in the calculation. Change the nominal cap clearance in micrometres. Try 250 and 400 to see why an apparently open gap on the drawing can leave too little room after printing. **Download 3MF** exports both pieces only when the model passes. Camera position, current cell orientation and playback history have no effect on the drawing or the print.
+Select **Housing** and click **Check fit** in Details. The axial section shows the two shells seated together and the maximum cell envelopes used in the calculation. Change the nominal cap clearance in micrometres. Try 250 and 400 to see why an apparently open gap on the drawing can leave too little room after printing. **Download 3MF** exports both pieces only when the model passes. Camera position, current cell orientation and playback history have no effect on the drawing or the print.
 
 `make flashlight-preview` also creates **build/flashlight.3mf** at the default 400 µm gap. To produce a different fit from the same build, run these commands at the repository root.
 
@@ -48,7 +76,7 @@ This is an unpowered mechanical fit test. It omits fasteners, circuit mounts, sw
 
 ## Program the controller
 
-The [controller](controller.fab) has a two-bit program counter and one output register. Each powered edge executes the selected pair of bits, then advances modulo four. Slot zero occupies the two least significant bits. The image is a fixed input during execution. **Load byte** accepts a local file of exactly one byte. A replacement inserts an open-switch edge and then restores the prior switch position. An invalid length leaves the running image and history intact.
+The [controller](controller.fab) has a two-bit program counter and one output register. Each powered edge executes the selected pair of bits, then advances modulo four. Slot zero occupies the two least significant bits. The image is a fixed input during execution. Under **Controller → Firmware**, **Load byte** accepts a local file of exactly one byte. A replacement inserts an open-switch edge and then restores the prior switch position. An invalid length leaves the running image and history intact.
 
 | Bits | Instruction | Output pin |
 | --- | --- | --- |
@@ -67,7 +95,7 @@ The browser calls Omega's freestanding Wasm build with the retained PC and pin, 
 
 The adapter accepts previous state 0–7, rear and front cell codes 0–2 (absent, seated, reversed), switch 0–1 and image 0–255. Its result packs PC in bits 0–1, then pin, LED, power, missing cell, reversed cell and reset. The error result 256 is outside the valid range. Only the low three bits carry over.
 
-The cutaway and schematic illustrate this specific assembly. Dimensions, fit, cell chemistry, regulator behavior, current limiting, optical output and thermal behavior remain unverified. Only the dimensioned barrel and cap in **Fit** are available for printing. See [physical design](../../wiki/design/physical_design.md) for those requirements.
+The cutaway and schematic illustrate this specific assembly. Dimensions, fit, cell chemistry, regulator behavior, current limiting, optical output and thermal behavior remain unverified. Only the dimensioned barrel and cap in **Housing fit** are available for printing. See [physical design](../../wiki/design/physical_design.md) for those requirements.
 
 ## Check agreement
 

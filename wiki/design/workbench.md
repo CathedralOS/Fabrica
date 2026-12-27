@@ -6,6 +6,14 @@ A session owns one running instance of a checked circuit. The CLI, desktop and t
 
 The current [browser workbench](../../source/distribution/viewer/) can inspect traces, rerun a compiled circuit with different inputs or media and [run it continuously](../../source/distribution/viewer/README.md#live-mode) with interactive controls. The [CLI](trace.md) builds those files. The [flashlight](../../samples/flashlight/README.md) also links a sample-specific software-rendered assembly and schematic to the same time cursor. A general spatial viewer and the full session interface remain design goals.
 
+## Component inspection
+
+The [browser inspector](../../source/distribution/inspector/) shares selection between a searchable Outliner, a Details panel, the 3D viewport and scoped schematics. The [flashlight component tree](../../samples/flashlight/components.js) supplies stable instance IDs, property groups and commands. The generic controls display observations. Each property that accepts changes names an explicit command. The device host dispatches that command and publishes the next observation. View navigation alone issues no device commands.
+
+A project can define diagrams at several levels. A top-level diagram shows component boundaries and the signals crossing them. Opening a child reveals its local circuitry. Signal direction and identity must survive the transition between sheets. A processor package can supply its own diagram, with different placements of that processor bound to distinct instance paths and state. Keep navigation history, camera pose and per-sheet layout outside the simulated state.
+
+The [flashlight sheets](../../samples/flashlight/schematics.js) show the assembly, protected supply and controller at the same time cursor. The sample declares the block positions and signal routes explicitly. It does not infer a schematic from drawing geometry. Selecting an instance in the Outliner reveals its own sheet or the closest enclosing one. A block click selects it in place. A port selects its instance in the enclosing diagram and highlights each route sharing the same net ID. Separate instances may have identical port labels and different net IDs. A physical switch click is an actuation, while selecting its schematic symbol only inspects it.
+
 ## Running to a breakpoint
 
 The [Omega session](../../source/platform/session/breakpoint.omg) accepts a checked signal index, phase, condition and additional edge limit. It returns `MATCH` after committing the matching edge or `LIMIT` after consuming the budget. An error leaves the session state unchanged. Resuming from a completed edge keeps its two observations available for the next transition test.
