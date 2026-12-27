@@ -2,6 +2,16 @@
 
 Run `make flashlight-preview` at the repository root with Omega, Make and Node.js installed. Open **build/flashlight.html** offline. The file contains both WebAssembly modules, a software renderer and the exact project sources shown by **Source**.
 
+## Inspect the project
+
+The [Omega catalog](catalog/main.omg) declares the placements, labels and kinds in the Outliner. The build writes [Omega Wire records](../../wiki/design/workbench.md#component-catalog) to `build/flashlight/components.fic` and embeds those same bytes in the offline page. Select **Source** to see the declarations.
+
+In the browser console, `flashlight.components` returns the frozen inventory. Try `flashlight.components.filter(part => part.parent === 'controller')` to list the controller's children. From the repository root, run the following command to read the same inventory without a browser.
+
+```sh
+node -e "const {readComponentCatalog} = require('./source/distribution/inspector/catalog.js'); console.table(readComponentCatalog(require('node:fs').readFileSync('build/flashlight/components.fic')))"
+```
+
 ## Navigate the workbench
 
 The **Outliner** lists the component instances. Search by name, use the arrow keys to navigate and press Enter to select. The **Details** panel displays the selected component's properties. Expand a property group to see its values and commands. Selecting a component preserves the current simulation edge.
@@ -102,7 +112,8 @@ The cutaway and schematic illustrate this specific assembly. Dimensions, fit, ce
 
 ## Check agreement
 
-- `make test-flashlight` runs the [power-loss scenario](verify.omg) natively, from source and from saved Psi. It checks 36,864 transitions against independent instruction semantics and compares a reference trace with Wasm. Python 3 independently verifies the printed mesh dimensions, edge pairing, winding, volume and placement. When available, lib3mf also reopens the package in strict mode.
+- `make test-flashlight` compares the native and interpreted component catalogs and runs the [power-loss scenario](verify.omg) natively, from source and from saved Psi. It checks 36,864 transitions against independent instruction semantics and compares a reference trace with Wasm. Python 3 independently verifies the printed mesh dimensions, edge pairing, winding, volume and placement. When available, lib3mf also reopens the package in strict mode.
+- `make test-catalog-psi` compares the saved Psi catalog writer's stdout with native output. Set `OMEGA_HOST_PACKAGE_LOCK` to the absolute path of the host's reviewed Linux package lock and `OMEGA_HOST_PACKAGE_LOCK_BLAKE3` to its approved digest. See [console bindings](../../wiki/design/scripting.md#console-bindings-for-saved-programs).
 - `make test-host OMEGA_REPO=/path/to/Omega` includes the same saved verifier in the [native Psi host](../../wiki/design/scripting.md#run-the-native-host). That interpreter currently needs a format 329 producer. The other tests can use a newer matching CLI and reader.
 - `make compare-rtl` includes the controller's SystemVerilog differential test.
 - After building the preview, run `node tests/flashlight.cjs build/flashlight.html` with Playwright and Chromium installed. Set `CHROMIUM` to use a system browser.

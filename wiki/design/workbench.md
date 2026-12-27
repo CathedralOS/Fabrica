@@ -8,13 +8,28 @@ The current [browser workbench](../../source/distribution/viewer/) can inspect t
 
 ## Component inspection
 
-The [browser inspector](../../source/distribution/inspector/) shares selection between a searchable Outliner, a Details panel, the 3D viewport and scoped schematics. The [flashlight component tree](../../samples/flashlight/components.js) supplies stable instance IDs, property groups and commands. The generic controls display observations. Each property that accepts changes names an explicit command. The device host dispatches that command and publishes the next observation. View navigation alone issues no device commands.
+The [browser inspector](../../source/distribution/inspector/) shares selection between a searchable Outliner, a Details panel, the 3D viewport and scoped schematics. The [Omega project](../../samples/flashlight/catalog/main.omg) supplies the component tree. Its [viewer adapter](../../samples/flashlight/components.js) supplies icons, property groups and commands for each kind. The generic controls display observations. Each property that accepts changes names an explicit command. The device host dispatches that command and publishes the next observation. View navigation alone issues no device commands.
 
 A project can define diagrams at several levels. A top-level diagram shows component boundaries and the signals crossing them. Opening a child reveals its local circuitry. Signal direction and identity must survive the transition between sheets. A processor package can supply its own diagram, with different placements of that processor bound to distinct instance paths and state. Keep navigation history, camera pose and per-sheet layout outside the simulated state.
 
 The [component index](../../source/distribution/inspector/components.js) checks the hierarchy before the first frame. Each placed component has a unique ID. A block belongs on the sheet of its nearest enclosing diagram. Port names are local to one instance and each port refers to a net on its parent sheet. The [two-buffer test](../../tests/inspector.cjs) places the same chip twice, reads opposite values from identically named pins and follows each output back to a different net. The test supplies observations directly to isolate navigation from simulation.
 
 The [flashlight sheets](../../samples/flashlight/schematics.js) show the assembly, protected supply and controller at the same time cursor. The sample declares the block positions and signal routes explicitly. It does not infer a schematic from drawing geometry. Selecting an instance in the Outliner reveals its own sheet or the closest enclosing one. A block click selects it in place. A port selects its instance in the enclosing diagram and highlights each route sharing the same net ID. Separate instances may have identical port labels and different net IDs. A physical switch click is an actuation, while selecting its schematic symbol only inspects it.
+
+## Component catalog
+
+The [inspection package](../../source/platform/inspection/catalog.omg) accepts a parent-first slice of components. Every placement has a stable ID. The first placement has no parent and every subsequent parent ID must already exist. Two instances can share a label and a kind. Reordering siblings changes their presentation order while preserving references by ID.
+
+The catalog starts with the four ASCII bytes `FIC1`, followed by an Omega Wire CompactBinary unsigned component count. Each component is a length-prefixed era-zero CompactBinary message. The four blob fields occur once each, in order.
+
+| Field | Meaning |
+| --- | --- |
+| 0 | Unique instance ID |
+| 1 | Parent instance ID, empty only for the root |
+| 2 | Component kind used to choose the presentation |
+| 3 | Display label |
+
+Each field contains up to 96 UTF-8 bytes, without NUL. Only the root parent may be empty. An oversized name fails encoding. The project chooses the output capacity and publishes only a nonzero returned prefix. The [browser and Node reader](../../source/distribution/inspector/catalog.js) checks records, references and complete consumption before exposing a frozen inventory. This version carries identity and containment. The host still provides property bindings, commands, circuit routes and layout.
 
 ## Running to a breakpoint
 

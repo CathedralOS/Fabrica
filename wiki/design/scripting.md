@@ -101,6 +101,14 @@ A work-budget pause does not advance hardware time, commit a command or release 
 | Can a debugger write while paused? | [Embedded inspection](https://github.com/CathedralOS/Omega/blob/b4d56741c69/wiki/spec/language/reflection.md#embedded-inspection-and-edits) preserves active loans and stronger flow facts. Submit validated updates at legal boundaries. |
 | Can a replacement resume a previous invocation? | [Replacement](https://github.com/CathedralOS/Omega/blob/b4d56741c69/wiki/spec/build/embedding.md#replacement-and-native-equivalence) leaves running calls with the old code. Start with explicit scenario restart, preserving the device only when allowed. |
 
+## Console bindings for saved programs
+
+The [flashlight catalog writer](../../samples/flashlight/catalog/main.omg) uses the bundled system console to write the component catalog to standard output. Running its source evaluates the project Build. A saved Psi program cannot select the receiving host's bindings on its own. With no host selection on Linux x86-64, Omega reports that `LinuxX86ConsoleIo::write_slice` has no provider.
+
+The host selects a reviewed package set through `OMEGA_HOST_PACKAGE_LOCK` (an absolute path) and `OMEGA_HOST_PACKAGE_LOCK_BLAKE3` (the separately approved digest of that lock). For a local review, stage the project and its dependencies in a separate workspace, run `omega packages update --project samples/flashlight/catalog --target linux_x86_64 --offline`, review the proposed packages and bindings and use `omega packages update --project samples/flashlight/catalog --offline --resume` to finish the review. Keep the host lock and its approved digest separate from the supplied program.
+
+With both settings in the environment, `make test-catalog-psi` emits and runs the saved writer and compares its bytes with the native product. The saved program runs under Omega's normal containment limits. The host does not need to trust the producer to supply console bindings. The separate power-loss verifier returns through its entry point and needs no console.
+
 ## Read-only export inspection
 
 [Omega's export inspection contract](https://github.com/CathedralOS/Omega/blob/4b34fba0983/wiki/spec/build/embedding.md#read-only-export-inspection) settles the discovery model. A generic inspector can verify saved Psi under loading limits and enumerate explicitly exported requirements before instantiation. An export description conveys no execution authority. Field-level reflection requires explicit schema retention by the producer. The inspector must distinguish a missing schema from a zero-field type.
