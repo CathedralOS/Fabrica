@@ -79,12 +79,57 @@ function readFlashlightReplay(bytes, observe) {
   return { edges, cursor };
 }
 
+// Only powered edges execute a slot. A reset can have several independent
+// blockers. Keep each one addressable by the corresponding catalog field.
+const pinActions = ['Hold', 'Set', 'Clear', 'Toggle', 'Reset'];
+
+function pinCause(edge) {
+  const { cellA, cellB, switchOn, image } = edge.inputs;
+  const blockers = [];
+  if (!switchOn) blockers.push(Object.freeze({ owner: 'switch', key: 'closed', reason: 'open' }));
+  for (const [owner, value] of [['cellA', cellA], ['cellB', cellB]]) {
+    if (value !== 1)
+      blockers.push(Object.freeze({ owner, key: 'position', reason: value === 0 ? 'removed' : 'reversed' }));
+  }
+  return Object.freeze({
+    tick: edge.tick,
+    action: pinActions[edge.action],
+    slot: edge.executed,
+    image,
+    before: edge.retained >> 2,
+    pin: edge.values.controller.pin,
+    blockers: Object.freeze(blockers),
+  });
+}
+
+// A Hold forwards the incoming value. A Toggle consumes it and writes a
+// new one, so an earlier Toggle is a useful step to inspect in its own right.
+function explainOutput(edges, index) {
+  const edge = edges[index];
+  if (!edge) return undefined;
+  const cause = pinCause(edge);
+  let prior = null;
+  if (cause.action === 'Hold' || cause.action === 'Toggle') {
+    let i = index - 1;
+    while (i >= 0 && pinActions[edges[i].action] === 'Hold') i--;
+    prior = i >= 0 ? pinCause(edges[i]) : Object.freeze({
+      tick: null,
+      action: edges[0].tick === 1 ? 'Initial' : 'Checkpoint',
+      pin: edges[0].retained >> 2,
+    });
+  }
+  return Object.freeze({ lit: !!edge.values.led.lit, cause, prior });
+}
+
 // The same observation path checks live commands and imported recordings.
 // The circuit has two registers. Restore both on every call so a rejected
 // import or a fork in history cannot influence later observations.
 function createFlashlightSession(device, direct, properties, readFields) {
   direct.init();
   const signals = new Uint32Array(direct.memory.buffer, 0, 6);
+  // This 22-signal circuit uses the 256-slot bank. Read the settled opcode
+  // and PC before stepping forward to the next instruction.
+  const before = new Uint32Array(direct.memory.buffer, 256 * 4, 14);
   let edges = [];
   let cursor = -1;
 
@@ -93,8 +138,10 @@ function createFlashlightSession(device, direct, properties, readFields) {
     const contacts = position(cellA) && position(cellB) && typeof switchOn === 'boolean';
     if (!contacts || !Number.isInteger(image) || image < 0 || image > 255)
       throw new Error('Invalid inputs at step ' + tick + '.');
-    const word = device.advance(retained, cellA, cellB, +switchOn, image);
-    if (word < 0 || word > 255) throw new Error('The device rejected step ' + tick + '.');
+    const captured = device.capture(retained, cellA, cellB, +switchOn, image);
+    if (captured < 0 || captured >= 5 * 256) throw new Error('The device rejected step ' + tick + '.');
+    const word = captured & 255;
+    const action = captured >> 8;
     const values = readFields(properties, (selector) =>
       device.read(selector, word, cellA, cellB, +switchOn, image),
     );
@@ -103,6 +150,10 @@ function createFlashlightSession(device, direct, properties, readFields) {
     const [power, , pc, pin, led, reset] = signals;
     const observed = pc | (pin << 2) | (led << 3) | (power << 4) | (reset << 7);
     if (observed !== (word & 0x9f)) throw new Error('Controller mismatch at step ' + tick + '.');
+    const slot = retained & 3;
+    const opcode = values.firmware['slot' + slot];
+    if (before[2] !== slot || before[13] !== opcode || action !== (power ? opcode : 4))
+      throw new Error('Pin action mismatch at step ' + tick + '.');
     const controller = values.controller;
     const inputsMatch =
       values.cellA.position === cellA && values.cellB.position === cellB &&
@@ -121,7 +172,8 @@ function createFlashlightSession(device, direct, properties, readFields) {
       tick,
       retained,
       word,
-      executed: retained & 3,
+      action,
+      executed: power ? slot : null,
       inputs: Object.freeze({ cellA, cellB, switchOn, image }),
       values,
     });
@@ -150,6 +202,10 @@ function createFlashlightSession(device, direct, properties, readFields) {
     get cursor() { return cursor; },
     get length() { return edges.length; },
     get latest() { return edges.at(-1); },
+    explainLed(tick = edges[cursor]?.tick) {
+      if (!Number.isInteger(tick) || !edges.length) return undefined;
+      return explainOutput(edges, tick - edges[0].tick);
+    },
     seek(index) {
       if (!Number.isInteger(index) || index < 0 || index >= edges.length)
         throw new RangeError('Step outside the recording.');

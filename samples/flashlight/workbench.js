@@ -95,10 +95,10 @@ function start(deviceBytes, directBytes, catalogBytes, originBytes) {
     change(() => session.step(changes));
   }
 
-  function select(id, reveal = true) {
+  function select(id, reveal = true, field) {
     view.selected = id;
     if (reveal && !$('diagram').hidden) diagram.reveal(id);
-    render();
+    render(field);
   }
 
   function pick(id) {
@@ -121,6 +121,11 @@ function start(deviceBytes, directBytes, catalogBytes, originBytes) {
         return $('file').click();
       case 'firmware':
         return select('firmware');
+      case 'follow':
+        pause();
+        if (value.owner) return select(value.owner, true, value);
+        replay(true);
+        return seek(session.cursor - (session.current.tick - value.tick));
       case 'fit':
         return $('fit').click();
       default:
@@ -128,10 +133,10 @@ function start(deviceBytes, directBytes, catalogBytes, originBytes) {
     }
   }
 
-  function render() {
+  function render(field) {
     const edge = session.current;
     if (!edge) return;
-    const state = flashlightObservation(edge, programs, notice);
+    const state = flashlightObservation(edge, programs, notice, session.explainLed());
     const { cellA, cellB, switchOn, powered, lit } = state;
     const internal = project.parentOf(view.selected) === 'controller';
     scene.update({
@@ -144,7 +149,7 @@ function start(deviceBytes, directBytes, catalogBytes, originBytes) {
       lit,
     });
     outline.select(view.selected);
-    details(parts.get(view.selected), state, locked);
+    details(parts.get(view.selected), state, locked, field);
     if (!$('diagram').hidden) diagram.update(view.selected, state);
     text('tick', edge.tick + ' / ' + session.latest.tick);
     $('seek').max = session.length;
@@ -310,6 +315,7 @@ function start(deviceBytes, directBytes, catalogBytes, originBytes) {
     properties,
     locate,
     recording: session.recording,
+    explainLed: session.explainLed,
     inspect() {
       const { tick, inputs, values } = session.current;
       return Object.freeze({

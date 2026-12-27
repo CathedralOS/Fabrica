@@ -96,6 +96,26 @@ Hold the right mouse button over the assembly to fly. The viewport shows the cur
 
 In the browser console, `flashlight.inspect()` returns a frozen snapshot of the current edge, physical inputs, image byte, PC, reset, pin, power and LED. This read does not issue commands.
 
+## Explain the LED
+
+Select **Flashlight** or **LED**. Press **Restart**, then **Step** once. The pin stays high because slot 1 executed Hold. Choose **Go to Set at step 1** in Details, then **Inspect firmware slot 0**. The inspector opens the slot that wrote the pin. **Latest** returns to the end of the recording. Following a link pauses playback and leaves the recorded steps intact.
+
+A reset executes no firmware slot. Details lists every open switch, missing cell and reversed cell that blocks the supply. Follow the link to the affected component or, for multiple faults, inspect the supply. The model explains logical on/off state only. It cannot diagnose a physical LED failure.
+
+Use `flashlight.explainLed()` for the selected step or pass an absolute step number. The same query works on a [headless session](replay.js). It returns a frozen result without moving the cursor. A step outside the retained window returns `undefined`.
+
+```js
+const { lit, cause, prior } = flashlight.explainLed();
+if (prior?.tick) console.log(flashlight.explainLed(prior.tick));
+if (cause.slot !== null) console.log(flashlight.locate('firmware', 'slot' + cause.slot));
+for (const { owner, key, reason } of cause.blockers)
+  console.log(owner, reason, flashlight.locate(owner, key));
+```
+
+- `cause` identifies the step, action, firmware byte, executed slot, incoming and resulting pin, and any supply blockers. Both Wasm implementations sample the opcode **before** the edge. The displayed PC has already advanced.
+- Hold and Toggle depend on the incoming pin. `prior` identifies the closest preceding Set, Clear, Toggle or reset, skipping Holds. A Set still writes the pin when it was already high. A Toggle can lead to another Toggle. Follow the chain by querying each earlier step.
+- At the start of a recording, `prior` can report `Initial` or `Checkpoint` with the known pin and a null step. A checkpoint cannot tell you what wrote that pin. Set, Clear and reset ignore the incoming pin, so their `prior` is null.
+
 ## Save and verify a replay
 
 Choose **Replay → Save** to download `flashlight.flr`. The file includes all retained steps, the selected step and the firmware byte for each step, including any custom image. Camera settings, filenames and project sources stay local.
@@ -107,10 +127,11 @@ To verify a recording on Linux x86-64 without a browser, use the [native verifie
 ```sh
 make flashlight-replay
 build/flashlight/replay/out/omega-program < flashlight.flr
-omega run build/flashlight/replay/build.omg < flashlight.flr
+build/flashlight/replay/out/omega-program --explain < flashlight.flr
+omega run build/flashlight/replay/build.omg -- --explain < flashlight.flr
 ```
 
-A successful run reports the number of steps, selected step and [observation word](#what-runs-where). The native program returns status 1 for malformed input and 2 for an observation mismatch, identifying the first mismatched step. The [Omega library](replay.omg) exposes the same check as `verify(bytes)`.
+A successful run reports the number of steps, selected step and [observation word](#what-runs-where). Add `--explain` for the selected LED state and its immediate causes. The native program returns status 1 for malformed input, 2 for an observation mismatch and 3 for invalid options. A mismatch identifies the first affected step and withholds the explanation. The [Omega library](replay.omg) exposes the same check as `verify(bytes)`. Read `cause` and `prior` only on a valid result. `NONE` means there is no incoming dependency, `NO_SLOT` means no instruction was executed, and a zero tick identifies a boundary or absent cause.
 
 In the browser, `flashlight.recording()` returns an independent byte array without pausing or changing selection. The [headless test](../../tests/replay.cjs) demonstrates creating, restoring and forking a session with the same [JavaScript adapter](replay.js).
 
@@ -184,7 +205,7 @@ The [Omega adapter](device.omg) evaluates the [series contacts](../../source/ele
 
 The browser calls Omega's freestanding Wasm build with the retained PC and pin, two cell positions, switch state and image. It feeds the resulting power flag into Fabrica's independent circuit-to-Wasm module. It compares the PC, pin, LED and reset before committing an observation. Both modules run locally. The browser owns presentation, input history and scheduling.
 
-The adapter accepts previous state 0–7, rear and front cell codes 0–2 (absent, seated, reversed), switch 0–1 and image 0–255. Its result packs PC in bits 0–1, then pin, LED, power, missing cell, reversed cell and reset. The error result 256 is outside the valid range. Only the low three bits carry over.
+The adapter accepts previous state 0–7, rear and front cell codes 0–2 (absent, seated, reversed), switch 0–1 and image 0–255. Its result packs PC in bits 0–1, then pin, LED, power, missing cell, reversed cell and reset. The error result 256 is outside the valid range. Only the low three bits carry over. The `capture` export returns the same observation in the low byte and the sampled action above it (0–3 for the opcode, 4 for reset). Rejection returns the maximum `u32`. The verifier derives this evidence from the model on every replay.
 
 The cutaway and schematic illustrate this specific assembly. Dimensions, fit, cell chemistry, regulator behavior, current limiting, optical output and thermal behavior remain unverified. Only the dimensioned barrel and cap in **Housing fit** are available for printing. See [physical design](../../wiki/design/physical_design.md) for those requirements.
 
