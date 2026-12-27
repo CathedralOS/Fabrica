@@ -34,7 +34,7 @@ The build stages source files under `build/counter/` so the generated evaluator 
 
 The browser modules have no host imports. The adapters reserve 255 for an invalid request. The probe can reconstruct a step from the previous count because this circuit contains exactly one register and no RAM. Its adapter assumes the six signals and their current declaration order. Larger machines need a persistent instance or an explicit checkpoint.
 
-The script runs as compiled Wasm in the browser. Standalone Psi runs the same decision logic through a separate verifier. A native Omega host that loads independently compiled Psi scripts with checked bindings remains [planned work](../../wiki/design/scripting.md#delivery-order).
+The script runs as compiled Wasm in the browser. The CLI and the [native scenario host](../../wiki/design/scripting.md#run-the-native-host) can run the same saved Psi verifier. The verifier contains both the scenario and the circuit. Calling a script once per edge from a host-owned simulation still needs typed bindings.
 
 ## Verify the preview
 

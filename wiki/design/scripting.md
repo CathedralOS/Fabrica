@@ -20,7 +20,7 @@ A script may generate geometry at evaluation time, implement an event-driven per
 
 ## The first application
 
-The [counter scenario](../../samples/counter/README.md) now runs as native code, interpreted source and saved Psi, with an offline browser preview built using Omega’s WebAssembly backend. The two programs share the scenario source. Independently loading a script into a running native host is still a separate milestone.
+The [counter scenario](../../samples/counter/README.md) now runs as native code, interpreted source and saved Psi, with an offline browser preview built using Omega’s WebAssembly backend. The [native host](../../source/platform/scenario-host/main.omg) also loads and executes the saved verifier through the Omega interpreter package. The verifier owns the simulation for the entire run. A typed callback into a host-owned simulation is the next boundary.
 
 Start on the [counter](../../samples/counter/counter.fab), then use the same protocol for a handheld button. The hardware host publishes a read-only observation at a completed edge. A script can request one input change or ask to wait until an edge. It never holds a mutable reference to the running simulator.
 
@@ -32,6 +32,34 @@ Start on the [counter](../../samples/counter/counter.fab), then use the same pro
 | Script to host, optional | Log | Supply bounded diagnostic text, independently of permission to control the device. |
 
 One shared closed requirement suffices. Start with a single reaction operation and a tagged event for startup if that simplifies the implementation. Input handles are issued and checked by the session. Names are for display and lookup. For the initial test, state may travel as an explicit small value between calls. More complex scripts can keep private instance state.
+
+### Run the native host
+
+On Linux x86-64, use an Omega installation and a local checkout of CathedralOS/Omega containing [cb4f63542dae](https://github.com/CathedralOS/Omega/tree/cb4f63542dae). The [build script](../../source/platform/scenario-host/build.sh) stages that revision's interpreter and its dependencies under `TMPDIR` because those packages live outside the installed SDK. It leaves the checkout untouched. Only the build needs the checkout.
+
+```sh
+make test-host OMEGA_REPO=/path/to/Omega
+build/scenario-host < build/counter/verify/check.psi
+echo $?
+```
+
+To build just the executable, use `make scenario-host OMEGA_REPO=/path/to/Omega`. Supply one complete Psi program on standard input, then close the stream. The host uses the contained Linux program entry, the interpreter's default load limits, up to 16,384 identities and a 1 MiB declaration buffer. It supplies no arguments or service providers. The first interpreter event ends the run. Only a normal unit return succeeds.
+
+| Exit | Meaning |
+| ---: | --- |
+| 0 | The verifier completed all checks. |
+| 1 | Interpreter storage unavailable. |
+| 2 | Read failure, empty stream or more than 1 MiB. |
+| 3 | Invalid artifact. |
+| 4 | No entry for this target. |
+| 5 | Interpreter refused the launch or synchronization. |
+| 6 | Guest crashed. |
+| 7 | Guest exhausted the 10 million unit work budget. |
+| 8 | Interpreter operation unavailable. |
+| 9 | Unexpected completion, request or other event. |
+| 10 | Malformed execution. |
+
+The [tests](../../source/platform/scenario-host/check/run.sh) compile additional guests after the host is built. A guest requesting process exit with status zero must produce status 5. The host has that authority and never passes it to a guest. Other tests exercise a deliberate trap, budget exhaustion, truncation and both sides of the input limit. Use trusted builds for this experiment. The work meter covers guest execution and places no deadline on reading the stream or loading the artifact.
 
 ### Example trace
 

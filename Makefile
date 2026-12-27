@@ -57,7 +57,7 @@ LIFE_DRIVES = --edges 96 --set 32 pause 1 --set 48 pause 0 --set 76 reset 1 --se
 PACKAGES = circuit compiler/source-to-circuit simulation platform/session platform/trace platform/projects \
     compiler/circuit-to-omega compiler/circuit-to-rtl compiler/circuit-to-wasm
 
-.PHONY: all format check-format cartridges demo test test-viewer compare-omega compare-rtl counter-preview test-counter
+.PHONY: all format check-format cartridges demo test test-viewer compare-omega compare-rtl counter-preview test-counter scenario-host test-host
 all:
 	"$(OMEGA)" build --target linux_x86_64 --build-dir build build.omg
 
@@ -96,6 +96,12 @@ test-counter: counter-preview
 	"$(OMEGA)" --emit-psi $(COUNTER_OUT)/verify/check.psi $(COUNTER_OUT)/verify/build.omg
 	"$(OMEGA)" run $(COUNTER_OUT)/verify/check.psi
 	node tests/counter.mjs $(FABRICA) $(COUNTER_OUT)
+
+scenario-host:
+	OMEGA="$(OMEGA)" OMEGA_REPO="$(OMEGA_REPO)" sh source/platform/scenario-host/build.sh
+
+test-host: test-counter scenario-host
+	OMEGA="$(OMEGA)" sh source/platform/scenario-host/check/run.sh
 
 cartridges:
 	"$(OMEGA)" build --target linux_x86_64 --build-dir build/cartridges $(HANDHELD)/build.omg
