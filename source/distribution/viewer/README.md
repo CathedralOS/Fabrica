@@ -54,7 +54,7 @@ ramOrigin('screen', 255, 'after')    // Output 0x1C from the write at edge 16
 ramOrigin('screen', 255, 'after', 2) // Stored byte 0xE3 from the write at edge 255
 ```
 
-Pass a RAM signal name or index, a retained absolute edge, a phase and optionally a word address. The result includes `address`, `value`, `readEdge`, `writeEdge`, `dataSignal` and `kind`. Unavailable fields are null. The viewer offers a jump only for a retained `write`. Other results distinguish an established `earlier` write outside the window, an `initial` zero, an `unknown` origin and a `conflict` between the recorded read and its source. A snapshot can establish the value without identifying the writer.
+Pass a RAM signal name or index, a retained absolute edge, a phase and optionally a word address. The result includes `address`, `value`, `readEdge`, `writeEdge`, `dataSignal` and `kind`. Unavailable fields are null. The viewer offers a jump only for a retained `write`. Other results distinguish an established `earlier` write outside the window, an `initial` zero, an `unknown` origin and a `conflict` between the recorded read and its source. A snapshot can establish the value without identifying the writer. With the original circuit, ROM and inputs, [replay from power-on](../../../wiki/design/trace.md#trace-a-ram-value) to find an earlier write.
 
 ## RAM framebuffers
 

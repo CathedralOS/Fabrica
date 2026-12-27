@@ -33,6 +33,9 @@ async function check(browser) {
   page.on('pageerror', error => errors.push(error));
   page.setDefaultTimeout(30000);
   await page.setContent(playback);
+  const earlier = await page.evaluate(() => ramOrigin('screen.color', 281035, 'before'));
+  assert.equal(earlier.kind, 'unknown');
+  assert.equal(earlier.value, dusk[34]);
   await panel(page, pixels);
   await page.click('#ram');
   await page.fill('#address', '38399');
@@ -56,6 +59,17 @@ async function check(browser) {
   assert.match(await page.textContent('#lastWrite'), /edge 138$/);
   assert.equal(await page.textContent('#writer'), 'Go to write at edge 34');
   const color = await page.textContent('#readData');
+  const origin = await page.evaluate(() => ramOrigin('screen.color', 139, 'before'));
+  const nativeOrigin = (edge, ...drives) => execFileSync(cli, [
+    'ram', 'samples/framebuffer/board.fab', 'screen.color', String(edge), 'before',
+    '--rom', 'samples/framebuffer/lake.rom', ...drives
+  ]).toString().trim();
+  assert.equal(nativeOrigin(139),
+    `screen.color[${origin.address}] = ${origin.value}, read at edge ${origin.readEdge}, written by ${origin.dataSignal} at edge ${origin.writeEdge}`);
+  // A later segment has the picture and RAM but lacks the earlier write.
+  // Replaying the same input log can recover it beyond the trace window.
+  assert.equal(nativeOrigin(281035, '--set', '197120', 'dusk', '1'),
+    `screen.color[34] = ${dusk[34]}, read at edge 281034, written by screen.data at edge 197155`);
   await page.click('#writer');
   assert.equal(await page.textContent('#cursor'), '34');
   assert.equal(await page.getAttribute('#before', 'aria-pressed'), 'true');

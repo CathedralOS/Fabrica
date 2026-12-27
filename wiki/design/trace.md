@@ -50,6 +50,26 @@ A transition needs two samples. If nothing matches, the simulator runs to the re
 
 The CLI first measures the length with the [session breakpoint evaluator](../../source/platform/session/breakpoint.omg), then replays the retained interval to write the exact header and sample count. A recording made with `--until` is byte-identical to a fixed-length capture of the same edges. It carries no saved condition or stop reason. Use the [viewer breakpoint controls](../../source/distribution/viewer/README.md#signal-breakpoints) to search or continue a live run.
 
+## Trace a RAM value
+
+The [viewer](../../source/distribution/viewer/README.md#inspecting-ram) can identify a write inside the recording. If the write has already fallen out of the window, replay from power-on with the same source or saved circuit, ROM and input changes. The `ram` command prints a single explanation without saving the intervening edges.
+
+```sh
+build/omega-program ram samples/handheld/board.fab screen 255 after \
+  --rom samples/handheld/program.rom --set 232 button 1 --set 244 button 0
+# screen[2] = 28, read at edge 255, written by cpu.a at edge 16
+
+build/omega-program ram samples/handheld/board.fab screen 255 after --address 2 \
+  --rom samples/handheld/program.rom --set 232 button 1 --set 244 button 0
+# screen[2] = 227, written by cpu.a at edge 255
+```
+
+At edge 255 the processor inverts byte 2. The synchronous read returns 28 (`0x1C`) while the store replaces it with 227 (`0xE3`). The display uses the stored byte. Asking for `256 before` gives the same results as `255 after`.
+
+Use `ram BOARD SIGNAL EDGE before|after` for the output of a RAM signal. Add `--address WORD` for a stored word in that bank. Edges and addresses are unsigned decimal numbers starting at zero. The maximum edge is 4,294,967,294. Supply up to 256 `--set EDGE INPUT VALUE` changes. Later changes can stay in the log when querying an earlier edge. This command needs the original inputs, including any live changes. A saved trace alone cannot establish the history before its snapshot.
+
+Omega callers can use [the session query](../../source/platform/session/ram.omg) directly. Check `Origin.valid` before consuming the result. `read` indicates a sampled address and read edge. A stored query always uses the requested address. The output before the first edge has no read address. `written` distinguishes a real store from initial zero, even when edge zero wrote zero. `data_signal` identifies the write data input to inspect before `write_edge`. The query keeps one 32-bit write index per possible address in a single bank and runs in one forward pass.
+
 ## Save a segment
 
 To see the first sprite collision through the frame update, save just edges 890–1023.
