@@ -34,6 +34,20 @@ def check(page, path):
         return frame.crop((0, 0, 850, 640))
 
     expect("native startup", lambda frame: same(frame, reference))
+    page.mouse.move(205, 180)
+    page.mouse.down()
+    page.mouse.move(260, 221)
+    moving = expect("drag", lambda frame: not same(model(frame), model(reference)))
+    page.mouse.up()
+    settled = expect("full resolution on release", lambda frame: not same(model(frame), model(moving)))
+    assert same(details(moving), details(settled))
+    assert same(details(settled), details(reference))
+    # Each moving tile reuses the exact full-resolution sample at its origin.
+    for y in range(0, 648, 24):
+        for x in range(0, 856, 24):
+            assert moving.getpixel((x + 2, y + 2)) == settled.getpixel((x, y))
+    page.keyboard.press("r")
+    expect("reset after drag", lambda frame: same(frame, reference))
     page.mouse.click(918, 190)
     switch = expect("switch selected", lambda frame: not same(details(frame), details(reference)))
     page.mouse.click(63, 675)

@@ -15,6 +15,8 @@ The [window](desktop.omg), [interaction and simulation](view.omg), [camera](../.
 
 Select **Controller** in the outline and press **Tick** to follow the program counter and output pin. Select **Rear cell** and press **1** to see its position change. Clicking **Switch** in the list only selects it. Click the physical switch or press **Power** to operate it. The toolbar also offers **Cutaway**, **Explode**, **Focus** and **Reset**. Reset restores the camera.
 
+During orbit or pan the model uses one sample per 3 × 3 block. The panels stay at full resolution. Releasing the button or losing focus redraws every pixel.
+
 The [desktop panel](../../source/distribution/desktop/panel.omg) draws the [project inventory](inventory/inventory.omg) and formatted values. The [sample adapter](inspector.omg) maps part IDs to component IDs and reads the selected device state. The same inventory supplies the [wire exporter](catalog/main.omg).
 
 | Input | Action |
