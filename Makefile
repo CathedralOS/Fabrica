@@ -152,19 +152,20 @@ FLASHLIGHT = samples/flashlight
 FLASHLIGHT_OUT = build/flashlight
 
 FLASHLIGHT_VIEW = $(addprefix $(FLASHLIGHT)/,device.omg assembly.omg ray.omg projection.omg)
-.PHONY: flashlight-desktop test-flashlight-view
+.PHONY: flashlight-desktop flashlight-wasm test-flashlight-view
 
 flashlight-desktop: FLASHLIGHT_ENTRY = desktop
 flashlight-desktop: FLASHLIGHT_HOST = $(FLASHLIGHT)/firmware_file.omg
 test-flashlight-view: FLASHLIGHT_ENTRY = view_check
-flashlight-desktop test-flashlight-view: all
+flashlight-wasm: FLASHLIGHT_ENTRY = wasm
+flashlight-desktop test-flashlight-view flashlight-wasm: all
 	mkdir -p $(FLASHLIGHT_OUT)/$@
 	$(FABRICA) omega $(FLASHLIGHT)/controller.fab > $(FLASHLIGHT_OUT)/$@/controller.omg
-	cp $(FLASHLIGHT_VIEW) $(FLASHLIGHT)/view.omg $(FLASHLIGHT)/inspector.omg $(FLASHLIGHT_OUT)/$@/
+	cp $(FLASHLIGHT_VIEW) $(FLASHLIGHT)/view.omg $(FLASHLIGHT)/inspector.omg $(FLASHLIGHT)/workbench.omg $(FLASHLIGHT_OUT)/$@/
 	cp $(FLASHLIGHT)/$(FLASHLIGHT_ENTRY).omg $(FLASHLIGHT_HOST) $(FLASHLIGHT_OUT)/$@/
 	cp $(FLASHLIGHT)/$(FLASHLIGHT_ENTRY)_build.omg $(FLASHLIGHT_OUT)/$@/build.omg
-	"$(OMEGA)" build --target linux_x86_64 --build-dir $(FLASHLIGHT_OUT)/$@/out $(FLASHLIGHT_OUT)/$@/build.omg
-	cp $(FLASHLIGHT_OUT)/$@/out/omega-program build/$@
+	"$(OMEGA)" build --target $(if $(filter flashlight-wasm,$@),wasm32_freestanding,linux_x86_64) --build-dir $(FLASHLIGHT_OUT)/$@/out $(FLASHLIGHT_OUT)/$@/build.omg
+	$(if $(filter-out flashlight-wasm,$@),cp $(FLASHLIGHT_OUT)/$@/out/omega-program build/$@)
 	$(if $(filter test-flashlight-view,$@),build/$@)
 
 .PHONY: flashlight-preview flashlight-catalog flashlight-replay test-catalog-psi test-flashlight
@@ -179,7 +180,16 @@ test-catalog-psi: flashlight-catalog
 	"$(OMEGA)" run $(FLASHLIGHT_OUT)/catalog.psi > $(FLASHLIGHT_OUT)/saved.fic
 	cmp $(FLASHLIGHT_OUT)/components.fic $(FLASHLIGHT_OUT)/saved.fic
 
-flashlight-preview: all flashlight-catalog
+flashlight-preview: flashlight-wasm
+	base64 < $(FLASHLIGHT_OUT)/flashlight-wasm/out/workbench.wasm > $(FLASHLIGHT_OUT)/workbench.base64
+	sed '/^<script id="module"/r $(FLASHLIGHT_OUT)/workbench.base64' source/distribution/desktop/wasm.html.in > build/flashlight.html
+
+.PHONY: test-flashlight-preview
+test-flashlight-preview: flashlight-preview
+	python3 tests/flashlight_surface.py
+
+.PHONY: flashlight-diagnostics
+flashlight-diagnostics: all flashlight-catalog
 	mkdir -p $(FLASHLIGHT_OUT)/browser $(FLASHLIGHT_OUT)/verify
 	$(FABRICA) origins $(FLASHLIGHT)/controller.fab > $(FLASHLIGHT_OUT)/controller.fso
 	$(FABRICA) omega $(FLASHLIGHT)/controller.fab > $(FLASHLIGHT_OUT)/browser/controller.omg
@@ -188,7 +198,7 @@ flashlight-preview: all flashlight-catalog
 	cp $(FLASHLIGHT)/browser_build.omg $(FLASHLIGHT_OUT)/browser/build.omg
 	"$(OMEGA)" build --target wasm32_freestanding --build-dir $(FLASHLIGHT_OUT)/browser/out $(FLASHLIGHT_OUT)/browser/build.omg
 	node $(FLASHLIGHT)/print.mjs $(FLASHLIGHT_OUT)/browser/out/flashlight.wasm build/flashlight.3mf
-	node $(FLASHLIGHT)/publish.mjs $(FLASHLIGHT_OUT) > build/flashlight.html
+	node $(FLASHLIGHT)/publish.mjs $(FLASHLIGHT_OUT) > build/flashlight-diagnostics.html
 
 flashlight-replay: all
 	mkdir -p $(FLASHLIGHT_OUT)/replay
@@ -197,7 +207,7 @@ flashlight-replay: all
 	cp $(FLASHLIGHT)/replay_build.omg $(FLASHLIGHT_OUT)/replay/build.omg
 	"$(OMEGA)" build --target linux_x86_64 --build-dir $(FLASHLIGHT_OUT)/replay/out $(FLASHLIGHT_OUT)/replay/build.omg
 
-test-flashlight: flashlight-preview flashlight-replay test-flashlight-view
+test-flashlight: flashlight-preview flashlight-diagnostics flashlight-replay test-flashlight-view
 	"$(OMEGA)" run $(FLASHLIGHT)/catalog/build.omg > $(FLASHLIGHT_OUT)/interpreted.fic
 	cmp $(FLASHLIGHT_OUT)/components.fic $(FLASHLIGHT_OUT)/interpreted.fic
 	node tests/catalog.cjs $(FLASHLIGHT_OUT)/components.fic
@@ -371,9 +381,9 @@ test: all cartridges
 
 test-viewer: demo test-counter test-handheld-scenario test-flashlight
 	node tests/inspector.cjs
-	node tests/flashlight.cjs build/flashlight.html
-	node tests/flashlight-replay.cjs build/flashlight.html
-	node tests/trackpad.cjs build/flashlight.html
+	node tests/flashlight.cjs build/flashlight-diagnostics.html
+	node tests/flashlight-replay.cjs build/flashlight-diagnostics.html
+	node tests/trackpad.cjs build/flashlight-diagnostics.html
 	node tests/counter.cjs build/counter.html
 	node tests/handheld-scenario.cjs $(BUTTON_OUT)
 	FABRICA="$(FABRICA)" node tests/viewer.cjs

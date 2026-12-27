@@ -16,7 +16,9 @@ make demo
 
 Run `make flashlight-desktop` and launch **`build/flashlight-desktop`** on Linux x86-64. The [native flashlight](samples/flashlight/README.md#desktop) draws the 3D assembly in Omega and presents pixels through Omega’s window library. Select a part in the model or outline to inspect its values. Drag to orbit, scroll to zoom, and click the orange switch. Press **C** for a cutaway and **X** to separate the parts.
 
-Run `make flashlight-preview` with Node.js installed and open **`build/flashlight.html`**. Operate the [programmable flashlight](samples/flashlight/README.md) in 3D, remove a cell, follow the reset in the schematic and load a different program. Open **Replay** to [save a run or reopen a recording](samples/flashlight/README.md#save-and-verify-a-replay). Select **Housing → Check fit** to inspect worst-case clearance and [export a barrel and cap](samples/flashlight/README.md#print-a-fit-prototype) for a mechanical fit test.
+Run `make flashlight-preview` and open **`build/flashlight.html`** offline. Omega compiles the same workbench to WebAssembly. Press **P** to cycle the programs and **T** to step the controller. The browser forwards input and displays complete frames.
+
+The separate [diagnostic build](samples/flashlight/README.md#diagnostics) still provides scoped schematics, source inspection, [recordings](samples/flashlight/README.md#save-and-verify-a-replay) and [housing export](samples/flashlight/README.md#print-a-fit-prototype).
 
 For a first look at a single register, run `make counter-preview` with Node.js installed and open **`build/counter.html`**. The [counter scenario](samples/counter/README.md) runs an Omega script and checks two WebAssembly implementations on every edge.
 
@@ -123,6 +125,7 @@ Run `make format` to apply Omega's built-in formatter to the build plan, source 
 | --- | --- | --- |
 | `make check-format` | Check Omega source formatting without changing files | Omega |
 | `make test` | Native and Psi package tests, cartridge builds, CLI diagnostics, library imports, artifact round trips, display timing, memory behavior and WebAssembly comparisons | Node.js 18+ |
+| `make test-flashlight-preview` | Check the offline Wasm workbench against the native screenshot and exercise the controls | Omega, Make, base64, sed, Python 3 with Pillow and Playwright, Chromium |
 | `make test-flashlight` | Compare native, Psi, both Wasm compilers and the reference simulator. Check the exported 3MF parts | Omega, Node.js, Python 3, optionally lib3mf |
 | `make test-counter` | Check native and Psi runs, compare both Wasm compilers against reference traces and test provider selection | Omega, Node.js |
 | `make scenario-components` | [Export the counter and handheld scripts](wiki/design/scripting.md#export-the-scripts) as standalone Psi packages | Omega with Psi 330 |
