@@ -104,8 +104,11 @@ The compiler expands [nested components](wiki/design/components.md) into single-
 
 ## Verify a build
 
+Run `make format` to apply Omega's built-in formatter to the build plan, source and samples. Use an Omega build with [the header clause rule](https://github.com/CathedralOS/Omega/pull/29278). It puts the opening brace on its own line after clauses such as `requires` and `terminates by`.
+
 | Command | Coverage | Additional tools |
 | --- | --- | --- |
+| `make check-format` | Check Omega source formatting without changing files | Omega |
 | `make test` | Native and Psi package tests, cartridge builds, CLI diagnostics, library imports, artifact round trips, display timing, memory behavior and WebAssembly comparisons | Node.js 18+ |
 | `make compare-omega` | Compile the generated Omega evaluator and compare every signal with the reference simulator | Omega |
 | `make compare-rtl` | Compare both clock phases for the sample boards, two ROM ports and operator fixtures | Python 3.10+, Verilator 5 and a C++ toolchain |
