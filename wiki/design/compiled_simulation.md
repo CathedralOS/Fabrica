@@ -35,6 +35,12 @@ machine check_counter() -> bool8 {
 
 Each call returns a boolean. Treat state fields as read-only observations. Use the [reference simulator](../../source/simulation/) for checkpoint validation and the [session package](../../source/platform/session/) for timed input replay. This evaluator implements the current single-clock, two-state operations with up to 4,096 signals, widths of 1 to 32 bits and up to 262,144 RAM words across banks of up to 65,536 words each. Changing the circuit requires regenerating and recompiling the module. Swapping media of the same size only requires starting a new run.
 
+## Local work and terminal calls
+
+The evaluator follows Omega’s [dispatch rules](https://github.com/CathedralOS/Omega/blob/main/wiki/spec/language/patterns.md#local-work-and-terminal-dispatch). For example, `step` checks readiness, media length and the edge limit before entering a local `match`. Only the valid arm settles the circuit and commits writes. Both arms return to the same point, where the machine reports whether the step ran.
+
+Use `transition` at the end of a machine. Each arm returns a value, finishes with Unit, crashes directly or calls a single successor. Compute shared arguments before dispatch. Keep path-specific work behind its guard. For example, the generator calls `emit_verified` only after the schedule matches the verified plan.
+
 ## Compare with the reference simulator
 
 From the repository root on x86-64 Linux, set `FABRICA` and `OMEGA` to your executable paths. The [test driver](../../source/compiler/circuit-to-omega/check/compare.sh) defaults to `build/omega-program` and `omega`.

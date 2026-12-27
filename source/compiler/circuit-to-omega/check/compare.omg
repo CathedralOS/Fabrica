@@ -34,18 +34,26 @@ machine run(
     transition {
         size > bytes.length -> |io|::fail("cannot read circuit artifact"),
         length > |ir|::MAX_ROM_BYTES || length > rom.length || length != |gen|::ROM_BYTES -> |io|::fail("expected matching ROM image"),
-        _ -> {
-            mutable board: |ir|::Circuit;
-            mutable plan: |ir|::Plan;
-            let issue: |ir|::Issue = |artifact|::decode(@bytes[..size], @mutable board, @mutable plan);
-            transition {
-                issue.code != 0u8 -> |io|::fail(|artifact|::reason(issue.code)),
-                board.count != |gen|::SIGNAL_COUNT -> |io|::fail("signal count mismatch"),
-                plan.ram_words != |gen|::RAM_WORDS -> |io|::fail("RAM allocation mismatch"),
-                _ -> compare(@board, @plan, @rom[..length])
-            }
-        }
+        _ -> decode_and_compare(@bytes[..size], @rom[..length])
     }
+}
+
+machine decode_and_compare(
+    bytes: @[u8],
+    media: @[u8]
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    mutable board: |ir|::Circuit;
+    mutable plan: |ir|::Plan;
+    let issue: |ir|::Issue = |artifact|::decode(bytes, @mutable board, @mutable plan);
+    let result: i32 = match {
+        issue.code != 0u8 -> |io|::fail(|artifact|::reason(issue.code)),
+        board.count != |gen|::SIGNAL_COUNT -> |io|::fail("signal count mismatch"),
+        plan.ram_words != |gen|::RAM_WORDS -> |io|::fail("RAM allocation mismatch"),
+        _ -> compare(@board, @plan, media)
+    };
+    result
 }
 
 machine compare(
@@ -57,12 +65,13 @@ machine compare(
 {
     mutable expected: |sim|::State;
     mutable actual: |gen|::State;
-    transition {
+    let result: i32 = match {
         |gen|::step(media, @mutable actual) -> |io|::fail("accepted uninitialized state"),
         !|sim|::initialize(board, plan, media, @mutable expected) || !|gen|::initialize(media, @mutable actual) -> |io|::fail("initialization failed"),
         |gen|::drive(@mutable actual, board.count, 0) -> |io|::fail("accepted invalid input index"),
         _ -> check(board, plan, media, @mutable expected, @mutable actual, |settings|::DRIVE, |settings|::EDGES)
-    }
+    };
+    result
 }
 
 machine check(
@@ -80,7 +89,7 @@ machine check(
     let edge: u64 = expected.edge;
     let slot: u64 = mismatch(expected, actual, 0);
     let word: u64 = ram_mismatch(@expected.ram[..], @actual.ram[..], 0);
-    transition {
+    let status: i32 = match {
         edge != actual.edge -> |io|::fail("edge count mismatch"),
         slot != board.count -> {
             _ = |out|::error_at("after completed edges", edge, "trace differs");
@@ -93,6 +102,10 @@ machine check(
         remaining == 0 -> 0i32,
         driven && !drive(board, expected, actual, 0) -> |out|::error_at("edge", edge, "input acceptance mismatch"),
         !|sim|::step(board, plan, media, expected) || !|gen|::step(media, actual) -> |out|::error_at("edge", edge, "step failed"),
+        _ -> 0i32
+    };
+    transition {
+        status != 0i32 || remaining == 0 -> status,
         _ -> check(board, plan, media, expected, actual, driven, remaining - 1)
     }
 }
@@ -132,24 +145,19 @@ machine drive(
 ) -> bool8
     terminates by board.nodes.length -| i
 {
-    transition {
-        i == board.count -> true,
-        i >= board.nodes.length -> false,
-        board.nodes[i].kind != |ir|::OP_INPUT -> {
-            transition |gen|::drive(actual, i, 0) {
-                true -> false,
-                false -> drive(board, expected, actual, i + 1)
-            }
-        },
+    let accepted: bool8 = match {
+        i >= board.count || i >= board.nodes.length -> false,
+        board.nodes[i].kind != |ir|::OP_INPUT -> !|gen|::drive(actual, i, 0),
         _ -> {
             let mask: u64 = |ir|::mask(board.nodes[i].width);
             let value: u64 = stimulus(expected.edge, i, mask);
-            transition {
-                |gen|::drive(actual, i, mask +% 1) -> false,
-                !|sim|::drive(board, expected, i, value) || !|gen|::drive(actual, i, value) -> false,
-                _ -> drive(board, expected, actual, i + 1)
-            }
+            !|gen|::drive(actual, i, mask +% 1) && |sim|::drive(board, expected, i, value) && |gen|::drive(actual, i, value)
         }
+    };
+    transition {
+        i == board.count -> true,
+        !accepted || i >= board.nodes.length -> false,
+        _ -> drive(board, expected, actual, i + 1)
     }
 }
 
@@ -168,11 +176,8 @@ machine stimulus(
         slot == 1 && tick >= 232 && tick < 244 -> mask,
         slot == 2 && tick >= 256 && tick < 768 -> mask,
         tick < 1536 -> 0,
-        edge < 512 ->
-            match (((edge / 32) >>% (slot % 4)) & 1) == 1 {
-                true -> mask,
-                false -> 0
-            },
+        edge < 512 && (((edge / 32) >>% (slot % 4)) & 1) == 1 -> mask,
+        edge < 512 -> 0,
         edge < 544 -> (1u64 <<% (edge % 32)) & mask,
         _ -> (edge *% 2654435761u64 +% slot *% 2246822519u64) & mask
     }
