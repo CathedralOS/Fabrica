@@ -45,7 +45,17 @@ Select **Firmware** in the outline. At startup the first slot holds the initial 
 
 ## Offline preview
 
-Run `make flashlight-preview` at the repository root with Omega, Make and Node.js installed. Open **build/flashlight.html** offline. The file contains both WebAssembly modules, a software renderer and the exact project sources shown by **Source**.
+Run `make flashlight-preview` with Omega, Make, base64 and sed. Open **build/flashlight.html** offline. The desktop controls above also work here, except for closing the host window and reading a firmware file on launch. The preview starts with Blink and cycles the four presets with **P**.
+
+The [shared workbench](workbench.omg) handles input and selection in Omega. The [Wasm entry](wasm.omg) writes a complete 1120 × 700 RGBA frame. The [host](../../source/distribution/desktop/wasm.html.in) allocates an opaque session and pixel buffer, forwards platform events and presents changed frames. Use `make flashlight-wasm` for the freestanding module alone.
+
+Run `make test-flashlight-preview` with Pillow, Python Playwright and Chromium to compare startup against the native capture and test the controls offline. Set `CHROMIUM` to use an installed browser.
+
+## Diagnostics
+
+The sections below describe the separate diagnostic page. It still has browser-specific controls for source links, scoped schematics, replay and print fit.
+
+Run `make flashlight-diagnostics` at the repository root with Omega, Make and Node.js installed. Open **build/flashlight-diagnostics.html** offline. The file contains both WebAssembly modules, a software renderer and the exact project sources shown by **Source**.
 
 ## Inspect the project
 
@@ -80,7 +90,7 @@ The first step sets the output pin and advances the program counter to 1. Reset 
 
 Select **Controller** and click the underlined **Program counter** label in Details. **Signal** highlights the register declaration in `controller.fab`. **Omega reading** jumps to the code that extracts the value from the selected step. Fields such as cell position only have an Omega reading. Opening source pauses playback. Press Escape to return to the same selection and step. The adjacent value controls still operate the device.
 
-In the browser, `flashlight.locate('controller', 'pc')` returns the same two one-based locations. Each result is immutable. A missing signal is `null` and an unknown property returns `undefined`. Looking up a location leaves playback alone. After building the preview, run the same query headlessly from the repository root.
+In the browser, `flashlight.locate('controller', 'pc')` returns the same two one-based locations. Each result is immutable. A missing signal is `null` and an unknown property returns `undefined`. Looking up a location leaves playback alone. After building the diagnostic page, run the same query headlessly from the repository root.
 
 ```sh
 node <<'JS'
@@ -201,7 +211,7 @@ A recording holds 1–4,096 steps and ends by step 4,294,967,295. The largest fi
 
 Select **Housing** and click **Check fit** in Details. The axial section shows the two shells seated together and the maximum cell envelopes used in the calculation. Change the nominal cap clearance in micrometres. Try 250 and 400 to see why an apparently open gap on the drawing can leave too little room after printing. **Download 3MF** exports both pieces only when the model passes. Camera position, current cell orientation and playback history have no effect on the drawing or the print.
 
-`make flashlight-preview` also creates **build/flashlight.3mf** at the default 400 µm gap. To produce a different fit from the same build, run these commands at the repository root.
+`make flashlight-diagnostics` also creates **build/flashlight.3mf** at the default 400 µm gap. To produce a different fit from the same build, run these commands at the repository root.
 
 ```sh
 node samples/flashlight/print.mjs build/flashlight/browser/out/flashlight.wasm build/loose.3mf 550
@@ -250,7 +260,7 @@ For example, `printf '\041' > blink.bin` writes the built-in blink image (0x21).
 
 The [Omega adapter](device.omg) evaluates the [series contacts](../../source/electrical/contacts.omg). Each cell holder has ideal reverse-polarity protection. Either an absent cell, a reversed cell or an open switch removes power. At that edge the LED goes dark and both controller registers clear. The next powered edge executes slot zero. A switch or cell action takes one edge.
 
-The browser calls Omega's freestanding Wasm build with the retained PC and pin, two cell positions, switch state and image. It feeds the resulting power flag into Fabrica's independent circuit-to-Wasm module. It compares the PC, pin, LED and reset before committing an observation. Both modules run locally. The browser presents the same Omega software renderer through Wasm. Each ray yields a part ID and RGB from the same visible surface. The existing browser panels, input history and scheduling still use JavaScript. The native window runs independently of these panels.
+The diagnostic page calls Omega's freestanding Wasm build with the retained PC and pin, two cell positions, switch state and image. It feeds the resulting power flag into Fabrica's independent circuit-to-Wasm module. It compares the PC, pin, LED and reset before committing an observation. Both modules run locally. The browser presents the same Omega software renderer through Wasm. Each ray yields a part ID and RGB from the same visible surface. The diagnostic panels, input history and scheduling still use JavaScript. The native window and default Wasm preview run independently of these panels.
 
 The adapter accepts previous state 0–7, rear and front cell codes 0–2 (absent, seated, reversed), switch 0–1 and image 0–255. Its result packs PC in bits 0–1, then pin, LED, power, missing cell, reversed cell and reset. The error result 256 is outside the valid range. Only the low three bits carry over. The `capture` export returns the same observation in the low byte and the sampled action above it (0–3 for the opcode, 4 for reset). Rejection returns the maximum `u32`. The verifier derives this evidence from the model on every replay.
 
@@ -262,4 +272,4 @@ The cutaway and schematic illustrate this specific assembly. Dimensions, fit, ce
 - `make test-catalog-psi` compares the saved Psi catalog writer's stdout with native output. Set `OMEGA_HOST_PACKAGE_LOCK` to the absolute path of the host's reviewed Linux package lock and `OMEGA_HOST_PACKAGE_LOCK_BLAKE3` to its approved digest. See [console bindings](../../wiki/design/scripting.md#console-bindings-for-saved-programs).
 - `make test-host OMEGA_REPO=/path/to/Omega` includes the same saved verifier in the [native Psi host](../../wiki/design/scripting.md#run-the-native-host). That interpreter currently needs a format 329 producer. The other tests can use a newer matching CLI and reader.
 - `make compare-rtl` includes the controller's SystemVerilog differential test.
-- After building the preview, run `node tests/flashlight.cjs build/flashlight.html` and `node tests/flashlight-replay.cjs build/flashlight.html` with Playwright and Chromium installed. Set `CHROMIUM` to use a system browser.
+- After building the diagnostic page, run `node tests/flashlight.cjs build/flashlight-diagnostics.html` and `node tests/flashlight-replay.cjs build/flashlight-diagnostics.html` with Playwright and Chromium installed. Set `CHROMIUM` to use a system browser.
