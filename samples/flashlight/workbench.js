@@ -6,12 +6,8 @@ function start(deviceBytes, directBytes) {
   const hex = (n) => '0x' + n.toString(16).padStart(2, '0').toUpperCase();
   const edges = [];
   const root = flashlightComponents();
-  const parts = new Map();
-  function index(part) {
-    parts.set(part.id, part);
-    for (const child of part.children || []) index(child);
-  }
-  index(root);
+  const project = indexComponents(root, flashlightSchematics());
+  const parts = project.components;
   const programs = new Map([
     [33, 'Blink'],
     [1, 'Steady'],
@@ -21,7 +17,7 @@ function start(deviceBytes, directBytes) {
   const view = { selected: root.id, xray: true, exploded: false };
   const outline = createOutliner($('outline'), [root], select);
   const details = createDetails($('details'), dispatch);
-  const diagram = createSchematic($('diagram'), root, flashlightSchematics(), (id) => select(id, false));
+  const diagram = createSchematic($('diagram'), project, (id) => select(id, false));
   const scene = createScene($('scene'), pick);
   let locked = false,
     notice = '';

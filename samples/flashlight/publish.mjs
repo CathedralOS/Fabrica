@@ -23,7 +23,7 @@ process.stdout.write(
     .replace('@housing', () => read('housing.js'))
     .replace('@fitView', () => read('fit.js'))
     .replace('@inspectorStyle', () => shared('details.css', 'outliner.css', 'schematic.css'))
-    .replace('@inspector', () => shared('details.js', 'outliner.js', 'camera.js', 'schematic.js'))
+    .replace('@inspector', () => shared('components.js', 'details.js', 'outliner.js', 'camera.js', 'schematic.js'))
     .replace('@components', () => read('components.js'))
     .replace('@schematics', () => read('schematics.js'))
     .replace('@scene', () => read('scene.js'))
