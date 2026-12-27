@@ -126,7 +126,9 @@ Each display dimension must be 1–1,024 and the total area at most 65,536 pixel
 
 Every pixel starts black. Sample color, X, Y and the one-bit enable from the same **before** observation. A high enable updates the pixel at `Y × width + X` when both coordinates are in range. A low enable or an out-of-range position leaves the panel unchanged. The displayed image includes the selected edge, even when inspecting the before phase.
 
-Red occupies bits 0–4, green bits 5–9 and blue bits 10–14. The viewer expands each five-bit channel `v` to eight bits with `(v << 3) | (v >> 2)`. The [session sampler](../../source/platform/session/raster.omg) replays the skipped prefix once more for a segment to reconstruct the display independently of the circuit's RAM. Budget extra time for this pass on long runs.
+Red occupies bits 0–4, green bits 5–9 and blue bits 10–14. The viewer expands each five-bit channel `v` to eight bits with `(v << 3) | (v >> 2)`. The [session sampler](../../source/platform/session/raster.omg) collects the display while the circuit advances to the first visible edge. A fixed interval processes each skipped edge once. The snapshot can differ from video RAM if the processor has changed a pixel since the LCD last scanned it.
+
+During a [trigger search](../../source/platform/session/window.omg), the simulator saves the image, circuit state and next input time together at the start of each block. Each block spans at least 256 edges and at least the requested history. Keeping the current and previous block starts is enough to recover the first visible edge even when the trigger falls on a block boundary. The simulator resumes from the nearest preceding block to reconstruct the exact window. These checkpoints exist only during the search.
 
 ## Omega Wire records
 
