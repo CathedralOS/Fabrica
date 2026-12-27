@@ -1,7 +1,7 @@
 // Property rows describe a projection of the selected component. Only
 // explicitly supplied commands can change state. Keep controls mounted while
 // observations advance so a running simulation never steals keyboard focus.
-function createDetails(container, dispatch) {
+function createDetails(container, dispatch, openSource) {
   const element = (parent, tag, text) => {
     const node = document.createElement(tag);
     if (text !== undefined) node.textContent = text;
@@ -23,7 +23,15 @@ function createDetails(container, dispatch) {
     const kind = field.kind || 'value';
     row.className = 'property-row property-' + kind;
     const editable = kind === 'choice' || kind === 'toggle';
-    if (field.label) {
+    const linked = field.property && openSource;
+    if (linked) {
+      const button = element(row, 'button', field.label);
+      button.type = 'button';
+      button.className = 'property-source';
+      button.title = 'Show source for ' + field.label;
+      button.setAttribute('aria-label', button.title);
+      button.onclick = () => openSource(field.property);
+    } else if (field.label) {
       const label = element(row, editable ? 'label' : 'span', field.label);
       if (editable) label.htmlFor = field.key;
     }
@@ -32,6 +40,7 @@ function createDetails(container, dispatch) {
       kind === 'choice' ? 'select' : editable || kind === 'action' ? 'button' : 'span',
     );
     control.id = field.key;
+    if (editable && linked) control.setAttribute('aria-label', field.label);
     control.className = 'property-control';
     if (kind === 'toggle') control.setAttribute('role', 'switch');
     if (kind === 'action' || kind === 'toggle') {

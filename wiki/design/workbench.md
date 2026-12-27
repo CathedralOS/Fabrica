@@ -50,6 +50,12 @@ The [shared reader](../../source/distribution/inspector/properties.js) queries e
 
 The workbench supplies default grouped numeric fields and accepts presentation overrides such as named instructions and command-backed choices. The host still provides circuit routes and layout. The catalog does not yet carry unit conversions, arbitrary structured values, edits or command bindings.
 
+### Source links
+
+The Details view can pass a property's original catalog descriptor to a source viewer. This works for a value displayed in multiple panels and for a label next to an editable control. A project resolves the owner and key independently of the selected component, visible label and current reading. Following a link pauses the flashlight and leaves the selected edge intact. A headless lookup has no effect on simulation.
+
+The [flashlight example](../../samples/flashlight/README.md#find-the-source-of-a-reading) combines compiler [signal origins](components.md#signal-origins) with project-specific links to Omega query code. A signal declaration describes a circuit node. A reader shows how an observation is presented. Neither establishes which input caused a particular change. The [source viewer](../../source/distribution/inspector/sources.js) displays bundled text and needs no filesystem access.
+
 ## Running to a breakpoint
 
 The [Omega session](../../source/platform/session/breakpoint.omg) accepts a checked signal index, phase, condition and additional edge limit. It returns `MATCH` after committing the matching edge or `LIMIT` after consuming the budget. An error leaves the session state unchanged. Resuming from a completed edge keeps its two observations available for the next transition test.

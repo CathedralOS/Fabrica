@@ -1,4 +1,4 @@
-function start(deviceBytes, directBytes, catalogBytes) {
+function start(deviceBytes, directBytes, catalogBytes, originBytes) {
   const $ = (id) => document.getElementById(id);
   const text = (id, value) => {
     $(id).textContent = value;
@@ -7,6 +7,12 @@ function start(deviceBytes, directBytes, catalogBytes) {
   const edges = [];
   const decode = (bytes) => Uint8Array.from(atob(bytes), (ch) => ch.charCodeAt(0));
   const { components, properties } = readInspectionCatalog(decode(catalogBytes));
+  const origins = readSignalOrigins(decode(originBytes));
+  const sources = $('sources');
+  sources.querySelector('[data-file="controller.fab"]').textContent = origins.files[0].source;
+  const reading = sources.querySelector('[data-file="readings/reading.omg"]').textContent;
+  const locate = flashlightLocations(properties, origins, reading);
+  const openSource = createSourceView(sources);
   const root = flashlightComponents(components, properties);
   const project = indexComponents(root, flashlightSchematics());
   const parts = project.components;
@@ -18,7 +24,13 @@ function start(deviceBytes, directBytes, catalogBytes) {
   ]);
   const view = { selected: root.id, xray: true, exploded: false };
   const outline = createOutliner($('outline'), [root], select);
-  const details = createDetails($('details'), dispatch);
+  const details = createDetails($('details'), dispatch, ({ owner, key, label }) => {
+    const { reader, signal } = locate(owner, key);
+    const sites = [['Omega reading', reader]];
+    if (signal) sites.unshift(['Signal', signal]);
+    pause();
+    openSource(parts.get(owner).label + ' · ' + label, sites);
+  });
   const diagram = createSchematic($('diagram'), project, (id) => select(id, false));
   const scene = createScene($('scene'), pick, (flying, speed, keys) => {
     $('shortcuts').hidden = flying;
@@ -207,8 +219,10 @@ function start(deviceBytes, directBytes, catalogBytes) {
     render();
   }
 
-  $('source').onclick = () => $('sources').showModal();
-  $('close').onclick = () => $('sources').close();
+  $('source').onclick = () => {
+    pause();
+    openSource();
+  };
   $('help').onclick = () => $('controls').showModal();
   $('dismiss').onclick = () => $('controls').close();
   try {
@@ -278,6 +292,7 @@ function start(deviceBytes, directBytes, catalogBytes) {
   return Object.freeze({
     components,
     properties,
+    locate,
     inspect() {
       const { tick, inputs, values } = edges[cursor];
       return Object.freeze({

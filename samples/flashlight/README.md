@@ -31,6 +31,28 @@ JS
 
 The first step sets the output pin and advances the program counter to 1. Reset is 0. Querying another property leaves the step unchanged.
 
+## Find the source of a reading
+
+Select **Controller** and click the underlined **Program counter** label in Details. **Signal** highlights the register declaration in `controller.fab`. **Omega reading** jumps to the code that extracts the value from the selected step. Fields such as cell position only have an Omega reading. Opening source pauses playback. Press Escape to return to the same selection and step. The adjacent value controls still operate the device.
+
+In the browser, `flashlight.locate('controller', 'pc')` returns the same two one-based locations. Each result is immutable. A missing signal is `null` and an unknown property returns `undefined`. Looking up a location leaves playback alone. After building the preview, run the same query headlessly from the repository root.
+
+```sh
+node <<'JS'
+const { readFileSync } = require('node:fs');
+const { readInspectionCatalog } = require('./source/distribution/inspector/catalog.js');
+const { readSignalOrigins } = require('./source/distribution/inspector/origins.js');
+const { flashlightLocations } = require('./samples/flashlight/locations.js');
+const { properties } = readInspectionCatalog(readFileSync('build/flashlight/components.fic'));
+const origins = readSignalOrigins(readFileSync('build/flashlight/controller.fso'));
+const reader = readFileSync('samples/flashlight/readings/reading.omg', 'utf8');
+const locate = flashlightLocations(properties, origins, reader);
+console.log(locate('controller', 'pc'));
+JS
+```
+
+The circuit compiler emits the [signal locations](../../wiki/design/components.md#signal-origins). The [flashlight adapter](locations.js) associates six reader symbols with circuit names and finds the matching selector constants and dispatch arms in [reading.omg](readings/reading.omg). These Omega links depend on the sample's spelling. Update the adapter if that code changes form. Publication rejects missing or ambiguous readings and stale controller source.
+
 ## Navigate the workbench
 
 The **Outliner** lists the component instances. Search by name, use the arrow keys to navigate and press Enter to select. The **Details** panel displays the selected component's properties. Expand a property group to see its values and commands. Selecting a component preserves the current simulation edge.
