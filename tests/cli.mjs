@@ -48,7 +48,10 @@ function compareWasm(source, ...options) {
   assert.deepEqual(Buffer.from(wasm), run('wasm', source));
   const {memory, init, step} = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(wasm))).exports;
   const stride = reference.nodes.length > 256 ? 1024 : 256;
-  assert.equal(memory.buffer.byteLength, stride === 256 && media.length <= 256 ? 65536 : 131072);
+  const base = stride * 8 + (stride === 256 && media.length <= 256 ? 256 : 65536);
+  const words = reference.nodes.reduce((n, node) =>
+    n + (node.op === 'ram' ? 2 ** reference.nodes[node.args[0]].width : 0), 0);
+  assert.equal(memory.buffer.byteLength, Math.ceil((base + 4 * words) / 65536) * 65536);
   const cartridge = new Uint8Array(memory.buffer, 8 * stride, media.length);
   cartridge.set(media);
   const values = new Uint32Array(memory.buffer);
@@ -266,7 +269,7 @@ try {
   assert.deepEqual(banks.edges.map(e => e.after[banks.panel.signal]), [0, 165, 0, 90, 165, 165, 165, 165]);
   compareWasm(ramFile, ...writes);
 
-  // Exercise the last word of a full bank with a 32-bit data bus.
+  // Exercise the last word of a 4,096-word bank with a 32-bit data bus.
   // The write address comes from a register updated on the very same edge.
   const full = file('full.fab', [
     'rd 12 input', 'wr 12 reg 4095 rd', 'data 32 input', 'enable 1 input',

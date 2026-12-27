@@ -126,7 +126,15 @@ function readTrace(bytes) {
   }
   if (magic === 'FTR2' || first) {
     result.previous = readEdge();
-    result.words = unpack(r.record('b')[0]);
+    const words = nodes.reduce((total, node) =>
+      total + (node.op === 'ram' ? 2 ** nodes[node.args[0]].width : 0), 0);
+    assert(words <= 65536);
+    result.words = [];
+    do {
+      const block = unpack(r.record('b')[0]);
+      assert.equal(block.length, Math.min(4096, words - result.words.length));
+      result.words.push(...block);
+    } while (result.words.length < words);
     let offset = 0;
     for (const node of nodes) {
       if (node.op !== 'ram') continue;
@@ -159,7 +167,9 @@ function encodeTrace({nodes, edges, panel, previous, words, pixels}) {
   const chunks = [Buffer.from(raster ? 'FTR3' : previous ? 'FTR2' : 'FTR1'), header];
   if (raster) chunks.push(record(raster.x, raster.y, raster.enable, edges[0].edge));
   if (previous) {
-    chunks.push(sample(previous), record(pack(words)));
+    chunks.push(sample(previous));
+    for (let i = 0; i === 0 || i < words.length; i += 4096)
+      chunks.push(record(pack(words.slice(i, i + 4096))));
     if (raster) {
       for (let i = 0; i < pixels.length; i += 4096)
         chunks.push(record(pack(pixels.slice(i, i + 4096))));

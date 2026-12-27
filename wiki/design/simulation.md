@@ -12,7 +12,7 @@ A board has one rising-edge clock, initialized state, fixed-width binary values,
 
 A ROM reads an immutable media image as soon as its address settles. A RAM samples both addresses, write data and write enable at each rising edge. The registered read output receives the old word at the read address. With write enable high, the bank also stores the sampled data at the write address. A disabled write leaves storage unchanged and the read still takes place.
 
-Each RAM starts with zero output and zeroed words. Equal-width read and write addresses of 1–12 bits select a bank depth of `2^width` words. Each word holds the declared 1–32 bits. The verifier assigns disjoint ranges in declaration order, with up to 4,096 words across the board. [Circuit artifacts](artifact.md#synchronous-ram) store the definitions. The simulator holds the live contents.
+Each RAM starts with zero output and zeroed words. Equal-width read and write addresses of 1–16 bits select a bank depth of `2^width` words. Each word holds the declared 1–32 bits. The verifier assigns disjoint ranges in declaration order, with up to 65,536 words across the board. [Circuit artifacts](artifact.md#synchronous-ram) store the definitions. The simulator holds the live contents.
 
 ## One clock edge
 
