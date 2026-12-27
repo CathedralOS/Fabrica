@@ -12,6 +12,20 @@ public data Diagnostic [copy] {
     line: u64;
 }
 
+// Source locations parallel the flattened circuit, never the execution order.
+// File indices are zero-based. A zero instance line identifies board signals.
+public data Origin [copy] {
+    file: u64;
+    line: u64;
+    instance_file: u64;
+    instance_line: u64;
+}
+
+public data Origins {
+    items: [Origin; 4096];
+    count: u64;
+}
+
 // find() uses MAX_NODES for a missing name. Keep visibility errors distinct.
 const PRIVATE_SIGNAL: u64 = |ir|::MAX_NODES + 1;
 const MALFORMED: u8 = 240u8;
@@ -89,7 +103,8 @@ public machine check_files(
 ) -> Diagnostic {
     mutable board: |ir|::Circuit;
     mutable plan: |ir|::Plan;
-    process(source, files, @mutable board, @mutable plan, true)
+    mutable none: [Origin; 0];
+    process(source, files, @mutable board, @mutable plan, @mutable none[..], true)
 }
 
 public machine compile_files(
@@ -98,7 +113,28 @@ public machine compile_files(
     board: @mutable |ir|::Circuit,
     plan: @mutable |ir|::Plan
 ) -> Diagnostic {
-    process(source, files, board, plan, false)
+    mutable none: [Origin; 0];
+    process(source, files, board, plan, @mutable none[..], false)
+}
+
+// Publish only after the board and every unused definition have verified.
+public machine compile_with_origins(
+    source: @[u8],
+    files: @|sources|::Files,
+    board: @mutable |ir|::Circuit,
+    plan: @mutable |ir|::Plan,
+    origins: @mutable Origins
+) -> Diagnostic {
+    let result: Diagnostic = process(source, files, board, plan, @mutable origins.items[..], false);
+    match result.code == 0u8 {
+        true -> {
+            origins.count = board.count;
+        },
+        false -> {
+            $origins = Origins { .. };
+        }
+    };
+    result
 }
 
 // There are at most sixteen instance segments in a 32-byte path. A
@@ -109,6 +145,7 @@ machine process(
     files: @|sources|::Files,
     board: @mutable |ir|::Circuit,
     plan: @mutable |ir|::Plan,
+    origins: @mutable [Origin],
     check_only: bool8
 ) -> Diagnostic {
     board.count = 0;
@@ -118,8 +155,8 @@ machine process(
     mutable visited: [bool8; 257];
     let result: Diagnostic = match {
         parsed.code != 0u8 -> Diagnostic { code: parsed.code, file: parsed.file, line: parsed.line },
-        check_only && doc.count > 0 && doc.scopes[0].first == 0 -> roots(source, @doc, board, plan, @mutable visited[..], 1),
-        _ -> roots(source, @doc, board, plan, @mutable visited[..], 0)
+        check_only && doc.count > 0 && doc.scopes[0].first == 0 -> roots(source, @doc, board, plan, origins, @mutable visited[..], 1),
+        _ -> roots(source, @doc, board, plan, origins, @mutable visited[..], 0)
     };
     match result.code != 0u8 {
         true -> {
@@ -138,6 +175,7 @@ machine roots(
     doc: @|design|::Design,
     board: @mutable |ir|::Circuit,
     plan: @mutable |ir|::Plan,
+    origins: @mutable [Origin],
     visited: @mutable [bool8],
     root: u64
 ) -> Diagnostic
@@ -145,16 +183,16 @@ machine roots(
 {
     let result: Diagnostic = match {
         root > doc.count || root >= visited.length || visited[root] -> Diagnostic { .. },
-        root == 0 -> elaborate(source, doc, board, plan, visited, root),
+        root == 0 -> elaborate(source, doc, board, plan, origins, visited, root),
         _ -> {
             mutable scratch: |ir|::Circuit;
             mutable schedule: |ir|::Plan;
-            elaborate(source, doc, @mutable scratch, @mutable schedule, visited, root)
+            elaborate(source, doc, @mutable scratch, @mutable schedule, @mutable origins[..0], visited, root)
         }
     };
     transition {
         result.code != 0u8 || root > doc.count || root >= visited.length -> result,
-        _ -> roots(source, doc, board, plan, visited, root + 1)
+        _ -> roots(source, doc, board, plan, origins, visited, root + 1)
     }
 }
 
@@ -163,6 +201,7 @@ machine elaborate(
     doc: @|design|::Design,
     board: @mutable |ir|::Circuit,
     plan: @mutable |ir|::Plan,
+    origins: @mutable [Origin],
     visited: @mutable [bool8],
     root: u64
 ) -> Diagnostic {
@@ -175,7 +214,7 @@ machine elaborate(
             visited[root] = true;
             stack.frames[0].scope = root;
             stack.frames[0].cursor = doc.scopes[root].first;
-            expand(source, doc, board, @mutable refs[..], @mutable stack, visited, 32768)
+            expand(source, doc, board, origins, @mutable refs[..], @mutable stack, visited, 32768)
         }
     };
     let resolved: Diagnostic = match expanded.code == 0u8 {
@@ -208,6 +247,7 @@ machine expand(
     source: @[u8],
     doc: @|design|::Design,
     board: @mutable |ir|::Circuit,
+    origins: @mutable [Origin],
     refs: @mutable [References],
     stack: @mutable Stack,
     visited: @mutable [bool8],
@@ -243,7 +283,7 @@ machine expand(
                                 false -> 213u8
                             }
                         },
-                        _ -> emit(source, doc, row, board, refs, stack)
+                        _ -> emit(source, doc, row, board, origins, refs, stack)
                     };
                     match code == 0u8 {
                         false -> Diagnostic { code: code, file: row.file, line: row.line },
@@ -255,7 +295,7 @@ machine expand(
     };
     transition {
         result.code != 0u8 || finished || fuel == 0 -> result,
-        _ -> expand(source, doc, board, refs, stack, visited, fuel - 1)
+        _ -> expand(source, doc, board, origins, refs, stack, visited, fuel - 1)
     }
 }
 
@@ -342,6 +382,7 @@ machine emit(
     doc: @|design|::Design,
     row: |design|::Row,
     board: @mutable |ir|::Circuit,
+    origins: @mutable [Origin],
     refs: @mutable [References],
     stack: @mutable Stack
 ) -> u8 {
@@ -360,6 +401,19 @@ machine emit(
                 frame.scope >= doc.scopes.length -> 221u8,
                 !join(frame.prefix, local, @mutable board.nodes[slot].name) -> 218u8,
                 _ -> {
+                    // Keep the declaration even when bind_input redirects diagnostics
+                    // to the call that supplied the port argument.
+                    match slot < origins.length {
+                        true -> {
+                            origins[slot] = Origin {
+                                file: row.file,
+                                line: row.line,
+                                instance_file: frame.file,
+                                instance_line: frame.line
+                            };
+                        },
+                        false -> {}
+                    };
                     board.count = slot + 1;
                     refs[slot].prefix = frame.prefix;
                     refs[slot].file = row.file;

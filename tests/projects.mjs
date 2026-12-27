@@ -5,6 +5,8 @@ import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 
+import {readSignalOrigins} from '../source/distribution/inspector/origins.js';
+
 const cli = resolve(process.argv[2] || 'build/omega-program');
 const work = mkdtempSync(join(tmpdir(), 'fabrica-projects-'));
 const path = name => join(work, name);
@@ -14,8 +16,8 @@ function file(name, contents) {
   return path(name);
 }
 
-function invoke(command, board, expected = 0) {
-  const result = spawnSync(cli, [command, board], {cwd: work});
+function invoke(command, board, expected = 0, ...extra) {
+  const result = spawnSync(cli, [command, board, ...extra], {cwd: work});
   if (result.error) throw result.error;
   assert.equal(result.status, expected, [command, board, result.stderr].join(' '));
   if (expected) assert.equal(result.stdout.length, 0);
@@ -55,6 +57,15 @@ try {
   invoke('build', pin, 1);
   const circuit = invoke('build', root).stdout;
   assert.deepEqual(invoke('build', 'boards/./main.fab').stdout, circuit);
+  const map = readSignalOrigins(invoke('origins', root).stdout);
+  assert.deepEqual(map.files.map(f => f.path), [root, a, b, pin]);
+  assert.equal(map.files[1].source, branch('buf'));
+  for (const [side, owner] of [['left', 1], ['right', 2]]) {
+    const name = side + '.inner.value';
+    assert.deepEqual(map.signals.find(s => s.name === name),
+      {name, file: 3, line: 2, instanceFile: owner, instanceLine: 3});
+  }
+  assert.match(invoke('origins', root, 1, 'extra').stderr.toString(), /unexpected arguments/);
   const same = file('same.fab', [
     component(1),
     branch('buf').split('\r\n').slice(1).join('\n').replace('common.', '').replace('Channel','Left'),
@@ -64,6 +75,7 @@ try {
   assert.deepEqual(invoke('build', same).stdout, circuit);
 
   const saved = file('saved.fabc', circuit);
+  assert.match(invoke('origins', saved, 1).stderr.toString(), /source board/);
   const commands = ['trace', 'omega', 'wasm', 'verilog'];
   const outputs = commands.map(command => invoke(command, root).stdout);
   rmSync(pin);
@@ -74,6 +86,7 @@ try {
   assert.notDeepEqual(invoke('build', root).stdout, circuit);
   file('shared/pin.fab', component(2));
   failure(root, pin, 2, /literal/);
+  assert.match(invoke('origins', root, 1).stderr.toString(), /pin[.]fab:2:.*literal/);
   file('shared/pin.fab', 'signal 1 input');
   failure(root, pin, 1, /library files/);
   file('shared/pin.fab', '# cycle\r\nuse ../parts/left.fab as parent');
@@ -101,7 +114,11 @@ try {
     return 'use leaf'+i+'.fab as leaf'+i;
   });
   const top = lines => file('limit.fab', [...lines, 'instance p leaf0.Pin'].join('\n'));
-  invoke('check', top(leaves.slice(0,63)));
+  const full = top(leaves.slice(0,63));
+  invoke('check', full);
+  assert.equal(readSignalOrigins(invoke('origins', full).stdout).files.length, 64);
+  const wide = file('wide.fab', Array.from({length: 4096}, (_,i) => 's'+i+' 1 input').join('\n'));
+  assert.equal(readSignalOrigins(invoke('origins', wide).stdout).signals.at(-1).line, 4096);
   failure(top(leaves),path('limit.fab'),64,/64 source files/);
   const aliases = Array.from({length:257}, (_,i) => 'use leaf0.fab as leaf'+i);
   invoke('check', top(aliases.slice(0,256)));

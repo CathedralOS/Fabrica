@@ -89,6 +89,29 @@ The delay example produces six nodes in order, `bus`, `first.d`, `first.q`, `sec
 
 [All circuit versions](artifact.md#signal-paths) retain the full dotted names. A saved circuit can be simulated without the source file. [Omega Wire traces](trace.md) carry those same names through the embedded circuit. The viewer reconstructs the instance tree from the paths. Type names, source lines and port visibility are source-level information.
 
+## Signal origins
+
+Run `build/omega-program origins samples/dual_timer/board.fab > build/timer.fso` to inspect a compiled board alongside its sources. The compiler records a declaration and the immediate instance site for each signal, including bound ports. For example, `left.count` and `right.count` share a definition in the timer but point to different lines on the board. Both nested dividers point to the same instance inside the timer. The full name tells you which timer contains each divider.
+
+```js
+const {readSignalOrigins} = require('./source/distribution/inspector/origins.js');
+const {files, signals} = readSignalOrigins(require('node:fs').readFileSync('build/timer.fso'));
+const count = signals.find(s => s.name === 'left.count');
+console.log(files[count.file].path, count.line);
+console.log(files[count.instanceFile].path, count.instanceLine);
+```
+
+**Check the contents before sharing.** The map includes the normalized root path, every imported path and the complete source bytes, even for unused libraries. Absolute paths can identify local directories. The command requires a runnable source board. Saved FAB circuits omit these details. Generate the map and any matching circuit from the same revision. A map alone cannot prove that a separate circuit came from that revision.
+
+The [writer](../../source/platform/inspection/origin.omg) emits the four ASCII bytes `FSO1`, the file count and the signal count, then the files in discovery order (root first) and the signals in circuit order. Counts, lengths, tags and numbers use Omega Wire CompactBinary unsigned integers. Each record starts with its byte length excluding that length field, then era zero and the following tagged fields in order.
+
+| Record | Fields |
+| --- | --- |
+| File | 0 path blob, 1 source blob |
+| Signal | 0 qualified name blob, 1 declaration file, 2 declaration line, 3 immediate instance file, 4 immediate instance line |
+
+File indices start at zero, lines at one. A board-level signal uses zero for both instance fields. The [reader](../../source/distribution/inspector/origins.js) requires UTF-8 text, validates record boundaries, limits, unique paths and names, and checks the source tokens at the reported lines. It treats paths as display text and never opens files.
+
 ## Current limits
 
 A project may include up to 64 files including its root and 256 import declarations. Source paths are limited to 4,096 bytes after normalization. The CLI accepts up to 65,536 bytes per source file and 262,144 bytes across the project. Together the files may define 256 components and contain 12,288 signal, instance and output statements. Each component accepts up to 16 inputs. The expanded board must fit the 4,096-signal limit, including input buffers. Each fully qualified name must fit 32 ASCII bytes including dots. The compiler reports an error for an overlong path.

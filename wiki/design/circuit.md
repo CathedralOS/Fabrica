@@ -66,7 +66,7 @@ Keep authored identities, published circuit identities and execution slots disti
 
 ## Compiler pipeline
 
-Each stage has a declared input and an output that carries the facts its consumers need. Debug origin maps can explain where a signal came from. They cannot supply missing circuit behavior.
+Each stage has a declared input and an output that carries the facts its consumers need. The optional [signal origins](components.md#signal-origins) map links a signal to its declaration and immediate instance. They cannot supply missing circuit behavior.
 
 | Stage | Output | Example diagnostic |
 | --- | --- | --- |
