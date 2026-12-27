@@ -1,6 +1,6 @@
 // Local X runs from the tail spring to the lens. Angles run from +Y to +Z.
 // The same depth test resolves the visible surface and the part under the pointer.
-function createScene(canvas, onPick) {
+function createScene(canvas, onPick, navigation) {
   const ctx = canvas.getContext('2d');
   const surface = document.createElement('canvas');
   const paint = surface.getContext('2d');
@@ -585,10 +585,10 @@ function createScene(canvas, onPick) {
     const usable = max(h - top, 1);
     const gap = Number(!!state.exploded);
     centerY = (height + top * dpr) / 2;
-    focal = 1.85 * max(width, usable * dpr);
-    if (framing) {
+    focal = 1.85 * max(width, usable * dpr) * camera.lens();
+    if (framing === 'all' || tilt === undefined) {
       tilt = 0.415 + clamp((1.4 - w / usable) * 0.63, 0, 0.66);
-      yaw = framing === 'led' ? 1.21 : 0.51;
+      yaw = 0.51;
     }
     const cy = cos(yaw),
       sy = sin(yaw),
@@ -619,7 +619,7 @@ function createScene(canvas, onPick) {
         (extent * Math.abs(ct) * 0.89 + 2.35) / 0.933,
         (extent * Math.abs(st) * 0.89 + 3.05) / 0.933,
       ];
-      camera.place(stage([x, y, z]), focal * max(sx / width, sy / (usable * dpr)), focal / dpr);
+      camera.place(stage([x, y, z]), focal * max(sx / width, sy / (usable * dpr)), focal / dpr, framing === 'all');
     }
     project = (p) => camera.view(stage(p));
     const lamp = model();
@@ -715,6 +715,7 @@ function createScene(canvas, onPick) {
     frame: focusSelection,
     hit,
     pick: onPick,
+    navigation,
   });
   new ResizeObserver(draw).observe(canvas);
   resetView();

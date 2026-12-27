@@ -1,6 +1,6 @@
 // Perspective camera in a Y-up stage. The view axis points down local -Z.
 // Keep a pivot distance so orbit and free navigation share the same pose.
-function createInspectorCamera(canvas, { changed, frame, hit, pick }) {
+function createInspectorCamera(canvas, { changed, frame, hit, pick, navigation = () => {} }) {
   const { sin, cos, hypot, exp, min, max } = Math;
   let eye, right, up, back, distance, yaw, pitch, focal;
   function orient() {
@@ -12,12 +12,12 @@ function createInspectorCamera(canvas, { changed, frame, hit, pick }) {
     up = [-s * t, h, c * t];
     back = [-s * h, -t, c * h];
   }
-  function place(center, range, lens) {
-    yaw = pitch = 0;
+  function place(center, range, lens, reset = true) {
+    if (reset) yaw = pitch = 0;
     orient();
     distance = range;
     focal = lens;
-    eye = [center[0], center[1], center[2] + range];
+    eye = center.map((value, i) => value + back[i] * range);
   }
   function view(point) {
     const x = point[0] - eye[0],
@@ -55,7 +55,18 @@ function createInspectorCamera(canvas, { changed, frame, hit, pick }) {
 
   const pointers = new Map(),
     keys = new Set();
-  let mode, moved, animation, previous;
+  let mode, moved, animation, previous, locked;
+  let speed = 1, lensScale = 1;
+  function report() {
+    navigation(mode === 'look', speed, keys);
+  }
+  function endLook() {
+    stop();
+    if (lensScale !== 1) {
+      lensScale = 1;
+      changed();
+    }
+  }
   const active = () =>
     canvas.clientWidth &&
     canvas.clientHeight &&
@@ -69,44 +80,70 @@ function createInspectorCamera(canvas, { changed, frame, hit, pick }) {
   }
   function fly(now) {
     if (mode !== 'look' || !active() || !keys.size) return stop();
-    const step = min(0.08, (now - previous) / 1000) * distance * 0.53;
+    const elapsed = max(0, min(0.08, (now - previous) / 1000));
+    const step = elapsed * distance * 0.53 * speed;
     previous = now;
     const axis = (positive, negative) => Number(keys.has(positive)) - Number(keys.has(negative));
     const x = axis('d', 'a'),
       y = axis('e', 'q'),
-      z = axis('s', 'w');
-    const amount = step / max(1, hypot(x, y, z));
-    move(x * amount, 0, z * amount);
+      z = axis('s', 'w'),
+      local = axis('r', 'f');
+    const amount = step / max(1, hypot(x, y, z, local));
+    move(x * amount, local * amount, z * amount);
+    lensScale = min(4, max(0.25, lensScale * exp(axis('c', 'z') * elapsed)));
     eye[1] += y * amount;
     changed();
     animation = requestAnimationFrame(fly);
   }
+  const aliases = new Map([
+    ['ArrowUp', 'w'], ['ArrowDown', 's'], ['ArrowLeft', 'a'], ['ArrowRight', 'd'],
+    ['PageUp', 'e'], ['PageDown', 'q'], ['Numpad8', 'w'], ['Numpad2', 's'],
+    ['Numpad4', 'a'], ['Numpad6', 'd'], ['Numpad9', 'e'], ['Numpad7', 'q'],
+    ['Numpad1', 'z'], ['Numpad3', 'c'],
+  ]);
+  const binding = (e) => aliases.get(e.code) || e.key.toLowerCase();
   window.addEventListener('keydown', (e) => {
     if (!active() || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
-    const key = e.key.toLowerCase();
+    const key = binding(e);
     if (
-      key === 'f' &&
+      key === 'f' && mode !== 'look' &&
       (canvas.matches(':hover, :focus') || document.activeElement?.matches('[role="treeitem"]'))
     ) {
       e.preventDefault();
       if (!e.repeat) frame();
-    } else if (mode === 'look' && ['a', 's', 'd', 'w', 'q', 'e'].includes(key)) {
+    } else if (mode === 'look' && ['a', 's', 'd', 'w', 'q', 'e', 'r', 'f', 'z', 'c'].includes(key)) {
       e.preventDefault();
       keys.add(key);
+      if (!e.repeat) report();
       if (!animation) {
         previous = performance.now();
         animation = requestAnimationFrame(fly);
       }
     }
   });
-  window.addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
+  window.addEventListener('keyup', (e) => {
+    if (keys.delete(binding(e))) report();
+  });
   function cancel() {
-    stop();
     mode = null;
+    endLook();
+    report();
+    if (document.pointerLockElement === canvas) document.exitPointerLock();
     for (const id of pointers.keys()) if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
     pointers.clear();
     canvas.style.cursor = 'grab';
   }
+  // Pointer lock makes continuous mouse look possible at screen edges.
+  // Embedded previews may deny it. Pointer capture still supports dragging.
+  document.addEventListener('pointerlockchange', () => {
+    if (document.pointerLockElement === canvas) {
+      locked = true;
+      if (!pointers.size) document.exitPointerLock();
+    } else if (locked) {
+      locked = false;
+      cancel();
+    }
+  });
   window.addEventListener('blur', cancel);
   document.addEventListener('visibilitychange', cancel);
   new ResizeObserver(() => {
@@ -131,6 +168,14 @@ function createInspectorCamera(canvas, { changed, frame, hit, pick }) {
     else if (e.button === 1) mode = 'pan';
     else if (e.button === 2) mode = e.altKey ? 'dolly' : 'look';
     else mode = e.altKey ? 'orbit' : 'walk';
+    if (mode === 'look' && e.pointerType === 'mouse' && canvas.requestPointerLock) {
+      try {
+        canvas.requestPointerLock()?.catch(() => {});
+      } catch {
+        // Fall back to capture in restricted frames.
+      }
+    }
+    report();
   });
   canvas.addEventListener('pointermove', (e) => {
     const p = pointers.get(e.pointerId);
@@ -144,8 +189,19 @@ function createInspectorCamera(canvas, { changed, frame, hit, pick }) {
       dolly(old / separation());
       return;
     }
-    const dx = e.clientX - p.clientX,
-      dy = e.clientY - p.clientY;
+    // Additional buttons on the same pointer produce pointermove events.
+    if (e.pointerType === 'mouse' && !e.altKey && e.buttons) {
+      const next = e.buttons & 4 || (e.buttons & 3) === 3 ? 'pan' : e.buttons & 2 ? 'look' : 'walk';
+      if (next !== mode) {
+        if (mode === 'look') endLook();
+        mode = next;
+        moved = true;
+        report();
+      }
+    }
+    const relative = document.pointerLockElement === canvas;
+    const dx = relative ? e.movementX : e.clientX - p.clientX,
+      dy = relative ? e.movementY : e.clientY - p.clientY;
     if (!moved && hypot(dx, dy) < 4 && e.buttons === 1) return;
     moved = true;
     canvas.style.cursor = 'grabbing';
@@ -164,15 +220,19 @@ function createInspectorCamera(canvas, { changed, frame, hit, pick }) {
   });
   for (const event of ['pointercancel', 'lostpointercapture'])
     canvas.addEventListener(event, (e) => {
+      if (event === 'lostpointercapture' && document.pointerLockElement === canvas) return;
       if (pointers.has(e.pointerId)) cancel();
     });
   canvas.addEventListener(
     'wheel',
     (e) => {
       e.preventDefault();
-      if (eye) dolly(exp(e.deltaY * (e.deltaMode ? 0.035 : 0.0015)));
+      if (mode === 'look') {
+        speed = min(8, max(0.125, speed * 2 ** (-Math.sign(e.deltaY) / 2)));
+        report();
+      } else if (eye) dolly(exp(e.deltaY * (e.deltaMode ? 0.035 : 0.0015)));
     },
     { passive: false },
   );
-  return { place, view, cancel };
+  return { place, view, cancel, lens: () => lensScale };
 }
