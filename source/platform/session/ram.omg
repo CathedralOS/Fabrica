@@ -1,0 +1,158 @@
+// Follow one RAM output or stored word from power-on. Only the selected
+// bank needs write history, independent of how long the replay runs.
+use {fabrica_circuit}/circuit.omg as ir;
+use {fabrica_simulation}/simulation.omg as sim;
+use session.omg;
+
+public data Query [copy] {
+    signal: u64;
+    edge: u64;
+    before: bool8;
+    stored: bool8;
+    address: u64;
+}
+
+public data Origin [copy] {
+    valid: bool8;
+    value: u64;
+    data_signal: u64;
+    address: u64;
+    read: bool8;
+    read_edge: u64;
+    written: bool8;
+    write_edge: u64;
+}
+
+public machine valid(
+    board: @|ir|::Circuit,
+    query: Query
+) -> bool8 {
+    let i: u64 = query.signal;
+    let depth: u64 = match i < board.count && i < board.nodes.length {
+        true -> |ir|::ram_depth(board, board.nodes[i]),
+        false -> 0
+    };
+    let address_ok: bool8 = query.address < depth && (query.stored || query.address == 0);
+    address_ok && query.edge < 4294967295
+}
+
+public machine explain(
+    board: @|ir|::Circuit,
+    plan: @|ir|::Plan,
+    media: @[u8],
+    inputs: @|session|::Inputs,
+    query: Query
+) -> Origin {
+    mutable replay: |session|::Replay;
+    // Zero means untouched. Store edge + 1 so a write at edge zero
+    // remains distinguishable even when the written value was zero.
+    mutable writers: [u32; 65536];
+    let completed: u64 = match query.before {
+        true -> query.edge,
+        false -> query.edge +| 1
+    };
+    let i: u64 = query.signal;
+    let ready: bool8 = valid(board, query) && inputs.count <= inputs.events.length && |sim|::initialize(board, plan, media, @mutable replay.state);
+    let result: Origin = match {
+        !ready || i >= board.nodes.length || i >= plan.ram_base.length -> Origin { .. },
+        _ -> {
+            let bank: |ir|::Node = board.nodes[i];
+            let ok: bool8 = scan(board, plan, media, inputs, @mutable replay, bank, @mutable writers[..], query.stored, completed);
+            match ok {
+                true -> observe(@replay.state, bank, plan.ram_base[i], @writers[..], query),
+                false -> Origin { .. }
+            }
+        }
+    };
+    result
+}
+
+machine scan(
+    board: @|ir|::Circuit,
+    plan: @|ir|::Plan,
+    media: @[u8],
+    inputs: @|session|::Inputs,
+    replay: @mutable |session|::Replay,
+    bank: |ir|::Node,
+    writers: @mutable [u32],
+    stored: bool8,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+{
+    let advanced: bool8 = remaining > 0 && |session|::replay_step(board, plan, media, inputs, replay);
+    // A synchronous read samples the old word. Exclude the final
+    // write only when tracing the output that this read produced.
+    let include: bool8 = advanced && (stored || remaining > 1);
+    let recorded: bool8 = match include {
+        true -> record(@replay.state, bank, writers),
+        false -> true
+    };
+    transition {
+        remaining == 0 -> true,
+        !advanced || !recorded -> false,
+        _ -> scan(board, plan, media, inputs, replay, bank, writers, stored, remaining - 1)
+    }
+}
+
+machine record(
+    state: @|sim|::State,
+    bank: |ir|::Node,
+    writers: @mutable [u32]
+) -> bool8 {
+    let recorded: bool8 = match {
+        bank.d >= state.before.length || bank.b >= state.before.length -> false,
+        state.before[bank.d] == 0 -> true,
+        _ -> {
+            let address: u64 = state.before[bank.b];
+            match address < writers.length && state.edge <= 4294967295 {
+                true -> {
+                    writers[address] = state.edge as u32;
+                    true
+                },
+                false -> false
+            }
+        }
+    };
+    recorded
+}
+
+machine observe(
+    state: @|sim|::State,
+    bank: |ir|::Node,
+    base: u64,
+    writers: @[u32],
+    query: Query
+) -> Origin {
+    let read: bool8 = !query.stored && state.edge > 0;
+    let has_address: bool8 = read && bank.a < state.before.length;
+    let address: u64 = match has_address {
+        true -> state.before[bank.a],
+        false -> query.address
+    };
+    let word: u64 = base +| address;
+    let result: Origin = match {
+        address >= writers.length || word >= state.ram.length || query.signal >= state.values.length -> Origin { .. },
+        _ -> {
+            let last: u64 = writers[address] as u64;
+            let value: u64 = match query.stored {
+                true -> state.ram[word] as u64,
+                false -> state.values[query.signal]
+            };
+            Origin {
+                valid: true,
+                value: value,
+                data_signal: bank.c,
+                address: address,
+                read: read,
+                read_edge: match read {
+                    true -> state.edge -| 1,
+                    false -> 0
+                },
+                written: last > 0,
+                write_edge: last -| 1
+            }
+        }
+    };
+    result
+}

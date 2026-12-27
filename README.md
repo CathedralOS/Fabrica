@@ -107,6 +107,8 @@ $fabrica verilog build/counter.fabc > build/counter.sv
 $fabrica wasm build/counter.fabc > build/counter.wasm
 ```
 
+To [trace a RAM value](wiki/design/trace.md#trace-a-ram-value) from power-on, run `$fabrica ram samples/handheld/board.fab screen 16 after --address 2 --rom samples/handheld/program.rom`. This identifies the CPU signal and edge that wrote the first lit pixels.
+
 The compiler expands [nested components](wiki/design/components.md) into single-clock circuits with up to 4,096 named 1–32 bit signals, registers, [wrapping multiplication](wiki/design/artifact.md#multiply-two-signals), [bit slicing and concatenation](wiki/design/artifact.md#split-and-join-a-bus), up to 64 KiB of asynchronous ROM and up to 262,144 words of synchronous RAM across banks of up to 65,536 words each. The browser can replay edits or continue executing a verified WebAssembly module with [live inputs](source/distribution/viewer/README.md#live-mode). The [cartridge example](samples/cartridge_boot/) is a small custom computer. Multiple clocks, component parameters and console-scale hardware remain open work.
 
 ## Verify a build

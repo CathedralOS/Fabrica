@@ -338,6 +338,31 @@ try {
   assert.deepEqual(banks.edges.map(e => e.after[banks.panel.signal]), [0, 165, 0, 90, 165, 165, 165, 165]);
   compareWasm(ramFile, ...writes);
 
+  // A saved circuit uses the same signal names and input log as the source.
+  // Future events remain in the log while inspecting an earlier edge.
+  const bankDrives = writes.slice(2, -4);
+  const explain = (...args) => run('ram', ...args).toString().trim();
+  for (const source of [ram, ramFile]) {
+    assert.equal(explain(source, 'memory_a', 0, 'before', ...bankDrives), 'memory_a = 0, initial zero');
+    assert.equal(explain(source, 'memory_a', 0, 'after', ...bankDrives), 'memory_a[3] = 0, read at edge 0, initial zero');
+    assert.equal(explain(source, 'memory_a', 0, 'after', '--address', 3, ...bankDrives),
+      'memory_a[3] = 165, written by bus_data at edge 0');
+    assert.equal(explain(source, 'memory_b', 3, 'before', ...bankDrives),
+      'memory_b[3] = 0, read at edge 2, initial zero');
+    assert.equal(explain(source, 'memory_b', 3, 'after', ...bankDrives),
+      'memory_b[3] = 90, read at edge 3, written by bus_data at edge 2');
+    assert.equal(explain(source, 'memory_a', 3, 'after', ...bankDrives, '--set', 0, 'bus_data', 0),
+      'memory_a[3] = 0, read at edge 3, written by bus_data at edge 0');
+  }
+  const query = ['memory_a', 1, 'after'];
+  for (const args of [
+    ['missing', 0, 'before'], ['bus_read', 0, 'after'], ['memory_a', 4294967295, 'after'],
+    ['memory_a', 1, 'wrong'], ['memory_a', 1], [...query, '--address'], [...query, '--address', 16],
+    [...query, '--address', 0, '--address', 0], [...query, '--edges', 4], [...query, '--set', 0, 'bus_read', 16],
+    [...query, '--rom', rom], [...query, '--set', 1, 'memory_a', 0]
+  ]) reject('ram', ram, ...args);
+  reject('trace', ram, '--address', 1);
+
   // Exercise the last word of a 4,096-word bank with a 32-bit data bus.
   // The write address comes from a register updated on the very same edge.
   const full = file('full.fab', [
@@ -350,6 +375,8 @@ try {
   assert.deepEqual(words.edges.slice(0, 3).map(e => e.after[4]), [0, 4294967295, 2147483648]);
   assert.equal(words.edges[2].after[5], 4294967295);
   compareWasm(full, ...changes);
+  assert.equal(explain(full, 'mem', 2, 'before', ...changes.slice(2)),
+    'mem[4095] = 4294967295, read at edge 1, written by data at edge 0');
 
   // The panel describes the display mapping only. A framebuffer uses the
   // same recorded writes as a RAM inspector, independent of the read port.
@@ -359,6 +386,11 @@ try {
   const display = ['--framebuffer', 'screen', 16, 16];
   const built = file('handheld.fabc', run('build', handheld));
   const draw = trace(built, ...config, ...display);
+  reject('ram', built, 'screen', 255, 'after');
+  assert.equal(explain(built, 'screen', 255, 'after', ...config.slice(2)),
+    'screen[2] = 28, read at edge 255, written by cpu.a at edge 16');
+  assert.equal(explain(built, 'screen', 255, 'after', ...config.slice(2), '--address', 2),
+    'screen[2] = 227, written by cpu.a at edge 255');
   const signal = name => draw.nodes.findIndex(n => n.name === name);
   assert.deepEqual(draw.panel, {signal: signal('screen'), width: 16, height: 16});
   assert.deepEqual(draw.edges, trace(handheld, ...config).edges);
