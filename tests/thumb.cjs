@@ -33,14 +33,16 @@ const stack = pointer => [pointer & 0xffff, pointer >>> 16, 0x001b, 0x0800];
 assert.deepEqual(pixels, splash);
 assert.deepEqual(words.slice(0, 38400), splash);
 assert.equal(words.length, 65536 + 16384);
-assert.deepEqual(words.slice(65536, 65538), [0xa55a, 0x5aa5]);
+assert.deepEqual(words.slice(65536, 65539), [0xa55a, 0x5aa5, 0]);
 assert.deepEqual(words.slice(-6, -2), stack(splashEnd));
 assert.deepEqual(words.slice(-2), [0x5aa5, 0xa55a]);
 const key = edges.find(row => row.before[id.action] && row.before[id['cpu.load']] && row.before[id.at_keys]);
 assert.equal(key.edge, 478018);
 assert.equal(key.before[id['cpu.pc']], 0x08000030);
 assert.equal(key.before[id.right], 1);
-assert.equal(key.after[id['cpu.r4']], 0x3ee);
+assert.equal(key.before[id['cpu.byte']], 1);
+assert.equal(key.before[id.read_data], 0x3ee);
+assert.equal(key.after[id['cpu.r4']], 0xee);
 
 // Follow the cartridge listing in order. Word transfers hold the PC
 // through their first beat, and branches change it on the final beat.
@@ -60,7 +62,7 @@ function instruction(offset, next = offset + 2) {
 // TST sets Z without losing the direction bit needed by the drawing loop.
 const test = instruction(0x32);
 assert.equal(test.after[id['cpu.z']], 1);
-assert.equal(test.after[id['cpu.r4']], 0x3ee);
+assert.equal(test.after[id['cpu.r4']], 0xee);
 assert.equal(instruction(0x38).after[id['cpu.r6']], 0x8000);
 assert.equal(instruction(0x40).after[id['cpu.r7']], 0x421);
 
@@ -203,6 +205,62 @@ async function save(page) {
   return readFileSync(await download.path());
 }
 
+async function checkByteAccess(page, startup) {
+  // Both STRBs read the old word first. Each signed load also waits
+  // one clock, then selects its lane and extends the sign into r3.
+  for (const [edge, offset, byte, load] of [
+    [33, 5, 1, 0], [36, 4, 1, 0], [38, 5, 1, 1], [43, 4, 0, 1]
+  ]) {
+    for (const ready of [0, 1]) {
+      const {before, after} = startup[edge - 1 + ready];
+      assert.equal(before[id['cpu.address']], 0x03000000 + offset);
+      assert.equal(before[id['work.index']], 2);
+      assert.equal(before[id['cpu.byte']], byte);
+      assert.equal(before[id['cpu.load']], load);
+      assert.equal(before[id['cpu.store']], 1 - load);
+      assert.equal(before[id.ready], ready);
+      assert.equal(before[id['work.write']], load ? 0 : ready);
+      assert.equal(after[id.pc], before[id.pc] + 2 * ready);
+      if (!ready) assert.equal(after[id['cpu.r3']], before[id['cpu.r3']]);
+    }
+  }
+  assert.equal(startup[33].before[id['cpu.data']], 0x8080);
+  assert.equal(startup[33].before[id['work_data.merged']], 0x8000);
+  assert.equal(startup[36].before[id['cpu.data']], 0x7f7f);
+  assert.equal(startup[36].before[id['work_data.merged']], 0x807f);
+  for (const edge of [38, 43]) assert.equal(startup[edge].before[id.read_data], 0x807f);
+  assert.equal(startup[38].after[id['cpu.r3']], 0xffffff80);
+  assert.equal(startup[43].after[id['cpu.r3']], 0xffff807f);
+  assert.equal(startup[49].before[id['cpu.byte']], 0);
+  assert.equal(startup[49].before[id['work.write']], 1);
+  assert.equal(startup[49].before[id['work_data.merged']], 0);
+
+  // Run the embedded engine to the first byte access. Inspect both
+  // phases of each write independently of the downloaded trace.
+  await page.click('#breakpoint');
+  await page.fill('#bpSignal', 'cpu.byte');
+  await page.selectOption('#bpPhase', 'before');
+  await page.selectOption('#bpKind', 'rise');
+  await page.click('#bpSet');
+  await page.click('#play');
+  await page.waitForFunction(() => document.getElementById('cursor').textContent === '32');
+  await page.click('#ram');
+  await page.selectOption('#bank', {label: 'work.value'});
+  const word = () => page.textContent('[data-address="2"] output');
+  let current = 32;
+  for (const [edge, before, after] of [
+    [33, '0x0000', '0x8000'], [36, '0x8000', '0x807F'], [49, '0x807F', '0x0000']
+  ]) {
+    for (; current < edge; current++) await page.click('#next');
+    assert.equal(await page.textContent('#cursor'), String(edge));
+    await page.click('#before');
+    assert.equal(await word(), before);
+    await page.click('#after');
+    assert.equal(await word(), after);
+  }
+  await page.click('#display');
+}
+
 async function check(page) {
   await page.setContent(playback);
   await panel(page, splash);
@@ -248,11 +306,13 @@ async function check(page) {
   assert.ok((await save(page)).equals(bytes));
   await page.goto('about:blank');
   await page.setContent(live);
-  assert.ok(embedded(live, 'trace').equals(execFileSync(cli, ['trace', 'samples/thumb/board.fab',
+  const startup = embedded(live, 'trace');
+  assert.ok(startup.equals(execFileSync(cli, ['trace', 'samples/thumb/board.fab',
     '--rom', 'samples/thumb/program.rom', '--raster', 'screen.color', 'screen.dot', 'screen.line',
     'sample', '240', '160', '--edges', '256'])));
   await page.click('#startLive');
   assert.equal(await page.inputValue('#liveRate'), '0');
+  await checkByteAccess(page, readTrace(startup).edges);
   await page.click('#breakpoint');
   await page.fill('#bpSignal', 'screen.vblank');
   await page.selectOption('#bpPhase', 'after');

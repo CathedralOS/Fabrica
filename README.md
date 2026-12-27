@@ -12,7 +12,7 @@ On **x86-64 Linux**, install [Omega](https://github.com/CathedralOS/Omega/blob/m
 make demo
 ```
 
-Open **`build/thumb.html`** in a current browser. Choose **Live mode** and **Run**. The [Thumb cartridge](samples/thumb/README.md) [checks both ends of work RAM](samples/thumb/README.md#check-work-ram-at-startup), fills video RAM and turns on the LCD. Press **X** when the prompt appears to switch pictures. Hold **D** as you press **X** to draw the next picture in grayscale. Each file contains the circuit evaluator or playback data it needs and works offline.
+Open **`build/thumb.html`** in a current browser. Choose **Live mode** and **Run**. The [Thumb cartridge](samples/thumb/README.md) [checks both ends of work RAM](samples/thumb/README.md#check-work-ram-at-startup), [tests byte writes](samples/thumb/README.md#watch-a-byte-write), fills video RAM and turns on the LCD. Press **X** when the prompt appears to switch pictures. Hold **D** as you press **X** to draw the next picture in grayscale. Each file contains the circuit evaluator or playback data it needs and works offline.
 
 Open **`build/thumb_key.html`** to start with the picture already on screen. [Follow the keypad load](samples/thumb/README.md#trace-one-key-press) through two calls, [inspect the saved registers in work RAM](samples/thumb/README.md#follow-the-two-returns), then [pause halfway through a four-pixel store](samples/thumb/README.md#inspect-a-four-pixel-store).
 
