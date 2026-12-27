@@ -93,12 +93,13 @@ Run `build/omega-program check library/timing/timer.fab` to check a library by i
 
 ## Run another circuit
 
-`make` builds the CLI at `build/omega-program`. Each command accepts [text source or a saved FAB1, FAB2, FAB3 or FAB4 circuit](wiki/design/artifact.md). Diagnostics go to standard error. Redirect standard output to save a result.
+`make` builds the CLI at `build/omega-program`. Commands accept [text source or a saved FAB1, FAB2, FAB3 or FAB4 circuit](wiki/design/artifact.md). The optional [signal origins](wiki/design/components.md#signal-origins) export requires a source board and includes all imported source files and paths. Diagnostics go to standard error. Redirect standard output to save a result.
 
 ```sh
 fabrica=build/omega-program
 $fabrica check samples/counter/counter.fab
 $fabrica build samples/counter/counter.fab > build/counter.fabc
+$fabrica origins samples/counter/counter.fab > build/counter.fso
 $fabrica trace build/counter.fabc --edges 32 --set 8 reset 1 --set 9 reset 0 > build/counter.ftrace
 $fabrica trace build/counter.fabc --viewer source/distribution/viewer/index.html > build/counter.html
 $fabrica omega build/counter.fabc > build/counter.omg

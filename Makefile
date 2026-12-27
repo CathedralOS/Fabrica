@@ -288,6 +288,7 @@ test: all cartridges
 	node tests/scroll.mjs $(FABRICA)
 	node tests/life.mjs $(FABRICA)
 	node tests/projects.mjs $(FABRICA)
+	node tests/origins.cjs $(FABRICA)
 	@set -e; for package in $(PACKAGES); do \
 	    echo "Testing $$package"; \
 	    "$(OMEGA)" build --compare-tests --target linux_x86_64 --build-dir "build/tests/$$package" "source/$$package/build.omg"; \
