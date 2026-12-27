@@ -55,7 +55,7 @@ build/scenario-host < build/counter/verify/check.psi
 echo $?
 ```
 
-To build just the executable, use `make scenario-host OMEGA_REPO=/path/to/Omega`. Supply one complete Psi program on standard input, then close the stream. The host uses the contained Linux program entry, the interpreter's default load limits, up to 16,384 identities and a 1 MiB declaration buffer. It supplies no arguments or service providers. The first interpreter event ends the run. Only a normal unit return succeeds. The default provider passes the 32-edge check. The same verifier with the Disabled provider must trap when the expected reset is absent.
+To build just the executable, use `make scenario-host OMEGA_REPO=/path/to/Omega`. Supply one complete Psi program on standard input, then close the stream. The host uses the contained Linux program entry, the interpreter's default load limits, up to 16,384 identities and a 1 MiB declaration buffer. It supplies no arguments or service providers to the guest. The host reads its own options and writes its own diagnostics. The first interpreter event ends the run. Only a normal unit return succeeds. The default provider passes the 32-edge check. The same verifier with the Disabled provider must trap when the expected reset is absent.
 
 | Exit | Meaning |
 | ---: | --- |
@@ -66,10 +66,26 @@ To build just the executable, use `make scenario-host OMEGA_REPO=/path/to/Omega`
 | 4 | No entry for this target. |
 | 5 | Interpreter refused the launch or synchronization. |
 | 6 | Guest crashed. |
-| 7 | Guest exhausted the 10 million unit work budget. |
+| 7 | Guest exhausted the configured work budget. |
 | 8 | Interpreter operation unavailable. |
 | 9 | Unexpected completion, request or other event. |
 | 10 | Malformed execution. |
+| 11 | Invalid host options. |
+
+A successful run is silent. On failure the host writes one line to standard error and leaves standard output empty. A crash reports its cause and, when an active frame exists, the Psi machine and block. To investigate the Disabled provider, inspect the same artifact with the matching Omega CLI.
+
+```sh
+build/scenario-host < build/counter/disabled.psi
+omega psi inspect --artifact build/counter/disabled.psi | grep 'kind=Crash'
+```
+
+Find the terminator with the reported machine and block IDs. These IDs belong to one build and can change on recompilation. The host copies them before releasing the interpreter and does not infer a source path or line number.
+
+Use `--psi-work-budget` to reproduce an execution limit. The default is 10,000,000 work units. The option accepts one positive decimal `u64` of up to 20 digits. Invalid options fail before the host reads standard input. The limit applies to the entire guest run. An exhausted budget reports the work used, units remaining, cost of the refused charge, schedule marker and operation or edge ID.
+
+```sh
+build/scenario-host --psi-work-budget 1 < build/flashlight/verify/check.psi
+```
 
 The [tests](../../source/platform/scenario-host/check/run.sh) compile additional guests after the host is built. A guest requesting process exit with status zero must produce status 5. The host has that authority and never passes it to a guest. Other tests exercise a deliberate trap, budget exhaustion, truncation and both sides of the input limit. Use trusted builds for this experiment. The work meter covers guest execution and places no deadline on reading the stream or loading the artifact.
 
