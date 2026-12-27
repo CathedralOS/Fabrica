@@ -25,6 +25,7 @@ const sources = [
   'readings/reading.omg',
   '../../source/electrical/contacts.omg',
   'verify.omg',
+  'replay.omg',
   'housing.omg',
   '../../source/geometry/turning.omg',
 ].map((file) => ({ file, text: read(file) }));
@@ -49,7 +50,7 @@ process.stdout.write(
     .replace('@origins', () => map.toString('base64'))
     .replace('@schematics', () => read('schematics.js'))
     .replace('@scene', () => read('scene.js'))
-    .replace('@workbench', () => read('workbench.js'))
+    .replace('@workbench', () => read('replay.js') + '\n' + read('workbench.js'))
     .replace('@catalog', () => catalog.toString('base64'))
     .replace('@device', module('browser/out/flashlight.wasm'))
     .replace('@direct', module('direct.wasm'))

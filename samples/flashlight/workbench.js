@@ -4,7 +4,6 @@ function start(deviceBytes, directBytes, catalogBytes, originBytes) {
     $(id).textContent = value;
   };
   const hex = (n) => '0x' + n.toString(16).padStart(2, '0').toUpperCase();
-  const edges = [];
   const decode = (bytes) => Uint8Array.from(atob(bytes), (ch) => ch.charCodeAt(0));
   const { components, properties } = readInspectionCatalog(decode(catalogBytes));
   const origins = readSignalOrigins(decode(originBytes));
@@ -42,12 +41,9 @@ function start(deviceBytes, directBytes, catalogBytes, originBytes) {
   });
   let locked = false,
     notice = '';
-  let cursor = -1,
-    timer,
-    advance,
-    read,
-    direct,
-    signals;
+  let session, timer;
+  // Do not let a slow file read replace an intervening user action.
+  let request = 0;
 
   function load(bytes) {
     const module = new WebAssembly.Module(decode(bytes));
@@ -63,59 +59,40 @@ function start(deviceBytes, directBytes, catalogBytes, originBytes) {
   function fail(message) {
     pause();
     locked = true;
-    for (const id of ['step', 'play', 'restart']) $(id).disabled = true;
+    for (const id of ['step', 'play', 'restart', 'openReplay']) $(id).disabled = true;
     $('status').classList.add('failed');
     text('status', 'Check failed');
     $('error').hidden = false;
     text('error', message);
-    if (edges[cursor]) render();
+    if (session?.current) render();
   }
 
-  // Commit only when both compilers agree. Restore the selected edge's
-  // two registers before stepping so a new event can fork the recording.
-  function commit(changes, restart = false) {
+  function replayMessage(message, error = false) {
+    $('replayStatus').toggleAttribute('data-error', error);
+    text('replayStatus', message);
+  }
+
+  function change(action) {
     if (locked) return;
+    request++;
     notice = '';
-    const previous = restart ? undefined : edges[cursor];
-    const tick = (previous?.tick ?? 0) + 1;
-    const inputs = { ...previous?.inputs, ...changes };
-    const { cellA, cellB, switchOn, image } = inputs;
-    const prior = previous?.values.controller;
-    const retained = prior ? prior.pc | (prior.pin << 2) : 0;
-    let word, values;
+    replayMessage('');
     try {
-      word = advance(retained, cellA, cellB, +switchOn, image);
-      if (word < 0 || word > 255) return fail('The device rejected this edge.');
-      values = readProperties(properties, (selector) => read(selector, word, cellA, cellB, +switchOn, image));
-      signals.set([values.supply.powered, image, retained & 3, retained >> 2]);
-      direct.step();
-      const [power, , pc, pin, led, reset] = signals;
-      // Keep the independent circuit comparison against the original word
-      // even if a property descriptor points to a different valid selector.
-      const observed = pc | (pin << 2) | (led << 3) | (power << 4) | (reset << 7);
-      if (observed !== (word & 0x9f)) return fail('Controller mismatch at edge ' + tick);
-      const controller = values.controller;
-      const inputsMatch =
-        values.cellA.position === cellA && values.cellB.position === cellB &&
-        values.firmware.image === image && values.switch.closed === +switchOn;
-      const outputsMatch =
-        pc === controller.pc && pin === controller.pin && led === values.led.lit &&
-        reset === controller.reset && power === values.supply.powered;
-      const registersMatch =
-        values.pcRegister.pc === pc && values.pinRegister.pin === pin && values.pcRegister.reset === reset;
-      if (!inputsMatch || !outputsMatch || !registersMatch) return fail('Property mismatch at edge ' + tick);
+      action();
     } catch (error) {
-      return fail('Observation failed at edge ' + tick + '. ' + error.message);
+      if (!(error instanceof RangeError)) return fail(error.message);
+      pause();
+      $('recording').hidden = false;
+      $('replay').setAttribute('aria-expanded', true);
+      replayMessage(error.message, true);
+      return render();
     }
-    cursor = restart ? 0 : cursor + 1;
-    edges.length = cursor;
-    edges.push({ inputs, values, executed: retained & 3, tick });
     text('status', 'Wasm outputs agree');
-    if (edges.length > 4096) {
-      edges.shift();
-      --cursor;
-    }
     render();
+  }
+
+  function commit(changes) {
+    change(() => session.step(changes));
   }
 
   function select(id, reveal = true) {
@@ -126,7 +103,7 @@ function start(deviceBytes, directBytes, catalogBytes, originBytes) {
 
   function pick(id) {
     select(id);
-    if (id === 'switch') dispatch('power', !edges[cursor].inputs.switchOn);
+    if (id === 'switch') dispatch('power', !session.current.inputs.switchOn);
   }
 
   function dispatch(command, value) {
@@ -152,7 +129,7 @@ function start(deviceBytes, directBytes, catalogBytes, originBytes) {
   }
 
   function render() {
-    const edge = edges[cursor];
+    const edge = session.current;
     if (!edge) return;
     const state = flashlightObservation(edge, programs, notice);
     const { cellA, cellB, switchOn, powered, lit } = state;
@@ -169,11 +146,11 @@ function start(deviceBytes, directBytes, catalogBytes, originBytes) {
     outline.select(view.selected);
     details(parts.get(view.selected), state, locked);
     if (!$('diagram').hidden) diagram.update(view.selected, state);
-    text('tick', edge.tick + ' / ' + edges.at(-1).tick);
-    $('seek').max = edges.length;
-    $('seek').value = cursor + 1;
-    $('back').disabled = !cursor;
-    const latest = cursor === edges.length - 1;
+    text('tick', edge.tick + ' / ' + session.latest.tick);
+    $('seek').max = session.length;
+    $('seek').value = session.cursor + 1;
+    $('back').disabled = !session.cursor;
+    const latest = session.cursor === session.length - 1;
     $('latest').disabled = latest;
     $('replayHint').hidden = latest;
     $('seek').setAttribute('aria-valuetext', 'Step ' + edge.tick);
@@ -181,13 +158,15 @@ function start(deviceBytes, directBytes, catalogBytes, originBytes) {
 
   function seek(index) {
     pause();
-    cursor = index;
+    request++;
+    session.seek(index);
     render();
   }
   function next() {
-    if (cursor + 1 === edges.length) commit({});
+    if (session.cursor + 1 === session.length) commit({});
     else {
-      ++cursor;
+      request++;
+      session.seek(session.cursor + 1);
       render();
     }
   }
@@ -195,19 +174,17 @@ function start(deviceBytes, directBytes, catalogBytes, originBytes) {
     pause();
     $('recording').hidden = !open;
     $('replay').setAttribute('aria-expanded', open);
-    if (!open && edges.length) seek(edges.length - 1);
+    if (!open && session.length) seek(session.length - 1);
   }
   function restart() {
     pause();
-    commit({ cellA: 1, cellB: 1, switchOn: true, image: 33 }, true);
+    change(() => session.restart());
     if (!locked) replay(false);
   }
   function replace(image) {
     // Changing the image is a power cycle. Keep both events for inspection.
     pause();
-    const restore = edges[cursor].inputs.switchOn;
-    commit({ switchOn: false, image });
-    if (restore && !locked) commit({ switchOn: true });
+    change(() => session.replace(image));
   }
   function schematic(show) {
     $('diagram').hidden = !show;
@@ -227,14 +204,12 @@ function start(deviceBytes, directBytes, catalogBytes, originBytes) {
   $('dismiss').onclick = () => $('controls').close();
   try {
     const device = load(deviceBytes);
-    advance = device.advance;
-    read = device.read;
     setupFit($('fit'), (gap) => evaluateHousing(device.measure, gap), print3mf);
     $('fit').addEventListener('click', pause);
     $('fit').disabled = false;
-    direct = load(directBytes);
-    direct.init();
-    signals = new Uint32Array(direct.memory.buffer, 0, 6);
+    session = createFlashlightSession(device, load(directBytes), properties, (fields, query) =>
+      readProperties(fields, query),
+    );
   } catch {
     return fail('Could not load both WebAssembly modules.');
   }
@@ -255,18 +230,58 @@ function start(deviceBytes, directBytes, catalogBytes, originBytes) {
     notice = message;
     render();
   }
+  function addProgram(image) {
+    if (!programs.has(image)) programs.set(image, 'Local ' + hex(image));
+  }
+  $('saveReplay').onclick = () => {
+    pause();
+    const blob = new Blob([session.recording()], { type: 'application/octet-stream' });
+    const link = document.createElement('a');
+    link.download = 'flashlight.flr';
+    link.href = URL.createObjectURL(blob);
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  };
+  $('openReplay').onclick = () => {
+    pause();
+    $('replayFile').click();
+  };
+  $('replayFile').onchange = async () => {
+    const file = $('replayFile').files[0];
+    if (!file || locked) return;
+    $('replayFile').value = '';
+    pause();
+    const id = ++request;
+    replayMessage('');
+    try {
+      if (file.size > replayByteLimit) throw new Error('Replay too large.');
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (id !== request || locked) return;
+      const images = session.restore(bytes);
+      for (const image of images) addProgram(image);
+    } catch (error) {
+      if (id === request) replayMessage(error.message + ' Recording unchanged.', true);
+      return;
+    }
+    notice = '';
+    replayMessage('Verified ' + session.length + (session.length === 1 ? ' step.' : ' steps.'));
+    render();
+  };
   $('file').onchange = async () => {
     const file = $('file').files[0];
-    if (!file) return;
+    if (!file || locked) return;
     $('file').value = '';
+    const id = ++request;
     if (file.size !== 1) return rejectFile('Expected one byte. Image unchanged.');
     let image;
     try {
       image = new Uint8Array(await file.arrayBuffer())[0];
     } catch {
-      return rejectFile('Read failed. Image unchanged.');
+      if (id === request) rejectFile('Read failed. Image unchanged.');
+      return;
     }
-    if (!programs.has(image)) programs.set(image, 'Local ' + hex(image));
+    if (id !== request || locked) return;
+    addProgram(image);
     replace(image);
   };
   $('assembly').onclick = () => schematic(false);
@@ -276,12 +291,13 @@ function start(deviceBytes, directBytes, catalogBytes, originBytes) {
     next();
   };
   $('replay').onclick = () => replay($('recording').hidden);
-  $('latest').onclick = () => seek(edges.length - 1);
-  $('back').onclick = () => seek(cursor - 1);
+  $('latest').onclick = () => seek(session.length - 1);
+  $('back').onclick = () => seek(session.cursor - 1);
   $('seek').oninput = () => seek(+$('seek').value - 1);
   $('restart').onclick = restart;
   $('play').onclick = () => {
     if (timer) return pause();
+    request++;
     text('play', 'Pause');
     timer = setInterval(next, 380);
   };
@@ -293,8 +309,9 @@ function start(deviceBytes, directBytes, catalogBytes, originBytes) {
     components,
     properties,
     locate,
+    recording: session.recording,
     inspect() {
-      const { tick, inputs, values } = edges[cursor];
+      const { tick, inputs, values } = session.current;
       return Object.freeze({
         tick,
         ...inputs,

@@ -96,6 +96,39 @@ Hold the right mouse button over the assembly to fly. The viewport shows the cur
 
 In the browser console, `flashlight.inspect()` returns a frozen snapshot of the current edge, physical inputs, image byte, PC, reset, pin, power and LED. This read does not issue commands.
 
+## Save and verify a replay
+
+Choose **Replay → Save** to download `flashlight.flr`. The file includes all retained steps, the selected step and the firmware byte for each step, including any custom image. Camera settings, filenames and project sources stay local.
+
+Choose **Replay → Open…** in another copy of the preview. Both Wasm builds rerun the entire window before replacing the current history. A failed check leaves your recording and selection intact. A successful import pauses at the saved step. Step forward to follow the recording, or change an input to try another outcome.
+
+To verify a recording on Linux x86-64 without a browser, use the [native verifier](replay_main.omg) or Omega's interpreter.
+
+```sh
+make flashlight-replay
+build/flashlight/replay/out/omega-program < flashlight.flr
+omega run build/flashlight/replay/build.omg < flashlight.flr
+```
+
+A successful run reports the number of steps, selected step and [observation word](#what-runs-where). The native program returns status 1 for malformed input and 2 for an observation mismatch, identifying the first mismatched step. The [Omega library](replay.omg) exposes the same check as `verify(bytes)`.
+
+In the browser, `flashlight.recording()` returns an independent byte array without pausing or changing selection. The [headless test](../../tests/replay.cjs) demonstrates creating, restoring and forking a session with the same [JavaScript adapter](replay.js).
+
+### Replay format
+
+The four bytes `FLR1` identify the flashlight model and recording format. One era-zero Omega Wire CompactBinary record follows with these fields in order. Tags, lengths and scalar values are canonical unsigned integers.
+
+| Tag | Value |
+| --- | --- |
+| 0 | Absolute first step, starting at 1 |
+| 1 | Zero-based index of the selected step in the window |
+| 2 | Predecessor PC in bits 0–1 and pin in bit 2, zero when the window begins at step 1 |
+| 3 | Blob of consecutive three-byte steps |
+
+Each triple contains the contacts, firmware image and expected observation. The contacts byte stores the rear cell position in bits 0–1, front cell position in bits 2–3 and switch closed in bit 4. Positions are absent (0), seated (1) or reversed (2). Other bits must be zero. Each step supplies the complete inputs. Only computed registers pass from one step to the next.
+
+A recording holds 1–4,096 steps and ends by step 4,294,967,295. The largest file is 12,307 bytes. Trailing bytes are invalid. When the first step exceeds 1, verification assumes the supplied predecessor registers. Earlier events cannot be recovered. The check establishes whether the inputs reproduce the recorded observations with the local model. It cannot establish authorship or detect changes that leave those observations identical.
+
 ## Print a fit prototype
 
 Select **Housing** and click **Check fit** in Details. The axial section shows the two shells seated together and the maximum cell envelopes used in the calculation. Change the nominal cap clearance in micrometres. Try 250 and 400 to see why an apparently open gap on the drawing can leave too little room after printing. **Download 3MF** exports both pieces only when the model passes. Camera position, current cell orientation and playback history have no effect on the drawing or the print.
@@ -157,8 +190,8 @@ The cutaway and schematic illustrate this specific assembly. Dimensions, fit, ce
 
 ## Check agreement
 
-- `make test-flashlight` compares the native and interpreted component catalogs and runs the [power-loss scenario](verify.omg) natively, from source and from saved Psi. It checks 36,864 transitions against independent instruction semantics and compares a reference trace with Wasm. Python 3 independently verifies the printed mesh dimensions, edge pairing, winding, volume and placement. When available, lib3mf also reopens the package in strict mode.
+- `make test-flashlight` compares the native and interpreted component catalogs and runs the [power-loss scenario](verify.omg) natively, from source and from saved Psi. It compares replays across native and Wasm builds, checks 36,864 transitions against independent instruction semantics and compares a reference trace with Wasm. Python 3 independently verifies the printed mesh dimensions, edge pairing, winding, volume and placement. When available, lib3mf also reopens the package in strict mode.
 - `make test-catalog-psi` compares the saved Psi catalog writer's stdout with native output. Set `OMEGA_HOST_PACKAGE_LOCK` to the absolute path of the host's reviewed Linux package lock and `OMEGA_HOST_PACKAGE_LOCK_BLAKE3` to its approved digest. See [console bindings](../../wiki/design/scripting.md#console-bindings-for-saved-programs).
 - `make test-host OMEGA_REPO=/path/to/Omega` includes the same saved verifier in the [native Psi host](../../wiki/design/scripting.md#run-the-native-host). That interpreter currently needs a format 329 producer. The other tests can use a newer matching CLI and reader.
 - `make compare-rtl` includes the controller's SystemVerilog differential test.
-- After building the preview, run `node tests/flashlight.cjs build/flashlight.html` with Playwright and Chromium installed. Set `CHROMIUM` to use a system browser.
+- After building the preview, run `node tests/flashlight.cjs build/flashlight.html` and `node tests/flashlight-replay.cjs build/flashlight.html` with Playwright and Chromium installed. Set `CHROMIUM` to use a system browser.
