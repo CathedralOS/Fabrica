@@ -309,7 +309,7 @@ async function check(page) {
   const startup = embedded(live, 'trace');
   assert.ok(startup.equals(execFileSync(cli, ['trace', 'samples/thumb/board.fab',
     '--rom', 'samples/thumb/program.rom', '--raster', 'screen.color', 'screen.dot', 'screen.line',
-    'sample', '240', '160', '--edges', '256'])));
+    'sample', '240', '160', '--edges', '256'], {maxBuffer: startup.length})));
   await page.click('#startLive');
   assert.equal(await page.inputValue('#liveRate'), '0');
   await checkByteAccess(page, readTrace(startup).edges);
