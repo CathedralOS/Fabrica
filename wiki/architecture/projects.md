@@ -4,7 +4,7 @@
 
 An author describes a machine in Omega. A person can open the assembled result, operate it, see what happened and follow the evidence back to the source. An agent can build and inspect the same machine without opening a window.
 
-**Status.** Today the [digital pipeline](../design/artifact.md) runs checked circuits, including a [handheld board](../../samples/thumb/README.md). This document sets the direction for the larger system. Physical modeling, the native 3D workbench and embedded scripting are planned work. Existing browser demos exercise the digital pipeline.
+**Status.** Today the [digital pipeline](../design/artifact.md) runs checked circuits, including a [handheld board](../../samples/thumb/README.md). This document sets the direction for the larger system. The [flashlight](../../samples/flashlight/README.md) combines an ideal supply, programmable circuit and browser 3D view. The [native host](../design/scripting.md#run-the-native-host) can run saved verifier programs under a budget. General physical modeling, native spatial views and dynamic script bindings remain in development.
 
 ## What belongs in a project
 

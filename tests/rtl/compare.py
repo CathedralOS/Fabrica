@@ -323,6 +323,10 @@ def main():
     parser.add_argument("fabrica")
     parser.add_argument("--verilator", default="verilator")
     tools = parser.parse_args()
+    compare(tools, ROOT / "samples/flashlight/controller.fab", None, 18, [
+        (0, "image", 33), (1, "power", 1), (6, "power", 0),
+        (7, "image", 255), (8, "power", 1), (16, "power", 0),
+    ])
     # Run one full GBA frame plus a line with all inputs held low.
     # Compare the last hidden scanline and the next frame's first visible one.
     lcd = ROOT / "samples/gba_lcd"

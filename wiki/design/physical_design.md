@@ -6,6 +6,8 @@ This is the target model. The current digital workbench has a single implicit cl
 
 ## First device
 
+The [flashlight sample](../../samples/flashlight/README.md) implements ideal contacts, power loss, a programmable digital controller and linked assembly and schematic views. Its geometry is illustrative. The steps below also cover electrical measurements and physical checks still to come.
+
 Build a flashlight from two removable AA cells, contacts, a switch, a current-limited LED, a small programmable controller and a printable two-piece housing. Choose real part specifications and an appropriate supply circuit before making quantitative claims.
 
 1. With the switch open, insert cells. Verify polarity, seating and continuity. Inserting a cell is a session event. Moving its holder is a design revision.
