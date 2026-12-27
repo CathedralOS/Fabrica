@@ -31,6 +31,7 @@ Try the [Thumb cartridge](../../samples/thumb/README.md) to trace a memory-mappe
 | 12 | `A000–AFFF` | Form an address with `ADD Rd,pc,#offset` or `ADD Rd,sp,#offset` | None |
 | 13 | `B000–B0FF` | `ADD sp,#offset`, `SUB sp,#offset` | None |
 | 14 | `B400–B5FF`, `BC00–BDFF` | `PUSH`, `POP` | None |
+| 15 | `C000–CFFF` | `STMIA`, `LDMIA` | None |
 | 16 | `D000–DDFF` | Conditional `B` from EQ through LE | None |
 | 18 | `E000–E7FF` | Unconditional `B` | None |
 | 19 | `F000–F7FF`, `F800–FFFF` | `BL` prefix and suffix | None |
@@ -74,6 +75,17 @@ For `PUSH` and `POP`, bits 0–7 select r0–r7. Bit 8 adds LR to a push or PC t
 
 Registers transfer in ascending order at increasing word addresses. Each popped low register changes on acceptance of its high halfword. SP and PC hold until the last high halfword. A pop into PC clears bit 0 and stays in Thumb state. All other stack transfers advance PC by two when the list completes. Flags stay unchanged.
 
+### Multiple loads and stores
+
+Format 15 uses bits 10–8 for the base register Rb, bits 7–0 for a list of low registers and bit 11 for the direction (1 loads, 0 stores). As with a stack transfer, an empty list or an unaligned starting address faults before any bus request. Flags are unchanged.
+
+Both instructions start at Rb and visit the selected registers in ascending order. After each word, the next address increases by four, wrapping at 32 bits. For example, `STMIA r3!,{r1,r5}` stores r1 at r3 and r5 at r3 + 4. The last accepted halfword advances r3 by eight bytes and PC by two.
+
+The core follows ARM7TDMI behavior when the list includes Rb.
+
+- `LDMIA` keeps the loaded value of Rb and skips the final address writeback. Later loads still follow the original sequence of addresses.
+- `STMIA` stores the original base if Rb comes first. If a lower register precedes it, the stored word is the final address, Rb + 4 times the number of registers.
+
 ### Memory and faults
 
 Connect the inputs in order as `reset` (1 bit), `instruction` (16), `ready` (1) and `read_data` (16). The core drives a 32-bit byte `address` and asserts either `load` or `store`. On each rising edge with `ready` high, accept one 16-bit transfer. For a load, present that halfword on `read_data`. For a store, write `data` only when `store` and `ready` are both high. Non-memory instructions ignore `ready`.
@@ -91,7 +103,7 @@ Supply the same instruction while the first request waits. `STRH` writes the low
 1. With `second = 0`, transfer bits 0–15 at the starting address. The core captures the instruction and any loaded data. PC, flags and general registers stay unchanged.
 2. With `second = 1`, transfer bits 16–31 two bytes higher. The captured instruction controls the bus even if the fetch input changes. The core holds this request through any stalls. On acceptance, a load writes the full register. A single-word instruction advances PC by two. For a list, the core keeps the captured instruction between words and restarts at `second = 0` for the next register.
 
-Each store half takes effect independently. Reset cancels a pending transfer and suppresses both requests. A write already accepted by memory remains visible. See the [stalled pixel pair](../../samples/thumb/README.md#inspect-a-stalled-word-store).
+Each store half takes effect independently. Reset cancels a pending transfer and suppresses both requests. A write already accepted by memory remains visible. See the [four-pixel store](../../samples/thumb/README.md#inspect-a-four-pixel-store).
 
 The core requires word addresses divisible by four and halfword addresses divisible by two. It faults on unaligned accesses before issuing either request, even if `ready` is low. This is a checked subset of ARMv4T. Unsupported encodings and ARM-state targets also set `fault`. The PC, flags and registers freeze at the offending instruction until reset.
 

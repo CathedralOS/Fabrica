@@ -28,11 +28,12 @@ assert.notDeepEqual(splash, rocket);
 
 const native = (...flags) => readTrace(execFileSync(cli,
   ['trace', board, '--rom', path, ...flags.map(String)], {maxBuffer: 8 * 1024 * 1024}));
-// Stall each half of the first run load and the first paired store.
-// Reset between the two writes of the next pair.
-const events = [[35, 'stall', 1], [38, 'stall', 0], [39, 'stall', 1], [42, 'stall', 0],
-  [48, 'stall', 1], [50, 'stall', 0], [62, 'stall', 1], [65, 'stall', 0],
-  [66, 'stall', 1], [69, 'stall', 0], [74, 'reset', 1], [75, 'reset', 0]];
+// Stall both halves of the run load, then three beats of the first
+// four-pixel store. Reset in place of its final high halfword.
+const events = [[36, 'stall', 1], [39, 'stall', 0], [40, 'stall', 1], [43, 'stall', 0],
+  [49, 'stall', 1], [51, 'stall', 0], [64, 'stall', 1], [67, 'stall', 0],
+  [68, 'stall', 1], [71, 'stall', 0], [72, 'stall', 1], [75, 'stall', 0],
+  [76, 'reset', 1], [77, 'reset', 0]];
 const {nodes, edges} = native('--edges', 256, ...events.flatMap(e => ['--set', ...e]));
 const id = Object.fromEntries(nodes.map(({name}, i) => [name, i]));
 const module = new WebAssembly.Module(execFileSync(cli, ['wasm', board]));
@@ -91,36 +92,45 @@ for (const unchanged of [step, stepHeld]) {
     }
     const tickIndex = row.edge;
     if (tickIndex === 24) assert.deepEqual(work, patterns);
-    if (tickIndex >= 35 && tickIndex <= 42) {
-      const high = Number(tickIndex >= 39);
+    if (tickIndex >= 31 && tickIndex <= 34) {
+      const beat = tickIndex - 31;
+      assert.equal(before[id.pc], 6);
+      assert.equal(before[id['cpu.address']], 0x0800008c + beat * 2);
+      assert.equal(before[id['cpu.second']], beat & 1);
+      assert.equal(after[id['cpu.r1']], beat === 3 ? 0x08000094 : 0x0800008c);
+      assert.equal(after[id['cpu.r2']], beat >= 1 ? 0x08000100 : 0xa55a5aa5);
+      assert.equal(after[id['cpu.r3']], beat === 3 ? 0x06000000 : 0x5aa5a55a);
+    }
+    if (tickIndex >= 36 && tickIndex <= 43) {
+      const high = Number(tickIndex >= 40);
       assert.equal(before[id['cpu.load']], 1);
       assert.equal(before[id['cpu.second']], high);
       assert.equal(before[id['cpu.address']], 0x08000100 + high * 2);
       assert.equal(before[id.read_data], rom.readUInt16LE(256 + high * 2));
-      assert.equal(after[id.pc], tickIndex === 42 ? 0x0c : 0x0a);
-      assert.equal(after[id['cpu.r4']], tickIndex === 42 ? rom.readUInt32LE(256) : 0);
+      assert.equal(after[id.pc], tickIndex === 43 ? 0x0c : 0x0a);
+      assert.equal(after[id['cpu.r4']], tickIndex === 43 ? rom.readUInt32LE(256) : 0);
     }
-    // Ready is low during both halves of the call. Only the store waits.
-    if (tickIndex === 48) assert.equal(after[id['cpu.r14']], 0x0800001a);
-    if (tickIndex === 49) assert.equal(after[id.pc], 0x4e);
-    if (tickIndex >= 62 && tickIndex <= 69) {
-      const high = Number(tickIndex >= 66);
+    // The call ignores ready. Each store beat must wait for it.
+    if (tickIndex === 49) assert.equal(after[id['cpu.r14']], 0x0800001a);
+    if (tickIndex === 50) assert.equal(after[id.pc], 0x4e);
+    if (tickIndex >= 64 && tickIndex < 76) {
+      const beat = (tickIndex - 64) >> 2;
       assert.equal(before[id['cpu.store']], 1);
-      assert.equal(before[id['cpu.second']], high);
-      assert.equal(before[id.write], +(tickIndex === 65 || tickIndex === 69));
-      assert.equal(before[id.address], high);
-      assert.equal(after[id.pc], tickIndex === 69 ? 0x6e : 0x6c);
-      assert.equal(ram[0], tickIndex >= 65 ? splash[0] : 0);
-      assert.equal(ram[1], tickIndex === 69 ? splash[1] : 0);
+      assert.equal(before[id['cpu.second']], beat & 1);
+      assert.equal(before[id.write], +(tickIndex % 4 === 3));
+      assert.equal(before[id.address], beat);
+      assert.equal(after[id.pc], 0x6e);
+      assert.equal(after[id['cpu.r3']], 0x06000000);
+      assert.equal(ram[beat], tickIndex % 4 === 3 ? splash[beat] : 0);
     }
-    if (tickIndex === 74) {
+    if (tickIndex === 76) {
       assert.equal(before[id['cpu.second']], 1);
       assert.equal(before[id.write], 0);
       assert.equal(after[id['cpu.second']], 0);
       assert.equal(after[id['cpu.pc']], 0x08000000);
       assert.equal(after[id['cpu.r13']], 0);
       assert.equal(after[id['cpu.r14']], 0);
-      assert.equal(ram[2], splash[2]);
+      assert.deepEqual([...ram.slice(0, 3)], splash.slice(0, 3));
       assert.equal(ram[3], 0);
       const saved = patterns.slice();
       saved.set([0x104, 0x800, 0x1b, 0x800], 16378);
@@ -133,13 +143,13 @@ for (const unchanged of [step, stepHeld]) {
 // Hold the first press through the whole second redraw. A fresh press
 // must be necessary to switch back. Check every store and every scan.
 init();
-const frame = 280896, press = 478016;
+const frame = 280896, press = 478018;
 const gray = splash.map(color => ((color >>> 5) & 31) * 0x421);
 const pictures = [splash, rocket, gray, rocket];
 const displays = [splash, rocket, rocket, gray, rocket];
 const second = press + 3 * frame, third = press + 5 * frame;
 let fills = 0, writes = 0, samples = 0, scans = 0;
-let paired = 0, pending = false;
+let size = 0, beat = 0;
 let runs = 0;
 const saved = patterns.slice();
 for (let edge = 0; edge < 9 * frame; edge++) {
@@ -168,7 +178,7 @@ for (let edge = 0; edge < 9 * frame; edge++) {
     assert.ok(half >= 0 && half < 4);
     assert.equal(before[id['cpu.data']], saved[16378 + half]);
   }
-  if (before[id.pc] === 0x7c && after[id.pc] !== 0x7c) {
+  if (before[id.pc] === 0x80 && after[id.pc] !== 0x80) {
     assert.equal(after[id['cpu.pc']], 0x0800001a);
     assert.equal(after[id['cpu.r13']], 0x03007ffc);
     assert.equal(after[id['cpu.r2']], 0x08000000 + saved[16378]);
@@ -182,31 +192,29 @@ for (let edge = 0; edge < 9 * frame; edge++) {
       assert.equal(rom.readUInt16LE(saved[16378]), 0);
       assert.deepEqual(work, saved);
       runs = 0;
-      assert.equal(pending, false);
-      // Every aligned pair with the same color should use one STR.
-      const original = fills % 2 ? rocket : splash;
-      let expected = 0;
-      for (let i = 0; i < 38400; i += 2)
-        if (original[i] === original[i + 1]) expected += 2;
-      assert.equal(paired, expected);
-      paired = 0;
+      assert.equal(beat, 0);
       assert.deepEqual([...ram.subarray(0, 38400)], pictures[fills++]);
       writes = 0;
     }
   }
-  if (pending) assert.equal(before[id.write], 1);
+  if (beat) assert.equal(before[id.write], 1);
   if (before[id.write]) {
     assert.equal(before[id.enabled], 0);
-    const pair = before[id.pc] === 0x6c;
-    assert.equal(before[id['cpu.second']], Number(pending));
-    if (pair) {
-      assert.equal(writes % 2, Number(pending));
-      pending = !pending;
-      paired++;
-    } else {
-      assert.equal(pending, false);
-      assert.equal(before[id.pc], writes % 2 ? 0x5c : 0x78);
+    if (!beat) {
+      // Select the largest aligned group from the original colors.
+      // Adjacent runs can become indistinguishable after grayscaling.
+      const picture = fills % 2 ? rocket : splash;
+      const same = offset => picture[writes + offset] === picture[writes];
+      size = writes % 2 || !same(1) ? 1 : same(2) && same(3) ? 4 : 2;
     }
+    const pc = size === 4 ? 0x6e : size === 2 ? 0x78 : writes % 2 ? 0x5c : 0x7c;
+    assert.equal(before[id.pc], pc);
+    assert.equal(before[id['cpu.second']], beat & 1);
+    const start = 0x06000000 + 2 * (writes - beat);
+    assert.equal(before[id['cpu.r3']], start);
+    if (++beat === size) beat = 0;
+    assert.equal(after[id['cpu.r3']], size > 1 && !beat ? start + 2 * size : start);
+    assert.equal(after[id.pc], beat ? pc : pc + 2);
     assert.equal(before[id['cpu.r13']], 0x03007ff4);
     assert.equal(before[id['cpu.r14']], fills === 2 ? 0x08000059 : 0x0800001b);
     assert.equal(before[id['cpu.address']], 0x06000000 + 2 * writes);
@@ -253,4 +261,4 @@ for (let i = 0; i < 16; i++) {
   assert.equal(after[id['cpu.pc']], 0x08000000);
   assert.equal(before[id.commit], 0);
 }
-console.log('Passed Thumb work RAM check, alias detection, stacked calls, stalled word transfers, partial writes, four software fills, five visible scans, grayscale selection, held key and invalid instruction.');
+console.log('Passed Thumb work RAM check, alias detection, stacked calls, stalled register lists, partial writes, four software fills, five visible scans, grayscale selection, held key and invalid instruction.');
