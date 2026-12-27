@@ -43,11 +43,22 @@ Choose **RAM** to inspect a memory signal. Select a bank in the dropdown or choo
 
 Each bank shows the contents at the selected phase. The read address is sampled before the edge. **Data out** shows the recorded output at the selected phase. On an edge that reads and writes the same address, the output receives the old value while the stored word changes to the new value.
 
+Select a word to find its most recent write through the selected phase. Choose **Data out** to trace the output instead. **Before edge** uses the preceding edge’s read address. **After edge** uses the current edge’s read address. In both cases the search ends just before the read. Choose **Go to write** to inspect the write data in **Logic** before that write commits. **Last write** covers the whole bank and may refer to another address.
+
 Traces starting at edge 0 begin with zeroed memory. Saved segments include all memory contents before the first visible edge. **Last write** shows the most recent write in the file, including the preceding edge if it wrote to this bank. In older partial captures without a snapshot, **?** marks unknown words until a completed read or write establishes them.
+
+The standalone viewer exposes the same query to browser scripts. Calling it leaves the cursor, selected signal and memory page unchanged.
+
+```js
+ramOrigin('screen', 255, 'after')    // Output 0x1C from the write at edge 16
+ramOrigin('screen', 255, 'after', 2) // Stored byte 0xE3 from the write at edge 255
+```
+
+Pass a RAM signal name or index, a retained absolute edge, a phase and optionally a word address. The result includes `address`, `value`, `readEdge`, `writeEdge`, `dataSignal` and `kind`. Unavailable fields are null. The viewer offers a jump only for a retained `write`. Other results distinguish an established `earlier` write outside the window, an `initial` zero, an `unknown` origin and a `conflict` between the recorded read and its source. A snapshot can establish the value without identifying the writer.
 
 ## RAM framebuffers
 
-A framebuffer shows a monochrome image stored in RAM. For example, `--framebuffer screen 16 16` on the [handheld board](../../../samples/handheld/) displays the first 32 bytes of the `screen` RAM. Each row uses two bytes, with the most significant bit on the left. Choose **Display** to fit the image to the workspace. You can zoom, pan and click a pixel to inspect its word in **RAM**.
+A framebuffer shows a monochrome image stored in RAM. For example, `--framebuffer screen 16 16` on the [handheld board](../../../samples/handheld/) displays the first 32 bytes of the `screen` RAM. Each row uses two bytes, with the most significant bit on the left. Choose **Display** to fit the image to the workspace. Click a pixel to pause and inspect its committed word in **RAM**. This selects **After edge** to match the image.
 
 Saved segments open at their first visible edge. The timeline uses absolute edge numbers and gives longer labels more space. Try the [scroll wrap recording](../../../samples/interrupts/README.md#inspect-a-scroll-wrap) to inspect a frame near edge 65535. For a full recording, the viewer opens on the first complete nonblank frame, once every visible word has been written. For an incomplete recording it falls back to the first lit image, or the first edge if the screen stays blank. The panel always reflects storage after the selected edge, including writes on that edge. The signal value and waveform show the RAM read port in the selected phase. In partial captures unknown words appear gray.
 
@@ -58,6 +69,8 @@ For monochrome displays, a panel whose pixel count matches its signal width show
 A [raster display](../../../wiki/design/trace.md#sampling-a-color-display) samples BGR555 color, X, Y and enable together before the clock commits. The picture shows the result after the selected edge in either inspector phase. The first four waveform choices are the color and its three control pins when they are distinct.
 
 Try the [color test card](../../../samples/gba_lcd/README.md#inspect-a-color-pixel). Click a pixel to pause and inspect the last recorded edge that supplied it. The viewer selects the color signal and switches to **Before edge**. If the current recording has no write to that pixel through the selected edge, the viewer stays in place and shows a notice.
+
+When the color signal is a RAM output, open **RAM** after clicking a pixel to see which read supplied the sample. For example, in the [framebuffer sample](../../../samples/framebuffer/) the panel samples pixel (34, 0) at edge 139. The read at edge 138 returned the word written at edge 34.
 
 Raster recordings with at least 16,384 pixels open in **Display** and default to **Fast** in live mode. Use **Board** to see the circuit connections. Rewinding rebuilds the image from the beginning of the retained history, so later writes never leak into earlier pictures.
 

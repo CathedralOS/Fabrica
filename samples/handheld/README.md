@@ -24,6 +24,8 @@ To suppress the press, click edge 232 in the waveform, open **Inputs**, set `but
 
 The display shows committed storage after the selected edge. The `screen` signal is the synchronous RAM **read port**. At edge 255 the store changes the pixels immediately while the read port still shows the previous byte.
 
+To follow a pixel to its source, click the fourth pixel in the second row of the initial heart. RAM selects byte `0x02`. Choose **Go to write at edge 16** to inspect `cpu.a` just before the store. The accumulator holds `0x1C`. At edge 255, selecting that same word points to the new store, while **Data out** still points back to edge 16. The [viewer API](../../source/distribution/viewer/README.md#inspecting-ram) can query both values directly.
+
 ## Control the board
 
 At edge 219 choose **Live mode**, then **Run**. The CPU waits in its polling loop until you toggle **button**. At 512 Hz the inversion takes a little over half a second. Leave the input high to see the CPU wait for release at byte address 38. Toggle it low and high again to restore the picture.
