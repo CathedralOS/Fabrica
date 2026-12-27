@@ -2,7 +2,7 @@
 
 Fabrica is a digital hardware workbench written in [Omega](https://github.com/CathedralOS/Omega). Describe a circuit, simulate it one edge at a time, and inspect the results in a browser. Change an input or swap a ROM to see which signals and pixels change.
 
-![A lighthouse scene on the 240 × 160 LCD with DMA and display waveforms below.](samples/dma/display.png)
+![The Thumb cartridge startup screen, CPU registers and a keypad read.](samples/thumb/boot.png)
 
 ## Run the samples
 
@@ -12,9 +12,13 @@ On **x86-64 Linux**, install [Omega](https://github.com/CathedralOS/Omega/blob/m
 make demo
 ```
 
-Open **`build/dma.html`** in a current browser. Choose **Live mode** and **Run** to watch a lighthouse appear as the [DMA controller](samples/dma/README.md) copies the picture from cartridge ROM into video RAM. Toggle **night** to switch scenes at the next frame. The file contains the circuit evaluator, cartridge and recorded signals. It works offline.
+Open **`build/thumb.html`** in a current browser. Choose **Live mode** and **Run**. The [Thumb cartridge](samples/thumb/README.md) fills video RAM and turns on the LCD. Press **X** when the prompt appears to switch pictures. Each file contains the circuit evaluator or playback data it needs and works offline.
+
+Open **`build/thumb_key.html`** to start with the picture already on screen. [Follow the keypad load](samples/thumb/README.md#trace-one-key-press) through a conditional branch to the first pixel store.
 
 Choose **Save trace** to keep the [recent live history](source/distribution/viewer/README.md#saving-a-recording) as a binary `.ftrace` file. Drag it onto any current Fabrica viewer to inspect the same inputs, waveforms and pixels offline.
+
+Open **`build/dma.html`** in a current browser. Choose **Live mode** and **Run** to watch a lighthouse appear as the [DMA controller](samples/dma/README.md) copies the picture from cartridge ROM into video RAM. Toggle **night** to switch scenes at the next frame.
 
 Open **`build/dma_frame.html`** to start with the day scene already on screen. Press **End** and select a pixel on the first line to inspect the signal that supplied its night color.
 
