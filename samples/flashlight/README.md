@@ -2,7 +2,7 @@
 
 ## Desktop
 
-![Native Omega desktop rendering of the open flashlight with two AA cells, its board, switch and illuminated lens.](desktop.png)
+![Native Omega desktop rendering of the open flashlight with two AA cells, its board, switch, illuminated lens, component outline and live controller registers.](desktop.png)
 
 Build and run the native window on Linux x86-64 with Omega and Make.
 
@@ -12,6 +12,10 @@ build/flashlight-desktop
 ```
 
 The [window](desktop.omg), [interaction and simulation](view.omg), [camera](../../source/viewport/camera.omg), [projection](projection.omg), [ray intersections](ray.omg) and [assembly](assembly.omg) all run in Omega. No browser, Node.js or GPU is required. Click the orange switch to change the circuit. The rendered front lens shows the new LED state.
+
+Select **Controller** in the outline and press **Tick** to follow the program counter and output pin. Select **Rear cell** and press **1** to see its position change. Clicking **Switch** in the list only selects it. Click the physical switch or press **Power** to operate it. The toolbar also offers **Cutaway**, **Explode**, **Focus** and **Reset**. Reset restores the camera.
+
+The [desktop panel](../../source/distribution/desktop/panel.omg) draws the [project inventory](inventory/inventory.omg) and formatted values. The [sample adapter](inspector.omg) maps part IDs to component IDs and reads the selected device state. The same inventory supplies the [wire exporter](catalog/main.omg).
 
 | Input | Action |
 | --- | --- |
@@ -23,7 +27,7 @@ The [window](desktop.omg), [interaction and simulation](view.omg), [camera](../.
 | C, X | Toggle the cutaway or exploded view |
 | Esc | Close the window |
 
-The desktop uses the blink firmware and advances on physical changes or **T**. Navigation never advances the clock. The current drawing area is bounded at 1280 × 800. Run `make test-flashlight-view` without a display to exercise rendering, switch picking, power and camera movement.
+The desktop uses the blink firmware and advances on physical changes or **T**. Navigation never advances the clock. The initial window is 1120 × 700. The drawing area supports 900 × 624 through 1280 × 800. The fixed panel fits this sample and uses a small ASCII font. Run `make test-flashlight-view` without a display to exercise rendering, panel selection, switch picking, live readings, power and camera movement.
 
 ## Offline preview
 
