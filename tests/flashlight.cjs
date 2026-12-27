@@ -92,6 +92,17 @@ async function test(page, html) {
   await click('step');
   assert.equal(await snapshot(), '0 3 0 Off 3 / 3');
   assert.match(await text('reason'), /Clear/);
+  assert.ok(await el('seek').isHidden());
+  await click('replay');
+  await click('back');
+  assert.ok(await el('replayHint').isVisible());
+  await click('replay');
+  assert.ok(await el('seek').isHidden());
+  assert.equal(await snapshot(), '0 3 0 Off 3 / 3');
+  await click('replay');
+  await click('back');
+  await click('latest');
+  assert.ok(await el('replayHint').isHidden());
   await click('back');
   assert.equal(await selection(), 'flashlight');
   const search = page.getByPlaceholder('Search components');
@@ -173,6 +184,7 @@ async function test(page, html) {
   assert.equal(await snapshot(), '1 0 0 Off 5 / 5');
   await choose('flashlight');
   await click('restart');
+  assert.ok(await el('seek').isHidden());
   await click('play');
   await page.waitForFunction(() => document.getElementById('led').textContent === 'Off');
   await click('play');

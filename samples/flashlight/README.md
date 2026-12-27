@@ -34,7 +34,7 @@ Use the home icon to reset the camera. **X-ray** and **Explode** reveal internal
 1. The first edge has already run. Click the physical switch in **3D** to cut power. Click it again to execute slot zero. Selecting the switch in the Outliner or schematic only inspects it. Use **Details → Switch** to operate it there.
 2. Select **Rear cell**. Choose **Run**, then change **Position** to **Removed** while the light is on. The next observation shows power blocked. Select **Controller** to confirm reset, PC zero and pin low.
 3. Select the cell again and choose **Reversed**. The protected holder still blocks power. Switch to **Schematic** to see the cell, contacts and switch. Choose **Seated** to restart the program.
-4. Pause and drag the timeline to review earlier inputs and outputs. Stepping forward follows recorded edges and then continues execution. Changing an input in the past replaces later history. The preview keeps the last 4,096 observations in memory.
+4. Open **Replay** to pause and inspect earlier steps. Drag the slider or use the previous step button. **Latest** and closing Replay both return to the most recent step. Stepping forward follows recorded edges and then continues execution. Changing an input in the past replaces later history. The preview keeps the last 4,096 observations in memory.
 
 In the browser console, `flashlight.inspect()` returns a frozen snapshot of the current edge, physical inputs, image byte, PC, reset, pin, power and LED. This read does not issue commands.
 

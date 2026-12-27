@@ -137,6 +137,10 @@ function start(deviceBytes, directBytes) {
     $('seek').max = edges.length;
     $('seek').value = cursor + 1;
     $('back').disabled = !cursor;
+    const latest = cursor === edges.length - 1;
+    $('latest').disabled = latest;
+    $('replayHint').hidden = latest;
+    $('seek').setAttribute('aria-valuetext', 'Step ' + edge.tick);
   }
 
   function seek(index) {
@@ -151,8 +155,14 @@ function start(deviceBytes, directBytes) {
       render();
     }
   }
-  function restart() {
+  function replay(open) {
     pause();
+    $('recording').hidden = !open;
+    $('replay').setAttribute('aria-expanded', open);
+    if (!open && edges.length) seek(edges.length - 1);
+  }
+  function restart() {
+    replay(false);
     cursor = -1;
     commit({ cellA: 1, cellB: 1, switchOn: true, image: 33 });
   }
@@ -226,6 +236,8 @@ function start(deviceBytes, directBytes) {
     pause();
     next();
   };
+  $('replay').onclick = () => replay($('recording').hidden);
+  $('latest').onclick = () => seek(edges.length - 1);
   $('back').onclick = () => seek(cursor - 1);
   $('seek').oninput = () => seek(+$('seek').value - 1);
   $('restart').onclick = restart;
