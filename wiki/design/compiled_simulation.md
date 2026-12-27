@@ -61,4 +61,5 @@ For free-running circuits, `--unforced COUNT` leaves every input at its initial 
 
 ```sh
 "$compare" --unforced 282128 samples/gba_lcd/board.fab samples/gba_lcd/chart.rom
+"$compare" --unforced 282128 samples/gba_lcd/color.fab samples/gba_lcd/chart.rom
 ```

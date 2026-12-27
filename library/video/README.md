@@ -15,6 +15,12 @@
 
 Reset suppresses `visible`, `pixel` and `frame` immediately. It returns both counters to zero on the edge. The three status flags always follow the current counters.
 
+## Color output
+
+[ColorRamp](color_ramp.fab) maps an eight-bit position to a 15-bit BGR555 `color`. Its red, green and blue channels use the same four-part waveform with offsets of 0, −85 and +85. Each channel stays at 31 for 64 positions, falls to zero over 64, stays at zero for 64 and rises to 31 over the final 64. The cycle wraps at 256.
+
+The [color board](../../samples/gba_lcd/color.fab) adds a frame offset to the horizontal dot position. It routes the resulting color, both coordinates and a sampling pulse to a [raster display](../../wiki/design/trace.md#sampling-a-color-display).
+
 ## Monochrome screens
 
 The following components work with a 64 × 32 monochrome screen. Each scan writes 256 bytes in row order. In each byte bit 7 is the leftmost pixel. The destination address is `8 × row + byte_column`.

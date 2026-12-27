@@ -51,7 +51,15 @@ A framebuffer shows a monochrome image stored in RAM. For example, `--framebuffe
 
 Saved segments open at their first visible edge. The timeline uses absolute edge numbers and gives longer labels more space. Try the [scroll wrap recording](../../../samples/interrupts/README.md#inspect-a-scroll-wrap) to inspect a frame near edge 65535. For a full recording, the viewer opens on the first complete nonblank frame, once every visible word has been written. For an incomplete recording it falls back to the first lit image, or the first edge if the screen stays blank. The panel always reflects storage after the selected edge, including writes on that edge. The signal value and waveform show the RAM read port in the selected phase. In partial captures unknown words appear gray.
 
-A panel whose pixel count matches its signal width shows the signal directly. Larger panels require RAM. Each row must contain a whole number of words, and the image must fit in the bank starting at address zero. Words beyond the image remain available for other uses.
+For monochrome displays, a panel whose pixel count matches its signal width shows the signal directly. Larger monochrome panels require RAM. Each row must contain a whole number of words, and the image must fit in the bank starting at address zero. Words beyond the image remain available for other uses.
+
+## Color displays
+
+A [raster display](../../../wiki/design/trace.md#sampling-a-color-display) samples BGR555 color, X, Y and enable together before the clock commits. The picture shows the result after the selected edge in either inspector phase. The first four waveform choices are the color and its three control pins when they are distinct.
+
+Try the [color test card](../../../samples/gba_lcd/README.md#inspect-a-color-pixel). Click a pixel to pause and inspect the last recorded edge that supplied it. The viewer selects the color signal and switches to **Before edge**. If the current recording has no write to that pixel through the selected edge, the viewer stays in place and shows a notice.
+
+Raster recordings with at least 16,384 pixels open in **Display** and default to **Fast** in live mode. Use **Board** to see the circuit connections. Rewinding rebuilds the image from the beginning of the retained history, so later writes never leak into earlier pictures.
 
 ## Running a compiled circuit
 
@@ -74,7 +82,7 @@ Select an edge and choose **Live mode**. The viewer replays the circuit through 
 - Scrub the waveform to pause and review recent history. **Home** and **End** go to the oldest and newest retained edges. **Run** always resumes the latest state. The controls show the levels for the next step, while the signal list shows the inspected edge.
 - **Back to recording** discards the live run and restores the original position, ROM and input edits.
 
-Live mode retains up to 4,096 edges. Older waveform samples expire in batches. The viewer keeps the contents and last write of every RAM bank at the start of the retained window, so pixels and RAM values stay accurate. Live mode defaults to 512 Hz, or 8,192 Hz for framebuffers of at least 256 words. The [animation sample](../../../samples/animation/) writes 256 bytes per frame, so 8,192 edges per second supplies 32 frames per second. At higher clock rates the browser advances several consecutive edges per screen update. The rate is a target, and slower devices can run below it.
+Live mode retains up to 4,096 edges. Older waveform samples expire in batches. The viewer keeps the contents and last write of every RAM bank at the start of the retained window, so pixels and RAM values stay accurate. Live mode defaults to **Fast** for large raster displays, 8,192 Hz for framebuffers of at least 256 words and 512 Hz otherwise. The [animation sample](../../../samples/animation/) writes 256 bytes per frame, so 8,192 edges per second supplies 32 frames per second. At higher clock rates the browser advances several consecutive edges per screen update. The rate is a target, and slower devices can run below it.
 
 ### Fast clock
 
@@ -87,7 +95,7 @@ The number of edges per redraw depends on the device and the circuit. Choose a f
 Choose **Save trace** or press **Ctrl+S** (**⌘S** on a Mac). The viewer pauses and downloads a file named for its inclusive edge range, such as `fabrica-1024-4607.ftrace`. The cursor position and selected phase do not limit the capture.
 
 - In playback, save the whole recording, including changes from input edits and ROM replacements.
-- In live mode, save the entire retained history, up to 4,096 edges. Save before choosing **Back to recording**. Once older edges drop out, the file includes the preceding sample and the contents of every RAM bank at the start of the window. You can still see pixels written much earlier.
+- In live mode, save the entire retained history, up to 4,096 edges. Save before choosing **Back to recording**. Once older edges drop out, the file includes the preceding sample, the contents of every RAM bank and, for a raster, the color image at the start of the window. You can still see pixels written much earlier.
 - Use **Open trace** or drop the file onto a viewer to inspect it. Opening a file replaces the current session. Reopen the standalone HTML to return to an executable board.
 
 The [Omega Wire recording](../../../wiki/design/trace.md#omega-wire-records) contains the circuit and both phases of every signal, including observed input levels and ROM reads. It omits the executable module, cartridge image, current breakpoint and viewer settings. Treat sampled data as part of what you share. Imported recordings support playback, inspection and breakpoint searches. They cannot resume execution.
@@ -96,6 +104,6 @@ The [Omega Wire recording](../../../wiki/design/trace.md#omega-wire-records) con
 
 The [CLI](../../../wiki/design/trace.md#share-a-recording-as-html) provides two export modes. Use `--playback` for a recording such as the [GBA LCD sample](../../../samples/gba_lcd/README.md). Use `--viewer` to include the circuit evaluator, drive log and cartridge for a run starting at power-on.
 
-The template contains two `application/octet-stream` script elements. Replace `null` in `id="trace"` with the base64-encoded FTR1 or FTR2 recording. The optional `id="engine"` element accepts an FEN1 companion generated by the compiler. Leave it as `null` for playback only. Each line is independently base64 encoded. The viewer decodes each nonempty line and concatenates the bytes before reading the [wire records](../../../wiki/design/trace.md).
+The template contains two `application/octet-stream` script elements. Replace `null` in `id="trace"` with the base64-encoded FTR1, FTR2 or FTR3 recording. The optional `id="engine"` element accepts an FEN1 companion generated by the compiler. Leave it as `null` for playback only. Each line is independently base64 encoded. The viewer decodes each nonempty line and concatenates the bytes before reading the [wire records](../../../wiki/design/trace.md).
 
 The viewer accepts 1–10,000 consecutive edges, up to 1,024 signals of 1–32 bits each and a total of 4,096 RAM words. Circuits with up to 256 signals use FAB1 or FAB2. Larger circuits use FAB3 with 10-bit signal indices. The file picker and drop target limit local recordings to 100 MiB.

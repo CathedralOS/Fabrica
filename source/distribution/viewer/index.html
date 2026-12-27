@@ -685,9 +685,10 @@ function organize(nodes) {
   return {groups,scopes};
 }
 
+const rasterChunk=4096;
 function decodeTrace(bytes) {
   const stream=new Reader(bytes),magic=stream.magic();
-  check(magic==='FTR1'||magic==='FTR2','Choose a Fabrica FTR1 or FTR2 trace.');
+  check(['FTR1','FTR2','FTR3'].includes(magic),'Choose a Fabrica FTR1, FTR2 or FTR3 trace.');
   const header=stream.frame();
   // Preserve just the checked circuit, independent of the source buffer.
   const raw=header.blob(0);
@@ -699,13 +700,25 @@ function decodeTrace(bytes) {
   const panel=signal<0?null:{signal,width,height};
   check(panel ? signal<nodes.length && width>0 && height>0 : width===0 && height===0,
     'Invalid panel signal or dimensions.');
-  if(panel && width*height!==nodes[signal].width) {
+  let first;
+  if(magic==='FTR3') {
+    const descriptor=stream.frame();
+    const x=descriptor.number(0),y=descriptor.number(1),enable=descriptor.number(2);
+    first=descriptor.number(3);
+    descriptor.end();
+    check(panel && width<=1024 && height<=1024 && width*height<=65536 &&
+      nodes[signal].width===15 && nodes[enable]?.width===1 && x<nodes.length && y<nodes.length &&
+      2**nodes[x].width>=width && 2**nodes[y].width>=height,
+      'Invalid raster signals or dimensions.');
+    panel.raster={x,y,enable};
+  } else if(panel && width*height!==nodes[signal].width) {
     const node=nodes[signal];
     const words=width/node.width*height;
     check(node.op==='ram' && width%node.width===0 && words>1 &&
       words<=2**nodes[node.args[0]].width,'Invalid framebuffer dimensions or RAM signal.');
     panel.words=words;
   }
+  if(panel)panel.canvas=!!(panel.words||panel.raster);
   const samples=bytes=>{
     const packed=new Reader(bytes);
     const values=new Uint32Array(nodes.length);
@@ -724,8 +737,9 @@ function decodeTrace(bytes) {
     return sample;
   }
   const edges=[],data={nodes,artifact,...organize(nodes),romBytes,panel,edges};
-  if(magic==='FTR2') {
+  if(magic==='FTR2' || first>0) {
     data.previous=readEdge();
+    if(first)check(data.previous.edge+1===first,'Wrong raster predecessor edge.');
     const snapshot=stream.frame(),packed=new Reader(snapshot.blob(0));
     snapshot.end();
     for(const [i,bank] of createAnchors(data)) {
@@ -741,10 +755,29 @@ function decodeTrace(bytes) {
       }
     }
     packed.end();
+    if(panel?.raster) {
+      const pixels=data.rasterStart=new Uint16Array(width*height);
+      for(let start=0;start<pixels.length;start+=rasterChunk) {
+        const record=stream.frame(),colors=new Reader(record.blob(0));
+        record.end();
+        const end=Math.min(start+rasterChunk,pixels.length);
+        for(let j=start;j<end;j++) {
+          const color=colors.uint();
+          check(color<32768,'Raster snapshot exceeds 15 bits.');
+          pixels[j]=color;
+        }
+        colors.end();
+      }
+      const {before}=data.previous;
+      const address=rasterAddress(panel,before);
+      check(address<0 || pixels[address]===before[signal],
+        'Raster snapshot disagrees with the preceding pixel.');
+    }
   }
   let last=data.previous;
   for(let k=0;k<count;k++) {
     const row=readEdge();
+    if(!k && panel?.raster)check(row.edge===first,'Wrong first raster edge.');
     check(!last || row.edge===last.edge+1,'Missing or out of order clock edge.');
     edges.push(row);
     last=row;
@@ -820,9 +853,10 @@ function readTrace(raw,name) {
   $('bank').innerHTML=banks.map(i=>`<option value="${i}">${trace.nodes[i].name}</option>`).join('');
   $('ram').hidden=!banks.length;
   $('stage').classList.toggle('withRAM',!!banks.length);
-  $('display').hidden=!trace.panel?.words;
-  $('stage').classList.toggle('withDisplay',!!trace.panel?.words);
-  $('liveRate').value=trace.panel?.words>=256?'8192':'512';
+  $('display').hidden=!trace.panel?.canvas;
+  $('stage').classList.toggle('withDisplay',!!trace.panel?.canvas);
+  const largeRaster=!!trace.panel?.raster && trace.panel.width*trace.panel.height>=16384;
+  $('liveRate').value=largeRaster?'0':trace.panel?.words>=256?'8192':'512';
   // Prefer the shallowest state in sibling instances over the many
   // buffers that can carry a single board input through the hierarchy.
   const registers=trace.nodes.flatMap((n,i)=>n.op==='reg'?[i]:[]);
@@ -850,13 +884,15 @@ function readTrace(raw,name) {
   if(trace.scopes && trace.panel) {
     probes.push(...signals.filter(i=>trace.nodes[i].op==='input' && changing(i)));
   }
-  const choices=[selected,...banks.slice(0,2),...probes,...defaults,...channels.flat(),...signals.filter(i=>trace.nodes[i].op!=='const'),...signals];
+  const raster=trace.panel?.raster;
+  const ports=raster?[raster.x,raster.y,raster.enable]:[];
+  const choices=[selected,...ports,...banks.slice(0,2),...probes,...defaults,...channels.flat(),...signals.filter(i=>trace.nodes[i].op!=='const'),...signals];
   pins=[...new Set(choices)].slice(0,colors.length);
   // Center the first complete image so nearby drives are reachable.
-  viewStart=trace.panel?.words?Math.max(0,cursor-Math.floor($('wave').clientWidth/(2*tickSize()))):0;
+  viewStart=trace.panel?.canvas?Math.max(0,cursor-Math.floor($('wave').clientWidth/(2*tickSize()))):0;
   buildSignals();
   buildLabels();
-  showGroup(null);
+  showGroup(null,largeRaster);
   refresh();
 }
 
@@ -866,7 +902,8 @@ function readTrace(raw,name) {
 // every length prefix. Batch frames to avoid thousands of tiny Blobs.
 function encodeTrace(data) {
   const {artifact,panel,edges,previous}=data;
-  const chunks=[previous?'FTR2':'FTR1'];
+  const raster=panel?.raster;
+  const chunks=[raster?'FTR3':previous?'FTR2':'FTR1'];
   const bytes=new Uint8Array(49152),batch=new Uint8Array(1024*1024);
   let pos=0,used=0;
   function flush() {
@@ -919,6 +956,14 @@ function encodeTrace(data) {
   scalar(3,panel?.width??0);
   scalar(4,panel?.height??0);
   finish();
+  if(raster) {
+    start();
+    scalar(0,raster.x);
+    scalar(1,raster.y);
+    scalar(2,raster.enable);
+    scalar(3,edges[0].edge);
+    finish();
+  }
   if(previous) {
     sample(previous);
     const banks=Array.from(ramAnchors.get(data).values());
@@ -931,6 +976,14 @@ function encodeTrace(data) {
     start();
     packed(0,words);
     finish();
+    if(raster) {
+      const pixels=data.rasterStart;
+      for(let i=0;i<pixels.length;i+=rasterChunk) {
+        start();
+        packed(0,pixels.subarray(i,i+rasterChunk));
+        finish();
+      }
+    }
   }
   for(const row of edges)sample(row);
   flush();
@@ -1593,6 +1646,11 @@ function trimLiveHistory() {
       // write must remain readable after the sample pool reuses its row.
       if(last)bank.last=writeInfo(bank,last);
     }
+    if(trace.panel?.raster) {
+      const {width,height}=trace.panel;
+      trace.rasterStart??=new Uint16Array(width*height);
+      applyRaster(trace.rasterStart,removed);
+    }
     // Keep the predecessor of the oldest visible sample for transitions.
     trace.previous=edges[removed-1];
     edges.splice(0,removed);
@@ -1652,8 +1710,40 @@ function framebufferBank() {
   if(screenHistory?.trace!==trace)screenHistory=indexMemory(trace.panel.signal);
   return screenHistory;
 }
+// One enabled strobe can update one pixel. All four signals come from
+// the same pre-edge sample, independent of the inspector's phase.
+function rasterAddress(panel,before) {
+  const {width,height,raster}=panel,x=before[raster.x],y=before[raster.y];
+  return before[raster.enable] && x<width && y<height ? y*width+x : -1;
+}
+function applyRaster(pixels,end) {
+  const {panel,edges}=trace;
+  for(let k=0;k<end;k++) {
+    const before=edges[k].before;
+    const address=rasterAddress(panel,before);
+    if(address>=0)pixels[address]=before[panel.signal];
+  }
+}
+function openingRasterEdge() {
+  const {panel,edges}=trace;
+  let remaining=panel.width*panel.height,lit=null;
+  const seen=new Uint8Array(remaining);
+  for(let k=0;k<edges.length;k++) {
+    const before=edges[k].before;
+    const address=rasterAddress(panel,before);
+    if(address<0)continue;
+    if(before[panel.signal])lit??=k;
+    if(!seen[address]) {
+      seen[address]=1;
+      remaining--;
+      if(!remaining)return k;
+    }
+  }
+  return lit??0;
+}
 function openingEdge() {
   if(trace.previous || !trace.panel)return 0;
+  if(trace.panel.raster)return openingRasterEdge();
   const {signal,words}=trace.panel;
   if(!words)return Math.max(0,trace.edges.findIndex(e=>e.after[signal]!==0));
   const bank=framebufferBank();
@@ -1678,7 +1768,7 @@ function framebufferSize() {
   return {x:107-w/2,y:142-h/2,w,h,scale};
 }
 function framebufferSvg(focused=false) {
-  const {width,height}=trace.panel;
+  const {width,height,raster}=trace.panel;
   const {x,y,w,h,scale}=framebufferSize();
   let grid='';
   if(!focused && scale>=5) {
@@ -1688,13 +1778,14 @@ function framebufferSvg(focused=false) {
   // Very wide single-row images can exceed a browser's canvas limit.
   // Tile on word boundaries so each RAM word belongs to exactly one tile.
   const bits=trace.nodes[trace.panel.signal].width;
-  const stride=Math.floor(8192/bits)*bits;
+  const stride=raster?width:Math.floor(8192/bits)*bits;
+  const hint=raster?'Jump to the last write to this pixel':'Inspect this pixel in RAM';
   let tiles='';
   for(let col=0;col<width;col+=stride) {
     const n=Math.min(stride,width-col);
     tiles+=`<foreignObject x="${x+col*w/width}" y="${y}" width="${n*w/width}" height="${h}">
       <canvas xmlns="http://www.w3.org/1999/xhtml" ${col?'':'id="framebuffer"'} data-column="${col}" width="${n}" height="${height}"
-        style="display:block;width:100%;height:100%;image-rendering:pixelated" title="Inspect this pixel in RAM"></canvas>
+        style="display:block;width:100%;height:100%;image-rendering:pixelated" title="${hint}"></canvas>
     </foreignObject>`;
   }
   if(focused)return `<rect x="${x-2}" y="${y-2}" width="${w+4}" height="${h+4}" rx="2" fill="#080e10" stroke="#2a443e" stroke-width=".4"/>${tiles}`;
@@ -1703,15 +1794,35 @@ function framebufferSvg(focused=false) {
     <path d="${grid}" stroke="#0b1217" stroke-opacity=".65" stroke-width="1" pointer-events="none"/>
     <text x="15" y="254" fill="${muted}" font-size="12">${width} × ${height} · after edge</text>`;
 }
+// Copy the snapshot before applying retained writes so a backward seek
+// never inherits later pixels. BGR555 stores red in bits 4 through 0.
+function paintRaster(frame) {
+  const pixels=trace.rasterStart?.slice()??new Uint16Array(frame.width*frame.height);
+  applyRaster(pixels,cursor+1);
+  const expand=c=>(c<<3)|(c>>2);
+  const rgba=frame.data;
+  for(let i=0;i<pixels.length;i++) {
+    const color=pixels[i],p=4*i;
+    rgba[p]=expand(color&31);
+    rgba[p+1]=expand((color>>5)&31);
+    rgba[p+2]=expand(color>>10);
+    rgba[p+3]=255;
+  }
+}
 function paintFrame(canvas) {
-  const bank=framebufferBank(),bits=trace.nodes[bank.i].width;
   const ctx=canvas.getContext('2d');
   if(!ctx || ctx.isContextLost?.()) {
-    if(!canvas.dataset.unavailable)notify('Display unavailable. Inspect the recorded words in RAM.');
+    if(!canvas.dataset.unavailable)notify('Display unavailable. Inspect the recorded signals.');
     canvas.dataset.unavailable='true';
     return;
   }
   const frame=ctx.createImageData(canvas.width,canvas.height);
+  if(trace.panel.raster) {
+    paintRaster(frame);
+    ctx.putImageData(frame,0,0);
+    return;
+  }
+  const bank=framebufferBank(),bits=trace.nodes[bank.i].width;
   const off=[23,51,47,255],on=[117,255,197,255],unknown=[83,100,119,255];
   let offset=0;
   for(let y=0;y<canvas.height;y++) {
@@ -1731,6 +1842,19 @@ function inspectPixel(canvas,e) {
   const x=clamp(Math.floor((e.clientX-rect.left)*canvas.width/rect.width),0,canvas.width-1);
   const y=clamp(Math.floor((e.clientY-rect.top)*canvas.height/rect.height),0,canvas.height-1);
   const signal=trace.panel.signal;
+  if(trace.panel.raster) {
+    stop();
+    const target=y*trace.panel.width+x;
+    for(let k=cursor;k>=0;k--) {
+      if(rasterAddress(trace.panel,trace.edges[k].before)!==target)continue;
+      cursor=k;
+      phase='before';
+      selectSignal(signal);
+      return;
+    }
+    selectSignal(signal);
+    return notify('Pixel ('+x+', '+y+') has no retained write through edge '+edge().edge+'.');
+  }
   selectSignal(signal);
   $('ram').click();
   jumpAddress(Math.floor((y*trace.panel.width+Number(canvas.dataset.column)+x)/trace.nodes[signal].width));
@@ -1814,7 +1938,7 @@ function block(i,name,ids,role,x,y,detail=false) {
   const panel=ids.includes(trace.panel?.signal);
   const visible=ids.filter(id=>trace.nodes[id].op!=='const');
   const rows=panel&&!detail?[trace.panel.signal]:(visible.length?visible:ids).slice(0,5);
-  const h=detail?108:panel?(trace.panel.words?293:225):64+rows.length*26;
+  const h=detail?108:panel?(trace.panel.canvas?293:225):64+rows.length*26;
   return {i,name,ids,role,x,y,h,rows,panel,detail};
 }
 // At each level collapse child instances, but keep both ends of every
@@ -1855,7 +1979,7 @@ function scopeLayout() {
     ?scope.children.find(child=>child.nodes.includes(alias.args[0])):null;
   const inputs=[],state=[],logic=[];
   for(const i of scope.local) {
-    if((display||trace.panel?.words) && i===pixels)continue;
+    if((display||trace.panel?.canvas) && i===pixels)continue;
     const op=trace.nodes[i].op;
     if(op==='input')inputs.push(i);
     else if(op==='reg'||op==='ram')state.push(i);
@@ -1875,7 +1999,7 @@ function scopeLayout() {
   const romOnly=logic.every(i=>trace.nodes[i].op==='rom');
   add(romOnly&&trace.panel?.words?0:display?1:2,romOnly?'ROM':'Logic',logic);
   add(display?2:3,'State',state);
-  if(trace.panel?.words && scope.local.includes(pixels))add(3,pretty(alias.leaf),[pixels]);
+  if(!display && trace.panel?.canvas && scope.local.includes(pixels))add(3,pretty(alias.leaf),[pixels]);
   neighbors(to,false);
   return layout.sort((a,b)=>a.col-b.col);
 }
@@ -1957,7 +2081,7 @@ function placeBoard() {
     const len=columns?layout.filter(g=>g.col===columns[x]).length:Math.ceil((layout.length-k)/(cols-x));
     const column=layout.slice(k,k+len);
     const pitch=column.some(g=>g.siblings)?430:
-      trace.panel?.words && column.some(g=>g.nodes.includes(trace.panel.signal))?274:rowPitch;
+      trace.panel?.canvas && column.some(g=>g.nodes.includes(trace.panel.signal))?274:rowPitch;
     for(let r=0;r<len;r++,k++) {
       const {name,nodes,path,external}=layout[k];
       const kinds=nodes.map(i=>trace.nodes[i].op);
@@ -2065,7 +2189,7 @@ function blockSvg(b) {
   const action=b.path!=null?'Open '+(b.path||'board'):'Inspect '+b.name;
   const route=b.path!=null?`data-path="${b.path}"`:'';
   let body='';
-  if(b.panel&&!b.detail&&trace.panel.words)body=framebufferSvg();
+  if(b.panel&&!b.detail&&trace.panel.canvas)body=framebufferSvg();
   else if(b.panel&&!b.detail) {
     const {width,height}=trace.panel;
     const size=Math.min(176/width,108/height);
@@ -2088,7 +2212,7 @@ function blockSvg(b) {
   }
   for(let k=0;k<b.rows.length;k++) {
     const i=b.rows[k],n=trace.nodes[i];
-    const name=b.detail?'value':b.panel&&trace.panel.words?'Read data':
+    const name=b.detail?'value':b.panel&&trace.panel.raster?'BGR555':b.panel&&trace.panel.words?'Read data':
       n.name.startsWith(prefix)?n.name.slice(prefix.length):n.name;
     const y=slotY(b,k);
     const open=b.paths?`data-path="${b.paths[k]}" role="button" tabindex="0" aria-label="Open ${b.paths[k]}"`:'';
@@ -2144,7 +2268,7 @@ function showGroup(group,focused=false) {
   $('legend').hidden=false;
   if(focused) {
     const {signal,width,height}=trace.panel;
-    $('legend').textContent=trace.nodes[signal].name+' · '+width+' × '+height+' · after edge';
+    $('legend').textContent=trace.nodes[signal].name+' · '+width+' × '+height+(trace.panel.raster?' · BGR555':'')+' · after edge';
   } else $('legend').innerHTML=['High','Low','Bus'].map((label,i)=>`<span><i class="dot" style="color:${[highlight,'#536477','#85baff'][i]}"></i>${label}</span>`).join('');
   drawBoard();
   fit();
