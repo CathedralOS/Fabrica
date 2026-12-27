@@ -1,0 +1,169 @@
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/virtual_memory/pages.omg;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {omega_interpreter}/engine.omg;
+use {omega_interpreter}/memory/storage.omg as st;
+use {psi_artifact_wire}/codecs/values/semantic_prefix.omg as prefix;
+use {psi_artifact_wire}/codecs/sections/structure/module_catalog.omg as catalog;
+use {psi_artifact_codec}/inspection/module_inspection.omg as mi;
+use {psi_artifact_codec}/publication/closed_module.omg as closed;
+use {compiler_build_model}/native_bindings.omg as native;
+use {wire}/record_views.omg as views;
+
+// Reserve one extra byte to distinguish a full 1 MiB input from overflow.
+data Workspace {
+    artifact: [u8; 1048577];
+    identities: [|prefix|::IdentitySlot; 16384];
+    scratch: [u8; 1048576];
+    metadata: |mi|::EntryMetadataBuffer;
+    tables: |catalog|::ModuleCatalogTables;
+}
+
+machine read_artifact(
+    bytes: @mutable [u8],
+    pos: u64
+) -> u64
+    requires pos <= bytes.length
+    reaches |process|::StandardInput
+    blocks?
+    terminates by bytes.length - pos
+{
+    let received: |fs|::IoResult = blocks? |console|::Console::read_stdin_bytes(@mutable bytes[pos..]);
+    let length: u64 = match received {
+        |fs|::IoResult::Ok { count } if count <= bytes.length - pos -> pos + count,
+        _ -> 0
+    };
+    let failed: bool8 = length == 0 || length >= bytes.length;
+    let advanced: bool8 = length > pos && length < bytes.length;
+    transition {
+        failed -> 0,
+        length == pos -> pos,
+        advanced -> blocks? read_artifact(bytes, length),
+        _ -> 0
+    }
+}
+
+machine execute(
+    space: @mutable Workspace,
+    vm_state: @mutable |st|::InterpreterState,
+    catalog_bufs: @mutable |st|::CatalogBuffers
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |vm|::OsPageMemory
+{
+    let length: u64 = blocks? read_artifact(@mutable space.artifact[..], 0);
+    let invalid: bool8 = length == 0 || length >= space.artifact.length;
+    let code: i32 = match invalid {
+        true -> 2i32,
+        false -> {
+            // A contained program gets no CLI arguments, providers or resumption.
+            let spans: [|views|::FieldSpan; 0] = [];
+            let bindings: [|native|::Binding; 0] = [];
+            let result: |engine|::RunEvent = |engine|::execute_artifact(
+                @space.artifact[..length],
+                |closed|::default_load_limits(),
+                "",
+                true,
+                "linux_x86_64",
+                "",
+                @spans[..],
+                "",
+                10000000,
+                @mutable space.identities[..],
+                @mutable space.scratch[..],
+                @mutable space.metadata,
+                @mutable space.tables,
+                catalog_bufs,
+                "",
+                @bindings[..],
+                vm_state
+            );
+            match result {
+                |engine|::RunEvent::CompleteUnit -> 0i32,
+                |engine|::RunEvent::InvalidArtifact -> 3i32,
+                |engine|::RunEvent::NoTargetEntry -> 4i32,
+                |engine|::RunEvent::SynchronizationRefused -> 5i32,
+                |engine|::RunEvent::Crashed { cause as _ } -> 6i32,
+                |engine|::RunEvent::WorkExhausted { .. } -> 7i32,
+                |engine|::RunEvent::Unavailable -> 8i32,
+                |engine|::RunEvent::Malformed { .. } -> 10i32,
+                _ -> 9i32
+            }
+        }
+    };
+    code
+}
+
+// Keep each allocation and its matching release in the same scope.
+machine with_catalog(
+    space: @mutable Workspace,
+    runtime: @mutable |st|::InterpreterState
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |vm|::OsPageMemory
+{
+    let result: i32 = match |st|::create_catalog_buffers() {
+        |st|::CatalogBuffersOutcome::Failed -> 1i32,
+        |st|::CatalogBuffersOutcome::Ok { buffers as owned } -> {
+            mutable buffers: |st|::CatalogBuffers = move owned;
+            let code: i32 = blocks? execute(space, runtime, @mutable buffers);
+            |st|::release_catalog_buffers(move buffers);
+            code
+        }
+    };
+    result
+}
+
+machine run(
+    space: @mutable Workspace
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |vm|::OsPageMemory
+{
+    let status: i32 = match |st|::create_interpreter_state() {
+        |st|::CreateStateOutcome::Failed -> 1i32,
+        |st|::CreateStateOutcome::Ok { vm as state } -> {
+            mutable runtime: |st|::InterpreterState = move state;
+            let code: i32 = blocks? with_catalog(space, @mutable runtime);
+            |st|::release_interpreter_state(move runtime);
+            code
+        }
+    };
+    status
+}
+
+machine start(
+    spaces: @mutable [Workspace]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |vm|::OsPageMemory
+{
+    transition spaces.length == 1 {
+        true -> blocks? run(@mutable spaces[0]),
+        false -> 1i32
+    }
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |vm|::OsPageMemory + |exit|::ProcessExit
+{
+    let code: i32 = match |pages|::allocate_zeroed::<Workspace>(1) {
+        |pages|::ZeroedAllocation::Ready { storage as owned } -> {
+            mutable storage: |pages|::PageBuffer<Workspace> = move owned;
+            let status: i32 = blocks? start(|pages|::as_mut_slice::<Workspace>(@mutable storage));
+            |pages|::release_plain::<Workspace>(move storage);
+            status
+        },
+        |pages|::ZeroedAllocation::Failed -> 1i32
+    };
+    |exit|::ProcessExit::exit_process(code);
+}
