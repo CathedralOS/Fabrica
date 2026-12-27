@@ -1,18 +1,7 @@
 // Each sheet owns its layout in local pixels. Components supply names and icons.
 // Only read/active callbacks observe state. Navigation never issues device commands.
-function createSchematic(container, rootComponent, sheets, onSelect) {
-  const components = new Map();
-  function index(node, parent) {
-    components.set(node.id, { ...node, parent });
-    for (const child of node.children || []) index(child, node.id);
-  }
-  index(rootComponent);
-  const sheetFor = (id) => Object.hasOwn(sheets, id) && sheets[id];
-  const parentOf = (id) => components.get(id)?.parent;
-  const scopeFor = (id) => {
-    while (id && !sheetFor(id)) id = parentOf(id);
-    return id || rootComponent.id;
-  };
+function createSchematic(container, project, onSelect) {
+  const { root, components, sheets, parentOf, scopeFor, sheetFor } = project;
 
   container.classList.add('schematic');
   container.innerHTML = `
@@ -150,7 +139,7 @@ function createSchematic(container, rootComponent, sheets, onSelect) {
     clearTrace();
     show(scopeFor(id));
     resize();
-    const block = bindings.find(({ spec }) => spec.id === id)?.el;
+    const block = bindings.find(({ el }) => el.dataset.part === id)?.el;
     if (!block) return;
     const rect = block.getBoundingClientRect(),
       frame = viewport.getBoundingClientRect();
@@ -169,6 +158,6 @@ function createSchematic(container, rootComponent, sheets, onSelect) {
     }
   }
   new ResizeObserver(resize).observe(viewport);
-  show(rootComponent.id);
+  show(root.id);
   return { reveal, update };
 }
