@@ -2,13 +2,13 @@
 
 [Home](../../README.md) · [Board](board.fab) · [Processor](../../library/processors/README.md#thumb) · [Program](program.omg) · [Artwork](art.omg)
 
-The cartridge reads a compressed picture from ROM, writes 38,400 pixels to video RAM, enables the LCD and waits for a key. Its Thumb program uses a 16-bit bus to move 32-bit words. You can [stop between the two halves of a store](#inspect-a-stalled-word-store) and see one pixel change while its neighbor waits.
+The cartridge checks its work RAM, reads a compressed picture from ROM, writes 38,400 pixels to video RAM, enables the LCD and waits for a key. Its Thumb program uses a 16-bit bus to move 32-bit words. You can [stop between the two halves of a store](#inspect-a-stalled-word-store) and see one pixel change while its neighbor waits.
 
 ![The startup screen and keypad load at edge 478018.](boot.png)
 
 ## Run it
 
-Run `make demo` and open **build/thumb.html** in a current browser. Choose **Live mode**, leave the clock on **Fast** and press **Run**. The screen starts black. The program fills video RAM before the first visible scan. Give it a few seconds.
+Run `make demo` and open **build/thumb.html** in a current browser. Choose **Live mode**, leave the clock on **Fast** and press **Run**. The screen starts black. The program checks work RAM and fills video RAM before the first visible scan. Give it a few seconds.
 
 Press **X** when the prompt appears. A rocket replaces the startup picture. Release and press **X** again to switch back. Holding the key through a redraw has no extra effect. The on-screen **action** switch latches, so switch it off to release it.
 
@@ -19,7 +19,24 @@ Hold **D** as you press **X** for a [grayscale redraw](grayscale.png). The progr
 The cartridge takes the five green bits of each color and multiplies them by `0x0421` (1 + 32 + 1024). This copies green into all three channels. The CPU does the conversion once per run of pixels, before writing video RAM.
 
 - Toggle **stall** to withhold the next data transfer. The processor holds the request and its registers. If the first half of a store has already reached RAM, it stays there. The LCD keeps scanning. Release **stall** to let the transfer complete.
-- Assert **reset** to stop the processor and the display. Release it to fetch the first instruction again. The RAM bank keeps its contents until the program overwrites them.
+- Assert **reset** to stop the processor and the display. Release it to fetch the first instruction again. Both RAM banks keep their contents until the program overwrites them.
+
+## Check work RAM at startup
+
+Open **build/thumb.html** and stay in the recording. Choose **RAM**, select `work.value` and enter address `16383`. Step to edge 18. The final two halfwords contain `0x5AA5` and `0xA55A`. Switch from **Before edge** to **After edge** to see `cpu.r3` receive the complete word `0xA55A5AA5`.
+
+![The high half of the stack-relative load at the last address in work RAM.](work_ram.png)
+
+The [32 KiB work RAM](../../library/bus/README.md#32-kib-work-ram) has 16,384 halfwords. The stack pointer (`cpu.r13`) starts at zero and the cartridge sets it to `0x03007FFC`, the last aligned word. The program writes both patterns before reading either one. That order catches a wiring error that makes the two addresses select the same storage.
+
+| Edges | Operation |
+| ---: | --- |
+| 8–9 | `STR r2,[sp]` writes `0xA55A5AA5` at the top of the bank. |
+| 13–14 | `STR r4,[r1]` writes its complement `0x5AA5A55A` at `0x03000000`. |
+| 15–18 | `LDR r3,[sp]` presents each halfword address for a clock before accepting the data on edges 16 and 18. |
+| 21–24 | `LDR r3,[r1]` reads the beginning of the bank. |
+
+A mismatch branches to the unsupported instruction at `0x080000B6` and sets `cpu.fault` before the program can draw. On success, the CPU starts decoding the first picture. Select `screen.color` to inspect the separate 65,536-word video bank. Its address 0 belongs to the top-left pixel.
 
 ## Trace one key press
 
@@ -73,7 +90,7 @@ The LCD still shows the startup picture. The program waits for vertical blanking
 
 ## Cartridge layout
 
-Run `make cartridges` to build **build/thumb.rom** from [program.omg](program.omg) and [art.omg](art.omg). The [checked-in ROM](program.rom) is 65,536 bytes. Each 32 KiB half reserves the first 256 bytes. The first half begins with 67 instruction halfwords, two padding bytes and a pool of five 32-bit constants at offsets `0088–009B`. The two image streams start at offsets `0100` and `8100`.
+Run `make cartridges` to build **build/thumb.rom** from [program.omg](program.omg) and [art.omg](art.omg). The [checked-in ROM](program.rom) is 65,536 bytes. Each 32 KiB half reserves the first 256 bytes. The first half contains the drawing code at `0000–0085`, its five constants at `0088–009B`, the startup check at `009C–00BD` and three more constants at `00C0–00CB`. The two image streams start at offsets `0100` and `8100`.
 
 Each run is a 16-bit count and a 16-bit color, both little-endian. A zero word ends the image. Adjacent rows can share a run. A single pixel advances the destination by two bytes and a pair advances it by four. The [framebuffer component](../../library/video/framebuffer.fab) addresses words, so the board drops the low address bit. Red occupies bits 0–4, green 5–9 and blue 10–14.
 
@@ -81,6 +98,7 @@ Each run is a 16-bit count and a 16-bit color, both little-endian. A zero word e
 
 | Byte address | Operation |
 | --- | --- |
+| `03000000–03007FFF` | Read or write work RAM. Each halfword read takes two clocks. |
 | `04000000` | Read or write the display control register. The board samples pixels only for `0403`, mode 3 with BG2 enabled. |
 | `04000006` | Read the current LCD line, 0–227. |
 | `04000130` | Read the active-low keypad. X drives the A button on bit 0. D drives Right on bit 4. The other eight buttons stay released. |

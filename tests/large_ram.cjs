@@ -1,4 +1,4 @@
-// Exercise the largest bank in live mode and two banks sharing a Wire record.
+// Exercise four full banks in live mode and two banks sharing a Wire record.
 const assert = require('node:assert/strict');
 const {execFileSync} = require('node:child_process');
 const {mkdtempSync, readFileSync, rmSync, writeFileSync} = require('node:fs');
@@ -38,7 +38,14 @@ next 16 add tick one
 address 16 input
 data 32 input
 write 1 input
-storage 32 ram address address data write
+unit 32 const 1
+data1 32 sub data unit
+data2 32 sub data1 unit
+data3 32 sub data2 unit
+bank0 32 ram address address data write
+bank1 32 ram address address data1 write
+bank2 32 ram address address data2 write
+bank3 32 ram address address data3 write
 `);
   const drives = ['--set', 0, 'address', 65535, '--set', 0, 'data', 0xffffffff,
     '--set', 0, 'write', 1, '--set', 1, 'write', 0];
@@ -52,6 +59,9 @@ storage 32 ram address address data write
   await word(page, 65535, 0xffffffff);
   await page.click('#next');
   assert.equal(await page.textContent('#readData'), '0xFFFFFFFF');
+  const bank = i => page.selectOption('#bank', {label: 'bank' + i});
+  await bank(3);
+  assert.equal(await page.textContent('#readData'), '0xFFFFFFFC');
 
   // Change a different page in live mode. The single top-address write
   // must survive several history trims even without another read.
@@ -79,14 +89,24 @@ storage 32 ram address address data write
   const first = Number(await page.textContent('#cursor'));
   assert.ok(first >= 9000 - 4096);
   await page.click('#before');
-  await word(page, 65535, 0xffffffff);
-  await word(page, 4096, 0x89abcdef);
+  // Identical addresses on each bank hold different data. Include the
+  // final word of the final snapshot record, global word 262143.
+  async function checkContents() {
+    for (const i of [0, 3]) {
+      await bank(i);
+      await word(page, 65535, 0xffffffff - i);
+      await word(page, 4096, 0x89abcdef - i);
+    }
+  }
+  await checkContents();
   const window = compile(board, ...drives, '--edges', 9000, '--from', first);
   assert.equal(window.toString('ascii', 0, 4), 'FTR2');
   const {words} = readTrace(window);
-  assert.equal(words.length, 65536);
-  assert.equal(words[65535], 0xffffffff);
-  assert.equal(words[4096], 0x89abcdef);
+  assert.equal(words.length, 262144);
+  for (let i = 0; i < 4; i++) {
+    assert.equal(words[i * 65536 + 65535], 0xffffffff - i);
+    assert.equal(words[i * 65536 + 4096], 0x89abcdef - i);
+  }
   await save(page, window);
   await page.click('#exitLive');
   await word(page, 4096, 0);
@@ -95,8 +115,7 @@ storage 32 ram address address data write
   assert.equal(await page.textContent('#cursor'), String(first));
   await page.click('#ram');
   await page.click('#before');
-  await word(page, 65535, 0xffffffff);
-  await word(page, 4096, 0x89abcdef);
+  await checkContents();
   await save(page, window);
 }
 
@@ -147,7 +166,11 @@ video 15 ram large large color write
   await reject(t => t.words.push(0), 'Unexpected bytes');
   await reject(t => t.words[4096] = 32768, 'RAM word width');
   await reject(t => t.words[8195] ^= 1, 'preceding RAM write');
-  await reject(t => t.nodes[1].width = 16, 'Invalid circuit memory layout');
+  await reject(t => {
+    // Four full banks plus the four words in head exceed the total limit.
+    t.nodes[1].width = 16;
+    for (let i = 1; i < 4; i++) t.nodes.push({...t.nodes[6], name: 'video' + i});
+  }, 'Invalid circuit memory layout');
   await reject(t => t.nodes[1].width = 17, 'Invalid RAM ports');
   await save(page, bytes);
 }
@@ -163,7 +186,7 @@ async function main() {
     await checkLive(page, join(dir, 'full.fab'));
     await checkBanks(page, join(dir, 'split.fab'));
     assert.deepEqual(errors, []);
-    console.log('Passed 16-bit RAM, rolling history, shared snapshot records, raster and malformed imports.');
+    console.log('Passed 262,144-word RAM, rolling history, shared snapshot records, raster and malformed imports.');
   } finally {
     rmSync(dir, {recursive: true, force: true});
     await browser.close();

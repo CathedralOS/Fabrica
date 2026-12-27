@@ -63,7 +63,7 @@ The [Thumb core](../../tests/thumb_unit.fab) starts with 160 edges with the memo
 
 The [Thumb board](../../samples/thumb/README.md) runs for 1,024 edges. A delayed data transfer, a reset during the draw loop and a keypad change exercise the core and its bus connections.
 
-The [full-size RAM fixture](../../tests/rtl/large_ram.fab) writes address 65535 and wraps to zero. The [color framebuffer](../../samples/framebuffer/README.md) runs through the end of its first 38,400-word fill. The testbench starts from power-on and compares both phases across the final write.
+The [full-size RAM fixture](../../tests/rtl/large_ram.fab) writes different 32-bit values at address 65535 in four independent banks and wraps to zero. The trace starts at edge 1 with all 64 RAM snapshot blocks. The [color framebuffer](../../samples/framebuffer/README.md) runs through the end of its first 38,400-word fill. The testbench starts from power-on and compares both phases across the final write.
 
 The [DMA board](../../samples/dma/README.md) runs for 7,000 edges. The test stalls a write, resets mid-transfer and starts a new copy from the night bank. It changes the bank input before the copy finishes and stalls the bus again while the LCD continues reading.
 
