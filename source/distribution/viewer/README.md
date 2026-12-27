@@ -76,13 +76,25 @@ Select an edge and choose **Live mode**. The viewer replays the circuit through 
 
 - Choose **Run** to continue at the selected rate. Choose **Pause** to stop. The clock also pauses when the browser tab is hidden.
 - Click a one-bit input to switch it between 0 and 1. With keyboard focus on the switch, press **Space** or **Enter** to toggle it. For wider inputs, type a decimal, binary or hexadecimal value. Press **Enter** or leave the field to apply it. **Esc** cancels the edit.
-- For one-bit board inputs named `left`, `right`, `up`, `down` or `action`, hold **A**, **D**, **W**, **S** or **X** respectively to drive the input high. Each available key appears on its button and in **?** help. You can hold several keys together, or hold a key and step with **→**.
+- Hold a key to drive its matching one-bit board input high. Each available key appears on its button and in **?** help. You can hold several keys together, or hold a key and step with **→**.
 - Releasing a key restores the button’s latched level. Clicking during a hold changes that level for the release. Opening a dialog, entering an edit field or leaving the window releases held keys. Modified keystrokes and typing in fields do not drive the circuit.
 - Inputs hold until changed. Changes apply on the next simulated edge. While paused, use **→** at the latest edge to execute one step.
 - Scrub the waveform to pause and review recent history. **Home** and **End** go to the oldest and newest retained edges. **Run** always resumes the latest state. The controls show the levels for the next step, while the signal list shows the inspected edge.
 - **Back to recording** discards the live run and restores the original position, ROM and input edits.
 
 Live mode retains up to 4,096 edges. Older waveform samples expire in batches. The viewer keeps the contents and last write of every RAM bank at the start of the retained window, so pixels and RAM values stay accurate. Live mode defaults to **Fast** for large raster displays, 8,192 Hz for framebuffers of at least 256 words and 512 Hz otherwise. The [animation sample](../../../samples/animation/) writes 256 bytes per frame, so 8,192 edges per second supplies 32 frames per second. At higher clock rates the browser advances several consecutive edges per screen update. The rate is a target, and slower devices can run below it.
+
+### Keypad controls
+
+The [Thumb board](../../../samples/thumb/) groups the ten keypad buttons together. Hover over a button to see the circuit input name. The same shortcuts work on other boards that declare any of these one-bit inputs at the top level.
+
+| Control | Hold | Circuit input |
+| --- | --- | --- |
+| Left, right | **A**, **D** | `left`, `right` |
+| Up, down | **W**, **S** | `up`, `down` |
+| Button A, Button B | **X**, **Z** | `action`, `button_b` |
+| Select, Start | **C**, **V** | `button_select`, `button_start` |
+| Shoulder L, Shoulder R | **Q**, **E** | `shoulder_l`, `shoulder_r` |
 
 ### Fast clock
 

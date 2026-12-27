@@ -26,6 +26,9 @@ THUMB_LCD = --raster screen.color screen.dot screen.line sample 240 160
 THUMB_DRIVES = --rom $(THUMB)/program.rom $(THUMB_LCD)
 SCOPE_DRIVES = --rom $(THUMB)/scope.rom $(THUMB_LCD)
 ROAD_DRIVES = --rom $(THUMB)/road.rom $(THUMB_LCD)
+KEYPAD_DRIVES = --rom $(THUMB)/keypad.rom $(THUMB_LCD)
+KEYPAD_EVENTS = --set 245000 action 1 --set 245000 right 1 --set 245000 shoulder_l 1 --set 245000 button_b 1 \
+                --set 460000 button_b 0 --set 478016 button_b 1 --set 478035 stall 1 --set 478041 stall 0
 BLEND = samples/blend
 BLEND_DRIVES = --rom $(VRAM)/lake.rom --raster color lcd.dot lcd.line lcd.pixel 240 160
 VRAM = samples/framebuffer
@@ -80,6 +83,8 @@ cartridges:
 	build/scope/omega-program > build/scope.rom
 	"$(OMEGA)" build --target linux_x86_64 --build-dir build/road $(THUMB)/road_build.omg
 	build/road/omega-program > build/road.rom
+	"$(OMEGA)" build --target linux_x86_64 --build-dir build/keypad $(THUMB)/keypad_build.omg
+	build/keypad/omega-program > build/keypad.rom
 
 demo: all
 	$(FABRICA) trace samples/lockstep/board.fab --edges 40 --panel counters 16 2 --set 5 stall 1 --set 8 stall 0 --set 15 inject 1 --set 16 inject 0 --set 20 reset 1 --set 21 reset 0 --viewer source/distribution/viewer/index.html > build/lockstep.html
@@ -113,6 +118,9 @@ demo: all
 	$(FABRICA) trace $(THUMB)/board.fab $(ROAD_DRIVES) --edges 128 --viewer source/distribution/viewer/index.html > build/road.html
 	$(FABRICA) trace $(THUMB)/board.fab $(ROAD_DRIVES) --from 478008 --edges 478080 --set 478014 right 1 --set 478014 action 1 --playback source/distribution/viewer/index.html > build/road_frame.html
 	@echo "Open build/road.html to run the scanline demo or build/road_frame.html to follow the VBlank request."
+	$(FABRICA) trace $(THUMB)/board.fab $(KEYPAD_DRIVES) --edges 128 --viewer source/distribution/viewer/index.html > build/keypad.html
+	$(FABRICA) trace $(THUMB)/board.fab $(KEYPAD_DRIVES) --from 478008 --edges 478080 $(KEYPAD_EVENTS) --playback source/distribution/viewer/index.html > build/keypad_frame.html
+	@echo "Open build/keypad.html to test the buttons or build/keypad_frame.html to inspect the A+B interrupt."
 	@echo "Open build/scope.html to run the timer cartridge or build/scope_frame.html for the completed plot."
 	@echo "Open build/lockstep.html to see two Thumb cores disagree before a write."
 	@echo "Open build/blend.html to mix the two lake palettes or build/blend_frame.html to inspect a scanline."
@@ -129,6 +137,7 @@ test: all cartridges
 	cmp $(THUMB)/program.rom build/thumb.rom
 	cmp $(THUMB)/scope.rom build/scope.rom
 	cmp $(THUMB)/road.rom build/road.rom
+	cmp $(THUMB)/keypad.rom build/keypad.rom
 	cmp $(VRAM)/lake.rom build/lake.rom
 	cmp $(DMA)/scene.rom build/scene.rom
 	cmp $(LCD)/chart.rom build/chart.rom
@@ -159,6 +168,8 @@ test: all cartridges
 	node tests/scope.mjs $(FABRICA)
 	node tests/gba_status.mjs $(FABRICA)
 	node tests/road.mjs $(FABRICA)
+	node tests/gba_keypad.mjs $(FABRICA)
+	node tests/keypad.mjs $(FABRICA)
 	node tests/sprite_unit.mjs $(FABRICA)
 	node tests/sprites.mjs $(FABRICA)
 	node tests/display_bus.mjs $(FABRICA)
@@ -197,6 +208,7 @@ test-viewer: demo
 	node tests/thumb.cjs $(FABRICA) build/thumb.html build/thumb_key.html
 	node tests/scope.cjs build/scope.html build/scope_frame.html
 	node tests/road.cjs build/road.html build/road_frame.html
+	node tests/keypad.cjs build/keypad.html build/keypad_frame.html
 
 compare-omega: all
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh samples/lockstep/board.fab
@@ -227,6 +239,8 @@ compare-omega: all
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh --unforced 280896 $(THUMB)/board.fab $(THUMB)/scope.rom
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh tests/gba_status.fab
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh --unforced 197136 $(THUMB)/board.fab $(THUMB)/road.rom
+	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh tests/gba_keypad.fab
+	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh --unforced 280896 $(THUMB)/board.fab $(THUMB)/keypad.rom
 
 compare-rtl: all
 	python3 tests/rtl/compare.py $(FABRICA) --verilator "$(VERILATOR)"

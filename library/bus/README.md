@@ -129,9 +129,29 @@ Connect `work.ready` to the master. Keep the request and address steady while wa
 
 Reset cancels a pending read and suppresses writes. The memory keeps previously written data. See the [startup check](../../samples/thumb/README.md#check-work-ram-at-startup) for the two halves of a stack-relative load.
 
+## GBA keypad
+
+[GbaKeypad](gba_keypad.fab) takes the raw 32-bit byte address, a byte selector, 16-bit data, an accepted store pulse and ten active-high button inputs. Pack `pressed` from bit 0 to bit 9 in the order A, B, Select, Start, Right, Left, Up, Down, R, L.
+
+```text
+use ../../library/bus/gba_keypad.fab as buttons
+instance keypad buttons.GbaKeypad reset cpu.address cpu.byte cpu.data commit pressed
+```
+
+The output `mapped` covers `0x04000130` through `0x04000133`. The 16-bit `value` returns the aligned halfword at either byte address and zero elsewhere. A byte store uses bits 0–7 of `data` to replace the selected lane.
+
+| Halfword address | Register | Behavior |
+| --- | --- | --- |
+| `04000130` | KEYINPUT | Read-only `keys`. A pressed button reads as zero. With all buttons released this reads `0x03FF`. |
+| `04000132` | KEYCNT | Read or write `control`. Bits 0–9 select keys, bit 14 enables requests and bit 15 selects the matching rule. Reserved bits read as zero. |
+
+With bit 15 clear, any selected key suffices. With it set, all selected keys must be down. Extra keys have no effect in either mode, and an empty selection never matches. For example, `0xC003` enables a request for holding A and B together.
+
+This model samples the enabled match once per board clock. The one-bit `request` is high before the first edge that samples a match. A KEYCNT write takes effect on the following sample, so enabling requests while the selected keys are already down can trigger one. Clearing IF while the condition remains true does not retrigger it. The enabled match must first go low for a sample. Synchronous reset suppresses requests and clears KEYCNT and the previous match. KEYINPUT continues to follow the pins.
+
 ## GBA interrupt registers
 
-[GbaInterrupts](gba_irq.fab) collects up to 14 interrupt sources on a 16-bit bus. The [Thumb board](../../samples/thumb/board.fab) connects [VBlank, HBlank and line match](../video/README.md#display-status-and-interrupt-requests) to bits 0–2 and overflow requests from [four timers](../timing/README.md#gba-timers) to bits 3–6. The other seven sources are tied low.
+[GbaInterrupts](gba_irq.fab) collects up to 14 interrupt sources on a 16-bit bus. The [Thumb board](../../samples/thumb/board.fab) connects [VBlank, HBlank and line match](../video/README.md#display-status-and-interrupt-requests) to bits 0–2, overflow requests from [four timers](../timing/README.md#gba-timers) to bits 3–6 and the [keypad](#gba-keypad) to bit 12. Bits 7–11 and 13 are tied low.
 
 ```text
 instance irq interrupts.GbaInterrupts reset cpu.address cpu.byte cpu.data commit requests
