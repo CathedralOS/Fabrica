@@ -1,4 +1,4 @@
-# Cpu8 display bus
+# Bus components
 
 [Processor](../processors/README.md) · [Bus circuit](display.fab) · [Display controller](../video/scan.fab) · [Working board](../../samples/scrolling/board.fab)
 
@@ -72,3 +72,31 @@ The inputs in order are `reset`, `request0`, `request1`, `enable0`, `enable1`, `
 - `irq` is high when at least one enabled source is pending. Source 0 wins a tie. The eight-bit `vector` follows the selected source's current address and reads zero when idle. A selected source can also have address zero, so use `irq` to detect an interrupt.
 - The processor can derive `accept` from `irq` and `vector`. When it accepts an interrupt, only the selected source sees `ack0` or `ack1` high. Its pending flag clears on the edge unless another request for the same source is high.
 - Reset immediately forces `irq`, `vector` and both acknowledgements to zero. The reset edge clears both pending flags even if requests are high.
+
+## Byte transfers and arbitration
+
+[`Dma8`](dma.fab) copies bytes between two 16-bit addresses. [`Arbiter2`](arbiter.fab) grants one of two masters access to the bus. The [DMA example](../../samples/dma/board.fab) gives a video reader priority over the copy engine. The [test circuit](../../tests/dma_unit.fab) uses a higher-priority writer to exercise contention on both reads and writes.
+
+```text
+use ../library/bus/dma.fab as copy
+use ../library/bus/arbiter.fab as bus
+
+instance arb bus.Arbiter2 reset ready rival dma.request
+instance dma copy.Dma8 reset start source destination count arb.grant1 ram
+commit 1 and arb.grant1 dma.write
+```
+
+**Starting a transfer.** Pulse `start` for one edge while `busy` is low. That edge captures `source`, `destination` and `count`, each 16 bits. The first read request appears immediately after the edge. The engine ignores starts while busy, including on the final write edge. Holding start high can launch another transfer when idle.
+
+**Sharing the bus.** The arbiter inputs are `reset`, `ready`, `request0` and `request1`. All are one bit. With ready high, port 0 wins ties. Reset or low ready suppresses both grants. A continuous request on port 0 can block port 1 indefinitely. The board selects the granted master's address and write data. Gate writes with the grant as shown above.
+
+| Phase | DMA outputs while `request` is high | Effect of a grant at the edge |
+| --- | --- | --- |
+| Read | `write = 0`, `address` is the source | The bus samples the source address. Its byte must appear on `read` in the following cycle. |
+| Write | `write = 1`, `address` is the destination, `data` is the returned byte | Store the byte, increment both addresses and decrement `remaining`. |
+
+The read response belongs to the previous grant, even if another master wins the current cycle. The engine can write immediately on the edge following a granted read. If stalled it keeps the byte and destination stable until granted. With uninterrupted grants, a copy of N bytes takes 2N edges after launch.
+
+Both addresses wrap from `FFFF` to `0000`. Copies proceed forward, so a write to a later source address changes what a subsequent read will return. The engine never buffers the whole transfer.
+
+**Completion and reset.** The final write clears `busy` and raises `done` for one cycle. A zero count raises `done` immediately after the start edge without requesting the bus. Reset suppresses requests and writes immediately. The reset edge clears the transfer state, including any buffered byte, `remaining` and `done`. Earlier writes stay in memory.

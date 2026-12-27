@@ -21,6 +21,8 @@ Reset suppresses `visible`, `pixel` and `frame` immediately. It returns both cou
 
 The [color board](../../samples/gba_lcd/color.fab) adds a frame offset to the horizontal dot position. It routes the resulting color, both coordinates and a sampling pulse to a [raster display](../../wiki/design/trace.md#sampling-a-color-display).
 
+[Bgr233](bgr233.fab) converts a byte to BGR555. Bits 2–0 are red, bits 5–3 are green and bits 7–6 are blue. A three-bit channel `abc` expands to `abcab` and a two-bit channel `ab` expands to `ababa`. The [DMA board](../../samples/dma/README.md) feeds the converter from a synchronous video RAM read.
+
 ## Monochrome screens
 
 The following components work with a 64 × 32 monochrome screen. Each scan writes 256 bytes in row order. In each byte bit 7 is the leftmost pixel. The destination address is `8 × row + byte_column`.

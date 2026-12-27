@@ -21,6 +21,8 @@ ANIMATION_DRIVES = --edges 1024 --rom $(ANIMATION)/frames.rom --framebuffer scre
 SCROLLING = samples/scrolling
 TILES = samples/tiles
 INTERRUPTS = samples/interrupts
+DMA = samples/dma
+DMA_DRIVES = --rom $(DMA)/scene.rom --raster color lcd.dot lcd.line lcd.pixel 240 160
 LCD = samples/gba_lcd
 COLOR_DRIVES = --rom $(LCD)/chart.rom --raster color lcd.dot lcd.line sample 240 160
 LCD_DRIVES = --rom $(LCD)/chart.rom --set 0 invert 1 --framebuffer screen 240 160
@@ -59,6 +61,8 @@ cartridges:
 	build/interrupts/omega-program > build/interrupts.rom
 	"$(OMEGA)" build --target linux_x86_64 --build-dir build/chart $(LCD)/build.omg
 	build/chart/omega-program > build/chart.rom
+	"$(OMEGA)" build --target linux_x86_64 --build-dir build/scene $(DMA)/build.omg
+	build/scene/omega-program > build/scene.rom
 
 demo: all
 	$(FABRICA) trace $(SAMPLE)/board.fab $(DRIVES) --viewer source/distribution/viewer/index.html > build/cartridge_boot.html
@@ -78,6 +82,9 @@ demo: all
 	$(FABRICA) trace $(LCD)/board.fab $(LCD_DRIVES) --edges 1232 --viewer source/distribution/viewer/index.html > build/gba_lcd_live.html
 	$(FABRICA) trace $(LCD)/color.fab $(COLOR_DRIVES) --edges 1232 --viewer source/distribution/viewer/index.html > build/color.html
 	$(FABRICA) trace $(LCD)/color.fab $(COLOR_DRIVES) --from 280896 --edges 284592 --playback source/distribution/viewer/index.html > build/color_frame.html
+	$(FABRICA) trace $(DMA)/board.fab $(DMA_DRIVES) --edges 1233 --viewer source/distribution/viewer/index.html > build/dma.html
+	$(FABRICA) trace $(DMA)/board.fab $(DMA_DRIVES) --set 280896 night 1 --from 280897 --edges 282129 --playback source/distribution/viewer/index.html > build/dma_frame.html
+	@echo "Open build/dma.html to run the DMA board or build/dma_frame.html to inspect the first line of the night scene."
 	@echo "Open build/color.html for live color or build/color_frame.html to inspect a completed picture."
 	@echo "Open build/gba_lcd_live.html and choose Display, Live mode, Fast and Run to draw the test card."
 	@echo "Open build/gba_lcd.html to inspect the GBA display timing across two scanlines."
@@ -85,6 +92,7 @@ demo: all
 	@echo "Open build/interrupts.html, build/tiles.html, build/tiles_overview.html, build/sprites.html, build/scrolling.html, build/life.html, build/animation.html, build/handheld.html, build/cartridge_boot.html, build/ram.html, build/dual_timer.html or build/stopwatch.html in your browser."
 
 test: all cartridges
+	cmp $(DMA)/scene.rom build/scene.rom
 	cmp $(LCD)/chart.rom build/chart.rom
 	cmp $(INTERRUPTS)/program.rom build/interrupts.rom
 	cmp $(TILES)/program.rom build/tiles.rom
@@ -100,6 +108,8 @@ test: all cartridges
 	node tests/windows.mjs $(FABRICA)
 	node tests/gba_lcd.mjs $(FABRICA)
 	node tests/raster.mjs $(FABRICA)
+	node tests/dma_unit.mjs $(FABRICA)
+	node tests/dma.mjs $(FABRICA)
 	node tests/sprite_unit.mjs $(FABRICA)
 	node tests/sprites.mjs $(FABRICA)
 	node tests/display_bus.mjs $(FABRICA)
@@ -131,6 +141,7 @@ test-viewer: demo
 	node tests/gba_lcd.cjs build/gba_lcd.html
 	node tests/gba_lcd_live.cjs build/gba_lcd_live.html
 	node tests/raster.cjs $(FABRICA) build/color.html build/color_frame.html
+	node tests/dma.cjs $(FABRICA) build/dma.html build/dma_frame.html
 
 compare-omega: all
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh --unforced 282128 $(LCD)/board.fab $(LCD)/chart.rom
@@ -149,6 +160,7 @@ compare-omega: all
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh tests/rtl/two_ports.fab $(ANIMATION)/frames.rom
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh tests/rtl/operators.fab $(HANDHELD)/program.rom
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh $(LIFE)/board.fab
+	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh --unforced 7000 $(DMA)/board.fab $(DMA)/scene.rom
 
 compare-rtl: all
 	python3 tests/rtl/compare.py $(FABRICA) --verilator "$(VERILATOR)"
