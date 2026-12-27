@@ -2,7 +2,9 @@
 // the matching edge, or the final edge of the budget when nothing matches.
 use {fabrica_circuit}/circuit.omg as ir;
 use {fabrica_simulation}/simulation.omg as sim;
+use {omega}/language/core/collections/slice.omg;
 use session.omg;
+use raster.omg;
 use breakpoint.omg as bp;
 
 public data Request [copy] {
@@ -24,28 +26,71 @@ public machine prepare(
     state: @mutable |sim|::State,
     request: Request
 ) -> u64 {
+    mutable unused: [u16; 1];
+    prepare_trace(board, plan, media, inputs, state, request, |raster|::Pins { .. }, @mutable unused[..])
+}
+
+// The LCD can retain pixels long after their source RAM changes. Keep the
+// image at the same edge as the registers, RAM and pending input position.
+data Checkpoint [copy] {
+    replay: |session|::Replay;
+    pixels: [u16; 65536];
+}
+
+// Zero dimensions disable raster capture. Publish neither result until the
+// entire interval succeeds, including any rewind for pre-trigger history.
+public machine prepare_trace(
+    board: @|ir|::Circuit,
+    plan: @|ir|::Plan,
+    media: @[u8],
+    inputs: @|session|::Inputs,
+    state: @mutable |sim|::State,
+    request: Request,
+    pins: |raster|::Pins,
+    pixels: @mutable [u16]
+) -> u64 {
+    let area: u64 = pins.width *| pins.height;
+    let fixed: bool8 = request.condition.kind == 0u8;
+    let target: u64 = match fixed {
+        true -> start(request, request.limit),
+        false -> request.first
+    };
+    mutable cursor: Checkpoint;
     transition {
-        request.first >= request.limit || request.history == 0 -> 0,
-        request.condition.kind == 0u8 -> {
-            let target: u64 = start(request, request.limit);
-            match request.after == 0 && |session|::seek(board, plan, media, inputs, state, target) {
-                true -> request.limit,
-                false -> 0
-            }
-        },
-        !|bp|::valid(board, request.condition) -> 0,
+        request.first >= request.limit || request.history == 0 || inputs.count > inputs.events.length -> 0,
+        fixed && request.after != 0 -> 0,
+        !fixed && !|bp|::valid(board, request.condition) -> 0,
+        (pins.width != 0 || pins.height != 0) && !|raster|::valid(board, pins) -> 0,
+        area > pixels.length || area > cursor.pixels.length -> 0,
+        !|sim|::initialize(board, plan, media, @mutable cursor.replay.state) -> 0,
+        !advance(board, plan, media, inputs, pins, @mutable cursor, target) -> 0,
         _ -> {
-            mutable current: |sim|::State;
-            transition |session|::seek(board, plan, media, inputs, @mutable current, request.first) {
-                false -> 0,
-                true -> {
-                    mutable previous: |sim|::State = current;
-                    mutable cursor: |sim|::State = current;
-                    search(board, plan, media, inputs, state, request, @mutable previous, @mutable current, @mutable cursor, request.limit - request.first)
+            let stop: u64 = match fixed {
+                true -> request.limit,
+                false -> triggered(board, plan, media, inputs, request, pins, @mutable cursor)
+            };
+            transition {
+                stop == 0 || !|slice|::copy_range::<u16>(@cursor.pixels[..], pixels, 0, 0, area) -> 0,
+                _ -> {
+                    $state = cursor.replay.state;
+                    stop
                 }
             }
         }
     }
+}
+
+machine advance(
+    board: @|ir|::Circuit,
+    plan: @|ir|::Plan,
+    media: @[u8],
+    inputs: @|session|::Inputs,
+    pins: |raster|::Pins,
+    cursor: @mutable Checkpoint,
+    target: u64
+) -> bool8 {
+    let edge: u64 = cursor.replay.state.edge;
+    edge <= target && |raster|::scan(board, plan, media, inputs, pins, @mutable cursor.replay, target -| edge, @mutable cursor.pixels[..])
 }
 
 machine start(
@@ -62,55 +107,67 @@ machine start(
 // Search a block at least as long as the retained history. Even when
 // its first edge matches, the preceding block covers the entire window.
 // A small minimum amortizes checkpoint copies for single-edge probes.
+machine triggered(
+    board: @|ir|::Circuit,
+    plan: @|ir|::Plan,
+    media: @[u8],
+    inputs: @|session|::Inputs,
+    request: Request,
+    pins: |raster|::Pins,
+    cursor: @mutable Checkpoint
+) -> u64 {
+    let block: u64 = match request.history < 256 {
+        true -> 256,
+        false -> request.history
+    };
+    mutable current: Checkpoint = $cursor;
+    mutable previous: Checkpoint;
+    search(board, plan, media, inputs, request, pins, @mutable previous, @mutable current, cursor, block, request.limit -| request.first)
+}
+
 machine search(
     board: @|ir|::Circuit,
     plan: @|ir|::Plan,
     media: @[u8],
     inputs: @|session|::Inputs,
-    state: @mutable |sim|::State,
     request: Request,
-    previous: @mutable |sim|::State,
-    current: @mutable |sim|::State,
-    cursor: @mutable |sim|::State,
+    pins: |raster|::Pins,
+    previous: @mutable Checkpoint,
+    current: @mutable Checkpoint,
+    cursor: @mutable Checkpoint,
+    block: u64,
     remaining: u64
 ) -> u64
     terminates by remaining {
-    let block: u64 = match request.history < 256 {
-        true -> 256,
-        false -> request.history
-    };
-    let count: u64 = match block < remaining {
-        true -> block,
-        false -> remaining
-    };
-    let result: u8 = |bp|::run_until(board, plan, media, inputs, cursor, request.condition, count);
+    let result: u8 = |bp|::step(board, plan, media, inputs, @mutable cursor.replay, request.condition);
+    let end: u64 = cursor.replay.state.edge;
     transition {
-        count == 0 || result == |bp|::ERROR -> 0,
-        result == |bp|::LIMIT && count < remaining -> {
-            $previous = $current;
-            $current = $cursor;
-            search(board, plan, media, inputs, state, request, previous, current, cursor, remaining - count)
-        },
-        _ -> {
-            let first: u64 = start(request, cursor.edge);
-            let stop: u64 = match request.after < request.limit -| cursor.edge {
-                true -> cursor.edge +| request.after,
+        result == |bp|::ERROR -> 0,
+        pins.width != 0 && !|raster|::sample(@cursor.replay.state.before[..], pins, @mutable cursor.pixels[..]) -> 0,
+        result == |bp|::MATCH || remaining <= 1 -> {
+            let first: u64 = start(request, end);
+            let stop: u64 = match request.after < request.limit -| end {
+                true -> end +| request.after,
                 false -> request.limit
             };
-            match first >= current.edge {
+            match first >= current.replay.state.edge {
                 true -> {
-                    $previous = $current;
+                    $cursor = $current;
                 },
-                false -> {}
-            };
-            transition {
-                first < previous.edge -> 0,
-                first > previous.edge && !|session|::run(board, plan, media, inputs, previous, first - previous.edge) -> 0,
-                _ -> {
-                    $state = $previous;
-                    stop
+                false -> {
+                    $cursor = $previous;
                 }
+            };
+            match advance(board, plan, media, inputs, pins, cursor, first) {
+                true -> stop,
+                false -> 0
             }
-        }
+        },
+        end -| current.replay.state.edge == block -> {
+            // Rotate the two buffers. Only the oldest checkpoint is replaced.
+            $previous = $cursor;
+            search(board, plan, media, inputs, request, pins, current, previous, cursor, block, remaining - 1)
+        },
+        _ -> search(board, plan, media, inputs, request, pins, previous, current, cursor, block, remaining - 1)
     }
 }

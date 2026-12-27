@@ -45,6 +45,8 @@ An [in-memory checkpoint](../../source/simulation/checkpoint.omg) owns a copy of
 
 The [session](../../source/platform/session/) keeps the timed input log separately. Seeking to `n` starts from power-on and replays `n` edges. An event assigned to edge `n` remains pending. To replay from an earlier checkpoint, restore the saved state and advance against the same input log. Changing later inputs produces a different continuation.
 
+Within a replay, the circuit, plan, ROM and input log stay fixed. The first step and every edge with scheduled input changes settle the circuit before sampling. Between those edges, the preceding post-edge values already give the next pre-edge samples. The [replay cursor](../../source/platform/session/session.omg) can use `step_held` until the next input is due. It still samples registers and RAM and settles the outputs after every clock. Start a fresh cursor with `next_input = 0` when restoring a standalone state, which can include a drive that has yet to settle.
+
 ## Conformance
 
 Compare the reference executor and compiled evaluator with identical circuit, media, initial state and input log. Report the earliest difference with the edge, sampling phase, signal identity and both values. Comparing every allocated RAM word after each edge catches a wrong write even if no later read observes it. The [native comparison harness](compiled_simulation.md#compare-with-the-reference-simulator) checks signal samples and memory contents.

@@ -60,6 +60,38 @@ assert.deepEqual(cut.edges, full.edges.slice(6, 8));
 assert.deepEqual(cut.pixels, [31, 0, 0, 0, 5, 992]);
 assert.deepEqual(embedded(invoke(['trace', ...window, '--playback', template]), 'trace'), encodeTrace(cut));
 
+// Drive both sides of the 256-edge checkpoints, deliberately out of order.
+// At edge 255 the last data drive wins. RAM gets 7 while the LCD gets 3.
+const scan = [fixture, ...pins, '--edges', 525, ...[
+  [514, 'x', 1], [255, 'data', 9], [0, 'enable', 1], [0, 'data', 3],
+  [256, 'x', 2], [255, 'x', 1], [255, 'data', 7], [257, 'y', 1],
+  [511, 'data', 13], [510, 'x', 0], [513, 'data', 17], [512, 'enable', 0],
+  [515, 'data', 19], [514, 'enable', 1], [516, 'y', 0]
+].flatMap(drive => ['--set', ...drive])];
+const run = capture(...scan);
+function checkWindow(first, end, ...flags) {
+  const segment = capture(...scan, ...flags);
+  const pixels = Array(6).fill(0), words = [0, 0];
+  for (const {before} of run.edges.slice(0, first)) {
+    const [data, x, y, enable, color, addr] = before;
+    if (!enable) continue;
+    pixels[y * 3 + x] = color;
+    words[addr] = data;
+  }
+  assert.deepEqual(segment.pixels, pixels);
+  assert.deepEqual(segment.words, words);
+  assert.deepEqual(segment.previous, run.edges[first - 1]);
+  assert.deepEqual(segment.edges, run.edges.slice(first, end));
+}
+checkWindow(256, 525, '--from', 256);
+checkWindow(512, 525, '--last', 13);
+// Clip history at --from, then collect the tail across the first boundary.
+checkWindow(253, 261, '--from', 253, '--last', 9, '--until', 'color', 'after', 'eq', 7, '--after', 5);
+// The same register is visible one clock later in the before phase.
+checkWindow(255, 523, '--last', 260, '--until', 'color', 'before', 'eq', 17, '--after', 8);
+// A missed trigger retains only the requested history at the end of the run.
+checkWindow(516, 525, '--last', 9, '--until', 'color', 'before', 'eq', 9, '--after', 7);
+
 // Exercise whole, partial and multiple chunks through the last pixel.
 for (const [w, h] of [[1, 1], [64, 64], [241, 17], [1024, 64], [64, 1024]]) {
   const last = capture(fixture, ...options, w, h, '--from', 1, '--edges', 2,
