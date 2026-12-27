@@ -22,7 +22,9 @@ SCROLLING = samples/scrolling
 TILES = samples/tiles
 INTERRUPTS = samples/interrupts
 THUMB = samples/thumb
-THUMB_DRIVES = --rom $(THUMB)/program.rom --raster screen.color screen.dot screen.line sample 240 160
+THUMB_LCD = --raster screen.color screen.dot screen.line sample 240 160
+THUMB_DRIVES = --rom $(THUMB)/program.rom $(THUMB_LCD)
+SCOPE_DRIVES = --rom $(THUMB)/scope.rom $(THUMB_LCD)
 BLEND = samples/blend
 BLEND_DRIVES = --rom $(VRAM)/lake.rom --raster color lcd.dot lcd.line lcd.pixel 240 160
 VRAM = samples/framebuffer
@@ -73,6 +75,8 @@ cartridges:
 	build/lake/omega-program > build/lake.rom
 	"$(OMEGA)" build --target linux_x86_64 --build-dir build/thumb $(THUMB)/build.omg
 	build/thumb/omega-program > build/thumb.rom
+	"$(OMEGA)" build --target linux_x86_64 --build-dir build/scope $(THUMB)/scope_build.omg
+	build/scope/omega-program > build/scope.rom
 
 demo: all
 	$(FABRICA) trace samples/lockstep/board.fab --edges 40 --panel counters 16 2 --set 5 stall 1 --set 8 stall 0 --set 15 inject 1 --set 16 inject 0 --set 20 reset 1 --set 21 reset 0 --viewer source/distribution/viewer/index.html > build/lockstep.html
@@ -101,6 +105,9 @@ demo: all
 	$(FABRICA) trace $(BLEND)/board.fab $(BLEND_DRIVES) --set 280895 right 1 --from 280896 --edges 282128 --playback source/distribution/viewer/index.html > build/blend_frame.html
 	$(FABRICA) trace $(THUMB)/board.fab $(THUMB_DRIVES) --edges 256 --viewer source/distribution/viewer/index.html > build/thumb.html
 	$(FABRICA) trace $(THUMB)/board.fab $(THUMB_DRIVES) --set 478018 action 1 --set 478018 right 1 --set 478050 action 0 --set 478050 right 0 --set 478115 stall 1 --set 478118 stall 0 --from 478000 --edges 478512 --playback source/distribution/viewer/index.html > build/thumb_key.html
+	$(FABRICA) trace $(THUMB)/board.fab $(SCOPE_DRIVES) --edges 128 --viewer source/distribution/viewer/index.html > build/scope.html
+	$(FABRICA) trace $(THUMB)/board.fab $(SCOPE_DRIVES) --from 478016 --edges 478112 --playback source/distribution/viewer/index.html > build/scope_frame.html
+	@echo "Open build/scope.html to run the timer cartridge or build/scope_frame.html for the completed plot."
 	@echo "Open build/lockstep.html to see two Thumb cores disagree before a write."
 	@echo "Open build/blend.html to mix the two lake palettes or build/blend_frame.html to inspect a scanline."
 	@echo "Open build/thumb.html to boot the Thumb cartridge or build/thumb_key.html to inspect a key press."
@@ -114,6 +121,7 @@ demo: all
 
 test: all cartridges
 	cmp $(THUMB)/program.rom build/thumb.rom
+	cmp $(THUMB)/scope.rom build/scope.rom
 	cmp $(VRAM)/lake.rom build/lake.rom
 	cmp $(DMA)/scene.rom build/scene.rom
 	cmp $(LCD)/chart.rom build/chart.rom
@@ -139,6 +147,9 @@ test: all cartridges
 	node tests/blend.mjs $(FABRICA)
 	node tests/thumb_unit.mjs $(FABRICA)
 	node tests/thumb.mjs $(FABRICA)
+	node tests/gba_timers.mjs $(FABRICA)
+	node tests/gba_irq.mjs $(FABRICA)
+	node tests/scope.mjs $(FABRICA)
 	node tests/sprite_unit.mjs $(FABRICA)
 	node tests/sprites.mjs $(FABRICA)
 	node tests/display_bus.mjs $(FABRICA)
@@ -175,6 +186,7 @@ test-viewer: demo
 	node tests/framebuffer.cjs $(FABRICA) build/framebuffer.html build/framebuffer_frame.html
 	node tests/blend.cjs build/blend.html build/blend_frame.html
 	node tests/thumb.cjs $(FABRICA) build/thumb.html build/thumb_key.html
+	node tests/scope.cjs build/scope.html build/scope_frame.html
 
 compare-omega: all
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh samples/lockstep/board.fab
@@ -200,6 +212,9 @@ compare-omega: all
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh --unforced 512 $(VRAM)/board.fab $(VRAM)/lake.rom
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh tests/thumb_unit.fab
 	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh --unforced 2176 $(THUMB)/board.fab $(THUMB)/program.rom
+	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh tests/gba_timers.fab
+	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh tests/gba_irq.fab
+	OMEGA="$(OMEGA)" sh source/compiler/circuit-to-omega/check/compare.sh --unforced 280896 $(THUMB)/board.fab $(THUMB)/scope.rom
 
 compare-rtl: all
 	python3 tests/rtl/compare.py $(FABRICA) --verilator "$(VERILATOR)"

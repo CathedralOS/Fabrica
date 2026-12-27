@@ -450,6 +450,34 @@ def main():
     ], first=4)
     thumb_core(tools)
     thumb_cartridge(tools)
+    timer_cartridge(tools)
+
+
+def timer_cartridge(tools):
+    # Simultaneous clears and requests, including a high-byte IF write.
+    compare(tools, ROOT / "tests/gba_irq.fab", None, 16, [
+        (0, "address", 0x04000200), (0, "data", 0xffff), (0, "write", 1),
+        (1, "address", 0x04000208), (1, "requests", 0x2008),
+        (2, "address", 0x04000203), (2, "requests", 8), (2, "byte", 1),
+        (3, "address", 0x04000202), (4, "requests", 0),
+        (5, "write", 0), (6, "requests", 0x3fff), (7, "reset", 1),
+        (8, "reset", 0), (9, "requests", 0),
+    ])
+    # The slowest divider feeds a chain of three count-up stages.
+    events = [(0, "write", 1)]
+    for i in range(4):
+        port = 0x04000100 + 4 * i
+        events.extend([(i * 2, "address", port), (i * 2, "data", 0xffff),
+                       (i * 2 + 1, "address", port + 2), (i * 2 + 1, "data", 0xc7)])
+    events.extend([(8, "write", 0), (1026, "reset", 1)])
+    compare(tools, ROOT / "tests/gba_timers.fab", None, 1030, events)
+
+    # Pulse 128 wraps all four timers. Hold the IF acknowledgement
+    # across a stall, then compare every write of the three verticals.
+    thumb = ROOT / "samples/thumb"
+    compare(tools, thumb / "board.fab", thumb / "scope.rom", 247520, [
+        (247179, "stall", 1), (247185, "stall", 0),
+    ], first=247168)
 
 
 def thumb_cartridge(tools):
