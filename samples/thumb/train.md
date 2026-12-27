@@ -43,4 +43,4 @@ In this recording the program sampled X and D together, so the new column is 315
 | 522856 | The processor reads the high byte of IF and sees bit 3 set. |
 | 522859 | A byte store of `08` to `04000203` acknowledges DMA3 and the interrupt line falls. |
 
-The program polls IF. The core does not enter an ARM exception handler. The CPU waits for VBlank in software and launches immediate transfers. Hardware-timed starts, competing DMA channels and cartridge wait-state timing remain open work.
+The program polls IF. The core does not enter an ARM exception handler. The CPU waits for VBlank in software and launches immediate transfers. The [waterfall cartridge](waterfall.md) uses hardware triggers. Competing DMA channels and cartridge wait-state timing remain open work.

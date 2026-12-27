@@ -151,15 +151,20 @@ This model samples the enabled match once per board clock. The one-bit `request`
 
 ## GBA DMA3
 
-[GbaDma3](gba_dma3.fab) performs immediate, one-shot copies on a 16-bit bus. On the [Thumb board](../../samples/thumb/board.fab), the processor programs DMA3 with accepted stores. The registered `busy` level then gives the channel ownership of the memory bus.
+[GbaTimedDma3](gba_dma3.fab) copies data on a 16-bit bus. Software can start a block immediately or on entry to VBlank or HBlank. The [Thumb board](../../samples/thumb/board.fab) gives DMA3 ownership of the memory bus while its registered `busy` level is high.
 
 ```text
 use ../../library/bus/gba_dma3.fab as transfers
-instance dma transfers.GbaDma3 reset cpu.address cpu.byte cpu.data commit work.ready memory
+height 8 const 160
+visible_row 1 lt screen.line height
+dma_hstart 1 and visible_row screen.hstart
+instance dma transfers.GbaTimedDma3 reset cpu.address cpu.byte cpu.data commit work.ready memory screen.vstart dma_hstart
 dma_address 32 mux dma.storing dma.destination dma.source
 ```
 
-The first five inputs are synchronous `reset`, the CPU's raw 32-bit byte address, a byte selector, 16-bit data and an accepted store pulse. The last two are `grant` and the 16-bit memory response `read`. The board supplies the memory map and wait states.
+The first five inputs are synchronous `reset`, the CPU's raw 32-bit byte address, a byte selector, 16-bit data and an accepted store pulse. Next come `grant` and the 16-bit memory response `read`. The board supplies the memory map and wait states.
+
+The last two inputs, `vstart` and `hstart`, are one-edge pulses. Supply `hstart` only for visible lines 0–159. Testing the VBlank flag alone would also select the hidden line 227. For a board without LCD triggers, use `GbaDma3` with the same first seven inputs. That interface supports immediate transfers only and rejects both blanking modes.
 
 ### Programming a transfer
 
@@ -170,7 +175,7 @@ The first five inputs are synchronous `reset`, the CPU's raw 32-bit byte address
 | `040000D4`, `040000D6` | DMA3SAD | Source address, low half first. Keeps bits 0–27. |
 | `040000D8`, `040000DA` | DMA3DAD | Destination address, low half first. Keeps bits 0–27. |
 | `040000DC` | DMA3CNT_L | Number of transfer units. Zero means 65,536. |
-| `040000DE` | DMA3CNT_H | Control. Setting bit 15 launches a supported transfer. |
+| `040000DE` | DMA3CNT_H | Control. Setting bit 15 enables a supported transfer. |
 
 Only the control register reads back through `value`. Other addresses return zero. The `control` output exposes the register at all times. Bits 0–4 read as zero.
 
@@ -178,13 +183,22 @@ Only the control register reads back through `value`. Other addresses return zer
 | --- | --- |
 | 5–6 | Destination mode. Increment, decrement, fixed or increment and reload, in that order. |
 | 7–8 | Source mode. Increment, decrement or fixed. Code 3 is reserved. |
-| 9 | Repeat. Retained but ignored for immediate copies. |
+| 9 | Repeat on the next matching blanking event. Ignored for immediate copies. |
 | 10 | Unit width. Zero selects 16 bits and one selects 32 bits. |
-| 11–13 | Game Pak DRQ and start timing. All three must be zero. |
-| 14 | Request an interrupt on completion. |
-| 15 | Enable. Clears on completion or an unsupported launch. |
+| 11 | Game Pak DRQ. Unsupported, leave clear. |
+| 12–13 | Start timing. Codes 0, 1 and 2 select immediate, VBlank and HBlank respectively. Code 3 is unsupported. |
+| 14 | Request an interrupt on every block completion. |
+| 15 | Enable. Clears after a one-shot transfer or an unsupported configuration. |
 
-The controller leaves enable clear if software selects a reserved source mode, DRQ or a delayed start. The other writable bits retain their programmed values. Each launch aligns both starting addresses down to the unit width. Address updates wrap at 28 bits. Destination mode 3 increments during the copy. A new launch always starts from the programmed addresses and count.
+The controller leaves enable clear for a reserved source mode, DRQ or unsupported timing. Other writable bits retain their programmed values. Enabling the channel loads the programmed count and aligns both starting addresses down to the unit width. Address updates wrap at 28 bits.
+
+### Starting and repeating blocks
+
+`launch` is high before the edge that starts a block. An immediate transfer starts on the accepted enable write. A blanking transfer first raises `armed` and waits for a later matching pulse. The processor can still use the bus while the channel waits. A pulse coincident with the enable write has no effect. The first read is presented in the clock following the launch edge.
+
+An armed channel accepts only a control write that explicitly clears bit 15. This cancels the pending transfer, clears `remaining` and wins over a simultaneous trigger. Disable the channel before reprogramming it. While busy the channel ignores programming writes and blanking events, including on the final granted write. It never queues a missed event.
+
+When a timed block completes with repeat enabled, `busy` goes low and `armed` goes high. The count reloads immediately. The source continues from the address reached at completion. The destination also continues in modes 0–2. Mode 3 increments during the block and restores the programmed destination for the next block. For example, an HBlank copy in mode 3 can send consecutive rows of source data to the same display register range.
 
 ### Bus timing
 
@@ -195,7 +209,7 @@ While `busy` is high, use `source` for reads. When `storing` is high, use `desti
 | 16 bits | Read, write. |
 | 32 bits | Read low, read high, write low, write high. The high half is at the unit address plus two, even in decrement mode. |
 
-The final write of each unit updates both addresses and decrements the 17-bit `remaining` count. On the last granted write, `complete` is high before the edge. With bit 14 set, `request` is high on that same edge so the interrupt controller can latch it. Synchronous reset cancels any pending transfer and clears the channel. Earlier accepted writes remain in memory. This model omits startup delays and arbitration with other DMA channels.
+The final write of each unit updates both addresses and decrements the 17-bit `remaining` count. On the last granted write of each block, `complete` is high before the edge. With bit 14 set, `request` is high on that same edge so the interrupt controller can latch it. Synchronous reset cancels any pending transfer and clears the channel. Earlier accepted writes remain in memory. This model omits hardware startup delays and arbitration with other DMA channels.
 
 ## GBA interrupt registers
 
