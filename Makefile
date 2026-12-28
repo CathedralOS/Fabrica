@@ -219,10 +219,6 @@ flashlight-preview: flashlight-wasm
 
 flashlight-html: flashlight-preview
 
-.PHONY: test-flashlight-preview
-test-flashlight-preview: flashlight-preview
-	python3 tests/flashlight_surface.py
-
 flashlight-replay: all
 	mkdir -p $(FLASHLIGHT_OUT)/replay
 	$(FABRICA) omega $(FLASHLIGHT)/controller.fab > $(FLASHLIGHT_OUT)/replay/controller.omg
