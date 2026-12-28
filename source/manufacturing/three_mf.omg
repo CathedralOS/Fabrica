@@ -1,0 +1,2007 @@
+// Pure-Omega 3MF (application/vnd.ms-package.3dmanufacturing-3dmodel+xml)
+// exporter writing complete ZIP32-packaged .3mf archives directly into a
+// caller-provided @mutable [u8] buffer.
+//
+// Supports:
+//   - Revolved |turning|::Turning profiles (outward-wound closed manifold,
+//     configurable sides, default 96 matching source/manufacturing/three-mf.js)
+//   - Dimensioned |solid|::Box solids (8 vertices, 12 outward triangles)
+//   - Dimensioned |solid|::Shell hollow enclosures with floor, perimeter walls,
+//     and up to 12 rectangular cutouts (exact Cartesian-subdivision watertight
+//     2-manifold outward-wound mesh, resting flat on z = 0).
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use {geometry}/turning.omg;
+use {geometry}/solid.omg;
+use {geometry}/sketch.omg;
+use {geometry}/mesh.omg;
+use zip32.omg;
+
+public const DEFAULT_SIDES: u32 = 96;
+public const DEFAULT_MARGIN_UM: i32 = 6000;
+public const MAX_PARTS: u64 = 16;
+public const MAX_NAME_LEN: u64 = 48;
+
+public const KIND_TURNING: u32 = 1;
+public const KIND_BOX: u32 = 2;
+public const KIND_SHELL: u32 = 3;
+public const KIND_EXTRUSION: u32 = 4;
+
+const TAU: f64 = 6.28318530717958648;
+const GRID_XY: u64 = 28;
+const GRID_Z: u64 = 27;
+const GRID_CELLS: u64 = 21168;
+
+public data Part [copy] {
+    kind: u32;
+    sides: u32;
+    turning: |turning|::Turning;
+    box_part: |solid|::Box;
+    shell_part: |solid|::Shell;
+    extrusion_part: |sketch|::Extrusion;
+    name: [u8; 48];
+    name_len: u64;
+}
+
+public data Plate [copy] {
+    margin_um: i32;
+    count: u64;
+    parts: [Part; 16];
+}
+
+public data ExportResult [copy] {
+    bytes_written: u64;
+    part_count: u64;
+    vertex_count: u64;
+    triangle_count: u64;
+    ok: bool8;
+}
+
+data MeshStats [copy] {
+    vertices: u64;
+    triangles: u64;
+    ok: bool8;
+}
+
+data AxisTicks [copy] {
+    values: [i32; 32];
+    count: u64;
+}
+
+public machine new_plate(
+) -> Plate {
+    Plate { margin_um: DEFAULT_MARGIN_UM, .. }
+}
+
+machine valid_name(
+    name: @[u8]
+) -> bool8 {
+    let ok_len: bool8 = name.length > 0u64 && name.length <= MAX_NAME_LEN;
+    transition ok_len {
+        false -> false,
+        true -> scan(name, 0u64, false)
+    }
+
+    machine scan(
+        bytes: @[u8],
+        i: u64,
+        has_non_space: bool8
+    ) -> bool8
+        requires i <= bytes.length
+        terminates by bytes.length - i
+    {
+        let bad: bool8 = match i < bytes.length {
+            true -> bytes[i] < 32u8 || bytes[i] == 127u8,
+            false -> false
+        };
+        let seen: bool8 = match i < bytes.length {
+            true -> has_non_space || bytes[i] != 32u8,
+            false -> has_non_space
+        };
+        transition {
+            bad -> false,
+            i == bytes.length -> has_non_space,
+            _ -> scan(bytes, i + 1u64, seen)
+        }
+    }
+}
+
+machine copy_name(
+    dst: @mutable [u8; 48],
+    src: @[u8]
+)
+    requires src.length <= MAX_NAME_LEN
+{
+    step(dst, src, 0u64)
+
+    machine step(
+        dst: @mutable [u8; 48],
+        src: @[u8],
+        i: u64
+    )
+        requires src.length <= MAX_NAME_LEN
+        requires i <= src.length
+        terminates by src.length - i
+    {
+        match i < src.length {
+            true -> {
+                dst[i] = src[i];
+            },
+            false -> {}
+        };
+        transition i == src.length {
+            true -> {},
+            false -> step(dst, src, i + 1u64)
+        }
+    }
+}
+
+public machine add_turning(
+    plate: @mutable Plate,
+    name: @[u8],
+    shape: |turning|::Turning,
+    sides: u32
+) -> bool8 {
+    let ok: bool8 = plate.count < MAX_PARTS && valid_name(name) && name.length <= MAX_NAME_LEN && |turning|::valid(shape) && sides >= 3u32 && sides <= 360u32;
+    match ok {
+        true -> {
+            mutable part: Part = Part {
+                kind: KIND_TURNING,
+                sides: sides,
+                turning: shape,
+                name_len: name.length,
+                ..
+            };
+            copy_name(@mutable part.name, name);
+            let idx: u64 = plate.count;
+            plate.parts[idx] = part;
+            plate.count = idx + 1u64;
+        },
+        false -> {}
+    };
+    ok
+}
+
+public machine add_box(
+    plate: @mutable Plate,
+    name: @[u8],
+    shape: |solid|::Box
+) -> bool8 {
+    let ok: bool8 = plate.count < MAX_PARTS && valid_name(name) && name.length <= MAX_NAME_LEN && |solid|::valid_box(shape);
+    match ok {
+        true -> {
+            mutable part: Part = Part { kind: KIND_BOX, box_part: shape, name_len: name.length, .. };
+            copy_name(@mutable part.name, name);
+            let idx: u64 = plate.count;
+            plate.parts[idx] = part;
+            plate.count = idx + 1u64;
+        },
+        false -> {}
+    };
+    ok
+}
+
+public machine add_shell(
+    plate: @mutable Plate,
+    name: @[u8],
+    shape: |solid|::Shell
+) -> bool8 {
+    let ok: bool8 = plate.count < MAX_PARTS && valid_name(name) && name.length <= MAX_NAME_LEN && |solid|::valid_shell(shape);
+    match ok {
+        true -> {
+            mutable part: Part = Part {
+                kind: KIND_SHELL,
+                shell_part: shape,
+                name_len: name.length,
+                ..
+            };
+            copy_name(@mutable part.name, name);
+            let idx: u64 = plate.count;
+            plate.parts[idx] = part;
+            plate.count = idx + 1u64;
+        },
+        false -> {}
+    };
+    ok
+}
+
+public machine add_extrusion(
+    plate: @mutable Plate,
+    name: @[u8],
+    shape: |sketch|::Extrusion
+) -> bool8 {
+    let ok: bool8 = plate.count < MAX_PARTS && valid_name(name) && name.length <= MAX_NAME_LEN && |sketch|::valid_extrusion(@shape);
+    match ok {
+        true -> {
+            mutable part: Part = Part {
+                kind: KIND_EXTRUSION,
+                extrusion_part: shape,
+                name_len: name.length,
+                ..
+            };
+            copy_name(@mutable part.name, name);
+            let idx: u64 = plate.count;
+            plate.parts[idx] = part;
+            plate.count = idx + 1u64;
+        },
+        false -> {}
+    };
+    ok
+}
+
+// --- Decimal & XML formatting helpers ---
+
+machine write_u64(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    value: u64
+) {
+    mutable buf: [u8; 20];
+    let start: u64 = fill(@mutable buf, 20u64, value);
+    |zip32|::write_bytes(w, out, @buf[start..])
+
+    machine fill(
+        digits: @mutable [u8; 20],
+        pos: u64,
+        n: u64
+    ) -> u64
+        requires pos > 0u64 && pos <= 20u64
+        ensures result < 20u64
+        terminates by pos
+    {
+        let idx: u64 = pos - 1u64;
+        digits[idx] = (48u64 + (n % 10u64)) as u8;
+        transition idx == 0u64 || n < 10u64 {
+            true -> idx,
+            false -> fill(digits, idx, n / 10u64)
+        }
+    }
+}
+
+// Format integer micrometres as millimetres (up to 3 fractional digits, trimmed).
+machine write_um_as_mm(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    um: i64
+) {
+    let neg: bool8 = um < 0i64;
+    match neg {
+        true -> |zip32|::write_byte(w, out, 45u8),
+        false -> {}
+    };
+    let mag: u64 = match neg {
+        true -> (0i64 -| um) as u64,
+        false -> um as u64
+    };
+    let whole: u64 = mag / 1000u64;
+    let frac: u64 = mag % 1000u64;
+    write_u64(w, out, whole);
+    match frac > 0u64 {
+        true -> {
+            |zip32|::write_byte(w, out, 46u8);
+            let d1: u8 = (48u64 + (frac / 100u64)) as u8;
+            let d2: u8 = (48u64 + ((frac / 10u64) % 10u64)) as u8;
+            let d3: u8 = (48u64 + (frac % 10u64)) as u8;
+            |zip32|::write_byte(w, out, d1);
+            match d2 != 48u8 || d3 != 48u8 {
+                true -> |zip32|::write_byte(w, out, d2),
+                false -> {}
+            };
+            match d3 != 48u8 {
+                true -> |zip32|::write_byte(w, out, d3),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+// Format integer nanometres as millimetres (up to 6 fractional digits, trimmed).
+machine write_nm_as_mm(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    nm: i64
+) {
+    let neg: bool8 = nm < 0i64;
+    match neg {
+        true -> |zip32|::write_byte(w, out, 45u8),
+        false -> {}
+    };
+    let mag: u64 = match neg {
+        true -> (0i64 -| nm) as u64,
+        false -> nm as u64
+    };
+    let whole: u64 = mag / 1000000u64;
+    let frac: u64 = mag % 1000000u64;
+    write_u64(w, out, whole);
+    match frac > 0u64 {
+        true -> {
+            |zip32|::write_byte(w, out, 46u8);
+            mutable digits: [u8; 6];
+            digits[0] = (48u64 + ((frac / 100000u64) % 10u64)) as u8;
+            digits[1] = (48u64 + ((frac / 10000u64) % 10u64)) as u8;
+            digits[2] = (48u64 + ((frac / 1000u64) % 10u64)) as u8;
+            digits[3] = (48u64 + ((frac / 100u64) % 10u64)) as u8;
+            digits[4] = (48u64 + ((frac / 10u64) % 10u64)) as u8;
+            digits[5] = (48u64 + (frac % 10u64)) as u8;
+            let keep: u64 = trim_len(@digits, 6u64);
+            |zip32|::write_bytes(w, out, @digits[..keep]);
+        },
+        false -> {}
+    };
+
+    machine trim_len(
+        digits: @[u8; 6],
+        len: u64
+    ) -> u64
+        requires len <= 6u64
+        ensures result <= 6u64
+        terminates by len
+    {
+        let trailing_zero: bool8 = match len > 0u64 {
+            true -> digits[len - 1u64] == 48u8,
+            false -> false
+        };
+        transition trailing_zero {
+            true -> trim_len(digits, len - 1u64),
+            false -> len
+        }
+    }
+}
+
+machine write_escaped_xml(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    text: @[u8]
+) {
+    step(w, out, text, 0u64)
+
+    machine step(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        text: @[u8],
+        i: u64
+    )
+        requires i <= text.length
+        terminates by text.length - i
+    {
+        match i < text.length {
+            true -> {
+                let c: u8 = text[i];
+                match c {
+                    38u8 -> |zip32|::write_bytes(w, out, "&amp;"),
+                    60u8 -> |zip32|::write_bytes(w, out, "&lt;"),
+                    62u8 -> |zip32|::write_bytes(w, out, "&gt;"),
+                    34u8 -> |zip32|::write_bytes(w, out, "&quot;"),
+                    _ -> |zip32|::write_byte(w, out, c)
+                };
+            },
+            false -> {}
+        };
+        transition i == text.length {
+            true -> {},
+            false -> step(w, out, text, i + 1u64)
+        }
+    }
+}
+
+machine write_vertex_um(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    x: i64,
+    y: i64,
+    z: i64
+) {
+    |zip32|::write_bytes(w, out, "<vertex x=\"");
+    write_um_as_mm(w, out, x);
+    |zip32|::write_bytes(w, out, "\" y=\"");
+    write_um_as_mm(w, out, y);
+    |zip32|::write_bytes(w, out, "\" z=\"");
+    write_um_as_mm(w, out, z);
+    |zip32|::write_bytes(w, out, "\"/>");
+}
+
+machine write_vertex_nm_z_um(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    x_nm: i64,
+    y_nm: i64,
+    z_um: i64
+) {
+    |zip32|::write_bytes(w, out, "<vertex x=\"");
+    write_nm_as_mm(w, out, x_nm);
+    |zip32|::write_bytes(w, out, "\" y=\"");
+    write_nm_as_mm(w, out, y_nm);
+    |zip32|::write_bytes(w, out, "\" z=\"");
+    write_um_as_mm(w, out, z_um);
+    |zip32|::write_bytes(w, out, "\"/>");
+}
+
+machine write_triangle(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    v1: u64,
+    v2: u64,
+    v3: u64
+) {
+    |zip32|::write_bytes(w, out, "<triangle v1=\"");
+    write_u64(w, out, v1);
+    |zip32|::write_bytes(w, out, "\" v2=\"");
+    write_u64(w, out, v2);
+    |zip32|::write_bytes(w, out, "\" v3=\"");
+    write_u64(w, out, v3);
+    |zip32|::write_bytes(w, out, "\"/>");
+}
+
+machine round_nm(
+    val: f64
+) -> i64 {
+    let shifted: f64 = match val >= 0.0 {
+        true -> val + 0.5,
+        false -> val - 0.5
+    };
+    let n: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(shifted);
+    n as - |numeric_policy|::Saturating
+}
+
+// --- Turning mesh emitter ---
+
+machine emit_turning_mesh(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    shape: |turning|::Turning,
+    sides: u32
+) -> MeshStats {
+    let count_i32: i32 = |turning|::vertices(shape);
+    let ok: bool8 = (count_i32 == 6 || count_i32 == 8) && sides >= 3u32 && sides <= 360u32;
+    let stats: MeshStats = match ok {
+        false -> MeshStats { .. },
+        true -> {
+            let count: u64 = count_i32 as u64;
+            let s: u64 = sides as u64;
+            mutable cos_tbl: [f64; 360];
+            mutable sin_tbl: [f64; 360];
+            fill_circle(@mutable cos_tbl, @mutable sin_tbl, s, 0u64);
+            |zip32|::write_bytes(w, out, "<mesh><vertices>");
+            emit_rings(w, out, shape, @cos_tbl, @sin_tbl, count, s, 0u64);
+            |zip32|::write_bytes(w, out, "</vertices><triangles>");
+            emit_tris(w, out, count, s, 0u64);
+            |zip32|::write_bytes(w, out, "</triangles></mesh>");
+            let verts: u64 = count *| s;
+            MeshStats { vertices: verts, triangles: verts *| 2u64, ok: !w.overflow }
+        }
+    };
+    stats
+
+    machine fill_circle(
+        cos_tbl: @mutable [f64; 360],
+        sin_tbl: @mutable [f64; 360],
+        sides: u64,
+        j: u64
+    )
+        requires sides >= 3u64 && sides <= 360u64
+        requires j <= sides
+        terminates by sides - j
+    {
+        match j < sides {
+            true -> {
+                let jf: f64 = |floats|::F64::from_u64(j);
+                let sf: f64 = |floats|::F64::from_u64(sides);
+                let angle: f64 = (jf * TAU) / sf;
+                cos_tbl[j] = |math|::cos(angle);
+                sin_tbl[j] = |math|::sin(angle);
+            },
+            false -> {}
+        };
+        transition j == sides {
+            true -> {},
+            false -> fill_circle(cos_tbl, sin_tbl, sides, j + 1u64)
+        }
+    }
+
+    machine emit_rings(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        shape: |turning|::Turning,
+        cos_tbl: @[f64; 360],
+        sin_tbl: @[f64; 360],
+        count: u64,
+        sides: u64,
+        i: u64
+    )
+        requires count <= 8u64 && sides <= 360u64
+        requires i <= count
+        terminates by count - i
+    {
+        match i < count {
+            true -> {
+                let pt: |turning|::Point = |turning|::vertex(shape, i as i32);
+                emit_ring(w, out, pt.z as i64, |floats|::F64::from_i32(pt.radius), cos_tbl, sin_tbl, sides, 0u64);
+            },
+            false -> {}
+        };
+        transition i == count {
+            true -> {},
+            false -> emit_rings(w, out, shape, cos_tbl, sin_tbl, count, sides, i + 1u64)
+        }
+    }
+
+    machine emit_ring(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        z_um: i64,
+        r_um: f64,
+        cos_tbl: @[f64; 360],
+        sin_tbl: @[f64; 360],
+        sides: u64,
+        j: u64
+    )
+        requires sides <= 360u64
+        requires j <= sides
+        terminates by sides - j
+    {
+        match j < sides {
+            true -> {
+                let x_nm: i64 = round_nm(r_um * cos_tbl[j] * 1000.0);
+                let y_nm: i64 = round_nm(r_um * sin_tbl[j] * 1000.0);
+                write_vertex_nm_z_um(w, out, x_nm, y_nm, z_um);
+            },
+            false -> {}
+        };
+        transition j == sides {
+            true -> {},
+            false -> emit_ring(w, out, z_um, r_um, cos_tbl, sin_tbl, sides, j + 1u64)
+        }
+    }
+
+    machine emit_tris(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        count: u64,
+        sides: u64,
+        i: u64
+    )
+        requires count > 0u64 && count <= 8u64 && sides > 0u64 && sides <= 360u64
+        requires i <= count
+        terminates by count - i
+    {
+        match i < count {
+            true -> {
+                let ring: u64 = i *| sides;
+                let next_ring: u64 = ((i + 1u64) % count) *| sides;
+                emit_ring_tris(w, out, ring, next_ring, sides, 0u64);
+            },
+            false -> {}
+        };
+        transition i == count {
+            true -> {},
+            false -> emit_tris(w, out, count, sides, i + 1u64)
+        }
+    }
+
+    machine emit_ring_tris(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        ring: u64,
+        next_ring: u64,
+        sides: u64,
+        j: u64
+    )
+        requires sides > 0u64 && sides <= 360u64
+        requires j <= sides
+        terminates by sides - j
+    {
+        match j < sides {
+            true -> {
+                let k: u64 = (j + 1u64) % sides;
+                write_triangle(w, out, ring +| j, ring +| k, next_ring +| j);
+                write_triangle(w, out, ring +| k, next_ring +| k, next_ring +| j);
+            },
+            false -> {}
+        };
+        transition j == sides {
+            true -> {},
+            false -> emit_ring_tris(w, out, ring, next_ring, sides, j + 1u64)
+        }
+    }
+}
+
+// --- Box mesh emitter (8 vertices, 12 outward triangles, resting on z = 0) ---
+
+machine emit_box_mesh(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    b: |solid|::Box
+) -> MeshStats {
+    let ok: bool8 = |solid|::valid_box(b);
+    let stats: MeshStats = match ok {
+        false -> MeshStats { .. },
+        true -> {
+            let sx: i64 = b.sx as i64;
+            let sy: i64 = b.sy as i64;
+            let sz: i64 = b.sz as i64;
+            |zip32|::write_bytes(w, out, "<mesh><vertices>");
+            write_vertex_um(w, out, 0i64, 0i64, 0i64);
+            write_vertex_um(w, out, sx, 0i64, 0i64);
+            write_vertex_um(w, out, sx, sy, 0i64);
+            write_vertex_um(w, out, 0i64, sy, 0i64);
+            write_vertex_um(w, out, 0i64, 0i64, sz);
+            write_vertex_um(w, out, sx, 0i64, sz);
+            write_vertex_um(w, out, sx, sy, sz);
+            write_vertex_um(w, out, 0i64, sy, sz);
+            |zip32|::write_bytes(w, out, "</vertices><triangles>");
+            // -Z bottom
+            write_triangle(w, out, 0u64, 3u64, 2u64);
+            write_triangle(w, out, 0u64, 2u64, 1u64);
+            // +Z top
+            write_triangle(w, out, 4u64, 5u64, 6u64);
+            write_triangle(w, out, 4u64, 6u64, 7u64);
+            // -Y back
+            write_triangle(w, out, 0u64, 1u64, 5u64);
+            write_triangle(w, out, 0u64, 5u64, 4u64);
+            // +Y front
+            write_triangle(w, out, 3u64, 7u64, 6u64);
+            write_triangle(w, out, 3u64, 6u64, 2u64);
+            // -X left
+            write_triangle(w, out, 0u64, 4u64, 7u64);
+            write_triangle(w, out, 0u64, 7u64, 3u64);
+            // +X right
+            write_triangle(w, out, 1u64, 2u64, 6u64);
+            write_triangle(w, out, 1u64, 6u64, 5u64);
+            |zip32|::write_bytes(w, out, "</triangles></mesh>");
+            MeshStats { vertices: 8u64, triangles: 12u64, ok: !w.overflow }
+        }
+    };
+    stats
+}
+
+// --- Shell mesh emitter (exact Cartesian subdivision, watertight 2-manifold) ---
+
+machine insert_tick(
+    ticks: @mutable AxisTicks,
+    val: i32
+) {
+    let n: u64 = ticks.count;
+    match n < 32u64 {
+        true -> insert_at(ticks, n, val, 0u64),
+        false -> {}
+    };
+
+    machine insert_at(
+        ticks: @mutable AxisTicks,
+        n: u64,
+        val: i32,
+        i: u64
+    )
+        requires n < 32u64
+        requires i <= n
+        terminates by n - i
+    {
+        let at_end: bool8 = i == n;
+        let eq: bool8 = match !at_end {
+            true -> ticks.values[i] == val,
+            false -> false
+        };
+        let gt: bool8 = match !at_end {
+            true -> ticks.values[i] > val,
+            false -> false
+        };
+        match at_end {
+            true -> {
+                ticks.values[n] = val;
+                ticks.count = n + 1u64;
+            },
+            false ->
+                match gt {
+                    true -> {
+                        shift_up(ticks, i, n);
+                        ticks.values[i] = val;
+                        ticks.count = n + 1u64;
+                    },
+                    false -> {}
+                }
+        };
+        transition at_end || eq || gt {
+            true -> {},
+            false -> insert_at(ticks, n, val, i + 1u64)
+        }
+    }
+
+    machine shift_up(
+        ticks: @mutable AxisTicks,
+        target: u64,
+        k: u64
+    )
+        requires target <= k && k < 32u64
+        terminates by k - target
+    {
+        match k > target {
+            true -> {
+                ticks.values[k] = ticks.values[k - 1u64];
+            },
+            false -> {}
+        };
+        transition k == target {
+            true -> {},
+            false -> shift_up(ticks, target, k - 1u64)
+        }
+    }
+}
+
+machine cell_carved_by(
+    s: |solid|::Shell,
+    c: |solid|::Cutout,
+    x0: i32,
+    x1: i32,
+    y0: i32,
+    y1: i32,
+    z0: i32,
+    z1: i32
+) -> bool8 {
+    let u1: i32 = c.u +| c.su;
+    let v1: i32 = c.v +| c.sv;
+    transition c.face {
+        1u32 -> z1 <= s.floor && x0 >= c.u && x1 <= u1 && y0 >= c.v && y1 <= v1,
+        2u32 -> y0 >= s.sy -| s.wall && x0 >= c.u && x1 <= u1 && z0 >= c.v && z1 <= v1,
+        3u32 -> y1 <= s.wall && x0 >= c.u && x1 <= u1 && z0 >= c.v && z1 <= v1,
+        4u32 -> x0 >= s.sx -| s.wall && y0 >= c.u && y1 <= u1 && z0 >= c.v && z1 <= v1,
+        5u32 -> x1 <= s.wall && y0 >= c.u && y1 <= u1 && z0 >= c.v && z1 <= v1,
+        _ -> false
+    }
+}
+
+machine cell_is_solid(
+    s: |solid|::Shell,
+    x0: i32,
+    x1: i32,
+    y0: i32,
+    y1: i32,
+    z0: i32,
+    z1: i32
+) -> bool8 {
+    let in_shell: bool8 = z1 <= s.floor || x1 <= s.wall || x0 >= s.sx -| s.wall || y1 <= s.wall || y0 >= s.sy -| s.wall;
+    let count: u64 = s.cutout_count as u64;
+    transition {
+        !in_shell || count > 12u64 -> false,
+        _ -> not_carved(s, count, x0, x1, y0, y1, z0, z1, 0u64)
+    }
+
+    machine not_carved(
+        s: |solid|::Shell,
+        count: u64,
+        x0: i32,
+        x1: i32,
+        y0: i32,
+        y1: i32,
+        z0: i32,
+        z1: i32,
+        i: u64
+    ) -> bool8
+        requires count <= 12u64
+        requires i <= count
+        terminates by count - i
+    {
+        let hit: bool8 = match i < count {
+            true -> cell_carved_by(s, s.cutouts[i], x0, x1, y0, y1, z0, z1),
+            false -> false
+        };
+        transition {
+            hit -> false,
+            i == count -> true,
+            _ -> not_carved(s, count, x0, x1, y0, y1, z0, z1, i + 1u64)
+        }
+    }
+}
+
+machine grid_index(
+    ix: u64,
+    iy: u64,
+    iz: u64
+) -> u64
+    requires ix < GRID_XY && iy < GRID_XY && iz < GRID_Z
+    ensures result < GRID_CELLS
+{
+    (iz * GRID_XY + iy) * GRID_XY + ix
+}
+
+machine emit_shell_mesh(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    s: |solid|::Shell
+) -> MeshStats {
+    let valid: bool8 = |solid|::valid_shell(s);
+    let cut_count: u64 = s.cutout_count as u64;
+    let ok_start: bool8 = valid && cut_count <= 12u64;
+    let stats: MeshStats = match ok_start {
+        false -> MeshStats { .. },
+        true -> {
+            mutable xs: AxisTicks;
+            mutable ys: AxisTicks;
+            mutable zs: AxisTicks;
+            insert_tick(@mutable xs, 0);
+            insert_tick(@mutable xs, s.wall);
+            insert_tick(@mutable xs, s.sx -| s.wall);
+            insert_tick(@mutable xs, s.sx);
+            insert_tick(@mutable ys, 0);
+            insert_tick(@mutable ys, s.wall);
+            insert_tick(@mutable ys, s.sy -| s.wall);
+            insert_tick(@mutable ys, s.sy);
+            insert_tick(@mutable zs, 0);
+            insert_tick(@mutable zs, s.floor);
+            insert_tick(@mutable zs, s.sz);
+            add_cutout_ticks(s, cut_count, @mutable xs, @mutable ys, @mutable zs, 0u64);
+
+            let nx: u64 = xs.count;
+            let ny: u64 = ys.count;
+            let nz: u64 = zs.count;
+            let dims_ok: bool8 = nx >= 2u64 && nx <= GRID_XY && ny >= 2u64 && ny <= GRID_XY && nz >= 2u64 && nz <= GRID_Z;
+            match dims_ok {
+                false -> MeshStats { .. },
+                true -> {
+                    mutable occ: [u8; 21168];
+                    mutable vid: [u16; 21168];
+                    mutable next_vid: u64 = 0u64;
+                    mutable tri_count: u64 = 0u64;
+
+                    fill_occ(s, @xs, @ys, @zs, nx - 1u64, ny - 1u64, nz - 1u64, @mutable occ, 0u64);
+
+                    |zip32|::write_bytes(w, out, "<mesh><vertices>");
+                    pass_vertices(w, out, @xs, @ys, @zs, nx - 1u64, ny - 1u64, nz - 1u64, @occ, @mutable vid, @mutable next_vid, 0u64);
+                    |zip32|::write_bytes(w, out, "</vertices><triangles>");
+                    pass_triangles(w, out, nx - 1u64, ny - 1u64, nz - 1u64, @occ, @vid, @mutable tri_count, 0u64);
+                    |zip32|::write_bytes(w, out, "</triangles></mesh>");
+
+                    MeshStats {
+                        vertices: next_vid,
+                        triangles: tri_count,
+                        ok: !w.overflow && next_vid > 0u64 && tri_count > 0u64
+                    }
+                }
+            }
+        }
+    };
+    stats
+
+    machine add_cutout_ticks(
+        s: |solid|::Shell,
+        count: u64,
+        xs: @mutable AxisTicks,
+        ys: @mutable AxisTicks,
+        zs: @mutable AxisTicks,
+        i: u64
+    )
+        requires count <= 12u64
+        requires i <= count
+        terminates by count - i
+    {
+        match i < count {
+            true -> {
+                let c: |solid|::Cutout = s.cutouts[i];
+                let u1: i32 = c.u +| c.su;
+                let v1: i32 = c.v +| c.sv;
+                match c.face {
+                    1u32 -> {
+                        insert_tick(xs, c.u);
+                        insert_tick(xs, u1);
+                        insert_tick(ys, c.v);
+                        insert_tick(ys, v1);
+                    },
+                    2u32 -> {
+                        insert_tick(xs, c.u);
+                        insert_tick(xs, u1);
+                        insert_tick(zs, c.v);
+                        insert_tick(zs, v1);
+                    },
+                    3u32 -> {
+                        insert_tick(xs, c.u);
+                        insert_tick(xs, u1);
+                        insert_tick(zs, c.v);
+                        insert_tick(zs, v1);
+                    },
+                    4u32 -> {
+                        insert_tick(ys, c.u);
+                        insert_tick(ys, u1);
+                        insert_tick(zs, c.v);
+                        insert_tick(zs, v1);
+                    },
+                    5u32 -> {
+                        insert_tick(ys, c.u);
+                        insert_tick(ys, u1);
+                        insert_tick(zs, c.v);
+                        insert_tick(zs, v1);
+                    },
+                    _ -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == count {
+            true -> {},
+            false -> add_cutout_ticks(s, count, xs, ys, zs, i + 1u64)
+        }
+    }
+
+    machine fill_occ(
+        s: |solid|::Shell,
+        xs: @AxisTicks,
+        ys: @AxisTicks,
+        zs: @AxisTicks,
+        cx: u64,
+        cy: u64,
+        cz: u64,
+        occ: @mutable [u8; 21168],
+        iz: u64
+    )
+        requires cx < GRID_XY && cy < GRID_XY && cz < GRID_Z
+        requires iz <= cz
+        terminates by cz - iz
+    {
+        match iz < cz {
+            true -> fill_occ_y(s, xs, ys, zs, cx, cy, iz, occ, 0u64),
+            false -> {}
+        };
+        transition iz == cz {
+            true -> {},
+            false -> fill_occ(s, xs, ys, zs, cx, cy, cz, occ, iz + 1u64)
+        }
+    }
+
+    machine fill_occ_y(
+        s: |solid|::Shell,
+        xs: @AxisTicks,
+        ys: @AxisTicks,
+        zs: @AxisTicks,
+        cx: u64,
+        cy: u64,
+        iz: u64,
+        occ: @mutable [u8; 21168],
+        iy: u64
+    )
+        requires cx < GRID_XY && cy < GRID_XY && iz < GRID_Z - 1u64
+        requires iy <= cy
+        terminates by cy - iy
+    {
+        match iy < cy {
+            true -> fill_occ_x(s, xs, ys, zs, cx, iy, iz, occ, 0u64),
+            false -> {}
+        };
+        transition iy == cy {
+            true -> {},
+            false -> fill_occ_y(s, xs, ys, zs, cx, cy, iz, occ, iy + 1u64)
+        }
+    }
+
+    machine fill_occ_x(
+        s: |solid|::Shell,
+        xs: @AxisTicks,
+        ys: @AxisTicks,
+        zs: @AxisTicks,
+        cx: u64,
+        iy: u64,
+        iz: u64,
+        occ: @mutable [u8; 21168],
+        ix: u64
+    )
+        requires cx < GRID_XY && iy < GRID_XY - 1u64 && iz < GRID_Z - 1u64
+        requires ix <= cx
+        terminates by cx - ix
+    {
+        match ix < cx {
+            true -> {
+                let x0: i32 = xs.values[ix];
+                let x1: i32 = xs.values[ix + 1u64];
+                let y0: i32 = ys.values[iy];
+                let y1: i32 = ys.values[iy + 1u64];
+                let z0: i32 = zs.values[iz];
+                let z1: i32 = zs.values[iz + 1u64];
+                let idx: u64 = grid_index(ix, iy, iz);
+                occ[idx] = match cell_is_solid(s, x0, x1, y0, y1, z0, z1) {
+                    true -> 1u8,
+                    false -> 0u8
+                };
+            },
+            false -> {}
+        };
+        transition ix == cx {
+            true -> {},
+            false -> fill_occ_x(s, xs, ys, zs, cx, iy, iz, occ, ix + 1u64)
+        }
+    }
+
+    machine ensure_vertex(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        xs: @AxisTicks,
+        ys: @AxisTicks,
+        zs: @AxisTicks,
+        vid: @mutable [u16; 21168],
+        next_vid: @mutable u64,
+        ix: u64,
+        iy: u64,
+        iz: u64
+    )
+        requires ix < GRID_XY && iy < GRID_XY && iz < GRID_Z
+    {
+        let idx: u64 = grid_index(ix, iy, iz);
+        match vid[idx] == 0u16 {
+            true -> {
+                let id: u64 = $next_vid;
+                match id < 65534u64 {
+                    true -> {
+                        vid[idx] = (id + 1u64) as u16;
+                        $next_vid = id + 1u64;
+                        write_vertex_um(w, out, xs.values[ix] as i64, ys.values[iy] as i64, zs.values[iz] as i64);
+                    },
+                    false -> {
+                        w.overflow = true;
+                    }
+                };
+            },
+            false -> {}
+        };
+    }
+
+    machine touch_quad(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        xs: @AxisTicks,
+        ys: @AxisTicks,
+        zs: @AxisTicks,
+        vid: @mutable [u16; 21168],
+        next_vid: @mutable u64,
+        x0: u64,
+        y0: u64,
+        z0: u64,
+        x1: u64,
+        y1: u64,
+        z1: u64,
+        x2: u64,
+        y2: u64,
+        z2: u64,
+        x3: u64,
+        y3: u64,
+        z3: u64
+    )
+        requires x0 < GRID_XY && y0 < GRID_XY && z0 < GRID_Z
+        requires x1 < GRID_XY && y1 < GRID_XY && z1 < GRID_Z
+        requires x2 < GRID_XY && y2 < GRID_XY && z2 < GRID_Z
+        requires x3 < GRID_XY && y3 < GRID_XY && z3 < GRID_Z
+    {
+        ensure_vertex(w, out, xs, ys, zs, vid, next_vid, x0, y0, z0);
+        ensure_vertex(w, out, xs, ys, zs, vid, next_vid, x1, y1, z1);
+        ensure_vertex(w, out, xs, ys, zs, vid, next_vid, x2, y2, z2);
+        ensure_vertex(w, out, xs, ys, zs, vid, next_vid, x3, y3, z3);
+    }
+
+    machine emit_quad_tris(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        vid: @[u16; 21168],
+        tri_count: @mutable u64,
+        x0: u64,
+        y0: u64,
+        z0: u64,
+        x1: u64,
+        y1: u64,
+        z1: u64,
+        x2: u64,
+        y2: u64,
+        z2: u64,
+        x3: u64,
+        y3: u64,
+        z3: u64
+    )
+        requires x0 < GRID_XY && y0 < GRID_XY && z0 < GRID_Z
+        requires x1 < GRID_XY && y1 < GRID_XY && z1 < GRID_Z
+        requires x2 < GRID_XY && y2 < GRID_XY && z2 < GRID_Z
+        requires x3 < GRID_XY && y3 < GRID_XY && z3 < GRID_Z
+    {
+        let v0: u64 = (vid[grid_index(x0, y0, z0)] as u64) -| 1u64;
+        let v1: u64 = (vid[grid_index(x1, y1, z1)] as u64) -| 1u64;
+        let v2: u64 = (vid[grid_index(x2, y2, z2)] as u64) -| 1u64;
+        let v3: u64 = (vid[grid_index(x3, y3, z3)] as u64) -| 1u64;
+        write_triangle(w, out, v0, v1, v2);
+        write_triangle(w, out, v0, v2, v3);
+        $tri_count = $tri_count +| 2u64;
+    }
+
+    machine pass_vertices(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        xs: @AxisTicks,
+        ys: @AxisTicks,
+        zs: @AxisTicks,
+        cx: u64,
+        cy: u64,
+        cz: u64,
+        occ: @[u8; 21168],
+        vid: @mutable [u16; 21168],
+        next_vid: @mutable u64,
+        iz: u64
+    )
+        requires cx < GRID_XY && cy < GRID_XY && cz < GRID_Z
+        requires iz <= cz
+        terminates by cz - iz
+    {
+        match iz < cz {
+            true -> pass_vertices_y(w, out, xs, ys, zs, cx, cy, cz, occ, vid, next_vid, iz, 0u64),
+            false -> {}
+        };
+        transition iz == cz {
+            true -> {},
+            false -> pass_vertices(w, out, xs, ys, zs, cx, cy, cz, occ, vid, next_vid, iz + 1u64)
+        }
+    }
+
+    machine pass_vertices_y(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        xs: @AxisTicks,
+        ys: @AxisTicks,
+        zs: @AxisTicks,
+        cx: u64,
+        cy: u64,
+        cz: u64,
+        occ: @[u8; 21168],
+        vid: @mutable [u16; 21168],
+        next_vid: @mutable u64,
+        iz: u64,
+        iy: u64
+    )
+        requires cx < GRID_XY && cy < GRID_XY && cz < GRID_Z && iz < cz
+        requires iy <= cy
+        terminates by cy - iy
+    {
+        match iy < cy {
+            true -> pass_vertices_x(w, out, xs, ys, zs, cx, cy, cz, occ, vid, next_vid, iz, iy, 0u64),
+            false -> {}
+        };
+        transition iy == cy {
+            true -> {},
+            false -> pass_vertices_y(w, out, xs, ys, zs, cx, cy, cz, occ, vid, next_vid, iz, iy + 1u64)
+        }
+    }
+
+    machine pass_vertices_x(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        xs: @AxisTicks,
+        ys: @AxisTicks,
+        zs: @AxisTicks,
+        cx: u64,
+        cy: u64,
+        cz: u64,
+        occ: @[u8; 21168],
+        vid: @mutable [u16; 21168],
+        next_vid: @mutable u64,
+        iz: u64,
+        iy: u64,
+        ix: u64
+    )
+        requires cx < GRID_XY && cy < GRID_XY && cz < GRID_Z && iz < cz && iy < cy
+        requires ix <= cx
+        terminates by cx - ix
+    {
+        match ix < cx {
+            true -> {
+                match occ[grid_index(ix, iy, iz)] == 1u8 {
+                    true -> {
+                        let exp_mz: bool8 = iz == 0u64 || occ[grid_index(ix, iy, iz - 1u64)] == 0u8;
+                        let exp_pz: bool8 = iz + 1u64 == cz || occ[grid_index(ix, iy, iz + 1u64)] == 0u8;
+                        let exp_my: bool8 = iy == 0u64 || occ[grid_index(ix, iy - 1u64, iz)] == 0u8;
+                        let exp_py: bool8 = iy + 1u64 == cy || occ[grid_index(ix, iy + 1u64, iz)] == 0u8;
+                        let exp_mx: bool8 = ix == 0u64 || occ[grid_index(ix - 1u64, iy, iz)] == 0u8;
+                        let exp_px: bool8 = ix + 1u64 == cx || occ[grid_index(ix + 1u64, iy, iz)] == 0u8;
+                        match exp_mz {
+                            true -> touch_quad(w, out, xs, ys, zs, vid, next_vid, ix, iy, iz, ix, iy + 1u64, iz, ix + 1u64, iy + 1u64, iz, ix + 1u64, iy, iz),
+                            false -> {}
+                        };
+                        match exp_pz {
+                            true ->
+                                touch_quad(
+                                    w,
+                                    out,
+                                    xs,
+                                    ys,
+                                    zs,
+                                    vid,
+                                    next_vid,
+                                    ix,
+                                    iy,
+                                    iz + 1u64,
+                                    ix + 1u64,
+                                    iy,
+                                    iz + 1u64,
+                                    ix + 1u64,
+                                    iy + 1u64,
+                                    iz + 1u64,
+                                    ix,
+                                    iy + 1u64,
+                                    iz + 1u64
+                                ),
+                            false -> {}
+                        };
+                        match exp_my {
+                            true -> touch_quad(w, out, xs, ys, zs, vid, next_vid, ix, iy, iz, ix + 1u64, iy, iz, ix + 1u64, iy, iz + 1u64, ix, iy, iz + 1u64),
+                            false -> {}
+                        };
+                        match exp_py {
+                            true ->
+                                touch_quad(
+                                    w,
+                                    out,
+                                    xs,
+                                    ys,
+                                    zs,
+                                    vid,
+                                    next_vid,
+                                    ix,
+                                    iy + 1u64,
+                                    iz,
+                                    ix,
+                                    iy + 1u64,
+                                    iz + 1u64,
+                                    ix + 1u64,
+                                    iy + 1u64,
+                                    iz + 1u64,
+                                    ix + 1u64,
+                                    iy + 1u64,
+                                    iz
+                                ),
+                            false -> {}
+                        };
+                        match exp_mx {
+                            true -> touch_quad(w, out, xs, ys, zs, vid, next_vid, ix, iy, iz, ix, iy, iz + 1u64, ix, iy + 1u64, iz + 1u64, ix, iy + 1u64, iz),
+                            false -> {}
+                        };
+                        match exp_px {
+                            true ->
+                                touch_quad(
+                                    w,
+                                    out,
+                                    xs,
+                                    ys,
+                                    zs,
+                                    vid,
+                                    next_vid,
+                                    ix + 1u64,
+                                    iy,
+                                    iz,
+                                    ix + 1u64,
+                                    iy + 1u64,
+                                    iz,
+                                    ix + 1u64,
+                                    iy + 1u64,
+                                    iz + 1u64,
+                                    ix + 1u64,
+                                    iy,
+                                    iz + 1u64
+                                ),
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition ix == cx {
+            true -> {},
+            false -> pass_vertices_x(w, out, xs, ys, zs, cx, cy, cz, occ, vid, next_vid, iz, iy, ix + 1u64)
+        }
+    }
+
+    machine pass_triangles(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        cx: u64,
+        cy: u64,
+        cz: u64,
+        occ: @[u8; 21168],
+        vid: @[u16; 21168],
+        tri_count: @mutable u64,
+        iz: u64
+    )
+        requires cx < GRID_XY && cy < GRID_XY && cz < GRID_Z
+        requires iz <= cz
+        terminates by cz - iz
+    {
+        match iz < cz {
+            true -> pass_triangles_y(w, out, cx, cy, cz, occ, vid, tri_count, iz, 0u64),
+            false -> {}
+        };
+        transition iz == cz {
+            true -> {},
+            false -> pass_triangles(w, out, cx, cy, cz, occ, vid, tri_count, iz + 1u64)
+        }
+    }
+
+    machine pass_triangles_y(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        cx: u64,
+        cy: u64,
+        cz: u64,
+        occ: @[u8; 21168],
+        vid: @[u16; 21168],
+        tri_count: @mutable u64,
+        iz: u64,
+        iy: u64
+    )
+        requires cx < GRID_XY && cy < GRID_XY && cz < GRID_Z && iz < cz
+        requires iy <= cy
+        terminates by cy - iy
+    {
+        match iy < cy {
+            true -> pass_triangles_x(w, out, cx, cy, cz, occ, vid, tri_count, iz, iy, 0u64),
+            false -> {}
+        };
+        transition iy == cy {
+            true -> {},
+            false -> pass_triangles_y(w, out, cx, cy, cz, occ, vid, tri_count, iz, iy + 1u64)
+        }
+    }
+
+    machine pass_triangles_x(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        cx: u64,
+        cy: u64,
+        cz: u64,
+        occ: @[u8; 21168],
+        vid: @[u16; 21168],
+        tri_count: @mutable u64,
+        iz: u64,
+        iy: u64,
+        ix: u64
+    )
+        requires cx < GRID_XY && cy < GRID_XY && cz < GRID_Z && iz < cz && iy < cy
+        requires ix <= cx
+        terminates by cx - ix
+    {
+        match ix < cx {
+            true -> {
+                match occ[grid_index(ix, iy, iz)] == 1u8 {
+                    true -> {
+                        let exp_mz: bool8 = iz == 0u64 || occ[grid_index(ix, iy, iz - 1u64)] == 0u8;
+                        let exp_pz: bool8 = iz + 1u64 == cz || occ[grid_index(ix, iy, iz + 1u64)] == 0u8;
+                        let exp_my: bool8 = iy == 0u64 || occ[grid_index(ix, iy - 1u64, iz)] == 0u8;
+                        let exp_py: bool8 = iy + 1u64 == cy || occ[grid_index(ix, iy + 1u64, iz)] == 0u8;
+                        let exp_mx: bool8 = ix == 0u64 || occ[grid_index(ix - 1u64, iy, iz)] == 0u8;
+                        let exp_px: bool8 = ix + 1u64 == cx || occ[grid_index(ix + 1u64, iy, iz)] == 0u8;
+                        match exp_mz {
+                            true -> emit_quad_tris(w, out, vid, tri_count, ix, iy, iz, ix, iy + 1u64, iz, ix + 1u64, iy + 1u64, iz, ix + 1u64, iy, iz),
+                            false -> {}
+                        };
+                        match exp_pz {
+                            true ->
+                                emit_quad_tris(
+                                    w,
+                                    out,
+                                    vid,
+                                    tri_count,
+                                    ix,
+                                    iy,
+                                    iz + 1u64,
+                                    ix + 1u64,
+                                    iy,
+                                    iz + 1u64,
+                                    ix + 1u64,
+                                    iy + 1u64,
+                                    iz + 1u64,
+                                    ix,
+                                    iy + 1u64,
+                                    iz + 1u64
+                                ),
+                            false -> {}
+                        };
+                        match exp_my {
+                            true -> emit_quad_tris(w, out, vid, tri_count, ix, iy, iz, ix + 1u64, iy, iz, ix + 1u64, iy, iz + 1u64, ix, iy, iz + 1u64),
+                            false -> {}
+                        };
+                        match exp_py {
+                            true ->
+                                emit_quad_tris(
+                                    w,
+                                    out,
+                                    vid,
+                                    tri_count,
+                                    ix,
+                                    iy + 1u64,
+                                    iz,
+                                    ix,
+                                    iy + 1u64,
+                                    iz + 1u64,
+                                    ix + 1u64,
+                                    iy + 1u64,
+                                    iz + 1u64,
+                                    ix + 1u64,
+                                    iy + 1u64,
+                                    iz
+                                ),
+                            false -> {}
+                        };
+                        match exp_mx {
+                            true -> emit_quad_tris(w, out, vid, tri_count, ix, iy, iz, ix, iy, iz + 1u64, ix, iy + 1u64, iz + 1u64, ix, iy + 1u64, iz),
+                            false -> {}
+                        };
+                        match exp_px {
+                            true ->
+                                emit_quad_tris(
+                                    w,
+                                    out,
+                                    vid,
+                                    tri_count,
+                                    ix + 1u64,
+                                    iy,
+                                    iz,
+                                    ix + 1u64,
+                                    iy + 1u64,
+                                    iz,
+                                    ix + 1u64,
+                                    iy + 1u64,
+                                    iz + 1u64,
+                                    ix + 1u64,
+                                    iy,
+                                    iz + 1u64
+                                ),
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition ix == cx {
+            true -> {},
+            false -> pass_triangles_x(w, out, cx, cy, cz, occ, vid, tri_count, iz, iy, ix + 1u64)
+        }
+    }
+}
+
+// --- Extrusion mesh emitter (watertight 2-manifold, resting on z = 0) ---
+
+machine emit_extrusion_mesh(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    shape: |sketch|::Extrusion
+) -> MeshStats {
+    mutable m: |mesh|::TriMesh;
+    let built: bool8 = |mesh|::mesh_extrusion(@shape, @mutable m);
+    let manifold: bool8 = match built {
+        true -> |mesh|::mesh_is_manifold_closed(@m),
+        false -> false
+    };
+    let eb: |solid|::Bounds = |sketch|::extrusion_bounds(@shape);
+    let vc: u64 = m.vcount as u64;
+    let tc: u64 = m.tcount as u64;
+    let ok: bool8 = manifold && vc > 0u64 && vc <= 512u64 && tc > 0u64 && tc <= 1024u64;
+    let stats: MeshStats = match ok {
+        false -> MeshStats { .. },
+        true -> {
+            let ox: i64 = eb.min_x as i64;
+            let oy: i64 = eb.min_y as i64;
+            let oz: i64 = eb.min_z as i64;
+            |zip32|::write_bytes(w, out, "<mesh><vertices>");
+            emit_verts(w, out, @m, vc, ox, oy, oz, 0u64);
+            |zip32|::write_bytes(w, out, "</vertices><triangles>");
+            emit_tris(w, out, @m, tc, 0u64);
+            |zip32|::write_bytes(w, out, "</triangles></mesh>");
+            MeshStats { vertices: vc, triangles: tc, ok: !w.overflow }
+        }
+    };
+    stats
+
+    machine emit_verts(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        m: @|mesh|::TriMesh,
+        vc: u64,
+        ox: i64,
+        oy: i64,
+        oz: i64,
+        i: u64
+    )
+        requires vc <= 512u64
+        requires i <= vc
+        terminates by vc - i
+    {
+        match i < vc {
+            true -> {
+                let v: |mesh|::Vec3Um = m.verts[i];
+                write_vertex_um(w, out, (v.x as i64) -| ox, (v.y as i64) -| oy, (v.z as i64) -| oz);
+            },
+            false -> {}
+        };
+        transition i == vc {
+            true -> {},
+            false -> emit_verts(w, out, m, vc, ox, oy, oz, i + 1u64)
+        }
+    }
+
+    machine emit_tris(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        m: @|mesh|::TriMesh,
+        tc: u64,
+        i: u64
+    )
+        requires tc <= 1024u64
+        requires i <= tc
+        terminates by tc - i
+    {
+        match i < tc {
+            true -> {
+                let t: |mesh|::Tri = m.tris[i];
+                write_triangle(w, out, t.v0 as u64, t.v1 as u64, t.v2 as u64);
+            },
+            false -> {}
+        };
+        transition i == tc {
+            true -> {},
+            false -> emit_tris(w, out, m, tc, i + 1u64)
+        }
+    }
+}
+
+// --- Full 3MF archive export ---
+
+public machine export_plate(
+    plate: @Plate,
+    out: @mutable [u8]
+) -> ExportResult {
+    let valid_plate: bool8 = plate.count > 0u64 && plate.count <= MAX_PARTS && plate.margin_um >= 0;
+    let res: ExportResult = match valid_plate {
+        false -> ExportResult { .. },
+        true -> {
+            mutable w: |zip32|::Writer = |zip32|::open();
+            let types_xml: @[u8] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/></Types>";
+            let rels_xml: @[u8] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"r1\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\" Target=\"/3D/3dmodel.model\"/></Relationships>";
+            let ok_types: bool8 = |zip32|::add_entry(@mutable w, out, "[Content_Types].xml", types_xml);
+            let ok_rels: bool8 = match ok_types {
+                true -> |zip32|::add_entry(@mutable w, out, "_rels/.rels", rels_xml),
+                false -> false
+            };
+            let handle: |zip32|::EntryHandle = match ok_rels {
+                true -> |zip32|::begin_entry(@mutable w, out, "3D/3dmodel.model"),
+                false -> |zip32|::EntryHandle { .. }
+            };
+            mutable total_verts: u64 = 0u64;
+            mutable total_tris: u64 = 0u64;
+            mutable objects_ok: bool8 = handle.ok;
+            match objects_ok {
+                true -> {
+                    |zip32|::write_bytes(
+                        @mutable w,
+                        out,
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"><resources>"
+                    );
+                    objects_ok = emit_objects(@mutable w, out, plate, plate.count, 0u64, @mutable total_verts, @mutable total_tris);
+                    |zip32|::write_bytes(@mutable w, out, "</resources><build>");
+                    emit_build_items(@mutable w, out, plate, plate.count, 0u64, plate.margin_um as i64);
+                    |zip32|::write_bytes(@mutable w, out, "</build></model>");
+                },
+                false -> {}
+            };
+            let ok_model: bool8 = match objects_ok {
+                true -> |zip32|::end_entry(@mutable w, out, handle),
+                false -> false
+            };
+            let bytes: u64 = match ok_model {
+                true -> |zip32|::finish(@mutable w, out),
+                false -> 0u64
+            };
+            let done: bool8 = ok_model && bytes > 0u64;
+            ExportResult {
+                bytes_written: bytes,
+                part_count: match done {
+                    true -> plate.count,
+                    false -> 0u64
+                },
+                vertex_count: match done {
+                    true -> total_verts,
+                    false -> 0u64
+                },
+                triangle_count: match done {
+                    true -> total_tris,
+                    false -> 0u64
+                },
+                ok: done
+            }
+        }
+    };
+    res
+
+    machine emit_objects(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        plate: @Plate,
+        count: u64,
+        i: u64,
+        total_verts: @mutable u64,
+        total_tris: @mutable u64
+    ) -> bool8
+        requires count <= MAX_PARTS
+        requires i <= count
+        terminates by count - i
+    {
+        let step_ok: bool8 = match i < count {
+            true -> {
+                let p: Part = plate.parts[i];
+                let name_ok: bool8 = p.name_len > 0u64 && p.name_len <= MAX_NAME_LEN;
+                match name_ok {
+                    false -> false,
+                    true -> {
+                        |zip32|::write_bytes(w, out, "<object id=\"");
+                        write_u64(w, out, i + 1u64);
+                        |zip32|::write_bytes(w, out, "\" type=\"model\" name=\"");
+                        write_escaped_xml(w, out, @p.name[..p.name_len]);
+                        |zip32|::write_bytes(w, out, "\">");
+                        let st: MeshStats = match p.kind {
+                            1u32 -> emit_turning_mesh(w, out, p.turning, p.sides),
+                            2u32 -> emit_box_mesh(w, out, p.box_part),
+                            3u32 -> emit_shell_mesh(w, out, p.shell_part),
+                            4u32 -> emit_extrusion_mesh(w, out, p.extrusion_part),
+                            _ -> MeshStats { .. }
+                        };
+                        |zip32|::write_bytes(w, out, "</object>");
+                        $total_verts = $total_verts +| st.vertices;
+                        $total_tris = $total_tris +| st.triangles;
+                        st.ok && !w.overflow
+                    }
+                }
+            },
+            false -> true
+        };
+        transition {
+            i == count -> true,
+            !step_ok -> false,
+            _ -> emit_objects(w, out, plate, count, i + 1u64, total_verts, total_tris)
+        }
+    }
+
+    machine emit_build_items(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        plate: @Plate,
+        count: u64,
+        i: u64,
+        left_um: i64
+    )
+        requires count <= MAX_PARTS
+        requires i <= count
+        terminates by count - i
+    {
+        let margin: i64 = plate.margin_um as i64;
+        let next_left: i64 = match i < count {
+            true -> {
+                let p: Part = plate.parts[i];
+                let x_um: i64 = match p.kind {
+                    1u32 -> left_um +| (p.turning.base_radius as i64),
+                    _ -> left_um
+                };
+                let y_um: i64 = match p.kind {
+                    1u32 -> margin +| (p.turning.base_radius as i64),
+                    _ -> margin
+                };
+                let advance: i64 = match p.kind {
+                    1u32 -> (p.turning.base_radius as i64) +| (p.turning.base_radius as i64) +| margin,
+                    2u32 -> (p.box_part.sx as i64) +| margin,
+                    3u32 -> (p.shell_part.sx as i64) +| margin,
+                    4u32 -> {
+                        let eb: |solid|::Bounds = |sketch|::extrusion_bounds(@p.extrusion_part);
+                        ((eb.max_x as i64) -| (eb.min_x as i64)) +| margin
+                    },
+                    _ -> margin
+                };
+                |zip32|::write_bytes(w, out, "<item objectid=\"");
+                write_u64(w, out, i + 1u64);
+                |zip32|::write_bytes(w, out, "\" transform=\"1 0 0 0 1 0 0 0 1 ");
+                write_um_as_mm(w, out, x_um);
+                |zip32|::write_byte(w, out, 32u8);
+                write_um_as_mm(w, out, y_um);
+                |zip32|::write_bytes(w, out, " 0\"/>");
+                left_um +| advance
+            },
+            false -> left_um
+        };
+        transition i == count {
+            true -> {},
+            false -> emit_build_items(w, out, plate, count, i + 1u64, next_left)
+        }
+    }
+}
+
+// --- Convenience single-part and pair exporters ---
+
+public machine export_turning(
+    name: @[u8],
+    shape: |turning|::Turning,
+    sides: u32,
+    out: @mutable [u8]
+) -> ExportResult {
+    mutable plate: Plate = new_plate();
+    let ok: bool8 = add_turning(@mutable plate, name, shape, sides);
+    transition ok {
+        true -> export_plate(@plate, out),
+        false -> ExportResult { .. }
+    }
+}
+
+public machine export_turning_pair(
+    name_a: @[u8],
+    a: |turning|::Turning,
+    name_b: @[u8],
+    b: |turning|::Turning,
+    sides: u32,
+    out: @mutable [u8]
+) -> ExportResult {
+    mutable plate: Plate = new_plate();
+    let ok_a: bool8 = add_turning(@mutable plate, name_a, a, sides);
+    let ok_b: bool8 = add_turning(@mutable plate, name_b, b, sides);
+    transition ok_a && ok_b {
+        true -> export_plate(@plate, out),
+        false -> ExportResult { .. }
+    }
+}
+
+public machine export_box(
+    name: @[u8],
+    shape: |solid|::Box,
+    out: @mutable [u8]
+) -> ExportResult {
+    mutable plate: Plate = new_plate();
+    let ok: bool8 = add_box(@mutable plate, name, shape);
+    transition ok {
+        true -> export_plate(@plate, out),
+        false -> ExportResult { .. }
+    }
+}
+
+public machine export_shell(
+    name: @[u8],
+    shape: |solid|::Shell,
+    out: @mutable [u8]
+) -> ExportResult {
+    mutable plate: Plate = new_plate();
+    let ok: bool8 = add_shell(@mutable plate, name, shape);
+    transition ok {
+        true -> export_plate(@plate, out),
+        false -> ExportResult { .. }
+    }
+}
+
+public machine export_shell_pair(
+    name_a: @[u8],
+    a: |solid|::Shell,
+    name_b: @[u8],
+    b: |solid|::Shell,
+    out: @mutable [u8]
+) -> ExportResult {
+    mutable plate: Plate = new_plate();
+    let ok_a: bool8 = add_shell(@mutable plate, name_a, a);
+    let ok_b: bool8 = add_shell(@mutable plate, name_b, b);
+    transition ok_a && ok_b {
+        true -> export_plate(@plate, out),
+        false -> ExportResult { .. }
+    }
+}
+
+public machine export_extrusion(
+    name: @[u8],
+    shape: |sketch|::Extrusion,
+    out: @mutable [u8]
+) -> ExportResult {
+    mutable plate: Plate = new_plate();
+    let ok: bool8 = add_extrusion(@mutable plate, name, shape);
+    transition ok {
+        true -> export_plate(@plate, out),
+        false -> ExportResult { .. }
+    }
+}
+
+// --- Direct raw indexed mesh & TriMesh single-part .3mf exporters ---
+// Supports arbitrarily large smooth sculpted CAD meshes (>1,024 tris) directly
+// from caller-owned slices with zero heap allocation, normalized to rest on z = 0.
+
+data MeshMinBounds [copy] {
+    min_x: i64;
+    min_y: i64;
+    min_z: i64;
+}
+
+machine find_mesh_min(
+    verts: @[|mesh|::Vec3Um]
+) -> MeshMinBounds
+    requires verts.length > 0u64
+{
+    let first: |mesh|::Vec3Um = verts[0];
+    let init: MeshMinBounds = MeshMinBounds {
+        min_x: first.x as i64,
+        min_y: first.y as i64,
+        min_z: first.z as i64
+    };
+    scan(verts, 1u64, init)
+
+    machine scan(
+        verts: @[|mesh|::Vec3Um],
+        i: u64,
+        acc: MeshMinBounds
+    ) -> MeshMinBounds
+        requires i <= verts.length
+        terminates by verts.length - i
+    {
+        let next_acc: MeshMinBounds = match i < verts.length {
+            true -> {
+                let v: |mesh|::Vec3Um = verts[i];
+                let vx: i64 = v.x as i64;
+                let vy: i64 = v.y as i64;
+                let vz: i64 = v.z as i64;
+                MeshMinBounds {
+                    min_x: match vx < acc.min_x {
+                        true -> vx,
+                        false -> acc.min_x
+                    },
+                    min_y: match vy < acc.min_y {
+                        true -> vy,
+                        false -> acc.min_y
+                    },
+                    min_z: match vz < acc.min_z {
+                        true -> vz,
+                        false -> acc.min_z
+                    }
+                }
+            },
+            false -> acc
+        };
+        transition i == verts.length {
+            true -> next_acc,
+            false -> scan(verts, i + 1u64, next_acc)
+        }
+    }
+}
+
+machine check_tri_indices(
+    tris: @[|mesh|::Tri],
+    vcount: u64,
+    i: u64
+) -> bool8
+    requires i <= tris.length
+    terminates by tris.length - i
+{
+    let bad: bool8 = match i < tris.length {
+        true -> {
+            let t: |mesh|::Tri = tris[i];
+            (t.v0 as u64) >= vcount || (t.v1 as u64) >= vcount || (t.v2 as u64) >= vcount
+        },
+        false -> false
+    };
+    transition {
+        bad -> false,
+        i == tris.length -> true,
+        _ -> check_tri_indices(tris, vcount, i + 1u64)
+    }
+}
+
+// Export any raw indexed triangle mesh (arbitrary vertex & triangle counts, even >1,024 tris)
+// as a complete single-part .3mf print plate resting flat on z = 0.
+// Returns total ZIP byte length written, or 0 on invalid input or buffer overflow.
+public machine write_indexed_mesh_3mf(
+    verts: @[|mesh|::Vec3Um],
+    tris: @[|mesh|::Tri],
+    part_name: @[u8],
+    out: @mutable [u8]
+) -> u64 {
+    let input_ok: bool8 = valid_name(part_name) && verts.length > 0u64 && tris.length > 0u64 && check_tri_indices(tris, verts.length, 0u64);
+    let written: u64 = match input_ok {
+        false -> 0u64,
+        true -> {
+            let mins: MeshMinBounds = find_mesh_min(verts);
+            mutable w: |zip32|::Writer = |zip32|::open();
+            let types_xml: @[u8] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/></Types>";
+            let rels_xml: @[u8] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"r1\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\" Target=\"/3D/3dmodel.model\"/></Relationships>";
+            let ok_types: bool8 = |zip32|::add_entry(@mutable w, out, "[Content_Types].xml", types_xml);
+            let ok_rels: bool8 = match ok_types {
+                true -> |zip32|::add_entry(@mutable w, out, "_rels/.rels", rels_xml),
+                false -> false
+            };
+            let handle: |zip32|::EntryHandle = match ok_rels {
+                true -> |zip32|::begin_entry(@mutable w, out, "3D/3dmodel.model"),
+                false -> |zip32|::EntryHandle { .. }
+            };
+            match handle.ok {
+                true -> {
+                    |zip32|::write_bytes(
+                        @mutable w,
+                        out,
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"><resources><object id=\"1\" type=\"model\" name=\""
+                    );
+                    write_escaped_xml(@mutable w, out, part_name);
+                    |zip32|::write_bytes(@mutable w, out, "\"><mesh><vertices>");
+                    emit_raw_verts(@mutable w, out, verts, mins.min_x, mins.min_y, mins.min_z, 0u64);
+                    |zip32|::write_bytes(@mutable w, out, "</vertices><triangles>");
+                    emit_raw_tris(@mutable w, out, tris, 0u64);
+                    |zip32|::write_bytes(@mutable w, out, "</triangles></mesh></object></resources><build><item objectid=\"1\" transform=\"1 0 0 0 1 0 0 0 1 ");
+                    write_um_as_mm(@mutable w, out, DEFAULT_MARGIN_UM as i64);
+                    |zip32|::write_byte(@mutable w, out, 32u8);
+                    write_um_as_mm(@mutable w, out, DEFAULT_MARGIN_UM as i64);
+                    |zip32|::write_bytes(@mutable w, out, " 0\"/></build></model>");
+                },
+                false -> {}
+            };
+            let ok_model: bool8 = match handle.ok && !w.overflow {
+                true -> |zip32|::end_entry(@mutable w, out, handle),
+                false -> false
+            };
+            match ok_model {
+                true -> |zip32|::finish(@mutable w, out),
+                false -> 0u64
+            }
+        }
+    };
+    written
+
+    machine emit_raw_verts(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        verts: @[|mesh|::Vec3Um],
+        ox: i64,
+        oy: i64,
+        oz: i64,
+        i: u64
+    )
+        requires i <= verts.length
+        terminates by verts.length - i
+    {
+        match !w.overflow && i < verts.length {
+            true -> {
+                let v: |mesh|::Vec3Um = verts[i];
+                write_vertex_um(w, out, (v.x as i64) -| ox, (v.y as i64) -| oy, (v.z as i64) -| oz);
+            },
+            false -> {}
+        };
+        transition i == verts.length || w.overflow {
+            true -> {},
+            false -> emit_raw_verts(w, out, verts, ox, oy, oz, i + 1u64)
+        }
+    }
+
+    machine emit_raw_tris(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        tris: @[|mesh|::Tri],
+        i: u64
+    )
+        requires i <= tris.length
+        terminates by tris.length - i
+    {
+        match !w.overflow && i < tris.length {
+            true -> {
+                let t: |mesh|::Tri = tris[i];
+                write_triangle(w, out, t.v0 as u64, t.v1 as u64, t.v2 as u64);
+            },
+            false -> {}
+        };
+        transition i == tris.length || w.overflow {
+            true -> {},
+            false -> emit_raw_tris(w, out, tris, i + 1u64)
+        }
+    }
+}
+
+// Export a fixed-capacity |mesh|::TriMesh as a complete single-part .3mf print plate.
+public machine write_trimesh_3mf(
+    mesh: @|mesh|::TriMesh,
+    part_name: @[u8],
+    out: @mutable [u8]
+) -> u64 {
+    let vc: u64 = mesh.vcount as u64;
+    let tc: u64 = mesh.tcount as u64;
+    let ok: bool8 = !mesh.overflow && vc > 0u64 && vc <= mesh.verts.length && tc > 0u64 && tc <= mesh.tris.length;
+    transition ok {
+        true -> write_indexed_mesh_3mf(@mesh.verts[..vc], @mesh.tris[..tc], part_name, out),
+        false -> 0u64
+    }
+}

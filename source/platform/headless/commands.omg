@@ -1,0 +1,1177 @@
+// Pure-Omega command implementations for the Fabrica headless CLI:
+//   inspect, render, kicad, kicad-check, kicad-render, fab-pack,
+//   dfm-check, auto-route, interconnect-check, stl, obj, pcb-tex.
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg as err;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {electrical}/dc_solver.omg as dc;
+use {electrical}/network.omg as net;
+use {fabrica_design}/assembly.omg as asm;
+use {fabrica_design}/constraints.omg as con;
+use {fabrica_manufacturing}/fab_pack.omg;
+use {fabrica_manufacturing}/obj.omg;
+use {fabrica_manufacturing}/stl.omg;
+use {fabrica_pcb}/board.omg as pcb;
+use {fabrica_pcb}/connectivity.omg as conn;
+use {fabrica_pcb}/drc.omg;
+use {fabrica_pcb}/interconnect.omg as ic;
+use {fabrica_pcb}/kicad.omg;
+use {fabrica_pcb}/layouts.omg;
+use {fabrica_pcb}/router.omg;
+use {fabrica_rendering}/math3d.omg as m3;
+use {fabrica_rendering}/pcb_texture.omg as pcb_tex;
+use {fabrica_rendering}/scene.omg as sc;
+use {geometry}/dfm_print.omg as dfm;
+use {geometry}/loft.omg;
+use {viewport}/camera.omg;
+use devices.omg as devm;
+use json.omg;
+use png.omg;
+use report.omg as rep;
+use snapshot.omg as snap;
+
+const RENDER_W: u32 = 320u32;
+const RENDER_H: u32 = 240u32;
+const PCB_TEX_W: u32 = 512u32;
+const PCB_TEX_H: u32 = 256u32;
+
+data FileReadResult [copy] {
+    ok: bool8;
+    length: u64;
+}
+
+data KicadLoadResult [copy] {
+    read_ok: bool8;
+    parse: |kicad|::KicadParseReport;
+}
+
+machine write_u64_stdout(
+    n: u64
+)
+    reaches |process|::StandardOutput
+{
+    mutable buf: [u8; 20];
+    let start: u64 = fmt(@mutable buf[..], 20u64, n);
+    match start < 20u64 {
+        true -> |console|::Console::write(@buf[start..]),
+        false -> {}
+    };
+
+    machine fmt(
+        out: @mutable [u8],
+        end: u64,
+        v: u64
+    ) -> u64
+        terminates by end
+    {
+        let ok: bool8 = end > 0u64 && end <= out.length;
+        match ok {
+            true -> {
+                out[end - 1u64] = (48u64 + v % 10u64) as u8;
+            },
+            false -> {}
+        };
+        transition {
+            !ok -> out.length,
+            v < 10u64 -> end - 1u64,
+            _ -> fmt(out, end - 1u64, v / 10u64)
+        }
+    }
+}
+
+machine read_file_bytes(
+    target: @[u8],
+    out: @mutable [u8]
+) -> FileReadResult
+    blocks?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let ok_path: bool8 = target.length > 0u64 && |bytes|::no_nul(target);
+    let res: FileReadResult = match ok_path {
+        false -> FileReadResult { ok: false, length: 0u64 },
+        true ->
+            match blocks? |fs|::Filesystem::read_all(target as + |paths|::Path, out, out.length) {
+                |fs|::IoResult::Ok { count } if count <= out.length -> FileReadResult { ok: true, length: count },
+                _ -> FileReadResult { ok: false, length: 0u64 }
+            }
+    };
+    res
+}
+
+machine write_file_bytes(
+    target: @[u8],
+    data: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let ok_path: bool8 = target.length > 0u64 && |bytes|::no_nul(target);
+    let ok: bool8 = match ok_path {
+        false -> false,
+        true ->
+            match blocks? |fs|::Filesystem::write_all(target as + |paths|::Path, data) {
+                |fs|::UnitResult::Ok -> true,
+                _ -> false
+            }
+    };
+    ok
+}
+
+machine round_u64(
+    v: f64
+) -> u64 {
+    let clamped: f64 = match v > 0.0 {
+        true -> v + 0.5,
+        false -> 0.0
+    };
+    let sat: u64 in |numeric_policy|::Saturating = |floats|::U64::from_f64(clamped);
+    sat as - |numeric_policy|::Saturating
+}
+
+// === Shared JSON Emitters ===
+
+machine contact_label(
+    dev: u32,
+    idx: u64
+) -> @[u8] {
+    transition {
+        dev == |devm|::DEV_FLASHLIGHT && idx == 0u64 -> "power_switch",
+        dev == |devm|::DEV_FLASHLIGHT && idx == 1u64 -> "cell_a",
+        dev == |devm|::DEV_FLASHLIGHT -> "cell_b",
+        idx == 0u64 -> "button_a",
+        idx == 1u64 -> "cell_a",
+        idx == 2u64 -> "cell_b",
+        _ -> "cartridge"
+    }
+}
+
+machine emit_contact_items(
+    dev: u32,
+    model: @|asm|::Assembly,
+    pairs: @[|con|::ContactPair],
+    out: @mutable [u8],
+    w: @mutable |json|::Writer,
+    i: u64
+)
+    terminates by pairs.length -| i
+{
+    let active: bool8 = i < pairs.length && !w.failed;
+    match active {
+        true -> {
+            match i > 0u64 {
+                true -> |json|::comma(out, w),
+                false -> {}
+            };
+            let p: |con|::ContactPair = pairs[i];
+            let dist: i32 = |con|::pair_distance_um(model, p.actuator_part_id, p.target_part_id);
+            |json|::open_object(out, w);
+            |json|::kv_str(out, w, "name", contact_label(dev, i));
+            |json|::comma(out, w);
+            |json|::kv_uint(out, w, "actuator_part_id", p.actuator_part_id as u64);
+            |json|::comma(out, w);
+            |json|::kv_uint(out, w, "target_part_id", p.target_part_id as u64);
+            |json|::comma(out, w);
+            |json|::kv_int(out, w, "distance_um", dist as i64);
+            |json|::comma(out, w);
+            |json|::kv_int(out, w, "contact_gap_um", p.contact_gap_um as i64);
+            |json|::comma(out, w);
+            |json|::kv_bool(out, w, "closed", p.closed);
+            |json|::close_object(out, w);
+        },
+        false -> {}
+    };
+    transition active {
+        true -> emit_contact_items(dev, model, pairs, out, w, i + 1u64),
+        false -> {}
+    }
+}
+
+machine emit_assembly_json(
+    dev: u32,
+    model: @|asm|::Assembly,
+    clearances_ok: bool8,
+    closed_count: u32,
+    mask: u64,
+    pairs: @[|con|::ContactPair],
+    out: @mutable [u8],
+    w: @mutable |json|::Writer
+) {
+    |json|::open_object(out, w);
+    |json|::kv_uint(out, w, "part_count", model.count as u64);
+    |json|::comma(out, w);
+    |json|::kv_bool(out, w, "clearances_ok", clearances_ok);
+    |json|::comma(out, w);
+    |json|::kv_uint(out, w, "contacts_closed_count", closed_count as u64);
+    |json|::comma(out, w);
+    |json|::kv_uint(out, w, "contact_mask", mask);
+    |json|::comma(out, w);
+    |json|::key(out, w, "contacts");
+    |json|::open_array(out, w);
+    emit_contact_items(dev, model, pairs, out, w, 0u64);
+    |json|::close_array(out, w);
+    |json|::close_object(out, w);
+}
+
+machine emit_connectivity_json(
+    rep: |conn|::ConnectivityReport,
+    out: @mutable [u8],
+    w: @mutable |json|::Writer
+) {
+    |json|::open_object(out, w);
+    |json|::kv_bool(out, w, "passed", rep.passed);
+    |json|::comma(out, w);
+    |json|::kv_uint(out, w, "total_nets", rep.total_nets as u64);
+    |json|::comma(out, w);
+    |json|::kv_uint(out, w, "routed_nets", rep.routed_nets as u64);
+    |json|::comma(out, w);
+    |json|::kv_uint(out, w, "open_net_count", rep.open_net_count as u64);
+    |json|::comma(out, w);
+    |json|::kv_uint(out, w, "first_open_net", rep.first_open_net as u64);
+    |json|::comma(out, w);
+    |json|::kv_uint(out, w, "short_count", rep.short_count as u64);
+    |json|::comma(out, w);
+    |json|::kv_uint(out, w, "disconnected_pad_count", rep.disconnected_pad_count as u64);
+    |json|::close_object(out, w);
+}
+
+machine emit_dc_solver_json(
+    sol: @|dc|::DcSolution,
+    rail_mv: i32,
+    led_ua: i32,
+    out: @mutable [u8],
+    w: @mutable |json|::Writer
+) {
+    |json|::open_object(out, w);
+    |json|::kv_bool(out, w, "converged", sol.converged);
+    |json|::comma(out, w);
+    |json|::kv_uint(out, w, "iterations", sol.iterations as u64);
+    |json|::comma(out, w);
+    |json|::kv_int(out, w, "rail_mv", rail_mv as i64);
+    |json|::comma(out, w);
+    |json|::kv_int(out, w, "led_ua", led_ua as i64);
+    |json|::comma(out, w);
+    |json|::kv_uint(out, w, "digital_high_mask", sol.digital_high_mask);
+    |json|::close_object(out, w);
+}
+
+machine emit_flashlight_fit_json(
+    f: |devm|::FlashlightFit,
+    out: @mutable [u8],
+    w: @mutable |json|::Writer
+) {
+    |json|::open_object(out, w);
+    |json|::kv_bool(out, w, "valid", f.valid);
+    |json|::comma(out, w);
+    |json|::kv_bool(out, w, "fits", f.fits);
+    |json|::comma(out, w);
+    |json|::kv_int(out, w, "joint_gap_um", f.joint_gap_um as i64);
+    |json|::comma(out, w);
+    |json|::kv_int(out, w, "effective_wall_um", f.effective_wall_um as i64);
+    |json|::comma(out, w);
+    |json|::kv_int(out, w, "cell_clearance_um", f.cell_clearance_um as i64);
+    |json|::comma(out, w);
+    |json|::kv_int(out, w, "stack_clearance_um", f.stack_clearance_um as i64);
+    |json|::comma(out, w);
+    |json|::kv_int(out, w, "joint_clearance_um", f.joint_clearance_um as i64);
+    |json|::comma(out, w);
+    |json|::kv_int(out, w, "barrel_height_um", f.barrel.height as i64);
+    |json|::comma(out, w);
+    |json|::kv_int(out, w, "barrel_bore_um", f.barrel.bore as i64);
+    |json|::comma(out, w);
+    |json|::kv_int(out, w, "barrel_base_radius_um", f.barrel.base_radius as i64);
+    |json|::comma(out, w);
+    |json|::kv_int(out, w, "barrel_rim_radius_um", f.barrel.rim_radius as i64);
+    |json|::comma(out, w);
+    |json|::kv_int(out, w, "cap_height_um", f.cap.height as i64);
+    |json|::comma(out, w);
+    |json|::kv_int(out, w, "cap_bore_um", f.cap.bore as i64);
+    |json|::comma(out, w);
+    |json|::kv_int(out, w, "cap_outer_radius_um", f.cap.base_radius as i64);
+    |json|::close_object(out, w);
+}
+
+machine emit_parse_report_json(
+    pr: |kicad|::KicadParseReport,
+    out: @mutable [u8],
+    w: @mutable |json|::Writer
+) {
+    |json|::open_object(out, w);
+    |json|::kv_bool(out, w, "ok", pr.ok);
+    |json|::comma(out, w);
+    |json|::kv_uint(out, w, "nets_parsed", pr.nets_parsed as u64);
+    |json|::comma(out, w);
+    |json|::kv_uint(out, w, "footprints_parsed", pr.footprints_parsed as u64);
+    |json|::comma(out, w);
+    |json|::kv_uint(out, w, "pads_parsed", pr.pads_parsed as u64);
+    |json|::comma(out, w);
+    |json|::kv_uint(out, w, "traces_parsed", pr.traces_parsed as u64);
+    |json|::comma(out, w);
+    |json|::kv_uint(out, w, "vias_parsed", pr.vias_parsed as u64);
+    |json|::comma(out, w);
+    |json|::kv_uint(out, w, "error_code", pr.error_code as u64);
+    |json|::close_object(out, w);
+}
+
+machine emit_dfm_profile_json(
+    r: |dfm|::PrintDfmReport,
+    rules: |dfm|::PrintDfmRules,
+    out: @mutable [u8],
+    w: @mutable |json|::Writer
+) {
+    |json|::open_object(out, w);
+    |json|::kv_bool(out, w, "passed", r.passed);
+    |json|::comma(out, w);
+    |json|::kv_int(out, w, "min_wall_um", rules.min_wall_um as i64);
+    |json|::comma(out, w);
+    |json|::kv_uint(out, w, "overhang_faces", r.overhang_tri_count as u64);
+    |json|::comma(out, w);
+    |json|::kv_uint(out, w, "overhang_pct", r.overhang_pct as u64);
+    |json|::comma(out, w);
+    |json|::kv_uint(out, w, "volume_mm3", round_u64(r.volume_mm3));
+    |json|::comma(out, w);
+    |json|::kv_bool(out, w, "fits_bed", r.bed_fit_ok);
+    |json|::comma(out, w);
+    |json|::kv_bool(out, w, "manifold_ok", r.manifold_ok);
+    |json|::comma(out, w);
+    |json|::kv_bool(out, w, "wall_ok", r.wall_ok);
+    |json|::comma(out, w);
+    |json|::kv_bool(out, w, "overhang_ok", r.overhang_ok);
+    |json|::close_object(out, w);
+}
+
+// === Subcommand 1: inspect <flashlight|handheld> ===
+
+public machine run_inspect(
+    dev: u32
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    let is_fl: bool8 = dev == |devm|::DEV_FLASHLIGHT;
+    let board: |pcb|::Board = match is_fl {
+        true -> |layouts|::flashlight_pcb(),
+        false -> |layouts|::handheld_pcb()
+    };
+    let drc_rep: |drc|::DrcReport = |drc|::check_board(@board);
+    let conn_rep: |conn|::ConnectivityReport = |conn|::check_connectivity(@board);
+
+    let fl_fit: |devm|::FlashlightFit = |devm|::evaluate_flashlight_fit(|devm|::FL_GAP_UM);
+    let asm_model: |asm|::Assembly = match is_fl {
+        true -> |devm|::build_flashlight_assembly(@board, fl_fit),
+        false -> |devm|::build_handheld_assembly(@board)
+    };
+    let asm_clearances_ok: bool8 = |asm|::check_assembly_clearances(@asm_model, 0);
+
+    mutable fl_pairs: [|con|::ContactPair; 3] = [
+        |con|::ContactPair {
+            actuator_part_id: |devm|::ASM_FL_BUTTON_CAP,
+            target_part_id: |devm|::ASM_FL_SWITCH_DOME,
+            contact_gap_um: |devm|::ASM_CONTACT_GAP_UM,
+            closed: false
+        },
+        |con|::ContactPair {
+            actuator_part_id: |devm|::ASM_FL_CELL_A,
+            target_part_id: |devm|::ASM_FL_BATTERY_BAY,
+            contact_gap_um: |devm|::ASM_CONTACT_GAP_UM,
+            closed: false
+        },
+        |con|::ContactPair {
+            actuator_part_id: |devm|::ASM_FL_CELL_B,
+            target_part_id: |devm|::ASM_FL_CELL_A,
+            contact_gap_um: |devm|::ASM_CONTACT_GAP_UM,
+            closed: false
+        }
+    ];
+    mutable hh_pairs: [|con|::ContactPair; 4] = [
+        |con|::ContactPair {
+            actuator_part_id: |devm|::ASM_HH_BUTTON_CAP,
+            target_part_id: |devm|::ASM_HH_SWITCH_DOME,
+            contact_gap_um: |devm|::ASM_CONTACT_GAP_UM,
+            closed: false
+        },
+        |con|::ContactPair {
+            actuator_part_id: |devm|::ASM_HH_CELL_A,
+            target_part_id: |devm|::ASM_HH_BATTERY_BAY,
+            contact_gap_um: |devm|::ASM_CONTACT_GAP_UM,
+            closed: false
+        },
+        |con|::ContactPair {
+            actuator_part_id: |devm|::ASM_HH_CELL_B,
+            target_part_id: |devm|::ASM_HH_BATTERY_BAY,
+            contact_gap_um: |devm|::ASM_CONTACT_GAP_UM,
+            closed: false
+        },
+        |con|::ContactPair {
+            actuator_part_id: |devm|::ASM_HH_CARTRIDGE,
+            target_part_id: |devm|::ASM_HH_CART_SLOT,
+            contact_gap_um: |devm|::ASM_CONTACT_GAP_UM,
+            closed: false
+        }
+    ];
+
+    let asm_closed_count: u32 = match is_fl {
+        true -> |con|::evaluate_contacts(@asm_model, @mutable fl_pairs[..]),
+        false -> |con|::evaluate_contacts(@asm_model, @mutable hh_pairs[..])
+    };
+    let asm_contact_mask: u64 = match is_fl {
+        true -> |con|::contact_mask(@fl_pairs[..]),
+        false -> |con|::contact_mask(@hh_pairs[..])
+    };
+
+    let cell_a_seated: bool8 = match is_fl {
+        true -> fl_pairs[1].closed,
+        false -> hh_pairs[1].closed
+    };
+    let cell_b_seated: bool8 = match is_fl {
+        true -> fl_pairs[2].closed,
+        false -> hh_pairs[2].closed
+    };
+    let fl_switch_closed: bool8 = fl_pairs[0].closed;
+    let hh_key_mask: u32 = match hh_pairs[0].closed {
+        true -> 1u32,
+        false -> 0u32
+    };
+    let hh_power_on: bool8 = hh_pairs[3].closed;
+
+    let cell_a: |net|::BatteryCell = |net|::aa_cell(
+        match cell_a_seated {
+            true -> |net|::SEATED,
+            false -> |net|::ABSENT
+        }
+    );
+    let cell_b: |net|::BatteryCell = |net|::aa_cell(
+        match cell_b_seated {
+            true -> |net|::SEATED,
+            false -> |net|::ABSENT
+        }
+    );
+
+    let dc_nw: |dc|::DcNetwork = match is_fl {
+        true -> |dc|::build_flashlight_dc(cell_a, cell_b, fl_switch_closed, fl_switch_closed),
+        false -> |dc|::build_handheld_dc(cell_a, cell_b, hh_power_on, hh_key_mask)
+    };
+    let dc_sol: |dc|::DcSolution = |dc|::solve_dc(@dc_nw, 200u32);
+    let dc_rail_mv: i32 = match is_fl {
+        true -> dc_sol.node_mv[|dc|::FL_VCC as u64],
+        false -> dc_sol.node_mv[|dc|::HH_VCC as u64]
+    };
+    let dc_led_ua: i32 = match is_fl {
+        true -> dc_sol.branch_ua[|dc|::FL_ELEM_LED as u64],
+        false -> dc_sol.branch_ua[|dc|::HH_ELEM_LED as u64]
+    };
+
+    let power_rail: |net|::PowerRail = match is_fl {
+        true -> |net|::solve_flashlight(cell_a, cell_b, fl_switch_closed, fl_switch_closed, |net|::flashlight_defaults()),
+        false -> |net|::solve_handheld(cell_a, cell_b, hh_power_on, hh_key_mask, |net|::handheld_defaults()).rail
+    };
+
+    mutable buf: [u8; 32768];
+    mutable w: |json|::Writer = |json|::new_writer();
+    |json|::open_object(@mutable buf[..], @mutable w);
+    |json|::kv_str(@mutable buf[..], @mutable w, "device", |devm|::device_name(dev));
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::key(@mutable buf[..], @mutable w, "pcb");
+    |rep|::emit_pcb_json(@board, drc_rep, @mutable buf[..], @mutable w);
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::key(@mutable buf[..], @mutable w, "connectivity");
+    emit_connectivity_json(conn_rep, @mutable buf[..], @mutable w);
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::key(@mutable buf[..], @mutable w, "dc_solver");
+    emit_dc_solver_json(@dc_sol, dc_rail_mv, dc_led_ua, @mutable buf[..], @mutable w);
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::key(@mutable buf[..], @mutable w, "power");
+    |rep|::emit_power_json(power_rail, @mutable buf[..], @mutable w);
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::key(@mutable buf[..], @mutable w, "fit");
+    match is_fl {
+        true -> emit_flashlight_fit_json(fl_fit, @mutable buf[..], @mutable w),
+        false -> |rep|::emit_fit_json(|devm|::evaluate_handheld_fit(@board), @mutable buf[..], @mutable w)
+    };
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::key(@mutable buf[..], @mutable w, "assembly");
+    match is_fl {
+        true -> emit_assembly_json(dev, @asm_model, asm_clearances_ok, asm_closed_count, asm_contact_mask, @fl_pairs[..], @mutable buf[..], @mutable w),
+        false -> emit_assembly_json(dev, @asm_model, asm_clearances_ok, asm_closed_count, asm_contact_mask, @hh_pairs[..], @mutable buf[..], @mutable w)
+    };
+    |json|::close_object(@mutable buf[..], @mutable w);
+
+    let ok: bool8 = !w.failed && w.used <= buf.length;
+    let status: i32 = match ok {
+        true -> {
+            |console|::Console::write_line(@buf[..w.used]);
+            0i32
+        },
+        false -> {
+            |err|::ErrorConsole::write_line("fabrica-headless: inspect JSON buffer overflow");
+            2i32
+        }
+    };
+    status
+}
+
+// === Subcommand 2: render <flashlight|handheld> <out.png> ===
+
+public machine run_render(
+    dev: u32,
+    out_path: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let is_fl: bool8 = dev == |devm|::DEV_FLASHLIGHT;
+    mutable scene: |sc|::Scene;
+    mutable fb: [u16; 768];
+    let fb_w: u32 = match dev == |devm|::DEV_HANDHELD {
+        true -> {
+            |devm|::fill_hh_screen_pattern(@mutable fb[..], 32u32, 24u32, 0u32);
+            32u32
+        },
+        false -> 0u32
+    };
+    let fb_h: u32 = match dev == |devm|::DEV_HANDHELD {
+        true -> 24u32,
+        false -> 0u32
+    };
+    match is_fl {
+        true -> |devm|::build_flashlight_scene(@mutable scene),
+        false -> |devm|::build_handheld_scene(@mutable scene)
+    };
+
+    let pose: |camera|::Pose = match is_fl {
+        true -> |m3|::default_pose(|sc|::scene_bounds(@scene), RENDER_W, RENDER_H, -0.22, -0.18),
+        false -> |m3|::default_pose(|sc|::scene_bounds(@scene), RENDER_W, RENDER_H, -0.28, 0.22)
+    };
+
+    mutable rgba_scratch: [u8; 307200];
+    mutable png_out: [u8; 311296];
+    let fb_len: u64 = (fb_w as u64) *| (fb_h as u64);
+    let png_len: u64 = |snap|::render_scene_png(@scene, pose, @fb[..fb_len], fb_w, fb_h, RENDER_W, RENDER_H, @mutable rgba_scratch[..], @mutable png_out[..]);
+    let expected: u64 = |png|::required_bytes(RENDER_W, RENDER_H);
+    let rendered_ok: bool8 = png_len > 0u64 && png_len == expected && png_len <= png_out.length;
+    let status: i32 = match rendered_ok {
+        false -> {
+            |err|::ErrorConsole::write_line("fabrica-headless: PNG render failed");
+            2i32
+        },
+        true ->
+            match blocks? write_file_bytes(out_path, @png_out[..png_len]) {
+                true -> {
+                    |console|::Console::write("Rendered ");
+                    |console|::Console::write(|devm|::device_name(dev));
+                    |console|::Console::write(" 320x240 PNG (");
+                    write_u64_stdout(png_len);
+                    |console|::Console::write(" bytes) to ");
+                    |console|::Console::write_line(out_path);
+                    0i32
+                },
+                false -> {
+                    |err|::ErrorConsole::write_line("fabrica-headless: failed to write PNG file");
+                    3i32
+                }
+            }
+    };
+    status
+}
+
+// === Subcommand 3: kicad <flashlight|handheld|cartridge|ags_sp> <out.kicad_pcb> ===
+
+public machine run_kicad(
+    dev: u32,
+    out_path: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let board: |pcb|::Board = |devm|::board_for_device(dev);
+    mutable kicad_buf: [u8; 262144];
+    let written: u64 = |kicad|::emit_kicad_pcb(@board, @mutable kicad_buf[..]);
+    let emit_ok: bool8 = written > 0u64 && written <= kicad_buf.length;
+
+    let status: i32 = match emit_ok {
+        false -> {
+            |err|::ErrorConsole::write_line("fabrica-headless: failed to emit KiCad PCB");
+            2i32
+        },
+        true -> {
+            mutable rt_board: |pcb|::Board;
+            let rt_parse: |kicad|::KicadParseReport = |kicad|::parse_kicad_pcb(@kicad_buf[..written], @mutable rt_board);
+            let counts_ok: bool8 = rt_parse.ok && rt_parse.error_code == |kicad|::KICAD_OK && rt_parse.nets_parsed == board.net_count && rt_parse.footprints_parsed == board.footprint_count
+                && rt_parse.pads_parsed == board.pad_count && rt_parse.traces_parsed == board.trace_count && rt_parse.vias_parsed == board.via_count
+                && rt_board.hole_count == board.hole_count;
+            let rt_drc: |drc|::DrcReport = |drc|::check_board(@rt_board);
+            let rt_conn: |conn|::ConnectivityReport = |conn|::check_connectivity(@rt_board);
+            match {
+                !counts_ok -> {
+                    |err|::ErrorConsole::write_line("fabrica-headless: KiCad round-trip parse check failed");
+                    3i32
+                },
+                !rt_drc.passed -> {
+                    |err|::ErrorConsole::write_line("fabrica-headless: KiCad round-trip DRC check failed");
+                    4i32
+                },
+                !rt_conn.passed -> {
+                    |err|::ErrorConsole::write_line("fabrica-headless: KiCad round-trip connectivity check failed");
+                    5i32
+                },
+                _ ->
+                    match blocks? write_file_bytes(out_path, @kicad_buf[..written]) {
+                        true -> {
+                            |console|::Console::write("Exported and verified ");
+                            |console|::Console::write(|devm|::device_name(dev));
+                            |console|::Console::write(" KiCad 8 PCB (");
+                            write_u64_stdout(written);
+                            |console|::Console::write(" bytes, ");
+                            write_u64_stdout(rt_parse.nets_parsed as u64);
+                            |console|::Console::write(" nets, ");
+                            write_u64_stdout(rt_parse.traces_parsed as u64);
+                            |console|::Console::write(" traces) to ");
+                            |console|::Console::write_line(out_path);
+                            0i32
+                        },
+                        false -> {
+                            |err|::ErrorConsole::write_line("fabrica-headless: failed to write KiCad PCB file");
+                            6i32
+                        }
+                    }
+            }
+        }
+    };
+    status
+}
+
+// === Subcommand 4: kicad-check <path.kicad_pcb> ===
+
+machine load_and_parse_kicad(
+    in_path: @[u8],
+    board: @mutable |pcb|::Board
+) -> KicadLoadResult
+    blocks?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable raw_buf: [u8; 262144];
+    let rd: FileReadResult = blocks? read_file_bytes(in_path, @mutable raw_buf[..]);
+    let res: KicadLoadResult = match rd.ok && rd.length <= raw_buf.length {
+        false -> KicadLoadResult { read_ok: false, parse: |kicad|::KicadParseReport { .. } },
+        true -> {
+            let pr: |kicad|::KicadParseReport = |kicad|::parse_kicad_pcb(@raw_buf[..rd.length], board);
+            KicadLoadResult { read_ok: true, parse: pr }
+        }
+    };
+    res
+}
+
+public machine run_kicad_check(
+    in_path: @[u8]
+) -> i32
+    blocks?
+    reaches |process|::StandardOutput + |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable board: |pcb|::Board;
+    let loaded: KicadLoadResult = blocks? load_and_parse_kicad(in_path, @mutable board);
+    let status: i32 = match loaded.read_ok {
+        false -> {
+            |err|::ErrorConsole::write_line("fabrica-headless: failed to read KiCad PCB file");
+            2i32
+        },
+        true -> {
+            let drc_rep: |drc|::DrcReport = |drc|::check_board(@board);
+            let conn_rep: |conn|::ConnectivityReport = |conn|::check_connectivity(@board);
+
+            mutable buf: [u8; 32768];
+            mutable w: |json|::Writer = |json|::new_writer();
+            |json|::open_object(@mutable buf[..], @mutable w);
+            |json|::kv_str(@mutable buf[..], @mutable w, "file", in_path);
+            |json|::comma(@mutable buf[..], @mutable w);
+            |json|::key(@mutable buf[..], @mutable w, "parse");
+            emit_parse_report_json(loaded.parse, @mutable buf[..], @mutable w);
+            |json|::comma(@mutable buf[..], @mutable w);
+            |json|::key(@mutable buf[..], @mutable w, "pcb");
+            |rep|::emit_pcb_json(@board, drc_rep, @mutable buf[..], @mutable w);
+            |json|::comma(@mutable buf[..], @mutable w);
+            |json|::key(@mutable buf[..], @mutable w, "connectivity");
+            emit_connectivity_json(conn_rep, @mutable buf[..], @mutable w);
+            |json|::close_object(@mutable buf[..], @mutable w);
+
+            let ok_buf: bool8 = !w.failed && w.used <= buf.length;
+            match ok_buf {
+                false -> {
+                    |err|::ErrorConsole::write_line("fabrica-headless: kicad-check JSON buffer overflow");
+                    2i32
+                },
+                true -> {
+                    |console|::Console::write_line(@buf[..w.used]);
+                    match loaded.parse.ok && drc_rep.passed && conn_rep.passed {
+                        true -> 0i32,
+                        false -> 2i32
+                    }
+                }
+            }
+        }
+    };
+    status
+}
+
+// === Subcommand 5: kicad-render <path.kicad_pcb> <out.png> ===
+
+public machine run_kicad_render(
+    in_path: @[u8],
+    out_path: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable board: |pcb|::Board;
+    let loaded: KicadLoadResult = blocks? load_and_parse_kicad(in_path, @mutable board);
+    let status: i32 = match {
+        !loaded.read_ok -> {
+            |err|::ErrorConsole::write_line("fabrica-headless: failed to read KiCad PCB file");
+            2i32
+        },
+        !loaded.parse.ok -> {
+            |err|::ErrorConsole::write_line("fabrica-headless: failed to parse KiCad PCB file");
+            2i32
+        },
+        _ -> {
+            mutable scene: |sc|::Scene;
+            |devm|::build_kicad_board_scene(@mutable scene, @board);
+            let pose: |camera|::Pose = |m3|::default_pose(|sc|::scene_bounds(@scene), RENDER_W, RENDER_H, -0.30, 0.35);
+            let empty_fb: [u16; 1] = [0u16];
+            mutable rgba_scratch: [u8; 307200];
+            mutable png_out: [u8; 311296];
+            let png_len: u64 = |snap|::render_scene_png(
+                @scene,
+                pose,
+                @empty_fb[..0],
+                0u32,
+                0u32,
+                RENDER_W,
+                RENDER_H,
+                @mutable rgba_scratch[..],
+                @mutable png_out[..]
+            );
+            let expected: u64 = |png|::required_bytes(RENDER_W, RENDER_H);
+            let rendered_ok: bool8 = png_len > 0u64 && png_len == expected && png_len <= png_out.length;
+            match rendered_ok {
+                false -> {
+                    |err|::ErrorConsole::write_line("fabrica-headless: KiCad PNG render failed");
+                    2i32
+                },
+                true ->
+                    match blocks? write_file_bytes(out_path, @png_out[..png_len]) {
+                        true -> {
+                            |console|::Console::write("Rendered KiCad PCB ");
+                            |console|::Console::write(in_path);
+                            |console|::Console::write(" 320x240 PNG (");
+                            write_u64_stdout(png_len);
+                            |console|::Console::write(" bytes, ");
+                            write_u64_stdout(scene.count);
+                            |console|::Console::write(" primitives) to ");
+                            |console|::Console::write_line(out_path);
+                            0i32
+                        },
+                        false -> {
+                            |err|::ErrorConsole::write_line("fabrica-headless: failed to write PNG file");
+                            3i32
+                        }
+                    }
+            }
+        }
+    };
+    status
+}
+
+// === Subcommand 6: fab-pack <flashlight|handheld|cartridge|ags_sp> <out.zip> ===
+
+public machine run_fab_pack(
+    dev: u32,
+    out_path: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let board: |pcb|::Board = |devm|::board_for_device(dev);
+    let drc_rep: |drc|::DrcReport = |drc|::check_board(@board);
+    let conn_rep: |conn|::ConnectivityReport = |conn|::check_connectivity(@board);
+    let expected_files: u64 = match |pcb|::effective_layer_count(board.outline) == 4u8 {
+        true -> 13u64,
+        false -> 11u64
+    };
+
+    let status: i32 = match {
+        !drc_rep.passed -> {
+            |err|::ErrorConsole::write_line("fabrica-headless: fab-pack DRC check failed");
+            2i32
+        },
+        !conn_rep.passed -> {
+            |err|::ErrorConsole::write_line("fabrica-headless: fab-pack connectivity check failed");
+            3i32
+        },
+        _ -> {
+            mutable zip_buf: [u8; 524288];
+            let zip_len: u64 = |fab_pack|::write_gerber_zip(@board, @mutable zip_buf[..]);
+            let magic_ok: bool8 = zip_len > 22u64 && zip_len <= zip_buf.length && zip_buf[0] == 0x50u8 && zip_buf[1] == 0x4bu8 && zip_buf[2] == 0x03u8
+                && zip_buf[3] == 0x04u8;
+            match magic_ok {
+                false -> {
+                    |err|::ErrorConsole::write_line("fabrica-headless: failed to package JLCPCB fab-pack ZIP");
+                    4i32
+                },
+                true ->
+                    match blocks? write_file_bytes(out_path, @zip_buf[..zip_len]) {
+                        true -> {
+                            |console|::Console::write("Exported ");
+                            |console|::Console::write(|devm|::device_name(dev));
+                            |console|::Console::write(" JLCPCB fab-pack ZIP (");
+                            write_u64_stdout(zip_len);
+                            |console|::Console::write(" bytes, ");
+                            write_u64_stdout(expected_files);
+                            |console|::Console::write(" files, ");
+                            write_u64_stdout(board.footprint_count as u64);
+                            |console|::Console::write(" footprints) to ");
+                            |console|::Console::write_line(out_path);
+                            0i32
+                        },
+                        false -> {
+                            |err|::ErrorConsole::write_line("fabrica-headless: failed to write fab-pack ZIP file");
+                            5i32
+                        }
+                    }
+            }
+        }
+    };
+    status
+}
+
+// === Subcommand 7: dfm-check <flashlight|handheld|ags_sp> ===
+
+public machine run_dfm_check(
+    dev: u32
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    mutable verts: [|loft|::LoftVertex; 1024];
+    mutable indices: [u32; 3072];
+    mutable cursor: |loft|::MeshCursor = |loft|::empty_cursor();
+    let built: bool8 = |devm|::build_device_cad_mesh(dev, @mutable verts[..], @mutable indices[..], @mutable cursor);
+
+    let status: i32 = match !built || cursor.overflow {
+        true -> {
+            |err|::ErrorConsole::write_line("fabrica-headless: failed to build CAD mesh for dfm-check");
+            2i32
+        },
+        false -> {
+            let fdm_r: |dfm|::PrintDfmRules = |dfm|::fdm_rules();
+            let sla_r: |dfm|::PrintDfmRules = |dfm|::sla_rules();
+            let fdm_rep: |dfm|::PrintDfmReport = |dfm|::check_print_dfm(@verts[..], cursor.vcount, @indices[..], cursor.icount, fdm_r);
+            let sla_rep: |dfm|::PrintDfmReport = |dfm|::check_print_dfm(@verts[..], cursor.vcount, @indices[..], cursor.icount, sla_r);
+            let all_pass: bool8 = fdm_rep.passed && sla_rep.passed;
+            let wall_um: i32 = |devm|::device_nominal_wall_um(dev);
+
+            mutable buf: [u8; 4096];
+            mutable w: |json|::Writer = |json|::new_writer();
+            |json|::open_object(@mutable buf[..], @mutable w);
+            |json|::kv_str(@mutable buf[..], @mutable w, "device", |devm|::device_name(dev));
+            |json|::comma(@mutable buf[..], @mutable w);
+            |json|::kv_bool(@mutable buf[..], @mutable w, "passed", all_pass);
+            |json|::comma(@mutable buf[..], @mutable w);
+            |json|::kv_int(@mutable buf[..], @mutable w, "min_wall_um", wall_um as i64);
+            |json|::comma(@mutable buf[..], @mutable w);
+            |json|::kv_uint(@mutable buf[..], @mutable w, "overhang_faces", fdm_rep.overhang_tri_count as u64);
+            |json|::comma(@mutable buf[..], @mutable w);
+            |json|::kv_uint(@mutable buf[..], @mutable w, "volume_mm3", round_u64(fdm_rep.volume_mm3));
+            |json|::comma(@mutable buf[..], @mutable w);
+            |json|::kv_bool(@mutable buf[..], @mutable w, "fits_bed", fdm_rep.bed_fit_ok && sla_rep.bed_fit_ok);
+            |json|::comma(@mutable buf[..], @mutable w);
+            |json|::kv_bool(@mutable buf[..], @mutable w, "manifold_ok", fdm_rep.manifold_ok && sla_rep.manifold_ok);
+            |json|::comma(@mutable buf[..], @mutable w);
+            |json|::kv_uint(@mutable buf[..], @mutable w, "tri_count", fdm_rep.tri_count as u64);
+            |json|::comma(@mutable buf[..], @mutable w);
+            |json|::key(@mutable buf[..], @mutable w, "fdm");
+            emit_dfm_profile_json(fdm_rep, fdm_r, @mutable buf[..], @mutable w);
+            |json|::comma(@mutable buf[..], @mutable w);
+            |json|::key(@mutable buf[..], @mutable w, "sla");
+            emit_dfm_profile_json(sla_rep, sla_r, @mutable buf[..], @mutable w);
+            |json|::close_object(@mutable buf[..], @mutable w);
+
+            match !w.failed && w.used <= buf.length {
+                false -> {
+                    |err|::ErrorConsole::write_line("fabrica-headless: dfm-check JSON buffer overflow");
+                    2i32
+                },
+                true -> {
+                    |console|::Console::write_line(@buf[..w.used]);
+                    match all_pass {
+                        true -> 0i32,
+                        false -> 2i32
+                    }
+                }
+            }
+        }
+    };
+    status
+}
+
+// === Subcommand 8: auto-route <ags_sp> <out.kicad_pcb> ===
+
+public machine run_auto_route(
+    dev: u32,
+    out_path: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable board: |pcb|::Board;
+    let route_rep: |router|::RouteReport = |devm|::build_routed_ags_sp(@mutable board);
+    let drc_rep: |drc|::DrcReport = |drc|::check_board(@board);
+    let conn_rep: |conn|::ConnectivityReport = |conn|::check_connectivity(@board);
+
+    mutable kicad_buf: [u8; 262144];
+    let written: u64 = |kicad|::emit_kicad_pcb(@board, @mutable kicad_buf[..]);
+    let write_ok: bool8 = written > 0u64 && written <= kicad_buf.length && (blocks? write_file_bytes(out_path, @kicad_buf[..written]));
+
+    let all_connected: bool8 = route_rep.all_connected && conn_rep.passed;
+    let drc_clean: bool8 = route_rep.drc_clean && drc_rep.passed;
+
+    mutable buf: [u8; 4096];
+    mutable w: |json|::Writer = |json|::new_writer();
+    |json|::open_object(@mutable buf[..], @mutable w);
+    |json|::kv_str(@mutable buf[..], @mutable w, "device", |devm|::device_name(dev));
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::kv_str(@mutable buf[..], @mutable w, "file", out_path);
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::kv_uint(@mutable buf[..], @mutable w, "bytes", written);
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::kv_uint(@mutable buf[..], @mutable w, "nets_total", route_rep.nets_total as u64);
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::kv_uint(@mutable buf[..], @mutable w, "nets_routed", route_rep.nets_routed as u64);
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::kv_uint(@mutable buf[..], @mutable w, "traces_added", route_rep.traces_added as u64);
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::kv_uint(@mutable buf[..], @mutable w, "vias_added", route_rep.vias_added as u64);
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::kv_bool(@mutable buf[..], @mutable w, "all_connected", all_connected);
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::kv_bool(@mutable buf[..], @mutable w, "drc_clean", drc_clean);
+    |json|::close_object(@mutable buf[..], @mutable w);
+
+    let status: i32 = match {
+        !write_ok -> {
+            |err|::ErrorConsole::write_line("fabrica-headless: failed to write auto-routed KiCad PCB");
+            3i32
+        },
+        w.failed || w.used > buf.length -> {
+            |err|::ErrorConsole::write_line("fabrica-headless: auto-route JSON buffer overflow");
+            2i32
+        },
+        _ -> {
+            |console|::Console::write_line(@buf[..w.used]);
+            match all_connected && drc_clean {
+                true -> 0i32,
+                false -> 4i32
+            }
+        }
+    };
+    status
+}
+
+// === Subcommand 9: interconnect-check ===
+
+public machine run_interconnect_check(
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    let hh: |pcb|::Board = |layouts|::handheld_pcb();
+    let cart: |pcb|::Board = |layouts|::cartridge_pcb(|layouts|::CART_SAVE_FLASH128, true);
+    let link: |ic|::BoardLink = |ic|::agb_cartridge_link();
+    let rep: |ic|::InterconnectReport = |ic|::verify_board_link(@hh, @cart, @link);
+
+    mutable buf: [u8; 2048];
+    mutable w: |json|::Writer = |json|::new_writer();
+    |json|::open_object(@mutable buf[..], @mutable w);
+    |json|::kv_str(@mutable buf[..], @mutable w, "link", "handheld<->cartridge");
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::kv_bool(@mutable buf[..], @mutable w, "passed", rep.passed);
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::kv_uint(@mutable buf[..], @mutable w, "links_checked", rep.links_checked as u64);
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::kv_uint(@mutable buf[..], @mutable w, "pins_checked", rep.pins_verified as u64);
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::kv_uint(@mutable buf[..], @mutable w, "missing_pins", rep.missing_pins as u64);
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::kv_uint(@mutable buf[..], @mutable w, "voltage_mismatches", rep.voltage_mismatches as u64);
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::kv_uint(@mutable buf[..], @mutable w, "unconnected_nets", rep.unconnected_nets as u64);
+    |json|::close_object(@mutable buf[..], @mutable w);
+
+    let status: i32 = match !w.failed && w.used <= buf.length {
+        false -> {
+            |err|::ErrorConsole::write_line("fabrica-headless: interconnect-check JSON buffer overflow");
+            2i32
+        },
+        true -> {
+            |console|::Console::write_line(@buf[..w.used]);
+            match rep.passed {
+                true -> 0i32,
+                false -> 2i32
+            }
+        }
+    };
+    status
+}
+
+// === Subcommand 10: stl <flashlight|handheld|ags_sp> <out.stl> ===
+
+public machine run_stl(
+    dev: u32,
+    out_path: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable verts: [|loft|::LoftVertex; 1024];
+    mutable indices: [u32; 3072];
+    mutable cursor: |loft|::MeshCursor = |loft|::empty_cursor();
+    let built: bool8 = |devm|::build_device_cad_mesh(dev, @mutable verts[..], @mutable indices[..], @mutable cursor);
+
+    mutable stl_buf: [u8; 65536];
+    let written: u64 = match built && !cursor.overflow {
+        true -> |stl|::write_binary_stl(@verts[..], cursor.vcount, @indices[..], cursor.icount, "Fabrica binary STL (mm)", @mutable stl_buf[..]),
+        false -> 0u64
+    };
+    let valid: bool8 = written > 84u64 && written <= stl_buf.length && |stl|::verify_binary_stl(@stl_buf[..written]);
+
+    let status: i32 = match valid {
+        false -> {
+            |err|::ErrorConsole::write_line("fabrica-headless: binary STL export or verification failed");
+            2i32
+        },
+        true ->
+            match blocks? write_file_bytes(out_path, @stl_buf[..written]) {
+                true -> {
+                    |console|::Console::write("Exported and verified ");
+                    |console|::Console::write(|devm|::device_name(dev));
+                    |console|::Console::write(" binary STL (");
+                    write_u64_stdout(written);
+                    |console|::Console::write(" bytes, ");
+                    write_u64_stdout((cursor.icount / 3u32) as u64);
+                    |console|::Console::write(" triangles) to ");
+                    |console|::Console::write_line(out_path);
+                    0i32
+                },
+                false -> {
+                    |err|::ErrorConsole::write_line("fabrica-headless: failed to write STL file");
+                    3i32
+                }
+            }
+    };
+    status
+}
+
+// === Subcommand 11: obj <flashlight|handheld|ags_sp> <out.obj> ===
+
+public machine run_obj(
+    dev: u32,
+    out_path: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable verts: [|loft|::LoftVertex; 1024];
+    mutable indices: [u32; 3072];
+    mutable cursor: |loft|::MeshCursor = |loft|::empty_cursor();
+    let built: bool8 = |devm|::build_device_cad_mesh(dev, @mutable verts[..], @mutable indices[..], @mutable cursor);
+
+    mutable obj_buf: [u8; 131072];
+    let written: u64 = match built && !cursor.overflow {
+        true -> |obj|::write_obj(@verts[..], cursor.vcount, @indices[..], cursor.icount, |devm|::device_name(dev), @mutable obj_buf[..]),
+        false -> 0u64
+    };
+    let valid: bool8 = written > 0u64 && written <= obj_buf.length;
+
+    let status: i32 = match valid {
+        false -> {
+            |err|::ErrorConsole::write_line("fabrica-headless: Wavefront OBJ export failed");
+            2i32
+        },
+        true ->
+            match blocks? write_file_bytes(out_path, @obj_buf[..written]) {
+                true -> {
+                    |console|::Console::write("Exported ");
+                    |console|::Console::write(|devm|::device_name(dev));
+                    |console|::Console::write(" Wavefront OBJ (");
+                    write_u64_stdout(written);
+                    |console|::Console::write(" bytes, ");
+                    write_u64_stdout(cursor.vcount as u64);
+                    |console|::Console::write(" vertices, ");
+                    write_u64_stdout((cursor.icount / 3u32) as u64);
+                    |console|::Console::write(" faces) to ");
+                    |console|::Console::write_line(out_path);
+                    0i32
+                },
+                false -> {
+                    |err|::ErrorConsole::write_line("fabrica-headless: failed to write OBJ file");
+                    3i32
+                }
+            }
+    };
+    status
+}
+
+// === Subcommand 12: pcb-tex <flashlight|handheld|cartridge|ags_sp> <out.png> ===
+
+public machine run_pcb_tex(
+    dev: u32,
+    out_path: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let board: |pcb|::Board = |devm|::board_for_device(dev);
+    mutable rgba: [u8; 524288];
+    mutable png_out: [u8; 532480];
+    let baked: bool8 = |pcb_tex|::bake_pcb_texture(@board, true, 0u64, @mutable rgba[..], PCB_TEX_W, PCB_TEX_H);
+    let png_len: u64 = match baked {
+        true -> |png|::encode_rgba(@rgba[..], PCB_TEX_W, PCB_TEX_H, @mutable png_out[..]),
+        false -> 0u64
+    };
+    let expected: u64 = |png|::required_bytes(PCB_TEX_W, PCB_TEX_H);
+    let ok: bool8 = png_len > 0u64 && png_len == expected && png_len <= png_out.length;
+
+    let status: i32 = match ok {
+        false -> {
+            |err|::ErrorConsole::write_line("fabrica-headless: PCB texture bake or PNG encode failed");
+            2i32
+        },
+        true ->
+            match blocks? write_file_bytes(out_path, @png_out[..png_len]) {
+                true -> {
+                    |console|::Console::write("Baked ");
+                    |console|::Console::write(|devm|::device_name(dev));
+                    |console|::Console::write(" 512x256 3D PCB texture PNG (");
+                    write_u64_stdout(png_len);
+                    |console|::Console::write(" bytes) to ");
+                    |console|::Console::write_line(out_path);
+                    0i32
+                },
+                false -> {
+                    |err|::ErrorConsole::write_line("fabrica-headless: failed to write PCB texture PNG");
+                    3i32
+                }
+            }
+    };
+    status
+}

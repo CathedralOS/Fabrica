@@ -1,0 +1,417 @@
+// Pure-Omega RGBA8 / BGRA8 PNG encoder (ISO/IEC 15948, RFC 1950, RFC 1951).
+// Zero external dependencies, zero heap allocation; compiles cleanly on both
+// native targets and wasm32_freestanding.
+
+const PNG_SIGNATURE: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8];
+
+const CRC_NIBBLE_TABLE: [u32; 16] = [
+    0x00000000u32, 0x1db71064u32, 0x3b6e20c8u32, 0x26d930acu32, 0x76dc4190u32, 0x6b6b51f4u32, 0x4db26158u32, 0x5005713cu32, 0xedb88320u32, 0xf00f9344u32,
+    0xd6d6a3e8u32, 0xcb61b38cu32, 0x9b64c2b0u32, 0x86d3d2d4u32, 0xa00ae278u32, 0xbdbdf21cu32
+];
+
+const ADLER_MOD: u32 = 65521u32;
+const MAX_STORED_BLOCK: u64 = 65535u64;
+const MAX_RAW_BYTES: u64 = 0x70000000u64;
+const MAX_PNG_CHUNK: u64 = 0x7fffffffu64;
+
+data DeflateState [copy] {
+    pos: u64;
+    raw_remaining: u64;
+    block_remaining: u64;
+    adler_s1: u32;
+    adler_s2: u32;
+}
+
+machine crc32_update_byte(
+    state: u32,
+    byte: u8
+) -> u32 {
+    let c0: u32 = state ^ (byte as u32);
+    let idx0: u64 = (c0 & 15u32) as u64;
+    let c1: u32 = (c0 >> 4u32) ^ CRC_NIBBLE_TABLE[idx0];
+    let idx1: u64 = (c1 & 15u32) as u64;
+    (c1 >> 4u32) ^ CRC_NIBBLE_TABLE[idx1]
+}
+
+public machine crc32_range(
+    data: @[u8],
+    start: u64,
+    end: u64
+) -> u32 {
+    let clamped_end: u64 = match end <= data.length {
+        true -> end,
+        false -> data.length
+    };
+    let clamped_start: u64 = match start <= clamped_end {
+        true -> start,
+        false -> clamped_end
+    };
+    step(0xffffffffu32, data, clamped_start, clamped_end) ^ 0xffffffffu32
+
+    machine step(
+        acc: u32,
+        data: @[u8],
+        i: u64,
+        end: u64
+    ) -> u32
+        requires end <= data.length
+        requires i <= end
+        terminates by end - i
+    {
+        let next: u32 = match i < end {
+            true -> crc32_update_byte(acc, data[i]),
+            false -> acc
+        };
+        transition i == end {
+            true -> acc,
+            false -> step(next, data, i + 1u64, end)
+        }
+    }
+}
+
+public machine crc32_checksum(
+    data: @[u8]
+) -> u32 {
+    crc32_range(data, 0u64, data.length)
+}
+
+public machine adler32_checksum(
+    data: @[u8]
+) -> u32 {
+    step(1u32, 0u32, data, 0u64)
+
+    machine step(
+        s1: u32,
+        s2: u32,
+        data: @[u8],
+        i: u64
+    ) -> u32
+        requires i <= data.length
+        terminates by data.length - i
+    {
+        let next_s1: u32 = match i < data.length {
+            true -> (s1 +| (data[i] as u32)) % ADLER_MOD,
+            false -> s1
+        };
+        let next_s2: u32 = match i < data.length {
+            true -> (s2 +| next_s1) % ADLER_MOD,
+            false -> s2
+        };
+        transition i == data.length {
+            true -> (s2 <<% 16u32) | s1,
+            false -> step(next_s1, next_s2, data, i + 1u64)
+        }
+    }
+}
+
+machine write_u8(
+    out: @mutable [u8],
+    pos: u64,
+    value: u8
+) -> u64 {
+    match pos < out.length {
+        true -> {
+            out[pos] = value;
+        },
+        false -> {}
+    };
+    pos +| 1u64
+}
+
+machine write_be32(
+    out: @mutable [u8],
+    pos: u64,
+    value: u32
+) -> u64 {
+    let p1: u64 = write_u8(out, pos, ((value >> 24u32) & 255u32) as u8);
+    let p2: u64 = write_u8(out, p1, ((value >> 16u32) & 255u32) as u8);
+    let p3: u64 = write_u8(out, p2, ((value >> 8u32) & 255u32) as u8);
+    write_u8(out, p3, (value & 255u32) as u8)
+}
+
+machine write_le16(
+    out: @mutable [u8],
+    pos: u64,
+    value: u32
+) -> u64 {
+    let p1: u64 = write_u8(out, pos, (value & 255u32) as u8);
+    write_u8(out, p1, ((value >> 8u32) & 255u32) as u8)
+}
+
+machine write_tag(
+    out: @mutable [u8],
+    pos: u64,
+    a: u8,
+    b: u8,
+    c: u8,
+    d: u8
+) -> u64 {
+    let p1: u64 = write_u8(out, pos, a);
+    let p2: u64 = write_u8(out, p1, b);
+    let p3: u64 = write_u8(out, p2, c);
+    write_u8(out, p3, d)
+}
+
+machine write_signature(
+    out: @mutable [u8]
+) -> u64 {
+    copy(out, 0u64)
+
+    machine copy(
+        out: @mutable [u8],
+        i: u64
+    ) -> u64
+        requires i <= 8u64
+        terminates by 8u64 - i
+    {
+        match i < 8u64 && i < out.length {
+            true -> {
+                out[i] = PNG_SIGNATURE[i];
+            },
+            false -> {}
+        };
+        transition i == 8u64 {
+            true -> 8u64,
+            false -> copy(out, i + 1u64)
+        }
+    }
+}
+
+machine raw_stream_bytes(
+    width: u32,
+    height: u32
+) -> u64 {
+    let w64: u64 = width as u64;
+    let h64: u64 = height as u64;
+    let filtered_row: u64 = w64 *| 4u64 +| 1u64;
+    let valid: bool8 = w64 > 0u64 && h64 > 0u64 && h64 <= MAX_RAW_BYTES / filtered_row;
+    transition valid {
+        true -> filtered_row *| h64,
+        false -> 0u64
+    }
+}
+
+machine zlib_stream_bytes(
+    raw_len: u64
+) -> u64 {
+    let valid: bool8 = raw_len > 0u64 && raw_len <= MAX_RAW_BYTES;
+    let blocks: u64 = match valid {
+        true -> (raw_len +| (MAX_STORED_BLOCK -| 1u64)) / MAX_STORED_BLOCK,
+        false -> 0u64
+    };
+    let total: u64 = 2u64 +| raw_len +| blocks *| 5u64 +| 4u64;
+    transition valid && total <= MAX_PNG_CHUNK {
+        true -> total,
+        false -> 0u64
+    }
+}
+
+// Exact output byte count required to encode a width x height RGBA8/BGRA8 PNG.
+// Returns 0 if dimensions are zero or exceed the PNG chunk limit.
+public machine required_bytes(
+    width: u32,
+    height: u32
+) -> u64 {
+    let raw_len: u64 = raw_stream_bytes(width, height);
+    let zlen: u64 = zlib_stream_bytes(raw_len);
+    // 8 (signature) + 25 (IHDR) + 12 (IDAT framing) + zlen + 12 (IEND) = 57 + zlen.
+    transition zlen > 0u64 {
+        true -> 57u64 +| zlen,
+        false -> 0u64
+    }
+}
+
+machine emit_raw_byte(
+    out: @mutable [u8],
+    st: @mutable DeflateState,
+    byte: u8
+) {
+    match st.block_remaining == 0u64 {
+        true -> {
+            let chunk_len: u64 = match st.raw_remaining > MAX_STORED_BLOCK {
+                true -> MAX_STORED_BLOCK,
+                false -> st.raw_remaining
+            };
+            let bfinal: u8 = match chunk_len == st.raw_remaining {
+                true -> 1u8,
+                false -> 0u8
+            };
+            let len_u32: u32 = chunk_len as u32;
+            let nlen_u32: u32 = len_u32 ^ 0xffffu32;
+            let p1: u64 = write_u8(out, st.pos, bfinal);
+            let p2: u64 = write_le16(out, p1, len_u32);
+            st.pos = write_le16(out, p2, nlen_u32);
+            st.block_remaining = chunk_len;
+        },
+        false -> {}
+    };
+    st.pos = write_u8(out, st.pos, byte);
+    st.block_remaining = st.block_remaining -| 1u64;
+    st.raw_remaining = st.raw_remaining -| 1u64;
+    let s1: u32 = (st.adler_s1 +| (byte as u32)) % ADLER_MOD;
+    let s2: u32 = (st.adler_s2 +| s1) % ADLER_MOD;
+    st.adler_s1 = s1;
+    st.adler_s2 = s2;
+}
+
+machine emit_row_pixels(
+    pixels: @[u8],
+    out: @mutable [u8],
+    st: @mutable DeflateState,
+    row_base: u64,
+    col: u32,
+    width: u32,
+    swap_rb: bool8
+)
+    terminates by width -| col
+{
+    let active: bool8 = col < width;
+    match active {
+        true -> {
+            let off: u64 = row_base +| (col as u64) *| 4u64;
+            let p0: u8 = match off < pixels.length {
+                true -> pixels[off],
+                false -> 0u8
+            };
+            let p1: u8 = match off +| 1u64 < pixels.length {
+                true -> pixels[off +| 1u64],
+                false -> 0u8
+            };
+            let p2: u8 = match off +| 2u64 < pixels.length {
+                true -> pixels[off +| 2u64],
+                false -> 0u8
+            };
+            let p3: u8 = match off +| 3u64 < pixels.length {
+                true -> pixels[off +| 3u64],
+                false -> 255u8
+            };
+            let r: u8 = match swap_rb {
+                true -> p2,
+                false -> p0
+            };
+            let b: u8 = match swap_rb {
+                true -> p0,
+                false -> p2
+            };
+            emit_raw_byte(out, st, r);
+            emit_raw_byte(out, st, p1);
+            emit_raw_byte(out, st, b);
+            emit_raw_byte(out, st, p3);
+        },
+        false -> {}
+    };
+    transition active {
+        true -> emit_row_pixels(pixels, out, st, row_base, col + 1u32, width, swap_rb),
+        false -> {}
+    }
+}
+
+machine emit_rows(
+    pixels: @[u8],
+    out: @mutable [u8],
+    st: @mutable DeflateState,
+    row: u32,
+    width: u32,
+    height: u32,
+    swap_rb: bool8
+)
+    terminates by height -| row
+{
+    let active: bool8 = row < height;
+    match active {
+        true -> {
+            // PNG filter type 0 (None) at the start of every scanline.
+            emit_raw_byte(out, st, 0u8);
+            let row_base: u64 = (row as u64) *| (width as u64) *| 4u64;
+            emit_row_pixels(pixels, out, st, row_base, 0u32, width, swap_rb);
+        },
+        false -> {}
+    };
+    transition active {
+        true -> emit_rows(pixels, out, st, row + 1u32, width, height, swap_rb),
+        false -> {}
+    }
+}
+
+machine encode_impl(
+    pixels: @[u8],
+    width: u32,
+    height: u32,
+    out: @mutable [u8],
+    swap_rb: bool8
+) -> u64 {
+    let raw_len: u64 = raw_stream_bytes(width, height);
+    let zlen: u64 = zlib_stream_bytes(raw_len);
+    let total: u64 = required_bytes(width, height);
+    let pixel_bytes: u64 = (width as u64) *| (height as u64) *| 4u64;
+    let ok: bool8 = total > 0u64 && zlen > 0u64 && zlen <= MAX_PNG_CHUNK && pixels.length >= pixel_bytes && out.length >= total;
+    let written: u64 = match ok {
+        false -> 0u64,
+        true -> {
+            // 1. 8-byte PNG signature.
+            let p_sig: u64 = write_signature(out);
+
+            // 2. IHDR chunk: length = 13, type = "IHDR", 13 data bytes, CRC-32.
+            let p_ihdr_type: u64 = write_be32(out, p_sig, 13u32);
+            let p_ihdr_data: u64 = write_tag(out, p_ihdr_type, 73u8, 72u8, 68u8, 82u8);
+            let p_w: u64 = write_be32(out, p_ihdr_data, width);
+            let p_h: u64 = write_be32(out, p_w, height);
+            let p_bd: u64 = write_u8(out, p_h, 8u8);
+            let p_ct: u64 = write_u8(out, p_bd, 6u8);
+            let p_cm: u64 = write_u8(out, p_ct, 0u8);
+            let p_fm: u64 = write_u8(out, p_cm, 0u8);
+            let p_ihdr_end: u64 = write_u8(out, p_fm, 0u8);
+            let ihdr_crc: u32 = crc32_range(out, p_ihdr_type, p_ihdr_end);
+            let p_idat_len: u64 = write_be32(out, p_ihdr_end, ihdr_crc);
+
+            // 3. IDAT chunk: RFC 1950 zlib header + RFC 1951 stored DEFLATE blocks + Adler-32.
+            let p_idat_type: u64 = write_be32(out, p_idat_len, zlen as u32);
+            let p_zlib_hdr: u64 = write_tag(out, p_idat_type, 73u8, 68u8, 65u8, 84u8);
+            let p_z1: u64 = write_u8(out, p_zlib_hdr, 0x78u8);
+            let p_deflate: u64 = write_u8(out, p_z1, 0x01u8);
+
+            mutable st: DeflateState = DeflateState {
+                pos: p_deflate,
+                raw_remaining: raw_len,
+                block_remaining: 0u64,
+                adler_s1: 1u32,
+                adler_s2: 0u32
+            };
+            emit_rows(pixels, out, @mutable st, 0u32, width, height, swap_rb);
+
+            let adler: u32 = (st.adler_s2 <<% 16u32) | st.adler_s1;
+            let p_idat_end: u64 = write_be32(out, st.pos, adler);
+            let idat_crc: u32 = crc32_range(out, p_idat_type, p_idat_end);
+            let p_iend_len: u64 = write_be32(out, p_idat_end, idat_crc);
+
+            // 4. IEND chunk: length = 0, type = "IEND", CRC-32.
+            let p_iend_type: u64 = write_be32(out, p_iend_len, 0u32);
+            let p_iend_end: u64 = write_tag(out, p_iend_type, 73u8, 69u8, 78u8, 68u8);
+            let iend_crc: u32 = crc32_range(out, p_iend_type, p_iend_end);
+            write_be32(out, p_iend_end, iend_crc)
+        }
+    };
+    written
+}
+
+// Encode tightly packed RGBA8 pixels into a spec-compliant PNG in `out`.
+// Returns total PNG bytes written, or 0 on invalid dimensions or undersized buffers.
+public machine encode_rgba(
+    rgba: @[u8],
+    width: u32,
+    height: u32,
+    out: @mutable [u8]
+) -> u64 {
+    encode_impl(rgba, width, height, out, false)
+}
+
+// Encode tightly packed BGRA8 pixels (e.g. Metal offscreen GPU readback buffers)
+// directly into a spec-compliant RGBA8 PNG in `out`.
+public machine encode_bgra(
+    bgra: @[u8],
+    width: u32,
+    height: u32,
+    out: @mutable [u8]
+) -> u64 {
+    encode_impl(bgra, width, height, out, true)
+}

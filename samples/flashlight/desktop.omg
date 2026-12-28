@@ -1,32 +1,177 @@
+// Native desktop host for the unified Fabrica Flashlight Workbench.
+// On macOS (AppKit NSView), presents Wave 1C Triangle-Mesh PBR via live native
+// Metal (`mesh_pass.omg`):
+//   - Pass 1: 1024x1024 directional shadow map (`render_shadow_pass`)
+//   - Pass 2: 4x MSAA Retina resolve (`begin_with_msaa_depth` + `record`)
+//   - Live parent-child mat4 kinematics (`PartMatrix[64]`) & 3D textured PCB (`MAT_PCB_TEXTURED`)
+// Falls back seamlessly to CPU WindowHost::present if Metal init fails.
 use {window}/window.omg;
 use {window}/input.omg as keys;
-use workbench.omg;
-use firmware_file.omg;
+use {gpu}/gpu.omg;
+use {gpu}/resources.omg as gpu_res;
+use {gpu}/presentation.omg as gpu_pres;
+use {gpu}/recording.omg as gpu_rec;
+use {fabrica_rendering_gpu}/mesh_pass.omg;
+use {fabrica_inspector}/chrome.omg;
 use {system}/console/stderr.omg as err;
+use {system}/filesystem/filesystem.omg as sfs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
 use {omega}/language/core/authority/filesystem_authority.omg as fs;
 use {omega}/language/core/authority/native_execution_authority.omg as native_exec;
 use {omega}/language/core/authority/presentation_authority.omg as presentation;
 use {omega}/language/core/authority/process_authority.omg as streams;
-use {omega}/language/core/process/process_exit.omg as process;
 use {omega}/language/core/authority/time_authority.omg as time;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {omega}/language/core/memory/unsafe.omg;
+use {omega}/language/core/process/process_exit.omg as process;
+use firmware_file.omg;
+use physical_scene.omg as phys;
+use workbench.omg;
 
-// Window coordinates and rendered pixels are one-to-one. Bound the largest
-// software surface so dragging a resize handle never reallocates our frame.
-const START_WIDTH: u32 = 1120;
-const START_HEIGHT: u32 = 700;
-const MAX_WIDTH: u32 = 1280;
-const MAX_HEIGHT: u32 = 800;
+const START_WIDTH: u32 = 1120u32;
+const START_HEIGHT: u32 = 700u32;
+const MAX_WIDTH: u32 = 2560u32;
+const MAX_HEIGHT: u32 = 1440u32;
+const MAX_RGBA_BYTES: u64 = 14745600u64;
+const MAX_RGB_WORDS: u64 = 3686400u64;
 
 data Session {
     window: |window|::Window;
     app: |workbench|::Session;
+    gpu_device: |gpu|::Device;
+    gpu_surface: |gpu|::Surface;
+    gpu_renderer: |mesh_pass|::MetalMeshRenderer;
+    gpu_ready: bool8;
+    gpu_width: u32;
+    gpu_height: u32;
+    uploaded_mesh_gen: u32;
+    uploaded_pcb_gen: u32;
+}
+
+machine flush_export(
+    app: @mutable |workbench|::Session
+)
+    blocks?
+    terminates?
+    reaches |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataMutation + |fs|::FilesystemNamespaceMutation
+{
+    let len: u64 = app.export_len;
+    let nlen: u64 = app.export_name_len;
+    match len > 0u64 && len <= app.export_buf.length && nlen > 0u64 && nlen <= app.export_name.length {
+        true -> {
+            let name: @[u8] = @app.export_name[..nlen];
+            match |bytes|::no_nul(name) {
+                true -> {
+                    _ = blocks? |sfs|::Filesystem::write_all(name as + |paths|::Path, @app.export_buf[..len]);
+                },
+                false -> {}
+            };
+            |workbench|::clear_export(app);
+        },
+        false -> {}
+    };
+}
+
+machine dimensions(
+    session: @mutable Session
+) {
+    let width: u32 = session.window.client_width;
+    let height: u32 = session.window.client_height;
+    session.app.width = match {
+        width == 0u32 -> START_WIDTH,
+        width < MAX_WIDTH -> width,
+        _ -> MAX_WIDTH
+    };
+    session.app.height = match {
+        height == 0u32 -> START_HEIGHT,
+        height < MAX_HEIGHT -> height,
+        _ -> MAX_HEIGHT
+    };
+}
+
+machine close_gpu(
+    session: @mutable Session
+)
+    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
+{
+    |mesh_pass|::close(@mutable session.gpu_renderer);
+    |gpu_pres|::detach(@mutable session.gpu_surface);
+    |gpu_res|::close(@mutable session.gpu_device);
+    session.gpu_ready = false;
+    session.gpu_width = 0u32;
+    session.gpu_height = 0u32;
+    session.uploaded_mesh_gen = 0u32;
+    session.uploaded_pcb_gen = 0u32;
+    |workbench|::set_gpu_active(@mutable session.app, false);
+}
+
+machine open_gpu(
+    session: @mutable Session
+)
+    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
+{
+    let can_metal: bool8 = session.window.backend == 4u32 && session.window.mac.view != 0u64;
+    match can_metal {
+        false -> {},
+        true -> {
+            dimensions(session);
+            let w: u32 = session.app.width;
+            let h: u32 = session.app.height;
+            let dev_ok: bool8 = |gpu_res|::open(@mutable session.gpu_device);
+            let surf_ok: bool8 = dev_ok && |gpu_pres|::attach(@session.gpu_device, @mutable session.gpu_surface, session.window.mac.view, w, h);
+            let ren_ok: bool8 = surf_ok && |mesh_pass|::open(@mutable session.gpu_renderer, @session.gpu_device);
+            match ren_ok {
+                true -> {
+                    session.gpu_ready = true;
+                    session.gpu_width = w;
+                    session.gpu_height = h;
+                    session.uploaded_mesh_gen = 0u32;
+                    session.uploaded_pcb_gen = 0u32;
+                    |workbench|::set_gpu_active(@mutable session.app, true);
+                },
+                false -> close_gpu(session)
+            };
+        }
+    };
+}
+
+machine sync_gpu_surface(
+    session: @mutable Session,
+    width: u32,
+    height: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
+{
+    let ok: bool8 = match {
+        !session.gpu_ready -> false,
+        session.gpu_width == width && session.gpu_height == height -> true,
+        _ -> {
+            |gpu_pres|::detach(@mutable session.gpu_surface);
+            let attached: bool8 = |gpu_pres|::attach(@session.gpu_device, @mutable session.gpu_surface, session.window.mac.view, width, height);
+            match attached {
+                true -> {
+                    session.gpu_width = width;
+                    session.gpu_height = height;
+                    true
+                },
+                false -> {
+                    close_gpu(session);
+                    false
+                }
+            }
+        }
+    };
+    ok
 }
 
 machine update(
     session: @mutable Session,
     event: @|window|::Event
-) {
+)
+    terminates?
+{
     let kind: u32 = event.kind;
     let cancel: bool8 = kind == |keys|::CANCEL || kind == |keys|::CAPTURE_LOST || (kind == |keys|::FOCUS && !event.input.focused);
     match {
@@ -43,23 +188,6 @@ machine update(
     };
 }
 
-machine dimensions(
-    session: @mutable Session
-) {
-    let width: u32 = session.window.client_width;
-    let height: u32 = session.window.client_height;
-    session.app.width = match width < MAX_WIDTH {
-        true -> width,
-        false -> MAX_WIDTH
-    };
-    session.app.height = match height < MAX_HEIGHT {
-        true -> height,
-        false -> MAX_HEIGHT
-    };
-}
-
-// Drain motion events in bounded batches, retaining every input delta but
-// drawing at most once per batch. A busy Wayland surface wakes us on release.
 data Pump [copy] {
     case More;
     case Wait;
@@ -75,7 +203,7 @@ machine poll(
 {
     mutable event: |window|::Event;
     let ready: bool8 = |window|::WindowHost::poll(@mutable session.window, @mutable event);
-    let escape: bool8 = event.kind == |keys|::KEY && event.input.pressed && event.input.physical == 41;
+    let escape: bool8 = ready && event.kind == |keys|::KEY && event.input.pressed && event.input.physical == 41u32;
     match ready {
         true -> {
             match event.kind == |window|::RESIZED {
@@ -90,48 +218,178 @@ machine poll(
         !ready -> Pump::Wait,
         event.kind == |window|::DISCONNECTED -> Pump::Failed,
         event.kind == |window|::CLOSE_REQUESTED || escape -> Pump::Closed,
-        remaining == 0 -> Pump::More,
-        _ -> poll(session, remaining - 1)
+        remaining == 0u64 -> Pump::More,
+        _ -> poll(session, remaining - 1u64)
     }
+}
+
+machine paint_metal(
+    session: @mutable Session,
+    pixels: @mutable [u8],
+    scratch_words: @mutable [u32],
+    width: u32,
+    height: u32
+) -> bool8
+    terminates?
+    reaches |unsafe|::ForeignCodeExecution + |presentation|::SurfacePresentation
+{
+    let painted: bool8 = |workbench|::paint_rgba(@mutable session.app, pixels);
+    let presented: bool8 = match painted {
+        false -> false,
+        true -> {
+            let mesh_ok: bool8 = match session.uploaded_mesh_gen == session.app.mesh.mesh_gen && session.gpu_renderer.mesh_ready {
+                true -> true,
+                false -> {
+                    let up: bool8 = |mesh_pass|::upload_mesh(
+                        @mutable session.gpu_renderer,
+                        @session.gpu_device,
+                        @session.app.mesh.verts[..],
+                        session.app.mesh.scene.vcount,
+                        @session.app.mesh.opaque_idx[..],
+                        session.app.mesh.scene.opaque_icount,
+                        @session.app.mesh.xray_idx[..],
+                        session.app.mesh.scene.xray_icount,
+                        @session.app.mesh.trans_idx[..],
+                        session.app.mesh.scene.trans_icount,
+                        scratch_words
+                    );
+                    match up {
+                        true -> {
+                            session.uploaded_mesh_gen = session.app.mesh.mesh_gen;
+                        },
+                        false -> {}
+                    };
+                    up
+                }
+            };
+            let pcb_ok: bool8 = mesh_ok && match session.uploaded_pcb_gen == session.app.mesh.pcb_tex_gen {
+                true -> true,
+                false -> {
+                    let up_p: bool8 = |mesh_pass|::update_pcb_rgba(
+                        @mutable session.gpu_renderer,
+                        @session.gpu_device,
+                        @session.app.mesh.pcb_tex[..],
+                        |phys|::PCB_TEX_W,
+                        |phys|::PCB_TEX_H
+                    );
+                    match up_p {
+                        true -> {
+                            session.uploaded_pcb_gen = session.app.mesh.pcb_tex_gen;
+                        },
+                        false -> {}
+                    };
+                    up_p
+                }
+            };
+            // Pass 1: 1024x1024 directional shadow map + PartMatrix[64] upload.
+            let shadow_ok: bool8 = pcb_ok && |mesh_pass|::render_shadow_pass(
+                @mutable session.gpu_renderer,
+                @session.gpu_device,
+                @session.app.mesh.uniforms,
+                @session.app.mesh.scene.part_mats[..]
+            );
+            // Pass 2: 4x MSAA Retina depth resolve + PBR mesh + 2D UI chrome overlay.
+            let msaa_ok: bool8 = shadow_ok && |mesh_pass|::ensure_msaa_targets(@mutable session.gpu_renderer, @session.gpu_device, width, height);
+            mutable pass: |gpu_rec|::Pass;
+            let began: bool8 = msaa_ok && |gpu_pres|::begin_with_msaa_depth(
+                @session.gpu_device,
+                @session.gpu_surface,
+                @mutable pass,
+                @session.gpu_renderer.msaa_color,
+                @session.gpu_renderer.msaa_depth,
+                true,
+                true
+            );
+            let recorded: bool8 = began && |mesh_pass|::record(
+                @mutable session.gpu_renderer,
+                @session.gpu_device,
+                @mutable pass,
+                @session.app.mesh.uniforms,
+                @pixels[..],
+                width,
+                height
+            );
+            match {
+                recorded -> |gpu_pres|::present(@mutable pass),
+                began -> {
+                    |gpu_pres|::cancel(@mutable pass);
+                    false
+                },
+                _ -> false
+            }
+        }
+    };
+    match presented {
+        true -> {
+            session.app.dirty = false;
+        },
+        false -> {}
+    };
+    painted
+}
+
+machine paint_cpu(
+    session: @mutable Session,
+    pixels: @mutable [u8],
+    words: @mutable [u32],
+    width: u32,
+    height: u32
+) -> bool8
+    terminates?
+    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit
+{
+    let ok: bool8 = match {
+        !|window|::WindowHost::resize_surface(@mutable session.window, width, height) -> false,
+        !|workbench|::paint_rgba(@mutable session.app, pixels) -> false,
+        _ -> {
+            |chrome|::pack_rgba_to_rgb32(@pixels[..], words);
+            session.app.dirty = !|window|::WindowHost::present(@mutable session.window, @words[..]);
+            !session.app.dirty || session.window.backend == 1u32
+        }
+    };
+    ok
 }
 
 machine paint(
     session: @mutable Session,
-    pixels: @mutable [u32]
+    pixels: @mutable [u8],
+    words: @mutable [u32]
 ) -> bool8
+    blocks?
     terminates?
+    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |streams|::StandardError
 {
+    blocks? flush_export(@mutable session.app);
     let width: u32 = session.app.width;
     let height: u32 = session.app.height;
-    let count: u64 = (width as u64) * (height as u64);
+    let count: u64 = (width as u64) *| (height as u64);
+    let byte_count: u64 = count *| 4u64;
     let ok: bool8 = match {
         !session.app.dirty -> true,
-        count == 0 || count > pixels.length -> false,
-        !|window|::WindowHost::resize_surface(@mutable session.window, width, height) -> false,
-        !|workbench|::paint(@session.app, @mutable pixels[..count]) -> false,
-        _ -> {
-            session.app.dirty = !|window|::WindowHost::present(@mutable session.window, @pixels[..count]);
-            !session.app.dirty || session.window.backend == 1
-        }
+        count == 0u64 || count > words.length || byte_count > pixels.length -> false,
+        sync_gpu_surface(session, width, height) -> paint_metal(session, @mutable pixels[..byte_count], words, width, height),
+        _ -> paint_cpu(session, @mutable pixels[..byte_count], @mutable words[..count], width, height)
     };
     ok
 }
 
 machine frames(
     session: @mutable Session,
-    pixels: @mutable [u32]
+    pixels: @mutable [u8],
+    words: @mutable [u32]
 ) -> bool8
     blocks?
     terminates?
+    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |streams|::StandardError
 {
-    let result: Pump = poll(session, 63);
+    let result: Pump = poll(session, 63u64);
     let active: bool8 = match result {
-        Pump::Wait -> paint(session, pixels) && (blocks? |window|::WindowHost::wait(@session.window)),
-        Pump::More -> paint(session, pixels),
+        Pump::Wait -> (blocks? paint(session, pixels, words)) && (blocks? |window|::WindowHost::wait(@session.window)),
+        Pump::More -> blocks? paint(session, pixels, words),
         _ -> false
     };
     transition {
-        active -> blocks? frames(session, pixels),
+        active -> blocks? frames(session, pixels, words),
         _ -> result in Pump::Closed
     }
 }
@@ -141,11 +399,30 @@ machine start(
 ) -> bool8
     blocks?
     terminates?
+    reaches |vm|::OsPageMemory + |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |streams|::StandardError
 {
-    mutable pixels: [u32; 1024000];
-    dimensions(session);
-    session.app.dirty = true;
-    blocks? frames(session, @mutable pixels[..])
+    let ok: bool8 = match |pages|::allocate_zeroed::<u8>(MAX_RGBA_BYTES) {
+        |pages|::ZeroedAllocation::Failed -> false,
+        |pages|::ZeroedAllocation::Ready { storage as pix_buf } -> {
+            mutable pix_storage: |pages|::PageBuffer<u8> = move pix_buf;
+            let ran: bool8 = match |pages|::allocate_zeroed::<u32>(MAX_RGB_WORDS) {
+                |pages|::ZeroedAllocation::Failed -> false,
+                |pages|::ZeroedAllocation::Ready { storage as word_buf } -> {
+                    mutable word_storage: |pages|::PageBuffer<u32> = move word_buf;
+                    dimensions(session);
+                    session.app.dirty = true;
+                    let pix_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable pix_storage);
+                    let word_slice: @mutable [u32] = |pages|::as_mut_slice::<u32>(@mutable word_storage);
+                    let done: bool8 = blocks? frames(session, pix_slice, word_slice);
+                    |pages|::release_plain::<u32>(move word_storage);
+                    done
+                }
+            };
+            |pages|::release_plain::<u8>(move pix_storage);
+            ran
+        }
+    };
+    ok
 }
 
 machine run(
@@ -153,16 +430,19 @@ machine run(
 ) -> i32
     blocks?
     terminates?
+    reaches |vm|::OsPageMemory + |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |streams|::StandardError
 {
     mutable session: Session;
     |workbench|::boot(@mutable session.app, image, START_WIDTH, START_HEIGHT);
     let bounds: |window|::WindowBounds = |window|::WindowBounds { left: 60, top: 60, width: START_WIDTH, height: START_HEIGHT };
-    session.window.minimum_width = 900;
-    session.window.minimum_height = 624;
+    session.window.minimum_width = 900u32;
+    session.window.minimum_height = 624u32;
     let code: i32 = match |window|::WindowHost::open_hidden(@mutable session.window, "Fabrica - Flashlight", bounds) {
         false -> 1i32,
         true -> {
+            open_gpu(@mutable session);
             let closed: bool8 = |window|::WindowHost::show(@mutable session.window) && (blocks? start(@mutable session));
+            close_gpu(@mutable session);
             |window|::WindowHost::close(@mutable session.window);
             match closed {
                 true -> 0i32,
@@ -176,7 +456,7 @@ machine run(
 public machine main()
     blocks?
     terminates?
-    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |streams|::StandardError
+    reaches |vm|::OsPageMemory + |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |streams|::StandardError
 {
     let launch: |firmware_file|::Launch = blocks? |firmware_file|::read();
     let code: i32 = match launch {

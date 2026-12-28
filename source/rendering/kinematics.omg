@@ -1,0 +1,335 @@
+// Pure-Omega Parent-Child mat4 Articulated Kinematic Hierarchy Solver.
+//
+// Zero heap allocation (`reaches none`). Resolves up to 64 articulated joints
+// with full 3-axis Euler rotations around local hinge pivots, live translations,
+// exploded-view offsets, and cycle-safe parent chains (depth up to 8) into
+// column-major 4x4 world matrices (`PartMatrix`, 80 bytes each) consumed directly
+// by Metal, WebGPU, WebGL 2, and CPU rasterizer / ray-mesh picker.
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use mesh_packet.omg as mp;
+
+public const MAX_KINEMATIC_DEPTH: u64 = 8u64;
+
+// CPU-side authoring state for one articulated assembly part.
+public data PartJoint [copy] {
+    parent_part: u8;
+    tx: f32;
+    ty: f32;
+    tz: f32;
+    explode_x: f32;
+    explode_y: f32;
+    explode_z: f32;
+    pivot_x: f32;
+    pivot_y: f32;
+    pivot_z: f32;
+    rot_x_rad: f32;
+    rot_y_rad: f32;
+    rot_z_rad: f32;
+    state_flags: u32;
+}
+
+machine f64_of(
+    v: f32
+) -> f64 {
+    |floats|::F64::from_f32(v)
+}
+
+machine f32_of(
+    v: f64
+) -> f32 {
+    |floats|::F32::from_f64(v)
+}
+
+public machine identity_joint(
+) -> PartJoint {
+    PartJoint { .. }
+}
+
+public machine identity_mat4_f64(
+) -> [f64; 16] {
+    [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0
+    ]
+}
+
+// Column-major 4x4 matrix multiplication: C = A * B.
+public machine mul_mat4_f64(
+    a: @[f64; 16],
+    b: @[f64; 16]
+) -> [f64; 16] {
+    mutable c: [f64; 16];
+    col_loop(a, b, @mutable c, 0u64);
+    c
+
+    machine col_loop(
+        a: @[f64; 16],
+        b: @[f64; 16],
+        c: @mutable [f64; 16],
+        col: u64
+    )
+        requires col <= 4u64
+        terminates by 4u64 - col
+    {
+        match col < 4u64 {
+            true -> {
+                let b0: f64 = b[col * 4u64];
+                let b1: f64 = b[col * 4u64 + 1u64];
+                let b2: f64 = b[col * 4u64 + 2u64];
+                let b3: f64 = b[col * 4u64 + 3u64];
+                c[col * 4u64] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3;
+                c[col * 4u64 + 1u64] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3;
+                c[col * 4u64 + 2u64] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+                c[col * 4u64 + 3u64] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+            },
+            false -> {}
+        };
+        transition col == 4u64 {
+            true -> {},
+            false -> col_loop(a, b, c, col + 1u64)
+        }
+    }
+}
+
+// Compute column-major local 4x4 transform matrix for a single PartJoint:
+//   p' = Rz(rot_z) * Ry(rot_y) * Rx(rot_x) * (p - pivot) + pivot + t + explode * explode_factor
+public machine joint_local_mat4(
+    j: @PartJoint,
+    explode_factor: f64
+) -> [f64; 16] {
+    let rx: f64 = f64_of(j.rot_x_rad);
+    let ry: f64 = f64_of(j.rot_y_rad);
+    let rz: f64 = f64_of(j.rot_z_rad);
+    let cx: f64 = |math|::cos(rx);
+    let sx: f64 = |math|::sin(rx);
+    let cy: f64 = |math|::cos(ry);
+    let sy: f64 = |math|::sin(ry);
+    let cz: f64 = |math|::cos(rz);
+    let sz: f64 = |math|::sin(rz);
+
+    // R = Rz * Ry * Rx (column-major basis vectors r0, r1, r2).
+    let r00: f64 = cz * cy;
+    let r10: f64 = sz * cy;
+    let r20: f64 = 0.0 - sy;
+
+    let r01: f64 = cz * sy * sx - sz * cx;
+    let r11: f64 = sz * sy * sx + cz * cx;
+    let r21: f64 = cy * sx;
+
+    let r02: f64 = cz * sy * cx + sz * sx;
+    let r12: f64 = sz * sy * cx - cz * sx;
+    let r22: f64 = cy * cx;
+
+    let px: f64 = f64_of(j.pivot_x);
+    let py: f64 = f64_of(j.pivot_y);
+    let pz: f64 = f64_of(j.pivot_z);
+
+    let rpx: f64 = r00 * px + r01 * py + r02 * pz;
+    let rpy: f64 = r10 * px + r11 * py + r12 * pz;
+    let rpz: f64 = r20 * px + r21 * py + r22 * pz;
+
+    let tx: f64 = px - rpx + f64_of(j.tx) + f64_of(j.explode_x) * explode_factor;
+    let ty: f64 = py - rpy + f64_of(j.ty) + f64_of(j.explode_y) * explode_factor;
+    let tz: f64 = pz - rpz + f64_of(j.tz) + f64_of(j.explode_z) * explode_factor;
+
+    [
+        r00,
+        r10,
+        r20,
+        0.0,
+        r01,
+        r11,
+        r21,
+        0.0,
+        r02,
+        r12,
+        r22,
+        0.0,
+        tx,
+        ty,
+        tz,
+        1.0
+    ]
+}
+
+machine mat4_f64_to_f32(
+    m: @[f64; 16]
+) -> [f32; 16] {
+    [
+        f32_of(m[0]),
+        f32_of(m[1]),
+        f32_of(m[2]),
+        f32_of(m[3]),
+        f32_of(m[4]),
+        f32_of(m[5]),
+        f32_of(m[6]),
+        f32_of(m[7]),
+        f32_of(m[8]),
+        f32_of(m[9]),
+        f32_of(m[10]),
+        f32_of(m[11]),
+        f32_of(m[12]),
+        f32_of(m[13]),
+        f32_of(m[14]),
+        f32_of(m[15])
+    ]
+}
+
+// Resolve parent-child kinematic chains (up to depth 8, cycle-safe) for all
+// parts into column-major world `PartMatrix` entries.
+public machine solve_kinematics(
+    joints: @[PartJoint],
+    explode_factor: f32,
+    out_mats: @mutable [|mp|::PartMatrix]
+) {
+    let ef: f64 = f64_of(explode_factor);
+    let count: u64 = match out_mats.length < |mp|::MAX_MESH_PARTS {
+        true -> out_mats.length,
+        false -> |mp|::MAX_MESH_PARTS
+    };
+    solve_loop(joints, ef, out_mats, count, 0u64);
+
+    machine solve_loop(
+        joints: @[PartJoint],
+        ef: f64,
+        out_mats: @mutable [|mp|::PartMatrix],
+        count: u64,
+        i: u64
+    )
+        requires count <= out_mats.length && i <= count
+        terminates by count - i
+    {
+        match i < count {
+            true -> {
+                out_mats[i] = match i < joints.length {
+                    true -> resolve_part(joints, ef, i),
+                    false -> |mp|::identity_part_matrix()
+                };
+            },
+            false -> {}
+        };
+        transition i == count {
+            true -> {},
+            false -> solve_loop(joints, ef, out_mats, count, i + 1u64)
+        }
+    }
+
+    machine resolve_part(
+        joints: @[PartJoint],
+        ef: f64,
+        part_idx: u64
+    ) -> |mp|::PartMatrix
+        requires part_idx < joints.length
+    {
+        mutable chain: [u64; 8];
+        let raw_depth: u64 = collect_chain(joints, part_idx, 0u64, 0u64, @mutable chain);
+        let depth: u64 = match raw_depth <= MAX_KINEMATIC_DEPTH {
+            true -> raw_depth,
+            false -> MAX_KINEMATIC_DEPTH
+        };
+        let world_m: [f64; 16] = compose_chain(joints, ef, @chain, depth, identity_mat4_f64());
+        let hidden_inherited: u32 = collect_hidden(joints, @chain, depth, 0u64, 0u32);
+        let self_j: PartJoint = joints[part_idx];
+        |mp|::PartMatrix {
+            model: mat4_f64_to_f32(@world_m),
+            flags_pad: [
+                self_j.state_flags | hidden_inherited,
+                self_j.parent_part as u32,
+                0u32,
+                0u32
+            ]
+        }
+    }
+
+    machine collect_chain(
+        joints: @[PartJoint],
+        cur: u64,
+        visited: u64,
+        len: u64,
+        chain: @mutable [u64; 8]
+    ) -> u64
+        requires len <= MAX_KINEMATIC_DEPTH
+        terminates by MAX_KINEMATIC_DEPTH - len
+    {
+        let bit: u64 = match cur < 64u64 {
+            true -> 1u64 << (cur as u8),
+            false -> 0u64
+        };
+        let valid: bool8 = len < MAX_KINEMATIC_DEPTH && cur < joints.length && (bit == 0u64 || (visited & bit) == 0u64);
+        match valid {
+            true -> {
+                chain[len] = cur;
+            },
+            false -> {}
+        };
+        let next_len: u64 = match valid {
+            true -> len + 1u64,
+            false -> len
+        };
+        let next_vis: u64 = visited | bit;
+        let parent: u64 = match valid {
+            true -> joints[cur].parent_part as u64,
+            false -> 0u64
+        };
+        let has_parent: bool8 = valid && parent != 0u64 && parent != cur && parent < joints.length && next_len < MAX_KINEMATIC_DEPTH;
+        transition has_parent {
+            true -> collect_chain(joints, parent, next_vis, next_len, chain),
+            false -> next_len
+        }
+    }
+
+    machine compose_chain(
+        joints: @[PartJoint],
+        ef: f64,
+        chain: @[u64; 8],
+        rem: u64,
+        acc: [f64; 16]
+    ) -> [f64; 16]
+        requires rem <= MAX_KINEMATIC_DEPTH
+        terminates by rem
+    {
+        let next_acc: [f64; 16] = match rem > 0u64 {
+            true -> {
+                let idx: u64 = chain[rem - 1u64];
+                match idx < joints.length {
+                    true -> {
+                        let loc: [f64; 16] = joint_local_mat4(@joints[idx], ef);
+                        mul_mat4_f64(@acc, @loc)
+                    },
+                    false -> acc
+                }
+            },
+            false -> acc
+        };
+        transition rem > 0u64 {
+            true -> compose_chain(joints, ef, chain, rem - 1u64, next_acc),
+            false -> acc
+        }
+    }
+
+    machine collect_hidden(
+        joints: @[PartJoint],
+        chain: @[u64; 8],
+        depth: u64,
+        k: u64,
+        acc: u32
+    ) -> u32
+        requires depth <= MAX_KINEMATIC_DEPTH && k <= depth
+        terminates by depth - k
+    {
+        let next: u32 = match k < depth {
+            true -> {
+                let idx: u64 = chain[k];
+                match idx < joints.length {
+                    true -> acc | (joints[idx].state_flags & |mp|::PART_STATE_HIDDEN),
+                    false -> acc
+                }
+            },
+            false -> acc
+        };
+        transition k == depth {
+            true -> acc,
+            false -> collect_hidden(joints, chain, depth, k + 1u64, next)
+        }
+    }
+}

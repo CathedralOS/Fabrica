@@ -1,0 +1,682 @@
+// Multi-rail portable-device power and thermal nodal solver.
+// Models battery/USB power sources, buck/boost/inverting/LDO/LED-driver rails,
+// IC/subsystem loads, converter efficiency losses, battery sag under load,
+// runtime estimation, and package junction temperature rise.
+// Pure integer physics (mV, mOhm, mA, mW, mAh, 0.1 C) with zero heap allocation.
+
+public const SRC_AA_2X: u32 = 1u32;
+public const SRC_AA_4X: u32 = 2u32;
+public const SRC_LIION_1S: u32 = 3u32;
+public const SRC_USB_5V: u32 = 4u32;
+
+public const TOPO_BUCK: u32 = 1u32;
+public const TOPO_BOOST: u32 = 2u32;
+public const TOPO_INVERTING: u32 = 3u32;
+public const TOPO_LDO: u32 = 4u32;
+public const TOPO_LED_DRIVER: u32 = 5u32;
+
+public const MAX_RAILS: u32 = 8u32;
+public const MAX_LOADS: u32 = 16u32;
+public const DEFAULT_MAX_TJ_DC: i32 = 850; // 85.0 C
+
+public data PowerSource [copy] {
+    kind: u32;
+    open_circuit_mv: i32;
+    internal_mohm: i32;
+    capacity_mah: u32;
+    min_operating_mv: i32;
+    usb_attached: bool8;
+    charge_current_ma: i32;
+}
+
+public data PowerRail [copy] {
+    topology: u32;
+    target_mv: i32;
+    efficiency_pct: u32;
+    max_ma: i32;
+    enabled: bool8;
+    parent_rail: i32; // -1 = powered directly from PowerSource; 0..7 = cascaded rail index
+}
+
+public data PowerLoad [copy] {
+    rail_index: u32;
+    current_ma: i32;
+    theta_ja_dc_per_w: i32; // theta_JA in 0.1 C/W (e.g. 650 = 65.0 C/W)
+    max_tj_dc: i32; // max junction temperature in 0.1 C (0 defaults to 850 = 85.0 C)
+}
+
+public data PowerTree [copy] {
+    source: PowerSource;
+    ambient_dc: i32; // ambient temperature in 0.1 C (e.g. 250 = 25.0 C)
+    rails: [PowerRail; 8];
+    rail_count: u32;
+    loads: [PowerLoad; 16];
+    load_count: u32;
+    overflow: bool8;
+}
+
+public data RailStatus [copy] {
+    actual_mv: i32;
+    load_ma: i32;
+    input_ma: i32;
+    output_mw: i32;
+    loss_mw: i32;
+    overloaded: bool8;
+    in_regulation: bool8;
+}
+
+public data LoadThermal [copy] {
+    power_mw: i32;
+    temp_rise_dc: i32; // temperature rise in 0.1 C
+    junction_dc: i32; // ambient_dc + temp_rise_dc in 0.1 C
+    thermal_fault: bool8;
+}
+
+public data PowerTreeReport [copy] {
+    valid: bool8;
+    source_mv: i32;
+    battery_drain_ma: i32;
+    total_load_mw: i32;
+    total_loss_mw: i32;
+    total_input_mw: i32;
+    runtime_minutes: u32;
+    max_junction_dc: i32;
+    rail_status: [RailStatus; 8];
+    load_thermal: [LoadThermal; 16];
+    any_overload: bool8;
+    brownout: bool8;
+    thermal_fault: bool8;
+}
+
+machine abs_i64(
+    x: i64
+) -> i64 {
+    transition x < 0 {
+        true -> 0 -| x,
+        false -> x
+    }
+}
+
+machine clamp_i32(
+    x: i64
+) -> i32 {
+    transition {
+        x > 2147483647 -> 2147483647,
+        x < -2147483647 -> -2147483647,
+        _ -> x as i32
+    }
+}
+
+public machine empty_power_tree(
+    source: PowerSource,
+    ambient_dc: i32
+) -> PowerTree {
+    mutable t: PowerTree;
+    t.source = source;
+    t.ambient_dc = ambient_dc;
+    t
+}
+
+public machine add_rail(
+    tree: @mutable PowerTree,
+    rail: PowerRail
+) -> bool8 {
+    let idx: u64 = tree.rail_count as u64;
+    let ok: bool8 = idx < tree.rails.length;
+    match ok {
+        true -> {
+            tree.rails[idx] = rail;
+            tree.rail_count = tree.rail_count +| 1u32;
+        },
+        false -> {
+            tree.overflow = true;
+        }
+    };
+    ok
+}
+
+public machine add_load(
+    tree: @mutable PowerTree,
+    load: PowerLoad
+) -> bool8 {
+    let idx: u64 = tree.load_count as u64;
+    let ok: bool8 = idx < tree.loads.length;
+    match ok {
+        true -> {
+            tree.loads[idx] = load;
+            tree.load_count = tree.load_count +| 1u32;
+        },
+        false -> {
+            tree.overflow = true;
+        }
+    };
+    ok
+}
+
+machine sum_direct_loads_ma(
+    tree: @PowerTree,
+    rail_idx: u32,
+    i: u64,
+    acc: i64
+) -> i64
+    terminates by tree.loads.length -| i
+{
+    let count: u64 = tree.load_count as u64;
+    let active: bool8 = i < count && i < tree.loads.length;
+    let next_acc: i64 = match active && tree.loads[i].rail_index == rail_idx && tree.loads[i].current_ma > 0 {
+        true -> acc +| (tree.loads[i].current_ma as i64),
+        false -> acc
+    };
+    transition active {
+        true -> sum_direct_loads_ma(tree, rail_idx, i + 1, next_acc),
+        false -> next_acc
+    }
+}
+
+machine sum_child_rail_input_ma(
+    tree: @PowerTree,
+    status: @[RailStatus],
+    parent_idx: i32,
+    i: u64,
+    acc: i64
+) -> i64
+    terminates by tree.rails.length -| i
+{
+    let count: u64 = tree.rail_count as u64;
+    let active: bool8 = i < count && i < tree.rails.length && i < status.length;
+    let next_acc: i64 = match active && tree.rails[i].enabled && tree.rails[i].parent_rail == parent_idx {
+        true -> acc +| (status[i].input_ma as i64),
+        false -> acc
+    };
+    transition active {
+        true -> sum_child_rail_input_ma(tree, status, parent_idx, i + 1, next_acc),
+        false -> next_acc
+    }
+}
+
+machine eval_single_rail(
+    tree: @PowerTree,
+    status: @mutable [RailStatus],
+    bus_mv: i32,
+    idx: u64
+) {
+    match idx < tree.rails.length && idx < status.length {
+        true -> {
+            let r: PowerRail = tree.rails[idx];
+            match !r.enabled {
+                true -> {
+                    status[idx] = RailStatus {
+                        actual_mv: 0,
+                        load_ma: 0,
+                        input_ma: 0,
+                        output_mw: 0,
+                        loss_mw: 0,
+                        overloaded: false,
+                        in_regulation: true
+                    };
+                },
+                false -> {
+                    let parent_idx: i32 = r.parent_rail;
+                    let v_in_raw: i32 = match parent_idx >= 0 && (parent_idx as u64) < (tree.rail_count as u64) && (parent_idx as u64) < status.length {
+                        true -> clamp_i32(abs_i64(status[parent_idx as u64].actual_mv as i64)),
+                        false -> bus_mv
+                    };
+                    let idx_u32: u32 = idx as u32;
+                    let direct_ma: i64 = sum_direct_loads_ma(tree, idx_u32, 0, 0);
+                    let child_ma: i64 = sum_child_rail_input_ma(tree, @status[..], idx_u32 as i32, 0, 0);
+                    let total_ma: i64 = direct_ma +| child_ma;
+                    let overloaded: bool8 = r.max_ma > 0 && total_ma >(r.max_ma as i64);
+                    let target_abs: i64 = abs_i64(r.target_mv as i64);
+                    let vin64: i64 = match v_in_raw > 0 {
+                        true -> v_in_raw as i64,
+                        false -> 0
+                    };
+                    let eff: i64 = match r.efficiency_pct > 0u32 && r.efficiency_pct <= 100u32 {
+                        true -> r.efficiency_pct as i64,
+                        false -> 80
+                    };
+
+                    let in_reg: bool8 = match {
+                        vin64 <= 0 -> false,
+                        r.topology == TOPO_BUCK -> vin64 >= target_abs,
+                        r.topology == TOPO_LDO -> vin64 >= target_abs,
+                        _ -> vin64 >= (tree.source.min_operating_mv as i64)
+                    };
+
+                    let actual_abs: i64 = match {
+                        vin64 <= 0 -> 0,
+                        r.topology == TOPO_LDO || r.topology == TOPO_BUCK -> {
+                            match vin64 < target_abs {
+                                true -> vin64,
+                                false -> target_abs
+                            }
+                        },
+                        in_reg -> target_abs,
+                        _ -> 0
+                    };
+                    let actual_signed: i32 = match r.target_mv < 0 {
+                        true -> 0 -| clamp_i32(actual_abs),
+                        false -> clamp_i32(actual_abs)
+                    };
+
+                    let out_mw: i64 = (actual_abs *| total_ma) / 1000;
+                    let in_ma: i64 = match {
+                        total_ma == 0 || actual_abs == 0 || vin64 == 0 -> 0,
+                        r.topology == TOPO_LDO -> total_ma,
+                        _ -> {
+                            let denom: i64 = vin64 *| eff;
+                            match denom > 0 {
+                                true -> (actual_abs *| total_ma *| 100) / denom,
+                                false -> 0
+                            }
+                        }
+                    };
+                    let in_mw: i64 = (vin64 *| in_ma) / 1000;
+                    let loss_mw: i64 = match in_mw > out_mw {
+                        true -> in_mw -| out_mw,
+                        false -> 0
+                    };
+
+                    status[idx] = RailStatus {
+                        actual_mv: actual_signed,
+                        load_ma: clamp_i32(total_ma),
+                        input_ma: clamp_i32(in_ma),
+                        output_mw: clamp_i32(out_mw),
+                        loss_mw: clamp_i32(loss_mw),
+                        overloaded: overloaded,
+                        in_regulation: in_reg && !overloaded
+                    };
+                }
+            };
+        },
+        false -> {}
+    };
+}
+
+// Evaluate all rails in reverse order (so child rails propagate input_ma to parents)
+// and then forward order (so cascaded parent actual_mv propagates to children).
+machine eval_rails_pass(
+    tree: @PowerTree,
+    status: @mutable [RailStatus],
+    bus_mv: i32
+) {
+    forward(tree, status, bus_mv, 0);
+    backward(tree, status, bus_mv, tree.rail_count);
+    forward(tree, status, bus_mv, 0);
+
+    machine forward(
+        tree: @PowerTree,
+        status: @mutable [RailStatus],
+        bus_mv: i32,
+        i: u64
+    )
+        terminates by tree.rails.length -| i
+    {
+        let count: u64 = tree.rail_count as u64;
+        let active: bool8 = i < count && i < tree.rails.length;
+        match active {
+            true -> eval_single_rail(tree, status, bus_mv, i),
+            false -> {}
+        };
+        transition active {
+            true -> forward(tree, status, bus_mv, i + 1),
+            false -> {}
+        }
+    }
+
+    machine backward(
+        tree: @PowerTree,
+        status: @mutable [RailStatus],
+        bus_mv: i32,
+        rem: u32
+    )
+        terminates by rem
+    {
+        let active: bool8 = rem > 0u32;
+        match active {
+            true -> {
+                let idx: u64 = (rem - 1u32) as u64;
+                eval_single_rail(tree, status, bus_mv, idx);
+            },
+            false -> {}
+        };
+        transition active {
+            true -> backward(tree, status, bus_mv, rem - 1u32),
+            false -> {}
+        }
+    }
+}
+
+machine sum_top_input_ma(
+    tree: @PowerTree,
+    status: @[RailStatus],
+    i: u64,
+    acc: i64
+) -> i64
+    terminates by tree.rails.length -| i
+{
+    let count: u64 = tree.rail_count as u64;
+    let active: bool8 = i < count && i < tree.rails.length && i < status.length;
+    let next_acc: i64 = match active && tree.rails[i].enabled && tree.rails[i].parent_rail < 0 {
+        true -> acc +| (status[i].input_ma as i64),
+        false -> acc
+    };
+    transition active {
+        true -> sum_top_input_ma(tree, status, i + 1, next_acc),
+        false -> next_acc
+    }
+}
+
+machine eval_loads_thermal(
+    tree: @PowerTree,
+    report: @mutable PowerTreeReport,
+    i: u64
+)
+    terminates by tree.loads.length -| i
+{
+    let count: u64 = tree.load_count as u64;
+    let active: bool8 = i < count && i < tree.loads.length && i < report.load_thermal.length;
+    match active {
+        true -> {
+            let ld: PowerLoad = tree.loads[i];
+            let ridx: u64 = ld.rail_index as u64;
+            let rail_mv: i64 = match ridx < (tree.rail_count as u64) && ridx < report.rail_status.length && tree.rails[ridx].enabled {
+                true -> abs_i64(report.rail_status[ridx].actual_mv as i64),
+                false -> 0
+            };
+            let ima: i64 = match ld.current_ma > 0 {
+                true -> ld.current_ma as i64,
+                false -> 0
+            };
+            let pmw: i64 = (rail_mv *| ima) / 1000;
+            let theta: i64 = match ld.theta_ja_dc_per_w > 0 {
+                true -> ld.theta_ja_dc_per_w as i64,
+                false -> 0
+            };
+            let rise_dc: i64 = (pmw *| theta) / 1000;
+            let tj_dc: i64 = (tree.ambient_dc as i64) +| rise_dc;
+            let limit_dc: i64 = match ld.max_tj_dc > 0 {
+                true -> ld.max_tj_dc as i64,
+                false -> DEFAULT_MAX_TJ_DC as i64
+            };
+            let fault: bool8 = tj_dc > limit_dc;
+            report.load_thermal[i] = LoadThermal {
+                power_mw: clamp_i32(pmw),
+                temp_rise_dc: clamp_i32(rise_dc),
+                junction_dc: clamp_i32(tj_dc),
+                thermal_fault: fault
+            };
+            report.total_load_mw = report.total_load_mw +| clamp_i32(pmw);
+            let tj32: i32 = clamp_i32(tj_dc);
+            match tj32 > report.max_junction_dc {
+                true -> {
+                    report.max_junction_dc = tj32;
+                },
+                false -> {}
+            };
+            match fault {
+                true -> {
+                    report.thermal_fault = true;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> eval_loads_thermal(tree, report, i + 1),
+        false -> {}
+    }
+}
+
+machine accumulate_rail_totals(
+    tree: @PowerTree,
+    report: @mutable PowerTreeReport,
+    i: u64
+)
+    terminates by tree.rails.length -| i
+{
+    let count: u64 = tree.rail_count as u64;
+    let active: bool8 = i < count && i < tree.rails.length && i < report.rail_status.length;
+    match active && tree.rails[i].enabled {
+        true -> {
+            let rs: RailStatus = report.rail_status[i];
+            report.total_loss_mw = report.total_loss_mw +| rs.loss_mw;
+            match rs.overloaded {
+                true -> {
+                    report.any_overload = true;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> accumulate_rail_totals(tree, report, i + 1),
+        false -> {}
+    }
+}
+
+// Solve the complete multi-rail power and thermal tree with two fixed-point iterations
+// for battery terminal IR sag under switching/LDO regulator load.
+public machine solve_power_tree(
+    tree: @PowerTree
+) -> PowerTreeReport {
+    mutable rep: PowerTreeReport;
+    let src: PowerSource = tree.source;
+    let valid_src: bool8 = !tree.overflow && src.open_circuit_mv > 0 && src.internal_mohm >= 0 && (tree.rail_count as u64) <= tree.rails.length
+        && (tree.load_count as u64) <= tree.loads.length;
+    rep.valid = valid_src;
+    rep.max_junction_dc = tree.ambient_dc;
+
+    match valid_src {
+        true -> {
+            // When USB 5V power is attached on a Li-Ion system, the power-path feeds 5000 mV
+            // directly to the regulators while charging the cell (zero net battery drain).
+            let ext_usb: bool8 = src.usb_attached && src.kind == SRC_LIION_1S;
+            let bus_oc: i32 = match ext_usb {
+                true -> 5000,
+                false -> src.open_circuit_mv
+            };
+
+            // Pass 1: evaluate at open-circuit bus voltage.
+            eval_rails_pass(tree, @mutable rep.rail_status[..], bus_oc);
+            let i_top_1: i64 = sum_top_input_ma(tree, @rep.rail_status[..], 0, 0);
+            let sag_1: i64 = match ext_usb {
+                true -> 0,
+                false -> (i_top_1 *| (src.internal_mohm as i64)) / 1000
+            };
+            let v_bus_1: i32 = match (bus_oc as i64) > sag_1 {
+                true -> clamp_i32((bus_oc as i64) -| sag_1),
+                false -> 0
+            };
+
+            // Pass 2: re-evaluate at sagged terminal voltage to capture boost current feedback.
+            eval_rails_pass(tree, @mutable rep.rail_status[..], v_bus_1);
+            let i_top_2: i64 = sum_top_input_ma(tree, @rep.rail_status[..], 0, 0);
+            let sag_2: i64 = match ext_usb {
+                true -> 0,
+                false -> (i_top_2 *| (src.internal_mohm as i64)) / 1000
+            };
+            let v_bus_2: i32 = match (bus_oc as i64) > sag_2 {
+                true -> clamp_i32((bus_oc as i64) -| sag_2),
+                false -> 0
+            };
+
+            let brownout: bool8 = !ext_usb && (src.open_circuit_mv < src.min_operating_mv || v_bus_2 < src.min_operating_mv);
+            rep.brownout = brownout;
+            rep.source_mv = v_bus_2;
+
+            match brownout {
+                true -> {
+                    // Under brownout, PMIC UVLO shuts down rails.
+                    eval_rails_pass(tree, @mutable rep.rail_status[..], 0);
+                    rep.battery_drain_ma = 0;
+                    rep.runtime_minutes = 0u32;
+                },
+                false -> {
+                    // Final pass at converged terminal voltage.
+                    eval_rails_pass(tree, @mutable rep.rail_status[..], v_bus_2);
+                    let i_final: i64 = sum_top_input_ma(tree, @rep.rail_status[..], 0, 0);
+                    let drain_ma: i64 = match ext_usb {
+                        true -> 0,
+                        false -> i_final
+                    };
+                    rep.battery_drain_ma = clamp_i32(drain_ma);
+                    accumulate_rail_totals(tree, @mutable rep, 0);
+                    eval_loads_thermal(tree, @mutable rep, 0);
+                    rep.total_input_mw = rep.total_load_mw +| rep.total_loss_mw;
+
+                    // Runtime in minutes = (capacity_mAh * 60) / drain_mA.
+                    rep.runtime_minutes = match drain_ma > 0 && src.capacity_mah > 0u32 {
+                        true -> {
+                            let mins: u64 = ((src.capacity_mah as u64) *| 60u64) / (drain_ma as u64);
+                            match mins > 4294967295u64 {
+                                true -> 4294967295u32,
+                                false -> mins as u32
+                            }
+                        },
+                        false -> 0u32
+                    };
+                }
+            };
+        },
+        false -> {}
+    };
+    rep
+}
+
+// Reference Preset 1: DMG-01 Game Boy (4xAA alkaline, +5V logic + -19V LCD bias).
+public machine dmg01_power_tree(
+    cell_mv: i32
+) -> PowerTree {
+    let src: PowerSource = PowerSource {
+        kind: SRC_AA_4X,
+        open_circuit_mv: cell_mv *| 4,
+        internal_mohm: 480, // 4 x 120 mOhm AA cells in series
+        capacity_mah: 2400u32,
+        min_operating_mv: 4200,
+        usb_attached: false,
+        charge_current_ma: 0
+    };
+    mutable t: PowerTree = empty_power_tree(src, 250);
+    // Rail 0: +5.0V Buck/Regulator for DMG-CPU & cartridge (max 300 mA, 84% eff).
+    _ = add_rail(@mutable t, PowerRail { topology: TOPO_BUCK, target_mv: 5000, efficiency_pct: 84u32, max_ma: 300, enabled: true, parent_rail: -1 });
+    // Rail 1: -19.0V Inverting LCD bias (max 15 mA, 72% eff).
+    _ = add_rail(@mutable t, PowerRail { topology: TOPO_INVERTING, target_mv: -19000, efficiency_pct: 72u32, max_ma: 15, enabled: true, parent_rail: -1 });
+
+    // Loads: DMG-CPU, Cart ROM, Audio Amp, STN LCD bias.
+    _ = add_load(@mutable t, PowerLoad { rail_index: 0u32, current_ma: 45, theta_ja_dc_per_w: 550, max_tj_dc: 850 });
+    _ = add_load(@mutable t, PowerLoad { rail_index: 0u32, current_ma: 18, theta_ja_dc_per_w: 750, max_tj_dc: 850 });
+    _ = add_load(@mutable t, PowerLoad { rail_index: 0u32, current_ma: 22, theta_ja_dc_per_w: 950, max_tj_dc: 1000 });
+    _ = add_load(@mutable t, PowerLoad { rail_index: 1u32, current_ma: 4, theta_ja_dc_per_w: 800, max_tj_dc: 850 });
+    t
+}
+
+// Reference Preset 2: AGB-001 Game Boy Advance (2xAA alkaline, optional IPS backlight mod).
+public machine agb001_power_tree(
+    cell_mv: i32,
+    backlight_on: bool8
+) -> PowerTree {
+    let src: PowerSource = PowerSource {
+        kind: SRC_AA_2X,
+        open_circuit_mv: cell_mv *| 2,
+        internal_mohm: 240, // 2 x 120 mOhm AA cells in series
+        capacity_mah: 2400u32,
+        min_operating_mv: 2100,
+        usb_attached: false,
+        charge_current_ma: 0
+    };
+    mutable t: PowerTree = empty_power_tree(src, 250);
+    // Rail 0: +3.3V Boost (VDD33: CPU AGB, EWRAM, Cart ROM, LCD logic) — 86% eff, max 350 mA.
+    _ = add_rail(@mutable t, PowerRail { topology: TOPO_BOOST, target_mv: 3300, efficiency_pct: 86u32, max_ma: 350, enabled: true, parent_rail: -1 });
+    // Rail 1: +5.0V Boost (VDD5: Audio amp & EXT port) — 84% eff, max 150 mA.
+    _ = add_rail(@mutable t, PowerRail { topology: TOPO_BOOST, target_mv: 5000, efficiency_pct: 84u32, max_ma: 150, enabled: true, parent_rail: -1 });
+    // Rail 2: -15.0V Inverting LCD bias (VGL) — 75% eff, max 20 mA.
+    _ = add_rail(@mutable t, PowerRail { topology: TOPO_INVERTING, target_mv: -15000, efficiency_pct: 75u32, max_ma: 20, enabled: true, parent_rail: -1 });
+    // Rail 3: +9.6V LED Backlight Driver (optional IPS mod) — 82% eff, max 120 mA.
+    _ = add_rail(
+        @mutable t,
+        PowerRail {
+            topology: TOPO_LED_DRIVER,
+            target_mv: 9600,
+            efficiency_pct: 82u32,
+            max_ma: 120,
+            enabled: backlight_on,
+            parent_rail: -1
+        }
+    );
+
+    // Load 0: U1 CPU AGB (LQFP-128, 70 mA @ 3.3V, theta_JA = 48.0 C/W).
+    _ = add_load(@mutable t, PowerLoad { rail_index: 0u32, current_ma: 70, theta_ja_dc_per_w: 480, max_tj_dc: 850 });
+    // Load 1: U2 256 KiB EWRAM (TSOP-44, 22 mA @ 3.3V, theta_JA = 72.0 C/W).
+    _ = add_load(@mutable t, PowerLoad { rail_index: 0u32, current_ma: 22, theta_ja_dc_per_w: 720, max_tj_dc: 850 });
+    // Load 2: Game Pak Cartridge ROM (25 mA @ 3.3V, theta_JA = 75.0 C/W).
+    _ = add_load(@mutable t, PowerLoad { rail_index: 0u32, current_ma: 25, theta_ja_dc_per_w: 750, max_tj_dc: 850 });
+    // Load 3: U3 Audio Amplifier (SOIC-8, 30 mA @ 5.0V, theta_JA = 110.0 C/W).
+    _ = add_load(@mutable t, PowerLoad { rail_index: 1u32, current_ma: 30, theta_ja_dc_per_w: 1100, max_tj_dc: 1050 });
+    // Load 4: Reflective TFT LCD bias (5 mA @ -15V, theta_JA = 60.0 C/W).
+    _ = add_load(@mutable t, PowerLoad { rail_index: 2u32, current_ma: 5, theta_ja_dc_per_w: 600, max_tj_dc: 850 });
+    // Load 5: Optional IPS LED backlight string (55 mA @ 9.6V = 528 mW, theta_JA = 35.0 C/W).
+    match backlight_on {
+        true -> {
+            _ = add_load(@mutable t, PowerLoad { rail_index: 3u32, current_ma: 55, theta_ja_dc_per_w: 350, max_tj_dc: 850 });
+        },
+        false -> {}
+    };
+    t
+}
+
+// Reference Preset 3: AGS-101 Game Boy Advance SP (1S 600 mAh Li-Ion + USB charger + 2-level backlight).
+// brightness_level: 0 = off, 1 = low (35 mA), 2+ = high (75 mA).
+public machine ags101_power_tree(
+    liion_mv: i32,
+    brightness_level: u32,
+    usb_charging: bool8
+) -> PowerTree {
+    let src: PowerSource = PowerSource {
+        kind: SRC_LIION_1S,
+        open_circuit_mv: liion_mv,
+        internal_mohm: 110, // 600 mAh prismatic Li-Ion pack ESR
+        capacity_mah: 600u32,
+        min_operating_mv: 3000,
+        usb_attached: usb_charging,
+        charge_current_ma: match usb_charging {
+            true -> 320,
+            false -> 0
+        }
+    };
+    mutable t: PowerTree = empty_power_tree(src, 250);
+    let bl_on: bool8 = brightness_level > 0u32;
+    let bl_ma: i32 = match {
+        brightness_level == 0u32 -> 0,
+        brightness_level == 1u32 -> 35,
+        _ -> 75
+    };
+
+    // Rail 0: +3.3V Synchronous Buck (VDD33) — 90% eff, max 400 mA.
+    _ = add_rail(@mutable t, PowerRail { topology: TOPO_BUCK, target_mv: 3300, efficiency_pct: 90u32, max_ma: 400, enabled: true, parent_rail: -1 });
+    // Rail 1: +5.0V Boost (VDD5 audio/EXT) — 85% eff, max 150 mA.
+    _ = add_rail(@mutable t, PowerRail { topology: TOPO_BOOST, target_mv: 5000, efficiency_pct: 85u32, max_ma: 150, enabled: true, parent_rail: -1 });
+    // Rail 2: -15.0V Inverting TFT LCD VGL — 78% eff, max 20 mA.
+    _ = add_rail(@mutable t, PowerRail { topology: TOPO_INVERTING, target_mv: -15000, efficiency_pct: 78u32, max_ma: 20, enabled: true, parent_rail: -1 });
+    // Rail 3: +12.0V LED Backlight Boost Driver — 84% eff, max 100 mA.
+    _ = add_rail(@mutable t, PowerRail { topology: TOPO_LED_DRIVER, target_mv: 12000, efficiency_pct: 84u32, max_ma: 100, enabled: bl_on, parent_rail: -1 });
+    // Rail 4: +1.8V LDO cascaded off VDD33 for analog/PLL domain — max 50 mA.
+    _ = add_rail(@mutable t, PowerRail { topology: TOPO_LDO, target_mv: 1800, efficiency_pct: 55u32, max_ma: 50, enabled: true, parent_rail: 0 });
+
+    // Loads: AGS-CPU-11, EWRAM, Cart, Audio Amp, TFT Bias, Backlight LEDs, 1.8V PLL.
+    _ = add_load(@mutable t, PowerLoad { rail_index: 0u32, current_ma: 62, theta_ja_dc_per_w: 500, max_tj_dc: 850 });
+    _ = add_load(@mutable t, PowerLoad { rail_index: 0u32, current_ma: 20, theta_ja_dc_per_w: 720, max_tj_dc: 850 });
+    _ = add_load(@mutable t, PowerLoad { rail_index: 0u32, current_ma: 24, theta_ja_dc_per_w: 750, max_tj_dc: 850 });
+    _ = add_load(@mutable t, PowerLoad { rail_index: 1u32, current_ma: 28, theta_ja_dc_per_w: 1100, max_tj_dc: 1050 });
+    _ = add_load(@mutable t, PowerLoad { rail_index: 2u32, current_ma: 5, theta_ja_dc_per_w: 600, max_tj_dc: 850 });
+    _ = add_load(@mutable t, PowerLoad { rail_index: 4u32, current_ma: 12, theta_ja_dc_per_w: 900, max_tj_dc: 850 });
+    match bl_on {
+        true -> {
+            _ = add_load(@mutable t, PowerLoad { rail_index: 3u32, current_ma: bl_ma, theta_ja_dc_per_w: 320, max_tj_dc: 850 });
+        },
+        false -> {}
+    };
+    t
+}

@@ -1,0 +1,2591 @@
+// Deterministic, zero-heap-allocation 2-layer and 4-layer PCB auto-router.
+// Combines:
+//   - Inner-plane CopperZone via fanout on 4-layer boards (GND/PWR planes)
+//   - Prim's Minimum Spanning Tree (Manhattan distance) per net
+//   - Fast exact-clearance L-shape direct routing
+//   - 2-layer Dial's weighted Lee-wavefront BFS (H preference on F.Cu, V preference on B.Cu)
+//   - Collinear segment compression & Z-shape fallback
+//   - Deterministic rip-up and re-route priority reordering
+use board.omg as pcb;
+use connectivity.omg as conn;
+use drc.omg;
+
+const GRID_MAX_W: i32 = 64;
+const GRID_MAX_H: i32 = 48;
+const GRID_LAYER_CELLS: u32 = 3072u32; // 64 * 48
+const NODE_NONE: u16 = 65535u16;
+const DIST_INF: u16 = 65535u16;
+const NUM_BUCKETS: u32 = 8u32;
+const MAX_PATH_NODES: u32 = 256u32;
+
+const COST_PREF: u16 = 1u16;
+const COST_NONPREF: u16 = 2u16;
+const COST_VIA: u16 = 5u16;
+
+public data RouteConfig [copy] {
+    grid_um: i32;
+    trace_width_um: i32;
+    clearance_um: i32;
+    via_drill_um: i32;
+    via_annular_um: i32;
+    max_ripups: u32;
+}
+
+public data RouteReport [copy] {
+    nets_total: u32;
+    nets_routed: u32;
+    traces_added: u32;
+    vias_added: u32;
+    all_connected: bool8;
+    drc_clean: bool8;
+}
+
+public machine default_route_config(
+) -> RouteConfig {
+    RouteConfig {
+        grid_um: 500,
+        trace_width_um: 250,
+        clearance_um: 200,
+        via_drill_um: 300,
+        via_annular_um: 200,
+        max_ripups: 2u32
+    }
+}
+
+data RouterGrid {
+    nx: i32;
+    ny: i32;
+    step_um: i32;
+    blocked_top: [u8; 3072];
+    blocked_bot: [u8; 3072];
+    blocked_via: [u8; 3072];
+    target_mask: [u8; 6144];
+    dist: [u16; 6144];
+    parent: [u16; 6144];
+    next_in_bucket: [u16; 6144];
+    bucket_head: [u16; 8];
+}
+
+data NetOrder {
+    ids: [u32; 64];
+    score: [i32; 64];
+    count: u32;
+}
+
+data PadSet {
+    indices: [u32; 48];
+    count: u32;
+}
+
+data PathBuf {
+    nodes: [u16; 256];
+    count: u32;
+}
+
+// === Exact Integer Geometry Clearance Predicates (matching drc.omg) ===
+
+machine abs_i64(
+    x: i64
+) -> i64 {
+    transition x < 0 {
+        true -> 0 -| x,
+        false -> x
+    }
+}
+
+machine max_i64(
+    a: i64,
+    b: i64
+) -> i64 {
+    transition a > b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine min_i64(
+    a: i64,
+    b: i64
+) -> i64 {
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine max_i32(
+    a: i32,
+    b: i32
+) -> i32 {
+    transition a > b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine min_i32(
+    a: i32,
+    b: i32
+) -> i32 {
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine abs_i32(
+    x: i32
+) -> i32 {
+    transition x < 0 {
+        true -> 0 -| x,
+        false -> x
+    }
+}
+
+machine clamp_i32(
+    v: i32,
+    lo: i32,
+    hi: i32
+) -> i32 {
+    transition {
+        v < lo -> lo,
+        v > hi -> hi,
+        _ -> v
+    }
+}
+
+machine orient(
+    ax: i64,
+    ay: i64,
+    bx: i64,
+    by: i64,
+    cx: i64,
+    cy: i64
+) -> i64 {
+    let val: i64 = (bx -| ax) *| (cy -| ay) -| (by -| ay) *| (cx -| ax);
+    transition {
+        val > 0 -> 1,
+        val < 0 -> -1,
+        _ -> 0
+    }
+}
+
+machine on_segment(
+    ax: i64,
+    ay: i64,
+    bx: i64,
+    by: i64,
+    px: i64,
+    py: i64
+) -> bool8 {
+    px >= min_i64(ax, bx) && px <= max_i64(ax, bx) && py >= min_i64(ay, by) && py <= max_i64(ay, by)
+}
+
+machine segments_intersect(
+    ax0: i64,
+    ay0: i64,
+    ax1: i64,
+    ay1: i64,
+    bx0: i64,
+    by0: i64,
+    bx1: i64,
+    by1: i64
+) -> bool8 {
+    let o1: i64 = orient(ax0, ay0, ax1, ay1, bx0, by0);
+    let o2: i64 = orient(ax0, ay0, ax1, ay1, bx1, by1);
+    let o3: i64 = orient(bx0, by0, bx1, by1, ax0, ay0);
+    let o4: i64 = orient(bx0, by0, bx1, by1, ax1, ay1);
+    let cross: bool8 = ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0));
+    let touch1: bool8 = (o1 == 0 && on_segment(ax0, ay0, ax1, ay1, bx0, by0)) || (o2 == 0 && on_segment(ax0, ay0, ax1, ay1, bx1, by1));
+    let touch2: bool8 = (o3 == 0 && on_segment(bx0, by0, bx1, by1, ax0, ay0)) || (o4 == 0 && on_segment(bx0, by0, bx1, by1, ax1, ay1));
+    cross || touch1 || touch2
+}
+
+machine point_to_segment_closer_than(
+    px: i64,
+    py: i64,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    two_d: i64
+) -> bool8 {
+    let ux: i64 = x1 -| x0;
+    let uy: i64 = y1 -| y0;
+    let vx: i64 = px -| x0;
+    let vy: i64 = py -| y0;
+    let l2: i64 = ux *| ux +| uy *| uy;
+    let dot: i64 = vx *| ux +| vy *| uy;
+    let closer: bool8 = match {
+        two_d <= 0 -> false,
+        l2 == 0 || dot <= 0 -> {
+            let d2: i64 = vx *| vx +| vy *| vy;
+            4 *| d2 < two_d *| two_d
+        },
+        dot >= l2 -> {
+            let wx: i64 = px -| x1;
+            let wy: i64 = py -| y1;
+            let d2: i64 = wx *| wx +| wy *| wy;
+            4 *| d2 < two_d *| two_d
+        },
+        _ -> {
+            let cross: i64 = abs_i64(ux *| vy -| uy *| vx);
+            let two_c: i64 = 2 *| cross;
+            let q: i64 = two_c / two_d;
+            let r: i64 = two_c % two_d;
+            match {
+                q > 2000000000 -> false,
+                q *| q >= l2 -> false,
+                (q +| 1) *| (q +| 1) <= l2 -> true,
+                _ -> {
+                    let q2: i64 = q *| q;
+                    let lhs: i64 = 2 *| q *| r *| two_d +| r *| r;
+                    let rhs: i64 = two_d *| two_d *| (l2 -| q2);
+                    lhs < rhs
+                }
+            }
+        }
+    };
+    closer
+}
+
+machine segments_closer_than(
+    ax0: i64,
+    ay0: i64,
+    ax1: i64,
+    ay1: i64,
+    bx0: i64,
+    by0: i64,
+    bx1: i64,
+    by1: i64,
+    two_d: i64
+) -> bool8 {
+    let hit: bool8 = segments_intersect(ax0, ay0, ax1, ay1, bx0, by0, bx1, by1);
+    let e1: bool8 = point_to_segment_closer_than(ax0, ay0, bx0, by0, bx1, by1, two_d);
+    let e2: bool8 = point_to_segment_closer_than(ax1, ay1, bx0, by0, bx1, by1, two_d);
+    let e3: bool8 = point_to_segment_closer_than(bx0, by0, ax0, ay0, ax1, ay1, two_d);
+    let e4: bool8 = point_to_segment_closer_than(bx1, by1, ax0, ay0, ax1, ay1, two_d);
+    hit || e1 || e2 || e3 || e4
+}
+
+machine point_to_rect_closer_than(
+    px: i64,
+    py: i64,
+    rx0: i64,
+    ry0: i64,
+    rx1: i64,
+    ry1: i64,
+    two_d: i64
+) -> bool8 {
+    let dx: i64 = max_i64(0, max_i64(rx0 -| px, px -| rx1));
+    let dy: i64 = max_i64(0, max_i64(ry0 -| py, py -| ry1));
+    let d2: i64 = dx *| dx +| dy *| dy;
+    two_d > 0 && 4 *| d2 < two_d *| two_d
+}
+
+machine seg_rect_violates(
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    width_um: i32,
+    rx0_2: i64,
+    ry0_2: i64,
+    rx1_2: i64,
+    ry1_2: i64,
+    clearance_um: i32
+) -> bool8 {
+    let ax0: i64 = (x0 as i64) *| 2;
+    let ay0: i64 = (y0 as i64) *| 2;
+    let ax1: i64 = (x1 as i64) *| 2;
+    let ay1: i64 = (y1 as i64) *| 2;
+    let margin: i64 = (width_um as i64) +| 2 *| (clearance_um as i64);
+    let bbox_ok: bool8 = (min_i64(ax0, ax1) -| margin) < rx1_2 && (max_i64(ax0, ax1) +| margin) > rx0_2 && (min_i64(ay0, ay1) -| margin) < ry1_2
+        && (max_i64(ay0, ay1) +| margin) > ry0_2;
+    let bad: bool8 = match bbox_ok {
+        false -> false,
+        true -> {
+            let two_d: i64 = 2 *| margin;
+            let edge_hit: bool8 = segments_intersect(ax0, ay0, ax1, ay1, rx0_2, ry0_2, rx1_2, ry0_2) || segments_intersect(
+                ax0,
+                ay0,
+                ax1,
+                ay1,
+                rx1_2,
+                ry0_2,
+                rx1_2,
+                ry1_2
+            ) || segments_intersect(ax0, ay0, ax1, ay1, rx1_2, ry1_2, rx0_2, ry1_2) || segments_intersect(ax0, ay0, ax1, ay1, rx0_2, ry1_2, rx0_2, ry0_2);
+            let end_close: bool8 = point_to_rect_closer_than(ax0, ay0, rx0_2, ry0_2, rx1_2, ry1_2, two_d) || point_to_rect_closer_than(
+                ax1,
+                ay1,
+                rx0_2,
+                ry0_2,
+                rx1_2,
+                ry1_2,
+                two_d
+            );
+            let corner_close: bool8 = point_to_segment_closer_than(rx0_2, ry0_2, ax0, ay0, ax1, ay1, two_d) || point_to_segment_closer_than(
+                rx1_2,
+                ry0_2,
+                ax0,
+                ay0,
+                ax1,
+                ay1,
+                two_d
+            ) || point_to_segment_closer_than(rx1_2, ry1_2, ax0, ay0, ax1, ay1, two_d) || point_to_segment_closer_than(rx0_2, ry1_2, ax0, ay0, ax1, ay1, two_d);
+            edge_hit || end_close || corner_close
+        }
+    };
+    bad
+}
+
+machine box_inside_outline(
+    outline: |pcb|::BoardOutline,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    clearance_um: i32
+) -> bool8 {
+    let x2: i64 = (x as i64) *| 2;
+    let y2: i64 = (y as i64) *| 2;
+    let w64: i64 = w as i64;
+    let h64: i64 = h as i64;
+    let c2: i64 = (clearance_um as i64) *| 2;
+    let bw2: i64 = (outline.width_um as i64) *| 2;
+    let bh2: i64 = (outline.height_um as i64) *| 2;
+    let in_rect: bool8 = w64 > 0 && h64 > 0 && (x2 -| w64) >= c2 && (x2 +| w64) <= (bw2 -| c2) && (y2 -| h64) >= c2 && (y2 +| h64) <= (bh2 -| c2);
+    in_rect && clear_notches(outline, x2, y2, w64, h64, c2, 0)
+
+    machine clear_notches(
+        o: |pcb|::BoardOutline,
+        x2: i64,
+        y2: i64,
+        w64: i64,
+        h64: i64,
+        c2: i64,
+        i: u64
+    ) -> bool8
+        terminates by o.notches.length -| i
+    {
+        let count: u64 = o.notch_count as u64;
+        let active: bool8 = i < count && i < o.notches.length;
+        let ok: bool8 = match active {
+            true -> {
+                let n: |pcb|::BoardNotch = o.notches[i];
+                let nx0: i64 = (n.x_um as i64) *| 2 -| c2;
+                let nx1: i64 = ((n.x_um as i64) +| (n.w_um as i64)) *| 2 +| c2;
+                let ny0: i64 = (n.y_um as i64) *| 2 -| c2;
+                let ny1: i64 = ((n.y_um as i64) +| (n.h_um as i64)) *| 2 +| c2;
+                (x2 +| w64) <= nx0 || (x2 -| w64) >= nx1 || (y2 +| h64) <= ny0 || (y2 -| h64) >= ny1
+            },
+            false -> true
+        };
+        transition {
+            !active -> true,
+            !ok -> false,
+            _ -> clear_notches(o, x2, y2, w64, h64, c2, i + 1)
+        }
+    }
+}
+
+// Check whether a proposed trace segment (x0,y0)-(x1,y1) on `layer` for `net_id`
+// satisfies all DRC clearances against outline, notches, holes, other-net pads/traces/vias.
+machine seg_clear_for_net(
+    board: @|pcb|::Board,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    width_um: i32,
+    layer: u32,
+    net_id: u32,
+    clearance_um: i32
+) -> bool8 {
+    let c: i32 = max_i32(clearance_um, board.outline.min_clearance_um);
+    let end_ok: bool8 = box_inside_outline(board.outline, x0, y0, width_um, width_um, c) && box_inside_outline(board.outline, x1, y1, width_um, width_um, c);
+    end_ok && check_notches(board.outline, x0, y0, x1, y1, width_um, c, 0) && check_pads(board, x0, y0, x1, y1, width_um, layer, net_id, c, 0)
+        && check_traces(board, x0, y0, x1, y1, width_um, layer, net_id, c, 0) && check_vias(board, x0, y0, x1, y1, width_um, net_id, c, 0) && check_holes(
+        board,
+        x0,
+        y0,
+        x1,
+        y1,
+        width_um,
+        c,
+        0
+    )
+
+    machine check_notches(
+        o: |pcb|::BoardOutline,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        w: i32,
+        c: i32,
+        i: u64
+    ) -> bool8
+        terminates by o.notches.length -| i
+    {
+        let active: bool8 = i < (o.notch_count as u64) && i < o.notches.length;
+        let bad: bool8 = match active {
+            true -> {
+                let n: |pcb|::BoardNotch = o.notches[i];
+                let rx0: i64 = (n.x_um as i64) *| 2;
+                let rx1: i64 = ((n.x_um as i64) +| (n.w_um as i64)) *| 2;
+                let ry0: i64 = (n.y_um as i64) *| 2;
+                let ry1: i64 = ((n.y_um as i64) +| (n.h_um as i64)) *| 2;
+                seg_rect_violates(x0, y0, x1, y1, w, rx0, ry0, rx1, ry1, c)
+            },
+            false -> false
+        };
+        transition {
+            !active -> true,
+            bad -> false,
+            _ -> check_notches(o, x0, y0, x1, y1, w, c, i + 1)
+        }
+    }
+
+    machine check_pads(
+        b: @|pcb|::Board,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        w: i32,
+        layer: u32,
+        net_id: u32,
+        c: i32,
+        i: u64
+    ) -> bool8
+        terminates by b.pads.length -| i
+    {
+        let active: bool8 = i < (b.pad_count as u64) && i < b.pads.length;
+        let bad: bool8 = match active {
+            true -> {
+                let p: |pcb|::Pad = b.pads[i];
+                match p.layer == layer && p.net_id != net_id {
+                    true -> {
+                        let rx0: i64 = (p.x_um as i64) *| 2 -| (p.w_um as i64);
+                        let rx1: i64 = (p.x_um as i64) *| 2 +| (p.w_um as i64);
+                        let ry0: i64 = (p.y_um as i64) *| 2 -| (p.h_um as i64);
+                        let ry1: i64 = (p.y_um as i64) *| 2 +| (p.h_um as i64);
+                        seg_rect_violates(x0, y0, x1, y1, w, rx0, ry0, rx1, ry1, c)
+                    },
+                    false -> false
+                }
+            },
+            false -> false
+        };
+        transition {
+            !active -> true,
+            bad -> false,
+            _ -> check_pads(b, x0, y0, x1, y1, w, layer, net_id, c, i + 1)
+        }
+    }
+
+    machine check_traces(
+        b: @|pcb|::Board,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        w: i32,
+        layer: u32,
+        net_id: u32,
+        c: i32,
+        i: u64
+    ) -> bool8
+        terminates by b.traces.length -| i
+    {
+        let active: bool8 = i < (b.trace_count as u64) && i < b.traces.length;
+        let bad: bool8 = match active {
+            true -> {
+                let t: |pcb|::Trace = b.traces[i];
+                match t.layer == layer && t.net_id != net_id {
+                    true -> {
+                        let two_d: i64 = (w as i64) +| (t.width_um as i64) +| 2 *| (c as i64);
+                        segments_closer_than(x0 as i64, y0 as i64, x1 as i64, y1 as i64, t.x0_um as i64, t.y0_um as i64, t.x1_um as i64, t.y1_um as i64, two_d)
+                    },
+                    false -> false
+                }
+            },
+            false -> false
+        };
+        transition {
+            !active -> true,
+            bad -> false,
+            _ -> check_traces(b, x0, y0, x1, y1, w, layer, net_id, c, i + 1)
+        }
+    }
+
+    machine check_vias(
+        b: @|pcb|::Board,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        w: i32,
+        net_id: u32,
+        c: i32,
+        i: u64
+    ) -> bool8
+        terminates by b.vias.length -| i
+    {
+        let active: bool8 = i < (b.via_count as u64) && i < b.vias.length;
+        let bad: bool8 = match active {
+            true -> {
+                let v: |pcb|::Via = b.vias[i];
+                match v.net_id != net_id {
+                    true -> {
+                        let outer: i64 = (v.drill_um as i64) +| 2 *| (v.annular_um as i64);
+                        let two_d: i64 = (w as i64) +| outer +| 2 *| (c as i64);
+                        point_to_segment_closer_than(v.x_um as i64, v.y_um as i64, x0 as i64, y0 as i64, x1 as i64, y1 as i64, two_d)
+                    },
+                    false -> false
+                }
+            },
+            false -> false
+        };
+        transition {
+            !active -> true,
+            bad -> false,
+            _ -> check_vias(b, x0, y0, x1, y1, w, net_id, c, i + 1)
+        }
+    }
+
+    machine check_holes(
+        b: @|pcb|::Board,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        w: i32,
+        c: i32,
+        i: u64
+    ) -> bool8
+        terminates by b.holes.length -| i
+    {
+        let active: bool8 = i < (b.hole_count as u64) && i < b.holes.length;
+        let bad: bool8 = match active {
+            true -> {
+                let h: |pcb|::Hole = b.holes[i];
+                let two_d: i64 = (w as i64) +| (h.diameter_um as i64) +| 2 *| (c as i64);
+                point_to_segment_closer_than(h.x_um as i64, h.y_um as i64, x0 as i64, y0 as i64, x1 as i64, y1 as i64, two_d)
+            },
+            false -> false
+        };
+        transition {
+            !active -> true,
+            bad -> false,
+            _ -> check_holes(b, x0, y0, x1, y1, w, c, i + 1)
+        }
+    }
+}
+
+// Check whether a proposed through-hole via at (vx, vy) for `net_id` satisfies all DRC clearances.
+machine via_clear_for_net(
+    board: @|pcb|::Board,
+    vx: i32,
+    vy: i32,
+    drill_um: i32,
+    annular_um: i32,
+    net_id: u32,
+    clearance_um: i32
+) -> bool8 {
+    let c: i32 = max_i32(clearance_um, board.outline.min_clearance_um);
+    let outer: i32 = drill_um +| (annular_um *| 2);
+    let in_ok: bool8 = drill_um > 0 && annular_um > 0 && box_inside_outline(board.outline, vx, vy, outer, outer, c);
+    in_ok && check_vias(board, vx, vy, outer, net_id, c, 0) && check_pads(board, vx, vy, outer, net_id, c, 0) && check_traces(
+        board,
+        vx,
+        vy,
+        outer,
+        net_id,
+        c,
+        0
+    ) && check_holes(board, vx, vy, outer, c, 0)
+
+    machine check_vias(
+        b: @|pcb|::Board,
+        vx: i32,
+        vy: i32,
+        outer: i32,
+        net_id: u32,
+        c: i32,
+        i: u64
+    ) -> bool8
+        terminates by b.vias.length -| i
+    {
+        let active: bool8 = i < (b.via_count as u64) && i < b.vias.length;
+        let bad: bool8 = match active {
+            true -> {
+                let v: |pcb|::Via = b.vias[i];
+                match v.net_id != net_id {
+                    true -> {
+                        let dx: i64 = (vx as i64) -| (v.x_um as i64);
+                        let dy: i64 = (vy as i64) -| (v.y_um as i64);
+                        let ob: i64 = (v.drill_um as i64) +| 2 *| (v.annular_um as i64);
+                        let two_d: i64 = (outer as i64) +| ob +| 2 *| (c as i64);
+                        4 *| (dx *| dx +| dy *| dy) < (two_d *| two_d)
+                    },
+                    false -> false
+                }
+            },
+            false -> false
+        };
+        transition {
+            !active -> true,
+            bad -> false,
+            _ -> check_vias(b, vx, vy, outer, net_id, c, i + 1)
+        }
+    }
+
+    machine check_pads(
+        b: @|pcb|::Board,
+        vx: i32,
+        vy: i32,
+        outer: i32,
+        net_id: u32,
+        c: i32,
+        i: u64
+    ) -> bool8
+        terminates by b.pads.length -| i
+    {
+        let active: bool8 = i < (b.pad_count as u64) && i < b.pads.length;
+        let bad: bool8 = match active {
+            true -> {
+                let p: |pcb|::Pad = b.pads[i];
+                match p.net_id != net_id {
+                    true -> {
+                        let rx0: i64 = (p.x_um as i64) *| 2 -| (p.w_um as i64);
+                        let rx1: i64 = (p.x_um as i64) *| 2 +| (p.w_um as i64);
+                        let ry0: i64 = (p.y_um as i64) *| 2 -| (p.h_um as i64);
+                        let ry1: i64 = (p.y_um as i64) *| 2 +| (p.h_um as i64);
+                        let two_d: i64 = 2 *| ((outer as i64) +| 2 *| (c as i64));
+                        point_to_rect_closer_than((vx as i64) *| 2, (vy as i64) *| 2, rx0, ry0, rx1, ry1, two_d)
+                    },
+                    false -> false
+                }
+            },
+            false -> false
+        };
+        transition {
+            !active -> true,
+            bad -> false,
+            _ -> check_pads(b, vx, vy, outer, net_id, c, i + 1)
+        }
+    }
+
+    machine check_traces(
+        b: @|pcb|::Board,
+        vx: i32,
+        vy: i32,
+        outer: i32,
+        net_id: u32,
+        c: i32,
+        i: u64
+    ) -> bool8
+        terminates by b.traces.length -| i
+    {
+        let active: bool8 = i < (b.trace_count as u64) && i < b.traces.length;
+        let bad: bool8 = match active {
+            true -> {
+                let t: |pcb|::Trace = b.traces[i];
+                match t.net_id != net_id {
+                    true -> {
+                        let two_d: i64 = (outer as i64) +| (t.width_um as i64) +| 2 *| (c as i64);
+                        point_to_segment_closer_than(vx as i64, vy as i64, t.x0_um as i64, t.y0_um as i64, t.x1_um as i64, t.y1_um as i64, two_d)
+                    },
+                    false -> false
+                }
+            },
+            false -> false
+        };
+        transition {
+            !active -> true,
+            bad -> false,
+            _ -> check_traces(b, vx, vy, outer, net_id, c, i + 1)
+        }
+    }
+
+    machine check_holes(
+        b: @|pcb|::Board,
+        vx: i32,
+        vy: i32,
+        outer: i32,
+        c: i32,
+        i: u64
+    ) -> bool8
+        terminates by b.holes.length -| i
+    {
+        let active: bool8 = i < (b.hole_count as u64) && i < b.holes.length;
+        let bad: bool8 = match active {
+            true -> {
+                let h: |pcb|::Hole = b.holes[i];
+                let dx: i64 = (vx as i64) -| (h.x_um as i64);
+                let dy: i64 = (vy as i64) -| (h.y_um as i64);
+                let two_d: i64 = (outer as i64) +| (h.diameter_um as i64) +| 2 *| (c as i64);
+                4 *| (dx *| dx +| dy *| dy) < (two_d *| two_d)
+            },
+            false -> false
+        };
+        transition {
+            !active -> true,
+            bad -> false,
+            _ -> check_holes(b, vx, vy, outer, c, i + 1)
+        }
+    }
+}
+
+// === CopperZone Inner-Plane Detection & Via Fanout ===
+
+machine find_zone_for_net(
+    board: @|pcb|::Board,
+    net_id: u32
+) -> u64 {
+    scan(board, net_id, 0)
+
+    machine scan(
+        b: @|pcb|::Board,
+        net_id: u32,
+        i: u64
+    ) -> u64
+        terminates by b.zones.length -| i
+    {
+        let active: bool8 = i < (b.zone_count as u64) && i < b.zones.length;
+        let hit: bool8 = active && b.zones[i].net_id == net_id && b.zones[i].w_um > 0 && b.zones[i].h_um > 0;
+        transition {
+            hit -> i,
+            !active -> b.zones.length,
+            _ -> scan(b, net_id, i + 1)
+        }
+    }
+}
+
+machine point_in_zone(
+    x: i32,
+    y: i32,
+    z: |pcb|::CopperZone
+) -> bool8 {
+    x >= z.x_um && x <= (z.x_um +| z.w_um) && y >= z.y_um && y <= (z.y_um +| z.h_um)
+}
+
+machine try_via_fanout_for_pad(
+    board: @mutable |pcb|::Board,
+    p: |pcb|::Pad,
+    z: |pcb|::CopperZone,
+    cfg: RouteConfig
+) -> bool8 {
+    let step: i32 = max_i32(cfg.grid_um, 500);
+    // Try direct pad-center via first, then 16 deterministic fanout offsets around pad.
+    let direct_ok: bool8 = point_in_zone(p.x_um, p.y_um, z) && via_clear_for_net(
+        board,
+        p.x_um,
+        p.y_um,
+        cfg.via_drill_um,
+        cfg.via_annular_um,
+        p.net_id,
+        cfg.clearance_um
+    );
+    let done: bool8 = match direct_ok {
+        true -> |pcb|::add_via(board, |pcb|::Via { x_um: p.x_um, y_um: p.y_um, drill_um: cfg.via_drill_um, annular_um: cfg.via_annular_um, net_id: p.net_id }),
+        false -> search_offset(board, p, z, cfg, step, 0u32)
+    };
+    done
+
+    machine search_offset(
+        b: @mutable |pcb|::Board,
+        p: |pcb|::Pad,
+        z: |pcb|::CopperZone,
+        cfg: RouteConfig,
+        step: i32,
+        k: u32
+    ) -> bool8
+        requires k <= 16u32
+        terminates by 16u32 - k
+    {
+        let active: bool8 = k < 16u32;
+        let dx: i32 = match {
+            k == 0u32 -> 0,
+            k == 1u32 -> 0,
+            k == 2u32 -> step,
+            k == 3u32 -> 0 -| step,
+            k == 4u32 -> 0,
+            k == 5u32 -> 0,
+            k == 6u32 -> step *| 2,
+            k == 7u32 -> 0 -| (step *| 2),
+            k == 8u32 -> step,
+            k == 9u32 -> 0 -| step,
+            k == 10u32 -> step,
+            k == 11u32 -> 0 -| step,
+            k == 12u32 -> 0,
+            k == 13u32 -> 0,
+            k == 14u32 -> step *| 3,
+            _ -> 0 -| (step *| 3)
+        };
+        let dy: i32 = match {
+            k == 0u32 -> step,
+            k == 1u32 -> 0 -| step,
+            k == 2u32 -> 0,
+            k == 3u32 -> 0,
+            k == 4u32 -> step *| 2,
+            k == 5u32 -> 0 -| (step *| 2),
+            k == 6u32 -> 0,
+            k == 7u32 -> 0,
+            k == 8u32 -> step,
+            k == 9u32 -> step,
+            k == 10u32 -> 0 -| step,
+            k == 11u32 -> 0 -| step,
+            k == 12u32 -> step *| 3,
+            k == 13u32 -> 0 -| (step *| 3),
+            k == 14u32 -> 0,
+            _ -> 0
+        };
+        let vx: i32 = p.x_um +| dx;
+        let vy: i32 = p.y_um +| dy;
+        let can: bool8 = active && point_in_zone(vx, vy, z) && via_clear_for_net(b, vx, vy, cfg.via_drill_um, cfg.via_annular_um, p.net_id, cfg.clearance_um)
+            && seg_clear_for_net(b, p.x_um, p.y_um, vx, vy, cfg.trace_width_um, p.layer, p.net_id, cfg.clearance_um);
+        let placed: bool8 = match can {
+            true -> {
+                let ok_t: bool8 = |pcb|::add_trace(
+                    b,
+                    |pcb|::Trace {
+                        x0_um: p.x_um,
+                        y0_um: p.y_um,
+                        x1_um: vx,
+                        y1_um: vy,
+                        width_um: cfg.trace_width_um,
+                        layer: p.layer,
+                        net_id: p.net_id
+                    }
+                );
+                let ok_v: bool8 = |pcb|::add_via(
+                    b,
+                    |pcb|::Via {
+                        x_um: vx,
+                        y_um: vy,
+                        drill_um: cfg.via_drill_um,
+                        annular_um: cfg.via_annular_um,
+                        net_id: p.net_id
+                    }
+                );
+                ok_t && ok_v
+            },
+            false -> false
+        };
+        transition {
+            placed -> true,
+            !active -> false,
+            _ -> search_offset(b, p, z, cfg, step, k + 1u32)
+        }
+    }
+}
+
+// Connect all pads of `net_id` to its CopperZone plane (skipping pads already on zone layer).
+// Returns true if every pad of `net_id` is now connected into the zone.
+machine route_net_via_zone(
+    board: @mutable |pcb|::Board,
+    pads: @PadSet,
+    z: |pcb|::CopperZone,
+    cfg: RouteConfig
+) -> bool8 {
+    step(board, pads, z, cfg, 0)
+
+    machine step(
+        b: @mutable |pcb|::Board,
+        pads: @PadSet,
+        z: |pcb|::CopperZone,
+        cfg: RouteConfig,
+        i: u64
+    ) -> bool8
+        terminates by pads.indices.length -| i
+    {
+        let active: bool8 = i < (pads.count as u64) && i < pads.indices.length;
+        let ok: bool8 = match active {
+            true -> {
+                let pidx: u64 = pads.indices[i] as u64;
+                match pidx < b.pads.length {
+                    true -> {
+                        let p: |pcb|::Pad = b.pads[pidx];
+                        let on_plane: bool8 = p.layer == z.layer && point_in_zone(p.x_um, p.y_um, z);
+                        match on_plane {
+                            true -> true,
+                            false -> try_via_fanout_for_pad(b, p, z, cfg)
+                        }
+                    },
+                    false -> false
+                }
+            },
+            false -> true
+        };
+        transition {
+            !active -> true,
+            !ok -> false,
+            _ -> step(b, pads, z, cfg, i + 1)
+        }
+    }
+}
+
+// === Fast Direct L-Shape & Z-Shape Routers ===
+
+machine emit_seg(
+    board: @mutable |pcb|::Board,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    width_um: i32,
+    layer: u32,
+    net_id: u32
+) -> bool8 {
+    transition x0 == x1 && y0 == y1 {
+        true -> true,
+        false -> |pcb|::add_trace(board, |pcb|::Trace { x0_um: x0, y0_um: y0, x1_um: x1, y1_um: y1, width_um: width_um, layer: layer, net_id: net_id })
+    }
+}
+
+machine try_direct_l_route(
+    board: @mutable |pcb|::Board,
+    ax: i32,
+    ay: i32,
+    la: u32,
+    bx: i32,
+    by: i32,
+    lb: u32,
+    net_id: u32,
+    cfg: RouteConfig
+) -> bool8 {
+    let w: i32 = cfg.trace_width_um;
+    let c: i32 = cfg.clearance_um;
+    let same_layer: bool8 = la == lb;
+    // 1. Direct straight line on same layer.
+    let s0: bool8 = same_layer && (ax == bx || ay == by) && seg_clear_for_net(board, ax, ay, bx, by, w, la, net_id, c);
+    // 2. H-then-V L-shape on same layer (prefer H first on TOP, V first on BOTTOM).
+    let hv_ok: bool8 = !s0 && same_layer && ax != bx && ay != by && seg_clear_for_net(board, ax, ay, bx, ay, w, la, net_id, c) && seg_clear_for_net(
+        board,
+        bx,
+        ay,
+        bx,
+        by,
+        w,
+        la,
+        net_id,
+        c
+    );
+    let vh_ok: bool8 = !s0 && !hv_ok && same_layer && ax != bx && ay != by && seg_clear_for_net(board, ax, ay, ax, by, w, la, net_id, c) && seg_clear_for_net(
+        board,
+        ax,
+        by,
+        bx,
+        by,
+        w,
+        la,
+        net_id,
+        c
+    );
+    // 3. Cross-layer 1-via L-shape (corner (bx, ay) or (ax, by)).
+    let cv1_ok: bool8 = !same_layer && via_clear_for_net(board, bx, ay, cfg.via_drill_um, cfg.via_annular_um, net_id, c) && seg_clear_for_net(
+        board,
+        ax,
+        ay,
+        bx,
+        ay,
+        w,
+        la,
+        net_id,
+        c
+    ) && seg_clear_for_net(board, bx, ay, bx, by, w, lb, net_id, c);
+    let cv2_ok: bool8 = !same_layer && !cv1_ok && via_clear_for_net(board, ax, by, cfg.via_drill_um, cfg.via_annular_um, net_id, c) && seg_clear_for_net(
+        board,
+        ax,
+        ay,
+        ax,
+        by,
+        w,
+        la,
+        net_id,
+        c
+    ) && seg_clear_for_net(board, ax, by, bx, by, w, lb, net_id, c);
+
+    let result: bool8 = match {
+        s0 -> emit_seg(board, ax, ay, bx, by, w, la, net_id),
+        hv_ok -> emit_seg(board, ax, ay, bx, ay, w, la, net_id) && emit_seg(board, bx, ay, bx, by, w, la, net_id),
+        vh_ok -> emit_seg(board, ax, ay, ax, by, w, la, net_id) && emit_seg(board, ax, by, bx, by, w, la, net_id),
+        cv1_ok -> {
+            let a_ok: bool8 = emit_seg(board, ax, ay, bx, ay, w, la, net_id);
+            let v_ok: bool8 = |pcb|::add_via(
+                board,
+                |pcb|::Via {
+                    x_um: bx,
+                    y_um: ay,
+                    drill_um: cfg.via_drill_um,
+                    annular_um: cfg.via_annular_um,
+                    net_id: net_id
+                }
+            );
+            let b_ok: bool8 = emit_seg(board, bx, ay, bx, by, w, lb, net_id);
+            a_ok && v_ok && b_ok
+        },
+        cv2_ok -> {
+            let a_ok: bool8 = emit_seg(board, ax, ay, ax, by, w, la, net_id);
+            let v_ok: bool8 = |pcb|::add_via(
+                board,
+                |pcb|::Via {
+                    x_um: ax,
+                    y_um: by,
+                    drill_um: cfg.via_drill_um,
+                    annular_um: cfg.via_annular_um,
+                    net_id: net_id
+                }
+            );
+            let b_ok: bool8 = emit_seg(board, ax, by, bx, by, w, lb, net_id);
+            a_ok && v_ok && b_ok
+        },
+        _ -> false
+    };
+    result
+}
+
+// === 2-Layer Dial's Weighted Lee-Wavefront BFS ===
+
+machine compute_grid_step(
+    board: @|pcb|::Board,
+    req_grid: i32
+) -> i32 {
+    let base: i32 = max_i32(req_grid, 250);
+    let min_x: i32 = (board.outline.width_um +| (GRID_MAX_W - 2)) / (GRID_MAX_W - 1);
+    let min_y: i32 = (board.outline.height_um +| (GRID_MAX_H - 2)) / (GRID_MAX_H - 1);
+    max_i32(base, max_i32(min_x, min_y))
+}
+
+machine grid_clear_arrays(
+    g: @mutable RouterGrid
+) {
+    clr_cells(g, 0);
+    clr_nodes(g, 0);
+    clr_buckets(g, 0);
+
+    machine clr_cells(
+        g: @mutable RouterGrid,
+        i: u64
+    )
+        terminates by g.blocked_top.length -| i
+    {
+        let active: bool8 = i < g.blocked_top.length;
+        match active {
+            true -> {
+                g.blocked_top[i] = 0u8;
+                g.blocked_bot[i] = 0u8;
+                g.blocked_via[i] = 0u8;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> clr_cells(g, i + 1),
+            false -> {}
+        }
+    }
+
+    machine clr_nodes(
+        g: @mutable RouterGrid,
+        i: u64
+    )
+        terminates by g.dist.length -| i
+    {
+        let active: bool8 = i < g.dist.length;
+        match active {
+            true -> {
+                g.target_mask[i] = 0u8;
+                g.dist[i] = DIST_INF;
+                g.parent[i] = NODE_NONE;
+                g.next_in_bucket[i] = NODE_NONE;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> clr_nodes(g, i + 1),
+            false -> {}
+        }
+    }
+
+    machine clr_buckets(
+        g: @mutable RouterGrid,
+        i: u64
+    )
+        terminates by g.bucket_head.length -| i
+    {
+        let active: bool8 = i < g.bucket_head.length;
+        match active {
+            true -> {
+                g.bucket_head[i] = NODE_NONE;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> clr_buckets(g, i + 1),
+            false -> {}
+        }
+    }
+}
+
+// Stamp a rectangular obstacle region [x0..x1] x [y0..y1] (in um) onto grid obstacle maps.
+// layer_mask: bit 0 = Top, bit 1 = Bottom, bit 2 = Via.
+machine grid_stamp_rect(
+    g: @mutable RouterGrid,
+    x0_um: i32,
+    y0_um: i32,
+    x1_um: i32,
+    y1_um: i32,
+    layer_mask: u8
+) {
+    let step: i32 = match g.step_um > 0 {
+        true -> g.step_um,
+        false -> 500
+    };
+    let gx0_i: i32 = clamp_i32(x0_um / step, 0, g.nx -| 1);
+    let gx1_i: i32 = clamp_i32((x1_um +| step -| 1) / step, 0, g.nx -| 1);
+    let gy0_i: i32 = clamp_i32(y0_um / step, 0, g.ny -| 1);
+    let gy1_i: i32 = clamp_i32((y1_um +| step -| 1) / step, 0, g.ny -| 1);
+    match gx0_i >= 0 && gx1_i >= gx0_i && gy0_i >= 0 && gy1_i >= gy0_i && gx1_i < GRID_MAX_W && gy1_i < GRID_MAX_H {
+        true -> row_loop(g, gx0_i as u32, gx1_i as u32, gy1_i as u32, layer_mask, gy0_i as u32),
+        false -> {}
+    };
+
+    machine row_loop(
+        g: @mutable RouterGrid,
+        gx0: u32,
+        gx1: u32,
+        gy1: u32,
+        mask: u8,
+        gy: u32
+    )
+        requires gy <= 48u32 && gx0 <= 64u32
+        terminates by 48u32 - gy
+    {
+        let active: bool8 = gy <= gy1 && gy < 48u32;
+        match active {
+            true -> col_loop(g, gx1, gy, mask, gx0),
+            false -> {}
+        };
+        transition active {
+            true -> row_loop(g, gx0, gx1, gy1, mask, gy + 1u32),
+            false -> {}
+        }
+    }
+
+    machine col_loop(
+        g: @mutable RouterGrid,
+        gx1: u32,
+        gy: u32,
+        mask: u8,
+        gx: u32
+    )
+        requires gx <= 64u32
+        terminates by 64u32 - gx
+    {
+        let active: bool8 = gx <= gx1 && gx < 64u32;
+        match active {
+            true -> {
+                let cell: u64 = ((gy *| 64u32) +| gx) as u64;
+                match cell < g.blocked_top.length {
+                    true -> {
+                        match (mask & 1u8) != 0u8 {
+                            true -> {
+                                g.blocked_top[cell] = 1u8;
+                            },
+                            false -> {}
+                        };
+                        match (mask & 2u8) != 0u8 {
+                            true -> {
+                                g.blocked_bot[cell] = 1u8;
+                            },
+                            false -> {}
+                        };
+                        match (mask & 4u8) != 0u8 {
+                            true -> {
+                                g.blocked_via[cell] = 1u8;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> col_loop(g, gx1, gy, mask, gx + 1u32),
+            false -> {}
+        }
+    }
+}
+
+machine grid_build_obstacles(
+    g: @mutable RouterGrid,
+    board: @|pcb|::Board,
+    net_id: u32,
+    cfg: RouteConfig
+) {
+    let raw_step: i32 = compute_grid_step(board, cfg.grid_um);
+    let step: i32 = match raw_step > 0 {
+        true -> raw_step,
+        false -> 500
+    };
+    g.step_um = step;
+    g.nx = clamp_i32((board.outline.width_um / step) +| 1, 2, GRID_MAX_W);
+    g.ny = clamp_i32((board.outline.height_um / step) +| 1, 2, GRID_MAX_H);
+    grid_clear_arrays(g);
+
+    let c: i32 = max_i32(cfg.clearance_um, board.outline.min_clearance_um);
+    let half_w: i32 = (cfg.trace_width_um +| 1) / 2;
+    let via_outer: i32 = cfg.via_drill_um +| (cfg.via_annular_um *| 2);
+    let half_v: i32 = (via_outer +| 1) / 2;
+    let edge_m: i32 = c +| half_w;
+    let via_edge_m: i32 = c +| half_v;
+
+    // 1. Board outer borders.
+    grid_stamp_rect(g, 0, 0, edge_m, board.outline.height_um, 7u8);
+    grid_stamp_rect(g, board.outline.width_um -| edge_m, 0, board.outline.width_um, board.outline.height_um, 7u8);
+    grid_stamp_rect(g, 0, 0, board.outline.width_um, edge_m, 7u8);
+    grid_stamp_rect(g, 0, board.outline.height_um -| edge_m, board.outline.width_um, board.outline.height_um, 7u8);
+    grid_stamp_rect(g, 0, 0, via_edge_m, board.outline.height_um, 4u8);
+    grid_stamp_rect(g, board.outline.width_um -| via_edge_m, 0, board.outline.width_um, board.outline.height_um, 4u8);
+    grid_stamp_rect(g, 0, 0, board.outline.width_um, via_edge_m, 4u8);
+    grid_stamp_rect(g, 0, board.outline.height_um -| via_edge_m, board.outline.width_um, board.outline.height_um, 4u8);
+
+    // 2. Board cutout notches, holes, other-net pads, traces, vias.
+    stamp_notches(g, board.outline, edge_m, via_edge_m, 0);
+    stamp_holes(g, board, c, half_w, half_v, 0);
+    stamp_pads(g, board, net_id, c, half_w, half_v, 0);
+    stamp_traces(g, board, net_id, c, half_w, half_v, 0);
+    stamp_vias(g, board, net_id, c, half_w, half_v, 0);
+
+    machine stamp_notches(
+        g: @mutable RouterGrid,
+        o: |pcb|::BoardOutline,
+        em: i32,
+        vm: i32,
+        i: u64
+    )
+        terminates by o.notches.length -| i
+    {
+        let active: bool8 = i < (o.notch_count as u64) && i < o.notches.length;
+        match active {
+            true -> {
+                let n: |pcb|::BoardNotch = o.notches[i];
+                grid_stamp_rect(g, n.x_um -| em, n.y_um -| em, n.x_um +| n.w_um +| em, n.y_um +| n.h_um +| em, 3u8);
+                grid_stamp_rect(g, n.x_um -| vm, n.y_um -| vm, n.x_um +| n.w_um +| vm, n.y_um +| n.h_um +| vm, 4u8);
+            },
+            false -> {}
+        };
+        transition active {
+            true -> stamp_notches(g, o, em, vm, i + 1),
+            false -> {}
+        }
+    }
+
+    machine stamp_holes(
+        g: @mutable RouterGrid,
+        b: @|pcb|::Board,
+        c: i32,
+        hw: i32,
+        hv: i32,
+        i: u64
+    )
+        terminates by b.holes.length -| i
+    {
+        let active: bool8 = i < (b.hole_count as u64) && i < b.holes.length;
+        match active {
+            true -> {
+                let h: |pcb|::Hole = b.holes[i];
+                let r: i32 = (h.diameter_um +| 1) / 2;
+                let mt: i32 = r +| c +| hw;
+                let mv: i32 = r +| c +| hv;
+                grid_stamp_rect(g, h.x_um -| mt, h.y_um -| mt, h.x_um +| mt, h.y_um +| mt, 3u8);
+                grid_stamp_rect(g, h.x_um -| mv, h.y_um -| mv, h.x_um +| mv, h.y_um +| mv, 4u8);
+            },
+            false -> {}
+        };
+        transition active {
+            true -> stamp_holes(g, b, c, hw, hv, i + 1),
+            false -> {}
+        }
+    }
+
+    machine stamp_pads(
+        g: @mutable RouterGrid,
+        b: @|pcb|::Board,
+        net_id: u32,
+        c: i32,
+        hw: i32,
+        hv: i32,
+        i: u64
+    )
+        terminates by b.pads.length -| i
+    {
+        let active: bool8 = i < (b.pad_count as u64) && i < b.pads.length;
+        match active {
+            true -> {
+                let p: |pcb|::Pad = b.pads[i];
+                match p.net_id != net_id {
+                    true -> {
+                        let pw: i32 = (p.w_um +| 1) / 2;
+                        let ph: i32 = (p.h_um +| 1) / 2;
+                        let mt: i32 = c +| hw;
+                        let mv: i32 = c +| hv;
+                        let lmask: u8 = match {
+                            p.layer == |pcb|::LAYER_TOP -> 1u8,
+                            p.layer == |pcb|::LAYER_BOTTOM -> 2u8,
+                            _ -> 0u8
+                        };
+                        match lmask != 0u8 {
+                            true -> grid_stamp_rect(g, p.x_um -| pw -| mt, p.y_um -| ph -| mt, p.x_um +| pw +| mt, p.y_um +| ph +| mt, lmask),
+                            false -> {}
+                        };
+                        grid_stamp_rect(g, p.x_um -| pw -| mv, p.y_um -| ph -| mv, p.x_um +| pw +| mv, p.y_um +| ph +| mv, 4u8);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> stamp_pads(g, b, net_id, c, hw, hv, i + 1),
+            false -> {}
+        }
+    }
+
+    machine stamp_traces(
+        g: @mutable RouterGrid,
+        b: @|pcb|::Board,
+        net_id: u32,
+        c: i32,
+        hw: i32,
+        hv: i32,
+        i: u64
+    )
+        terminates by b.traces.length -| i
+    {
+        let active: bool8 = i < (b.trace_count as u64) && i < b.traces.length;
+        match active {
+            true -> {
+                let t: |pcb|::Trace = b.traces[i];
+                match t.net_id != net_id {
+                    true -> {
+                        let tw: i32 = (t.width_um +| 1) / 2;
+                        let mt: i32 = tw +| c +| hw;
+                        let mv: i32 = tw +| c +| hv;
+                        let x0: i32 = min_i32(t.x0_um, t.x1_um);
+                        let x1: i32 = max_i32(t.x0_um, t.x1_um);
+                        let y0: i32 = min_i32(t.y0_um, t.y1_um);
+                        let y1: i32 = max_i32(t.y0_um, t.y1_um);
+                        let lmask: u8 = match {
+                            t.layer == |pcb|::LAYER_TOP -> 1u8,
+                            t.layer == |pcb|::LAYER_BOTTOM -> 2u8,
+                            _ -> 0u8
+                        };
+                        match lmask != 0u8 {
+                            true -> grid_stamp_rect(g, x0 -| mt, y0 -| mt, x1 +| mt, y1 +| mt, lmask),
+                            false -> {}
+                        };
+                        grid_stamp_rect(g, x0 -| mv, y0 -| mv, x1 +| mv, y1 +| mv, 4u8);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> stamp_traces(g, b, net_id, c, hw, hv, i + 1),
+            false -> {}
+        }
+    }
+
+    machine stamp_vias(
+        g: @mutable RouterGrid,
+        b: @|pcb|::Board,
+        net_id: u32,
+        c: i32,
+        hw: i32,
+        hv: i32,
+        i: u64
+    )
+        terminates by b.vias.length -| i
+    {
+        let active: bool8 = i < (b.via_count as u64) && i < b.vias.length;
+        match active {
+            true -> {
+                let v: |pcb|::Via = b.vias[i];
+                match v.net_id != net_id {
+                    true -> {
+                        let r: i32 = (v.drill_um +| (v.annular_um *| 2) +| 1) / 2;
+                        let mt: i32 = r +| c +| hw;
+                        let mv: i32 = r +| c +| hv;
+                        grid_stamp_rect(g, v.x_um -| mt, v.y_um -| mt, v.x_um +| mt, v.y_um +| mt, 3u8);
+                        grid_stamp_rect(g, v.x_um -| mv, v.y_um -| mv, v.x_um +| mv, v.y_um +| mv, 4u8);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> stamp_vias(g, b, net_id, c, hw, hv, i + 1),
+            false -> {}
+        }
+    }
+}
+
+machine encode_node(
+    layer: u32,
+    gx: i32,
+    gy: i32
+) -> u16 {
+    let cell: i32 = (gy *| GRID_MAX_W) +| gx;
+    let base: u32 = match layer == |pcb|::LAYER_BOTTOM {
+        true -> GRID_LAYER_CELLS,
+        false -> 0u32
+    };
+    let n: u32 = match cell >= 0 && (cell as u32) < GRID_LAYER_CELLS {
+        true -> base +| (cell as u32),
+        false -> 0u32
+    };
+    n as u16
+}
+
+machine node_is_blocked(
+    g: @RouterGrid,
+    layer: u32,
+    cell: u64
+) -> bool8 {
+    let blocked: bool8 = match cell < g.blocked_top.length {
+        true ->
+            match layer == |pcb|::LAYER_BOTTOM {
+                true -> g.blocked_bot[cell] != 0u8,
+                false -> g.blocked_top[cell] != 0u8
+            },
+        false -> true
+    };
+    blocked
+}
+
+machine bucket_push(
+    g: @mutable RouterGrid,
+    node: u16,
+    cost: u16
+) {
+    let idx: u64 = node as u64;
+    let b: u64 = ((cost as u32) % NUM_BUCKETS) as u64;
+    match idx < g.next_in_bucket.length && b < g.bucket_head.length {
+        true -> {
+            g.next_in_bucket[idx] = g.bucket_head[b];
+            g.bucket_head[b] = node;
+        },
+        false -> {}
+    };
+}
+
+// Check if an exact stub from (px, py) to grid point (gx*step, gy*step) on `layer` is clear
+// (direct or 2-segment Manhattan jog).
+machine stub_is_clear(
+    board: @|pcb|::Board,
+    px: i32,
+    py: i32,
+    tx: i32,
+    ty: i32,
+    layer: u32,
+    net_id: u32,
+    cfg: RouteConfig
+) -> bool8 {
+    let w: i32 = cfg.trace_width_um;
+    let c: i32 = cfg.clearance_um;
+    let straight: bool8 = (px == tx || py == ty) && seg_clear_for_net(board, px, py, tx, ty, w, layer, net_id, c);
+    let hv: bool8 = !straight && seg_clear_for_net(board, px, py, tx, py, w, layer, net_id, c) && seg_clear_for_net(board, tx, py, tx, ty, w, layer, net_id, c);
+    let vh: bool8 = !straight && !hv && seg_clear_for_net(board, px, py, px, ty, w, layer, net_id, c) && seg_clear_for_net(
+        board,
+        px,
+        ty,
+        tx,
+        ty,
+        w,
+        layer,
+        net_id,
+        c
+    );
+    straight || hv || vh
+}
+
+machine emit_stub(
+    board: @mutable |pcb|::Board,
+    px: i32,
+    py: i32,
+    tx: i32,
+    ty: i32,
+    layer: u32,
+    net_id: u32,
+    cfg: RouteConfig
+) -> bool8 {
+    let w: i32 = cfg.trace_width_um;
+    let c: i32 = cfg.clearance_um;
+    let straight: bool8 = (px == tx || py == ty) && seg_clear_for_net(board, px, py, tx, ty, w, layer, net_id, c);
+    let hv: bool8 = !straight && seg_clear_for_net(board, px, py, tx, py, w, layer, net_id, c) && seg_clear_for_net(board, tx, py, tx, ty, w, layer, net_id, c);
+    let ok: bool8 = match {
+        px == tx && py == ty -> true,
+        straight -> emit_seg(board, px, py, tx, ty, w, layer, net_id),
+        hv -> emit_seg(board, px, py, tx, py, w, layer, net_id) && emit_seg(board, tx, py, tx, ty, w, layer, net_id),
+        _ -> emit_seg(board, px, py, px, ty, w, layer, net_id) && emit_seg(board, px, ty, tx, ty, w, layer, net_id)
+    };
+    ok
+}
+
+// Seed source or target grid nodes within a 3x3 grid neighborhood around (px, py).
+machine seed_endpoint_nodes(
+    g: @mutable RouterGrid,
+    board: @|pcb|::Board,
+    px: i32,
+    py: i32,
+    layer: u32,
+    net_id: u32,
+    cfg: RouteConfig,
+    as_target: bool8
+) -> u32 {
+    let step: i32 = match g.step_um > 0 {
+        true -> g.step_um,
+        false -> 500
+    };
+    let cx: i32 = clamp_i32((px +| (step / 2)) / step, 0, g.nx -| 1);
+    let cy: i32 = clamp_i32((py +| (step / 2)) / step, 0, g.ny -| 1);
+    scan_ring(g, board, px, py, layer, net_id, cfg, as_target, cx, cy, 0u32, 0u32)
+
+    machine scan_ring(
+        g: @mutable RouterGrid,
+        b: @|pcb|::Board,
+        px: i32,
+        py: i32,
+        layer: u32,
+        net_id: u32,
+        cfg: RouteConfig,
+        as_target: bool8,
+        cx: i32,
+        cy: i32,
+        k: u32,
+        seeded: u32
+    ) -> u32
+        requires k <= 9u32
+        terminates by 9u32 - k
+    {
+        let active: bool8 = k < 9u32;
+        let dx: i32 = match k % 3u32 {
+            0u32 -> 0,
+            1u32 -> -1,
+            _ -> 1
+        };
+        let dy: i32 = match k / 3u32 {
+            0u32 -> 0,
+            1u32 -> -1,
+            _ -> 1
+        };
+        let gx: i32 = cx +| dx;
+        let gy: i32 = cy +| dy;
+        let in_grid: bool8 = active && gx >= 0 && gx < g.nx && gy >= 0 && gy < g.ny;
+        let cell: u64 = match in_grid {
+            true -> ((gy *| GRID_MAX_W) +| gx) as u64,
+            false -> 0u64
+        };
+        let clear_node: bool8 = in_grid && !node_is_blocked(g, layer, cell) && stub_is_clear(b, px, py, gx *| g.step_um, gy *| g.step_um, layer, net_id, cfg);
+        let next_seeded: u32 = match clear_node {
+            true -> {
+                let node: u16 = encode_node(layer, gx, gy);
+                let nidx: u64 = node as u64;
+                match nidx < g.dist.length {
+                    true -> {
+                        match as_target {
+                            true -> {
+                                g.target_mask[nidx] = 1u8;
+                            },
+                            false -> {
+                                match g.dist[nidx] == DIST_INF {
+                                    true -> {
+                                        g.dist[nidx] = 0u16;
+                                        g.parent[nidx] = NODE_NONE;
+                                        bucket_push(g, node, 0u16);
+                                    },
+                                    false -> {}
+                                };
+                            }
+                        };
+                    },
+                    false -> {}
+                };
+                seeded +| 1u32
+            },
+            false -> seeded
+        };
+        transition active {
+            true -> scan_ring(g, b, px, py, layer, net_id, cfg, as_target, cx, cy, k + 1u32, next_seeded),
+            false -> next_seeded
+        }
+    }
+}
+
+machine relax_neighbor(
+    g: @mutable RouterGrid,
+    cur_node: u16,
+    cur_dist: u16,
+    n_layer: u32,
+    ngx: i32,
+    ngy: i32,
+    edge_cost: u16
+) {
+    let in_grid: bool8 = ngx >= 0 && ngx < g.nx && ngy >= 0 && ngy < g.ny;
+    match in_grid {
+        true -> {
+            let cell: u64 = ((ngy *| GRID_MAX_W) +| ngx) as u64;
+            match !node_is_blocked(g, n_layer, cell) {
+                true -> {
+                    let nb: u16 = encode_node(n_layer, ngx, ngy);
+                    let nb_idx: u64 = nb as u64;
+                    let nd: u16 = cur_dist +| edge_cost;
+                    match nb_idx < g.dist.length && nd < g.dist[nb_idx] && nd < 60000u16 {
+                        true -> {
+                            g.dist[nb_idx] = nd;
+                            g.parent[nb_idx] = cur_node;
+                            bucket_push(g, nb, nd);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+// Run Dial's weighted 2-layer shortest-path search.
+// Returns the reached target node, or NODE_NONE if unreachable.
+machine run_wavefront(
+    g: @mutable RouterGrid
+) -> u16 {
+    step_bucket(g, 0u32, 0u32, 24000u32)
+
+    machine step_bucket(
+        g: @mutable RouterGrid,
+        cur_d: u32,
+        empty_run: u32,
+        fuel: u32
+    ) -> u16
+        terminates by fuel
+    {
+        let b: u64 = (cur_d % NUM_BUCKETS) as u64;
+        let head: u16 = g.bucket_head[b];
+        let done_empty: bool8 = fuel == 0u32 || empty_run >= NUM_BUCKETS;
+        let has_node: bool8 = !done_empty && head != NODE_NONE && (head as u64) < g.dist.length;
+
+        // Pop head if present.
+        let popped_hit: bool8 = match has_node {
+            true -> {
+                let hidx: u64 = head as u64;
+                g.bucket_head[b] = g.next_in_bucket[hidx];
+                g.next_in_bucket[hidx] = NODE_NONE;
+                let d: u16 = g.dist[hidx];
+                let stale: bool8 = (d as u32) != cur_d;
+                match stale {
+                    true -> false,
+                    false -> {
+                        let is_tgt: bool8 = g.target_mask[hidx] != 0u8;
+                        match !is_tgt {
+                            true -> {
+                                let layer: u32 = match (head as u32) >= GRID_LAYER_CELLS {
+                                    true -> |pcb|::LAYER_BOTTOM,
+                                    false -> |pcb|::LAYER_TOP
+                                };
+                                let cell_u32: u32 = match layer == |pcb|::LAYER_BOTTOM {
+                                    true -> (head as u32) -| GRID_LAYER_CELLS,
+                                    false -> head as u32
+                                };
+                                let gx: i32 = (cell_u32 as i32) % GRID_MAX_W;
+                                let gy: i32 = (cell_u32 as i32) / GRID_MAX_W;
+                                let cost_h: u16 = match layer == |pcb|::LAYER_TOP {
+                                    true -> COST_PREF,
+                                    false -> COST_NONPREF
+                                };
+                                let cost_v: u16 = match layer == |pcb|::LAYER_BOTTOM {
+                                    true -> COST_PREF,
+                                    false -> COST_NONPREF
+                                };
+                                relax_neighbor(g, head, d, layer, gx -| 1, gy, cost_h);
+                                relax_neighbor(g, head, d, layer, gx +| 1, gy, cost_h);
+                                relax_neighbor(g, head, d, layer, gx, gy -| 1, cost_v);
+                                relax_neighbor(g, head, d, layer, gx, gy +| 1, cost_v);
+                                let other_layer: u32 = match layer == |pcb|::LAYER_TOP {
+                                    true -> |pcb|::LAYER_BOTTOM,
+                                    false -> |pcb|::LAYER_TOP
+                                };
+                                let cidx: u64 = cell_u32 as u64;
+                                match cidx < g.blocked_via.length && g.blocked_via[cidx] == 0u8 {
+                                    true -> relax_neighbor(g, head, d, other_layer, gx, gy, COST_VIA),
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                        is_tgt
+                    }
+                }
+            },
+            false -> false
+        };
+
+        transition {
+            popped_hit -> head,
+            done_empty -> NODE_NONE,
+            has_node -> step_bucket(g, cur_d, 0u32, fuel - 1u32),
+            _ -> step_bucket(g, cur_d +| 1u32, empty_run +| 1u32, fuel - 1u32)
+        }
+    }
+}
+
+machine trace_back_path(
+    g: @RouterGrid,
+    end_node: u16,
+    buf: @mutable PathBuf
+) -> bool8 {
+    buf.count = 0u32;
+    walk(g, end_node, buf, MAX_PATH_NODES)
+
+    machine walk(
+        g: @RouterGrid,
+        cur: u16,
+        buf: @mutable PathBuf,
+        fuel: u32
+    ) -> bool8
+        terminates by fuel
+    {
+        let valid: bool8 = cur != NODE_NONE && (cur as u64) < g.parent.length && (buf.count as u64) < buf.nodes.length;
+        let next: u16 = match valid {
+            true -> {
+                buf.nodes[buf.count as u64] = cur;
+                buf.count = buf.count +| 1u32;
+                g.parent[cur as u64]
+            },
+            false -> NODE_NONE
+        };
+        transition {
+            !valid -> false,
+            next == NODE_NONE -> true,
+            fuel == 0u32 -> false,
+            _ -> walk(g, next, buf, fuel - 1u32)
+        }
+    }
+}
+
+// Decode a wavefront node into (layer, x_um, y_um).
+data DecodedNode [copy] {
+    layer: u32;
+    x_um: i32;
+    y_um: i32;
+}
+
+machine decode_node(
+    node: u16,
+    step_um: i32
+) -> DecodedNode {
+    let is_bot: bool8 = (node as u32) >= GRID_LAYER_CELLS;
+    let layer: u32 = match is_bot {
+        true -> |pcb|::LAYER_BOTTOM,
+        false -> |pcb|::LAYER_TOP
+    };
+    let cell: i32 = match is_bot {
+        true -> ((node as u32) -| GRID_LAYER_CELLS) as i32,
+        false -> node as i32
+    };
+    let gx: i32 = cell % GRID_MAX_W;
+    let gy: i32 = cell / GRID_MAX_W;
+    DecodedNode { layer: layer, x_um: gx *| step_um, y_um: gy *| step_um }
+}
+
+// Emit compressed collinear segments + vias from `buf` (stored target -> source).
+// Verifies every compressed segment and via with exact DRC clearance before adding.
+machine commit_compressed_path(
+    board: @mutable |pcb|::Board,
+    buf: @PathBuf,
+    step_um: i32,
+    ax: i32,
+    ay: i32,
+    la: u32,
+    bx: i32,
+    by: i32,
+    lb: u32,
+    net_id: u32,
+    cfg: RouteConfig
+) -> bool8 {
+    let saved_traces: u32 = board.trace_count;
+    let saved_vias: u32 = board.via_count;
+    let has_nodes: bool8 = buf.count > 0u32 && (buf.count as u64) <= buf.nodes.length;
+    let ok: bool8 = match has_nodes {
+        false -> false,
+        true -> {
+            let src_idx: u64 = (buf.count - 1u32) as u64;
+            let src_pt: DecodedNode = decode_node(buf.nodes[src_idx], step_um);
+            let dst_pt: DecodedNode = decode_node(buf.nodes[0], step_um);
+            let entry_ok: bool8 = emit_stub(board, ax, ay, src_pt.x_um, src_pt.y_um, la, net_id, cfg);
+            let body_ok: bool8 = match entry_ok {
+                true -> walk_compressed(board, buf, step_um, net_id, cfg, src_idx, src_pt.x_um, src_pt.y_um, src_pt.layer, src_pt.x_um, src_pt.y_um, 0u8),
+                false -> false
+            };
+            let exit_ok: bool8 = match body_ok {
+                true -> emit_stub(board, dst_pt.x_um, dst_pt.y_um, bx, by, lb, net_id, cfg),
+                false -> false
+            };
+            exit_ok
+        }
+    };
+    match !ok {
+        true -> {
+            board.trace_count = saved_traces;
+            board.via_count = saved_vias;
+        },
+        false -> {}
+    };
+    ok
+
+    // Walk backwards from src_idx down to 0, coalescing collinear runs on the same layer.
+    // dir: 0 = none, 1 = H, 2 = V.
+    machine walk_compressed(
+        b: @mutable |pcb|::Board,
+        buf: @PathBuf,
+        step_um: i32,
+        net_id: u32,
+        cfg: RouteConfig,
+        idx: u64,
+        run_x0: i32,
+        run_y0: i32,
+        run_layer: u32,
+        prev_x: i32,
+        prev_y: i32,
+        run_dir: u8
+    ) -> bool8
+        terminates by idx
+    {
+        let at_end: bool8 = idx == 0;
+        let flush_end: bool8 = match at_end {
+            true -> {
+                match run_x0 == prev_x && run_y0 == prev_y {
+                    true -> true,
+                    false ->
+                        seg_clear_for_net(b, run_x0, run_y0, prev_x, prev_y, cfg.trace_width_um, run_layer, net_id, cfg.clearance_um) && emit_seg(
+                            b,
+                            run_x0,
+                            run_y0,
+                            prev_x,
+                            prev_y,
+                            cfg.trace_width_um,
+                            run_layer,
+                            net_id
+                        )
+                }
+            },
+            false -> true
+        };
+        let next_idx: u64 = match !at_end {
+            true -> idx - 1,
+            false -> 0
+        };
+        let cur: DecodedNode = match !at_end && next_idx < buf.nodes.length {
+            true -> decode_node(buf.nodes[next_idx], step_um),
+            false -> DecodedNode { layer: run_layer, x_um: prev_x, y_um: prev_y }
+        };
+        let layer_chg: bool8 = !at_end && cur.layer != run_layer;
+        let step_dir: u8 = match {
+            cur.x_um != prev_x && cur.y_um == prev_y -> 1u8,
+            cur.y_um != prev_y && cur.x_um == prev_x -> 2u8,
+            _ -> 0u8
+        };
+        let turn: bool8 = !at_end && !layer_chg && run_dir != 0u8 && step_dir != run_dir;
+
+        let step_ok: bool8 = match {
+            at_end -> flush_end,
+            layer_chg -> {
+                let s_ok: bool8 = match run_x0 == prev_x && run_y0 == prev_y {
+                    true -> true,
+                    false ->
+                        seg_clear_for_net(b, run_x0, run_y0, prev_x, prev_y, cfg.trace_width_um, run_layer, net_id, cfg.clearance_um) && emit_seg(
+                            b,
+                            run_x0,
+                            run_y0,
+                            prev_x,
+                            prev_y,
+                            cfg.trace_width_um,
+                            run_layer,
+                            net_id
+                        )
+                };
+                let v_ok: bool8 = s_ok && via_clear_for_net(b, prev_x, prev_y, cfg.via_drill_um, cfg.via_annular_um, net_id, cfg.clearance_um)
+                    && |pcb|::add_via(b, |pcb|::Via { x_um: prev_x, y_um: prev_y, drill_um: cfg.via_drill_um, annular_um: cfg.via_annular_um, net_id: net_id });
+                v_ok
+            },
+            turn ->
+                seg_clear_for_net(b, run_x0, run_y0, prev_x, prev_y, cfg.trace_width_um, run_layer, net_id, cfg.clearance_um) && emit_seg(
+                    b,
+                    run_x0,
+                    run_y0,
+                    prev_x,
+                    prev_y,
+                    cfg.trace_width_um,
+                    run_layer,
+                    net_id
+                ),
+            _ -> true
+        };
+
+        let next_rx0: i32 = match layer_chg || turn {
+            true -> prev_x,
+            false -> run_x0
+        };
+        let next_ry0: i32 = match layer_chg || turn {
+            true -> prev_y,
+            false -> run_y0
+        };
+        let next_rl: u32 = cur.layer;
+        let next_dir: u8 = match layer_chg {
+            true -> 0u8,
+            false -> step_dir
+        };
+
+        transition {
+            at_end -> flush_end,
+            !step_ok -> false,
+            _ -> walk_compressed(b, buf, step_um, net_id, cfg, next_idx, next_rx0, next_ry0, next_rl, cur.x_um, cur.y_um, next_dir)
+        }
+    }
+}
+
+machine try_wavefront_route(
+    board: @mutable |pcb|::Board,
+    g: @mutable RouterGrid,
+    ax: i32,
+    ay: i32,
+    la: u32,
+    bx: i32,
+    by: i32,
+    lb: u32,
+    net_id: u32,
+    cfg: RouteConfig
+) -> bool8 {
+    grid_build_obstacles(g, board, net_id, cfg);
+    let n_src: u32 = seed_endpoint_nodes(g, board, ax, ay, la, net_id, cfg, false);
+    let n_tgt: u32 = seed_endpoint_nodes(g, board, bx, by, lb, net_id, cfg, true);
+    let ok: bool8 = match n_src > 0u32 && n_tgt > 0u32 {
+        false -> false,
+        true -> {
+            let reached: u16 = run_wavefront(g);
+            match reached == NODE_NONE {
+                true -> false,
+                false -> {
+                    mutable path: PathBuf;
+                    match trace_back_path(g, reached, @mutable path) {
+                        true -> commit_compressed_path(board, @path, g.step_um, ax, ay, la, bx, by, lb, net_id, cfg),
+                        false -> false
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+// Z-shape 3-segment detour fallback when direct L-shape and coarse grid wavefront are blocked.
+machine try_z_fallback(
+    board: @mutable |pcb|::Board,
+    ax: i32,
+    ay: i32,
+    la: u32,
+    bx: i32,
+    by: i32,
+    lb: u32,
+    net_id: u32,
+    cfg: RouteConfig
+) -> bool8 {
+    let step: i32 = max_i32(cfg.grid_um, 400);
+    let mid_x: i32 = (ax +| bx) / 2;
+    let mid_y: i32 = (ay +| by) / 2;
+    try_candidate(board, ax, ay, la, bx, by, lb, net_id, cfg, mid_x, mid_y, step, 0u32)
+
+    machine try_candidate(
+        b: @mutable |pcb|::Board,
+        ax: i32,
+        ay: i32,
+        la: u32,
+        bx: i32,
+        by: i32,
+        lb: u32,
+        net_id: u32,
+        cfg: RouteConfig,
+        mid_x: i32,
+        mid_y: i32,
+        step: i32,
+        k: u32
+    ) -> bool8
+        requires k <= 12u32
+        terminates by 12u32 - k
+    {
+        let active: bool8 = k < 12u32;
+        let offset_idx: i32 = match k % 6u32 {
+            0u32 -> 0,
+            1u32 -> 1,
+            2u32 -> -1,
+            3u32 -> 2,
+            4u32 -> -2,
+            _ -> 3
+        };
+        let is_vert_mid: bool8 = k < 6u32;
+        let w: i32 = cfg.trace_width_um;
+        let c: i32 = cfg.clearance_um;
+        let same_l: bool8 = la == lb;
+        let placed: bool8 = match active && same_l {
+            true ->
+                match is_vert_mid {
+                    true -> {
+                        let mx: i32 = mid_x +| (offset_idx *| step);
+                        let ok: bool8 = seg_clear_for_net(b, ax, ay, mx, ay, w, la, net_id, c) && seg_clear_for_net(b, mx, ay, mx, by, w, la, net_id, c)
+                            && seg_clear_for_net(b, mx, by, bx, by, w, la, net_id, c);
+                        match ok {
+                            true ->
+                                emit_seg(b, ax, ay, mx, ay, w, la, net_id) && emit_seg(b, mx, ay, mx, by, w, la, net_id) && emit_seg(
+                                    b,
+                                    mx,
+                                    by,
+                                    bx,
+                                    by,
+                                    w,
+                                    la,
+                                    net_id
+                                ),
+                            false -> false
+                        }
+                    },
+                    false -> {
+                        let my: i32 = mid_y +| (offset_idx *| step);
+                        let ok: bool8 = seg_clear_for_net(b, ax, ay, ax, my, w, la, net_id, c) && seg_clear_for_net(b, ax, my, bx, my, w, la, net_id, c)
+                            && seg_clear_for_net(b, bx, my, bx, by, w, la, net_id, c);
+                        match ok {
+                            true ->
+                                emit_seg(b, ax, ay, ax, my, w, la, net_id) && emit_seg(b, ax, my, bx, my, w, la, net_id) && emit_seg(
+                                    b,
+                                    bx,
+                                    my,
+                                    bx,
+                                    by,
+                                    w,
+                                    la,
+                                    net_id
+                                ),
+                            false -> false
+                        }
+                    }
+                },
+            false -> false
+        };
+        transition {
+            placed -> true,
+            !active -> false,
+            _ -> try_candidate(b, ax, ay, la, bx, by, lb, net_id, cfg, mid_x, mid_y, step, k + 1u32)
+        }
+    }
+}
+
+machine route_pad_pair(
+    board: @mutable |pcb|::Board,
+    g: @mutable RouterGrid,
+    idx_a: u32,
+    idx_b: u32,
+    net_id: u32,
+    cfg: RouteConfig
+) -> bool8 {
+    let ia: u64 = idx_a as u64;
+    let ib: u64 = idx_b as u64;
+    let ok: bool8 = match ia < board.pads.length && ib < board.pads.length {
+        false -> false,
+        true -> {
+            let pa: |pcb|::Pad = board.pads[ia];
+            let pb: |pcb|::Pad = board.pads[ib];
+            let l_ok: bool8 = try_direct_l_route(board, pa.x_um, pa.y_um, pa.layer, pb.x_um, pb.y_um, pb.layer, net_id, cfg);
+            match l_ok {
+                true -> true,
+                false -> {
+                    let wf_ok: bool8 = try_wavefront_route(board, g, pa.x_um, pa.y_um, pa.layer, pb.x_um, pb.y_um, pb.layer, net_id, cfg);
+                    match wf_ok {
+                        true -> true,
+                        false -> try_z_fallback(board, pa.x_um, pa.y_um, pa.layer, pb.x_um, pb.y_um, pb.layer, net_id, cfg)
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+// === Net Collection, Prim's MST, and Rip-up Reordering ===
+
+machine collect_pads_for_net(
+    board: @|pcb|::Board,
+    net_id: u32,
+    out: @mutable PadSet
+) {
+    out.count = 0u32;
+    scan(board, net_id, out, 0);
+
+    machine scan(
+        b: @|pcb|::Board,
+        net_id: u32,
+        out: @mutable PadSet,
+        i: u64
+    )
+        terminates by b.pads.length -| i
+    {
+        let active: bool8 = i < (b.pad_count as u64) && i < b.pads.length;
+        match active && b.pads[i].net_id == net_id && (out.count as u64) < out.indices.length {
+            true -> {
+                out.indices[out.count as u64] = i as u32;
+                out.count = out.count +| 1u32;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> scan(b, net_id, out, i + 1),
+            false -> {}
+        }
+    }
+}
+
+data MstEdge [copy] {
+    u_i: u64;
+    v_i: u64;
+    dist: i32;
+}
+
+// Route all pads in `pads` using Prim's Minimum Spanning Tree on Manhattan distance.
+machine route_net_mst(
+    board: @mutable |pcb|::Board,
+    g: @mutable RouterGrid,
+    pads: @PadSet,
+    net_id: u32,
+    cfg: RouteConfig
+) -> bool8 {
+    let n: u64 = pads.count as u64;
+    let result: bool8 = match n < 2 || n > pads.indices.length {
+        true -> true,
+        false -> {
+            mutable in_tree: [u8; 48];
+            in_tree[0] = 1u8;
+            prim_step(board, g, pads, @mutable in_tree[..], net_id, cfg, 1)
+        }
+    };
+    result
+
+    machine find_best_edge(
+        b: @|pcb|::Board,
+        pads: @PadSet,
+        in_tree: @[u8],
+        u_i: u64,
+        best: MstEdge
+    ) -> MstEdge
+        terminates by pads.indices.length -| u_i
+    {
+        let n: u64 = pads.count as u64;
+        let active: bool8 = u_i < n && u_i < pads.indices.length && u_i < in_tree.length;
+        let next_best: MstEdge = match active && in_tree[u_i] != 0u8 {
+            true -> scan_v(b, pads, in_tree, u_i, 0, best),
+            false -> best
+        };
+        transition active {
+            true -> find_best_edge(b, pads, in_tree, u_i + 1, next_best),
+            false -> best
+        }
+    }
+
+    machine scan_v(
+        b: @|pcb|::Board,
+        pads: @PadSet,
+        in_tree: @[u8],
+        u_i: u64,
+        v_i: u64,
+        best: MstEdge
+    ) -> MstEdge
+        terminates by pads.indices.length -| v_i
+    {
+        let n: u64 = pads.count as u64;
+        let active: bool8 = v_i < n && v_i < pads.indices.length && v_i < in_tree.length && u_i < pads.indices.length;
+        let cand: bool8 = active && in_tree[v_i] == 0u8;
+        let dist: i32 = match cand && (pads.indices[u_i] as u64) < b.pads.length && (pads.indices[v_i] as u64) < b.pads.length {
+            true -> {
+                let pa: |pcb|::Pad = b.pads[pads.indices[u_i] as u64];
+                let pb: |pcb|::Pad = b.pads[pads.indices[v_i] as u64];
+                abs_i32(pa.x_um -| pb.x_um) +| abs_i32(pa.y_um -| pb.y_um)
+            },
+            false -> 2147483647
+        };
+        let next_best: MstEdge = match cand && dist < best.dist {
+            true -> MstEdge { u_i: u_i, v_i: v_i, dist: dist },
+            false -> best
+        };
+        transition active {
+            true -> scan_v(b, pads, in_tree, u_i, v_i + 1, next_best),
+            false -> best
+        }
+    }
+
+    machine prim_step(
+        b: @mutable |pcb|::Board,
+        g: @mutable RouterGrid,
+        pads: @PadSet,
+        in_tree: @mutable [u8],
+        net_id: u32,
+        cfg: RouteConfig,
+        added: u64
+    ) -> bool8
+        terminates by pads.indices.length -| added
+    {
+        let n: u64 = pads.count as u64;
+        let active: bool8 = added < n && added < pads.indices.length;
+        let ok: bool8 = match active {
+            false -> true,
+            true -> {
+                let init_best: MstEdge = MstEdge { u_i: 0, v_i: 0, dist: 2147483647 };
+                let edge: MstEdge = find_best_edge(b, pads, @in_tree[..], 0, init_best);
+                match edge.u_i < pads.indices.length && edge.v_i < pads.indices.length && edge.v_i < in_tree.length && edge.u_i != edge.v_i {
+                    true -> {
+                        in_tree[edge.v_i] = 1u8;
+                        route_pad_pair(b, g, pads.indices[edge.u_i], pads.indices[edge.v_i], net_id, cfg)
+                    },
+                    false -> false
+                }
+            }
+        };
+        transition {
+            !active -> true,
+            !ok -> false,
+            _ -> prim_step(b, g, pads, in_tree, net_id, cfg, added + 1)
+        }
+    }
+}
+
+machine collect_and_sort_nets(
+    board: @|pcb|::Board,
+    order: @mutable NetOrder
+) {
+    order.count = 0u32;
+    scan_pads(board, order, 0);
+    score_all(board, order, 0);
+    sort_outer(order, 0);
+
+    machine has_net(
+        order: @NetOrder,
+        net_id: u32,
+        i: u64
+    ) -> bool8
+        terminates by order.ids.length -| i
+    {
+        let active: bool8 = i < (order.count as u64) && i < order.ids.length;
+        let hit: bool8 = active && order.ids[i] == net_id;
+        transition {
+            hit -> true,
+            !active -> false,
+            _ -> has_net(order, net_id, i + 1)
+        }
+    }
+
+    machine scan_pads(
+        b: @|pcb|::Board,
+        order: @mutable NetOrder,
+        i: u64
+    )
+        terminates by b.pads.length -| i
+    {
+        let active: bool8 = i < (b.pad_count as u64) && i < b.pads.length;
+        match active {
+            true -> {
+                let nid: u32 = b.pads[i].net_id;
+                match nid != 0u32 && !has_net(order, nid, 0) && (order.count as u64) < order.ids.length {
+                    true -> {
+                        order.ids[order.count as u64] = nid;
+                        order.count = order.count +| 1u32;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> scan_pads(b, order, i + 1),
+            false -> {}
+        }
+    }
+
+    machine net_bbox_perimeter(
+        b: @|pcb|::Board,
+        nid: u32
+    ) -> i32 {
+        scan(b, nid, 0, 2147483647, -2147483647, 2147483647, -2147483647, 0u32)
+
+        machine scan(
+            b: @|pcb|::Board,
+            nid: u32,
+            i: u64,
+            min_x: i32,
+            max_x: i32,
+            min_y: i32,
+            max_y: i32,
+            cnt: u32
+        ) -> i32
+            terminates by b.pads.length -| i
+        {
+            let active: bool8 = i < (b.pad_count as u64) && i < b.pads.length;
+            let hit: bool8 = active && b.pads[i].net_id == nid;
+            let nx0: i32 = match hit {
+                true -> min_i32(min_x, b.pads[i].x_um),
+                false -> min_x
+            };
+            let nx1: i32 = match hit {
+                true -> max_i32(max_x, b.pads[i].x_um),
+                false -> max_x
+            };
+            let ny0: i32 = match hit {
+                true -> min_i32(min_y, b.pads[i].y_um),
+                false -> min_y
+            };
+            let ny1: i32 = match hit {
+                true -> max_i32(max_y, b.pads[i].y_um),
+                false -> max_y
+            };
+            let ncnt: u32 = match hit {
+                true -> cnt +| 1u32,
+                false -> cnt
+            };
+            let perim: i32 = match ncnt < 2u32 {
+                true -> 0,
+                false -> (nx1 -| nx0) +| (ny1 -| ny0)
+            };
+            transition active {
+                true -> scan(b, nid, i + 1, nx0, nx1, ny0, ny1, ncnt),
+                false -> perim
+            }
+        }
+    }
+
+    machine score_all(
+        b: @|pcb|::Board,
+        order: @mutable NetOrder,
+        i: u64
+    )
+        terminates by order.ids.length -| i
+    {
+        let active: bool8 = i < (order.count as u64) && i < order.ids.length;
+        match active {
+            true -> {
+                // Prioritize inner-plane zone nets FIRST (score -1) so their via fanouts land cleanly,
+                // then shorter Manhattan-perimeter nets before longer nets.
+                let zidx: u64 = find_zone_for_net(b, order.ids[i]);
+                order.score[i] = match zidx < b.zones.length {
+                    true -> -1,
+                    false -> net_bbox_perimeter(b, order.ids[i])
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> score_all(b, order, i + 1),
+            false -> {}
+        }
+    }
+
+    machine sort_outer(
+        order: @mutable NetOrder,
+        i: u64
+    )
+        terminates by order.ids.length -| i
+    {
+        let active: bool8 = i < (order.count as u64) && i < order.ids.length;
+        match active {
+            true -> sort_inner(order, i, i + 1),
+            false -> {}
+        };
+        transition active {
+            true -> sort_outer(order, i + 1),
+            false -> {}
+        }
+    }
+
+    machine sort_inner(
+        order: @mutable NetOrder,
+        i: u64,
+        j: u64
+    )
+        terminates by order.ids.length -| j
+    {
+        let active: bool8 = i < order.ids.length && j < (order.count as u64) && j < order.ids.length;
+        match active && order.score[j] < order.score[i] {
+            true -> {
+                let tid: u32 = order.ids[i];
+                let tsc: i32 = order.score[i];
+                order.ids[i] = order.ids[j];
+                order.score[i] = order.score[j];
+                order.ids[j] = tid;
+                order.score[j] = tsc;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> sort_inner(order, i, j + 1),
+            false -> {}
+        }
+    }
+}
+
+machine promote_net_to_front(
+    order: @mutable NetOrder,
+    idx: u64
+) {
+    match idx > 0 && idx < (order.count as u64) && idx < order.ids.length {
+        true -> {
+            let nid: u32 = order.ids[idx];
+            let sc: i32 = order.score[idx];
+            shift_down(order, idx);
+            order.ids[0] = nid;
+            order.score[0] = sc;
+        },
+        false -> {}
+    };
+
+    machine shift_down(
+        order: @mutable NetOrder,
+        k: u64
+    )
+        terminates by k
+    {
+        let active: bool8 = k > 0 && k < order.ids.length;
+        match active {
+            true -> {
+                order.ids[k] = order.ids[k - 1];
+                order.score[k] = order.score[k - 1];
+            },
+            false -> {}
+        };
+        transition active {
+            true -> shift_down(order, k - 1),
+            false -> {}
+        }
+    }
+}
+
+// Run one complete routing pass over `order`. Returns index of first failed net,
+// or order.ids.length if every net routed successfully.
+machine run_route_pass(
+    board: @mutable |pcb|::Board,
+    g: @mutable RouterGrid,
+    order: @NetOrder,
+    cfg: RouteConfig,
+    i: u64,
+    first_fail: u64
+) -> u64
+    terminates by order.ids.length -| i
+{
+    let active: bool8 = i < (order.count as u64) && i < order.ids.length;
+    let next_fail: u64 = match active {
+        false -> first_fail,
+        true -> {
+            let nid: u32 = order.ids[i];
+            mutable pads: PadSet;
+            collect_pads_for_net(board, nid, @mutable pads);
+            let ok: bool8 = match pads.count < 2u32 {
+                true -> true,
+                false -> {
+                    let zidx: u64 = find_zone_for_net(board, nid);
+                    match zidx < board.zones.length {
+                        true -> route_net_via_zone(board, @pads, board.zones[zidx], cfg),
+                        false -> route_net_mst(board, g, @pads, nid, cfg)
+                    }
+                }
+            };
+            match !ok && first_fail >= order.ids.length {
+                true -> i,
+                false -> first_fail
+            }
+        }
+    };
+    transition active {
+        true -> run_route_pass(board, g, order, cfg, i + 1, next_fail),
+        false -> next_fail
+    }
+}
+
+// Deterministically auto-route all multi-pad nets on a 2-layer or 4-layer board.
+// Connects nets with CopperZone planes via direct plane fanout vias, routes remaining
+// nets via Prim's MST + direct L-shape + 2-layer Dial's Lee wavefront + Z-fallback,
+// and verifies the resulting board with full DRC and connectivity checks.
+public machine route_board(
+    board: @mutable |pcb|::Board,
+    cfg: RouteConfig
+) -> RouteReport {
+    let orig_traces: u32 = board.trace_count;
+    let orig_vias: u32 = board.via_count;
+
+    mutable eff_cfg: RouteConfig = cfg;
+    eff_cfg.trace_width_um = max_i32(cfg.trace_width_um, board.outline.min_trace_um);
+    eff_cfg.clearance_um = max_i32(cfg.clearance_um, board.outline.min_clearance_um);
+
+    mutable order: NetOrder;
+    collect_and_sort_nets(board, @mutable order);
+    mutable grid: RouterGrid;
+
+    let max_tries: u32 = eff_cfg.max_ripups +| 1u32;
+    attempt_loop(board, @mutable grid, @mutable order, eff_cfg, orig_traces, orig_vias, max_tries);
+
+    let conn_rep: |conn|::ConnectivityReport = |conn|::check_connectivity(board);
+    let drc_rep: |drc|::DrcReport = |drc|::check_board(board);
+
+    RouteReport {
+        nets_total: conn_rep.total_nets,
+        nets_routed: conn_rep.routed_nets,
+        traces_added: board.trace_count -| orig_traces,
+        vias_added: board.via_count -| orig_vias,
+        all_connected: conn_rep.passed && conn_rep.open_net_count == 0u32 && conn_rep.short_count == 0u32,
+        drc_clean: drc_rep.passed && drc_rep.violation_count == 0u32
+    }
+
+    machine attempt_loop(
+        b: @mutable |pcb|::Board,
+        g: @mutable RouterGrid,
+        order: @mutable NetOrder,
+        cfg: RouteConfig,
+        orig_traces: u32,
+        orig_vias: u32,
+        rem_tries: u32
+    )
+        terminates by rem_tries
+    {
+        let active: bool8 = rem_tries > 0u32;
+        let fail_idx: u64 = match active {
+            true -> run_route_pass(b, g, order, cfg, 0, order.ids.length),
+            false -> order.ids.length
+        };
+        let need_retry: bool8 = active && fail_idx < order.ids.length && rem_tries > 1u32;
+        match need_retry {
+            true -> {
+                b.trace_count = orig_traces;
+                b.via_count = orig_vias;
+                b.overflow = false;
+                promote_net_to_front(order, fail_idx);
+            },
+            false -> {}
+        };
+        transition need_retry {
+            true -> attempt_loop(b, g, order, cfg, orig_traces, orig_vias, rem_tries - 1u32),
+            false -> {}
+        }
+    }
+}

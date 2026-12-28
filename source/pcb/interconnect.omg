@@ -1,0 +1,246 @@
+// Cross-board interconnect and mating verifier for multi-board assemblies
+// (e.g., Mainboard <-> 32-pin Cartridge PCB, Mainboard <-> Display FPC ribbon,
+// Mainboard <-> Battery/Audio sub-board). Zero heap allocation.
+use board.omg as pcb;
+use connectivity.omg as conn;
+use drc.omg;
+
+public const LINK_CARD_EDGE: u32 = 1u32;
+public const LINK_FPC_RIBBON: u32 = 2u32;
+public const LINK_WIRE_HARNESS: u32 = 3u32;
+
+public const MAX_LINK_PINS: u32 = 40u32;
+public const VOLTAGE_TOLERANCE_MV: i32 = 200;
+
+public data PinMate [copy] {
+    pin_a: u32;
+    net_a: u32;
+    mv_a: i32;
+    pin_b: u32;
+    net_b: u32;
+    mv_b: i32;
+}
+
+public data BoardLink [copy] {
+    board_a: u32;
+    fp_a_id: u32;
+    board_b: u32;
+    fp_b_id: u32;
+    kind: u32;
+    pins: [PinMate; 40];
+    pin_count: u32;
+}
+
+public data InterconnectReport [copy] {
+    passed: bool8;
+    links_checked: u32;
+    pins_verified: u32;
+    missing_pins: u32;
+    voltage_mismatches: u32;
+    unconnected_nets: u32;
+}
+
+machine abs_i32(
+    v: i32
+) -> i32 {
+    transition v < 0 {
+        true -> 0 -| v,
+        false -> v
+    }
+}
+
+public machine add_pin_mate(
+    link: @mutable BoardLink,
+    mate: PinMate
+) -> bool8 {
+    let idx: u64 = link.pin_count as u64;
+    let ok: bool8 = idx < link.pins.length;
+    match ok {
+        true -> {
+            link.pins[idx] = mate;
+            link.pin_count = link.pin_count +| 1u32;
+        },
+        false -> {}
+    };
+    ok
+}
+
+machine has_footprint_id(
+    board: @|pcb|::Board,
+    fp_id: u32
+) -> bool8 {
+    scan(board, fp_id, 0)
+
+    machine scan(
+        b: @|pcb|::Board,
+        fp_id: u32,
+        i: u64
+    ) -> bool8
+        terminates by b.footprints.length -| i
+    {
+        let count: u64 = b.footprint_count as u64;
+        let active: bool8 = i < count && i < b.footprints.length;
+        let hit: bool8 = active && b.footprints[i].id == fp_id;
+        transition {
+            hit -> true,
+            !active -> false,
+            _ -> scan(b, fp_id, i + 1)
+        }
+    }
+}
+
+data PadLookup [copy] {
+    found: bool8;
+    net_id: u32;
+}
+
+machine find_fp_pin(
+    board: @|pcb|::Board,
+    fp_id: u32,
+    pin: u32
+) -> PadLookup {
+    scan(board, fp_id, pin, 0)
+
+    machine scan(
+        b: @|pcb|::Board,
+        fp_id: u32,
+        pin: u32,
+        i: u64
+    ) -> PadLookup
+        terminates by b.pads.length -| i
+    {
+        let count: u64 = b.pad_count as u64;
+        let active: bool8 = i < count && i < b.pads.length;
+        let hit: bool8 = active && b.pads[i].footprint_id == fp_id && b.pads[i].pin == pin;
+        transition {
+            hit -> PadLookup { found: true, net_id: b.pads[i].net_id },
+            !active -> PadLookup { found: false, net_id: 0u32 },
+            _ -> scan(b, fp_id, pin, i + 1)
+        }
+    }
+}
+
+machine check_link_pins(
+    board_a: @|pcb|::Board,
+    board_b: @|pcb|::Board,
+    link: @BoardLink,
+    report: @mutable InterconnectReport,
+    i: u64
+)
+    terminates by link.pins.length -| i
+{
+    let count: u64 = link.pin_count as u64;
+    let active: bool8 = i < count && i < link.pins.length;
+    match active {
+        true -> {
+            let m: PinMate = link.pins[i];
+            let pa: PadLookup = find_fp_pin(board_a, link.fp_a_id, m.pin_a);
+            let pb: PadLookup = find_fp_pin(board_b, link.fp_b_id, m.pin_b);
+
+            let miss_a: u32 = match pa.found {
+                true -> 0u32,
+                false -> 1u32
+            };
+            let miss_b: u32 = match pb.found {
+                true -> 0u32,
+                false -> 1u32
+            };
+            report.missing_pins = report.missing_pins +| miss_a +| miss_b;
+
+            let net_a_ok: bool8 = pa.found && pa.net_id != 0u32 && pa.net_id == m.net_a;
+            let net_b_ok: bool8 = pb.found && pb.net_id != 0u32 && pb.net_id == m.net_b;
+            let net_err_a: u32 = match pa.found && !net_a_ok {
+                true -> 1u32,
+                false -> 0u32
+            };
+            let net_err_b: u32 = match pb.found && !net_b_ok {
+                true -> 1u32,
+                false -> 0u32
+            };
+            report.unconnected_nets = report.unconnected_nets +| net_err_a +| net_err_b;
+
+            let dv: i32 = abs_i32(m.mv_a -| m.mv_b);
+            let v_ok: bool8 = dv <= VOLTAGE_TOLERANCE_MV;
+            match !v_ok {
+                true -> {
+                    report.voltage_mismatches = report.voltage_mismatches +| 1u32;
+                },
+                false -> {}
+            };
+
+            match pa.found && pb.found && net_a_ok && net_b_ok && v_ok {
+                true -> {
+                    report.pins_verified = report.pins_verified +| 1u32;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> check_link_pins(board_a, board_b, link, report, i + 1),
+        false -> {}
+    }
+}
+
+// Verify a physical/electrical interconnect link between board_a (fp_a_id) and board_b (fp_b_id).
+// Checks:
+//   1. Both boards pass individual DRC and copper connectivity (0 opens, 0 shorts).
+//   2. Both mating footprints exist and every mated pin exists on its respective board.
+//   3. Net assignments match on both connectors.
+//   4. Rail/signal voltages agree within VOLTAGE_TOLERANCE_MV (<= 200 mV).
+public machine verify_board_link(
+    board_a: @|pcb|::Board,
+    board_b: @|pcb|::Board,
+    link: @BoardLink
+) -> InterconnectReport {
+    mutable report: InterconnectReport = InterconnectReport {
+        passed: false,
+        links_checked: 1u32,
+        pins_verified: 0u32,
+        missing_pins: 0u32,
+        voltage_mismatches: 0u32,
+        unconnected_nets: 0u32
+    };
+
+    let drc_a: |drc|::DrcReport = |drc|::check_board(board_a);
+    let drc_b: |drc|::DrcReport = |drc|::check_board(board_b);
+    let conn_a: |conn|::ConnectivityReport = |conn|::check_connectivity(board_a);
+    let conn_b: |conn|::ConnectivityReport = |conn|::check_connectivity(board_b);
+
+    report.unconnected_nets = conn_a.open_net_count +| conn_b.open_net_count;
+
+    let kind_ok: bool8 = link.kind == LINK_CARD_EDGE || link.kind == LINK_FPC_RIBBON || link.kind == LINK_WIRE_HARNESS;
+    let fp_a_ok: bool8 = has_footprint_id(board_a, link.fp_a_id);
+    let fp_b_ok: bool8 = has_footprint_id(board_b, link.fp_b_id);
+    let count_ok: bool8 = link.pin_count > 0u32 && (link.pin_count as u64) <= link.pins.length;
+
+    check_link_pins(board_a, board_b, link, @mutable report, 0);
+
+    report.passed = drc_a.passed && drc_b.passed && conn_a.passed && conn_b.passed && kind_ok && fp_a_ok && fp_b_ok && count_ok && report.missing_pins == 0u32
+        && report.voltage_mismatches == 0u32 && report.unconnected_nets == 0u32;
+    report
+}
+
+// Reference BoardLink mating handheld_pcb()'s J2 cartridge slot (fp_id=6)
+// to cartridge_pcb()'s 32-pin ENIG card-edge connector EDGE1 (fp_id=1).
+// All signal and power pins share the 3.3 V GBA cartridge voltage domain.
+public machine agb_cartridge_link(
+) -> BoardLink {
+    mutable link: BoardLink;
+    link.board_a = 1u32;
+    link.fp_a_id = 6u32; // J2 on handheld_pcb()
+    link.board_b = 2u32;
+    link.fp_b_id = 1u32; // EDGE1 on cartridge_pcb()
+    link.kind = LINK_CARD_EDGE;
+
+    // J2.1 (VDD33, net 3, 3.3V) <-> EDGE1.1 (VDD, net 1, 3.3V)
+    _ = add_pin_mate(@mutable link, PinMate { pin_a: 1u32, net_a: 3u32, mv_a: 3300, pin_b: 1u32, net_b: 1u32, mv_b: 3300 });
+    // J2.2 (ROM_AD, net 19, 3.3V) <-> EDGE1.6 (AD0_7, net 6, 3.3V)
+    _ = add_pin_mate(@mutable link, PinMate { pin_a: 2u32, net_a: 19u32, mv_a: 3300, pin_b: 6u32, net_b: 6u32, mv_b: 3300 });
+    // J2.3 (ROM_CS_N, net 20, 3.3V) <-> EDGE1.5 (CS_N, net 5, 3.3V)
+    _ = add_pin_mate(@mutable link, PinMate { pin_a: 3u32, net_a: 20u32, mv_a: 3300, pin_b: 5u32, net_b: 5u32, mv_b: 3300 });
+    // J2.4 (GND, net 4, 0V) <-> EDGE1.32 (GND, net 11, 0V)
+    _ = add_pin_mate(@mutable link, PinMate { pin_a: 4u32, net_a: 4u32, mv_a: 0, pin_b: 32u32, net_b: 11u32, mv_b: 0 });
+    link
+}

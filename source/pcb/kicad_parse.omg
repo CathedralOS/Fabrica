@@ -1,0 +1,2749 @@
+// Pure-Omega KiCad 8 (.kicad_pcb) S-expression parser & round-trip loader (2-layer & 4-layer + copper zones).
+// Zero heap allocation, zero floating point; converts decimal mm -> integer um.
+use {omega}/language/core/collections/slice.omg;
+use board.omg as pcb;
+
+public const KICAD_OK: u32 = 0u32;
+public const KICAD_ERR_SYNTAX: u32 = 1u32;
+public const KICAD_ERR_OVERFLOW: u32 = 2u32;
+public const KICAD_ERR_INVALID_NUMBER: u32 = 3u32;
+public const KICAD_ERR_NO_OUTLINE: u32 = 4u32;
+
+public data KicadParseReport [copy] {
+    ok: bool8;
+    nets_parsed: u32;
+    footprints_parsed: u32;
+    pads_parsed: u32;
+    traces_parsed: u32;
+    vias_parsed: u32;
+    error_code: u32;
+}
+
+data TokSpan [copy] {
+    start: u64;
+    end: u64;
+    next_pos: u64;
+    ok: bool8;
+}
+
+data NumResult [copy] {
+    value: i32;
+    ok: bool8;
+}
+
+data U32Result [copy] {
+    value: u32;
+    ok: bool8;
+}
+
+data SkipResult [copy] {
+    pos: u64;
+    ok: bool8;
+}
+
+data EdgeSeg [copy] {
+    x0: i32;
+    y0: i32;
+    x1: i32;
+    y1: i32;
+}
+
+data OutlineAcc [copy] {
+    has_edge: bool8;
+    min_x: i32;
+    min_y: i32;
+    max_x: i32;
+    max_y: i32;
+    segs: [EdgeSeg; 32];
+    seg_count: u32;
+}
+
+data StagedPad [copy] {
+    dx_um: i32;
+    dy_um: i32;
+    w_um: i32;
+    h_um: i32;
+    drill_um: i32;
+    layer_mask: u32; // bit 0 = F.Cu, bit 1 = B.Cu
+    net_id: u32;
+    pin: u32;
+    is_npth: bool8;
+    is_tht: bool8;
+}
+
+data StagedFootprint {
+    kind: u32;
+    x_um: i32;
+    y_um: i32;
+    rot_mdeg: i32;
+    layer: u32;
+    ref_des: |pcb|::Label;
+    has_crtyd: bool8;
+    crtyd_min_x: i32;
+    crtyd_min_y: i32;
+    crtyd_max_x: i32;
+    crtyd_max_y: i32;
+    pads: [StagedPad; 64];
+    pad_count: u32;
+    pad_overflow: bool8;
+}
+
+data ParseState {
+    pos: u64;
+    error_code: u32;
+    outline: OutlineAcc;
+    report: KicadParseReport;
+    next_fp_id: u32;
+}
+
+machine is_ws(
+    b: u8
+) -> bool8 {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+machine skip_ws(
+    src: @[u8],
+    pos: u64
+) -> u64
+    terminates by src.length -| pos
+{
+    let more: bool8 = pos < src.length && is_ws(src[pos]);
+    transition more {
+        true -> skip_ws(src, pos + 1),
+        false -> pos
+    }
+}
+
+machine read_atom(
+    src: @[u8],
+    start_pos: u64
+) -> TokSpan {
+    let p: u64 = skip_ws(src, start_pos);
+    let result: TokSpan = match p >= src.length {
+        true -> TokSpan { start: p, end: p, next_pos: p, ok: false },
+        false -> {
+            let b: u8 = src[p];
+            match {
+                b == 40u8 || b == 41u8 -> TokSpan { start: p, end: p, next_pos: p, ok: false },
+                b == 34u8 -> scan_quoted(src, p + 1, p + 1, false),
+                _ -> scan_bare(src, p, p)
+            }
+        }
+    };
+    result
+
+    machine scan_quoted(
+        src: @[u8],
+        start: u64,
+        cur: u64,
+        escaped: bool8
+    ) -> TokSpan
+        terminates by src.length -| cur
+    {
+        let at_eof: bool8 = cur >= src.length;
+        let done: bool8 = !at_eof && !escaped && src[cur] == 34u8;
+        let next_esc: bool8 = !at_eof && !escaped && src[cur] == 92u8;
+        transition {
+            at_eof -> TokSpan { start: start, end: cur, next_pos: cur, ok: false },
+            done -> TokSpan { start: start, end: cur, next_pos: cur + 1, ok: true },
+            _ -> scan_quoted(src, start, cur + 1, next_esc)
+        }
+    }
+
+    machine scan_bare(
+        src: @[u8],
+        start: u64,
+        cur: u64
+    ) -> TokSpan
+        terminates by src.length -| cur
+    {
+        let more: bool8 = cur < src.length && !is_ws(src[cur]) && src[cur] != 40u8 && src[cur] != 41u8 && src[cur] != 34u8;
+        transition more {
+            true -> scan_bare(src, start, cur + 1),
+            false -> TokSpan { start: start, end: cur, next_pos: cur, ok: cur > start }
+        }
+    }
+}
+
+machine span_eq(
+    src: @[u8],
+    sp: TokSpan,
+    lit: @[u8]
+) -> bool8 {
+    sp.ok && sp.start <= sp.end && sp.end <= src.length && |slice|::bytes_equal(@src[sp.start..sp.end], lit)
+}
+
+machine span_contains(
+    src: @[u8],
+    sp: TokSpan,
+    needle: @[u8]
+) -> bool8 {
+    let ok: bool8 = sp.ok && sp.start <= sp.end && sp.end <= src.length;
+    let hit: bool8 = match ok {
+        true -> {
+            let hay: @[u8] = @src[sp.start..sp.end];
+            match needle.length <= hay.length {
+                true -> scan(hay, needle, 0),
+                false -> false
+            }
+        },
+        false -> false
+    };
+    hit
+
+    machine scan(
+        hay: @[u8],
+        needle: @[u8],
+        i: u64
+    ) -> bool8
+        requires needle.length <= hay.length
+        terminates by hay.length -| i
+    {
+        let limit: u64 = hay.length - needle.length;
+        let matched: bool8 = match i <= limit {
+            true -> |slice|::bytes_equal(@hay[i..(i + needle.length)], needle),
+            false -> false
+        };
+        transition {
+            matched -> true,
+            i >= limit -> false,
+            _ -> scan(hay, needle, i + 1)
+        }
+    }
+}
+
+// Skip from just after an opening '(' to just after its matching ')'.
+machine skip_rest_of_list(
+    src: @[u8],
+    pos: u64
+) -> SkipResult {
+    scan(src, pos, 1u32, false, false)
+
+    machine scan(
+        src: @[u8],
+        cur: u64,
+        depth: u32,
+        in_str: bool8,
+        escaped: bool8
+    ) -> SkipResult
+        terminates by src.length -| cur
+    {
+        let at_eof: bool8 = cur >= src.length;
+        let b: u8 = match at_eof {
+            true -> 0u8,
+            false -> src[cur]
+        };
+        let next_in_str: bool8 = match {
+            in_str && escaped -> true,
+            in_str && b == 34u8 -> false,
+            in_str -> true,
+            b == 34u8 -> true,
+            _ -> false
+        };
+        let next_esc: bool8 = in_str && !escaped && b == 92u8;
+        let next_depth: u32 = match {
+            in_str -> depth,
+            b == 40u8 -> depth +| 1u32,
+            b == 41u8 -> depth -| 1u32,
+            _ -> depth
+        };
+        let finished: bool8 = !at_eof && !in_str && b == 41u8 && depth == 1u32;
+        transition {
+            finished -> SkipResult { pos: cur + 1, ok: true },
+            at_eof -> SkipResult { pos: cur, ok: false },
+            _ -> scan(src, cur + 1, next_depth, next_in_str, next_esc)
+        }
+    }
+}
+
+// Skip one complete S-expression (either an atom or a balanced '(...)' list).
+machine skip_sexp(
+    src: @[u8],
+    start_pos: u64
+) -> SkipResult {
+    let p: u64 = skip_ws(src, start_pos);
+    let res: SkipResult = match {
+        p >= src.length -> SkipResult { pos: p, ok: false },
+        src[p] == 40u8 -> skip_rest_of_list(src, p + 1),
+        src[p] == 41u8 -> SkipResult { pos: p, ok: false },
+        _ -> {
+            let tok: TokSpan = read_atom(src, p);
+            SkipResult { pos: tok.next_pos, ok: tok.ok }
+        }
+    };
+    res
+}
+
+// Parse decimal millimetres (e.g. "-3.25", "12.5", "100") to integer micrometres.
+machine parse_mm_to_um(
+    src: @[u8],
+    sp: TokSpan
+) -> NumResult {
+    let valid_span: bool8 = sp.ok && sp.start < sp.end && sp.end <= src.length;
+    let out: NumResult = match valid_span {
+        false -> NumResult { value: 0, ok: false },
+        true -> {
+            let b0: u8 = src[sp.start];
+            let neg: bool8 = b0 == 45u8;
+            let has_sign: bool8 = neg || b0 == 43u8;
+            let idx0: u64 = match has_sign {
+                true -> sp.start + 1,
+                false -> sp.start
+            };
+            parse_digits(src, idx0, sp.end, neg, 0, 0, 0u32, false, false, false)
+        }
+    };
+    out
+
+    machine parse_digits(
+        src: @[u8],
+        cur: u64,
+        end: u64,
+        neg: bool8,
+        whole: i64,
+        frac: i64,
+        frac_digits: u32,
+        seen_dot: bool8,
+        seen_digit: bool8,
+        round_up: bool8
+    ) -> NumResult
+        terminates by end -| cur
+    {
+        let at_end: bool8 = cur >= end || cur >= src.length;
+        let b: u8 = match at_end {
+            true -> 0u8,
+            false -> src[cur]
+        };
+        let is_dot: bool8 = !at_end && b == 46u8;
+        let is_dig: bool8 = !at_end && b >= 48u8 && b <= 57u8;
+        let bad_char: bool8 = !at_end && !is_dig && !(is_dot && !seen_dot);
+        let d: i64 = match is_dig {
+            true -> (b - 48u8) as i64,
+            false -> 0
+        };
+        let next_whole: i64 = match is_dig && !seen_dot {
+            true -> whole *| 10 +| d,
+            false -> whole
+        };
+        let next_frac: i64 = match is_dig && seen_dot && frac_digits < 3u32 {
+            true -> frac *| 10 +| d,
+            false -> frac
+        };
+        let next_fdig: u32 = match is_dig && seen_dot && frac_digits < 4u32 {
+            true -> frac_digits +| 1u32,
+            false -> frac_digits
+        };
+        let next_round: bool8 = match is_dig && seen_dot && frac_digits == 3u32 {
+            true -> d >= 5,
+            false -> round_up
+        };
+        let scaled_frac: i64 = match {
+            frac_digits == 0u32 -> 0,
+            frac_digits == 1u32 -> frac *| 100,
+            frac_digits == 2u32 -> frac *| 10,
+            _ -> frac
+        };
+        let mag: i64 = whole *| 1000 +| scaled_frac +| (
+            match round_up {
+                true -> 1,
+                false -> 0
+            }
+        );
+        let signed: i64 = match neg {
+            true -> 0 -| mag,
+            false -> mag
+        };
+        let in_range: bool8 = signed >= -1000000000 && signed <= 1000000000;
+        let val_i32: i32 = match in_range {
+            true -> signed as i32,
+            false -> 0
+        };
+        transition {
+            bad_char -> NumResult { value: 0, ok: false },
+            at_end -> NumResult { value: val_i32, ok: seen_digit && in_range },
+            _ -> parse_digits(src, cur + 1, end, neg, next_whole, next_frac, next_fdig, seen_dot || is_dot, seen_digit || is_dig, next_round)
+        }
+    }
+}
+
+machine parse_u32(
+    src: @[u8],
+    sp: TokSpan
+) -> U32Result {
+    let valid_span: bool8 = sp.ok && sp.start < sp.end && sp.end <= src.length;
+    transition valid_span {
+        false -> U32Result { value: 0u32, ok: false },
+        true -> scan(src, sp.start, sp.end, 0u64)
+    }
+
+    machine scan(
+        src: @[u8],
+        cur: u64,
+        end: u64,
+        acc: u64
+    ) -> U32Result
+        terminates by end -| cur
+    {
+        let at_end: bool8 = cur >= end || cur >= src.length;
+        let b: u8 = match at_end {
+            true -> 0u8,
+            false -> src[cur]
+        };
+        let is_dig: bool8 = !at_end && b >= 48u8 && b <= 57u8;
+        let in_range: bool8 = acc <= 4294967295u64;
+        let val_u32: u32 = match in_range {
+            true -> acc as u32,
+            false -> 0u32
+        };
+        transition {
+            at_end -> U32Result { value: val_u32, ok: in_range },
+            !is_dig -> U32Result { value: 0u32, ok: false },
+            _ -> scan(src, cur + 1, end, acc *| 10u64 +| ((b - 48u8) as u64))
+        }
+    }
+}
+
+machine fail_state(
+    st: @mutable ParseState,
+    code: u32
+) {
+    match st.error_code == KICAD_OK {
+        true -> {
+            st.error_code = code;
+        },
+        false -> {}
+    };
+}
+
+machine outline_include(
+    acc: @mutable OutlineAcc,
+    x: i32,
+    y: i32
+) {
+    match !acc.has_edge {
+        true -> {
+            acc.has_edge = true;
+            acc.min_x = x;
+            acc.max_x = x;
+            acc.min_y = y;
+            acc.max_y = y;
+        },
+        false -> {
+            match x < acc.min_x {
+                true -> {
+                    acc.min_x = x;
+                },
+                false -> {}
+            };
+            match x > acc.max_x {
+                true -> {
+                    acc.max_x = x;
+                },
+                false -> {}
+            };
+            match y < acc.min_y {
+                true -> {
+                    acc.min_y = y;
+                },
+                false -> {}
+            };
+            match y > acc.max_y {
+                true -> {
+                    acc.max_y = y;
+                },
+                false -> {}
+            };
+        }
+    };
+}
+
+machine infer_kind(
+    src: @[u8],
+    sp: TokSpan
+) -> u32 {
+    let kind: u32 = match {
+        span_contains(src, sp, "IC_QFP") || span_contains(src, sp, "QFP") -> |pcb|::IC_QFP,
+        span_contains(src, sp, "IC_SOIC") || span_contains(src, sp, "SOIC") -> |pcb|::IC_SOIC,
+        span_contains(src, sp, "TACTILE_SWITCH") || span_contains(src, sp, "Tactile") -> |pcb|::TACTILE_SWITCH,
+        span_contains(src, sp, "SLIDE_SWITCH") || span_contains(src, sp, "Slide") -> |pcb|::SLIDE_SWITCH,
+        span_contains(src, sp, "LED_SMD") || span_contains(src, sp, "LED") -> |pcb|::LED_SMD,
+        span_contains(src, sp, "RESISTOR_SMD") || span_contains(src, sp, "Resistor") || span_contains(src, sp, "R_") -> |pcb|::RESISTOR_SMD,
+        span_contains(src, sp, "CAPACITOR_SMD") || span_contains(src, sp, "Capacitor") || span_contains(src, sp, "C_") -> |pcb|::CAPACITOR_SMD,
+        span_contains(src, sp, "BATTERY_CONTACT") || span_contains(src, sp, "Battery") -> |pcb|::BATTERY_CONTACT,
+        span_contains(src, sp, "CART_CONNECTOR") -> |pcb|::CART_CONNECTOR,
+        span_contains(src, sp, "LCD_HEADER") || span_contains(src, sp, "PinHeader") || span_contains(src, sp, "Conn") -> |pcb|::LCD_HEADER,
+        span_contains(src, sp, "SW_") || span_contains(src, sp, "Switch") -> |pcb|::TACTILE_SWITCH,
+        _ -> |pcb|::IC_SOIC
+    };
+    kind
+}
+
+machine parse_general(
+    src: @[u8],
+    st: @mutable ParseState,
+    out: @mutable |pcb|::Board,
+    fuel: u64
+)
+    terminates by fuel
+{
+    let p: u64 = skip_ws(src, st.pos);
+    let at_close: bool8 = p < src.length && src[p] == 41u8;
+    let cont: bool8 = st.error_code == KICAD_OK && fuel > 0 && p < src.length && !at_close;
+    match {
+        st.error_code != KICAD_OK -> {},
+        at_close -> {
+            st.pos = p + 1;
+        },
+        !cont -> fail_state(st, KICAD_ERR_SYNTAX),
+        src[p] == 40u8 -> {
+            let head: TokSpan = read_atom(src, p + 1);
+            match span_eq(src, head, "thickness") {
+                true -> {
+                    let val: TokSpan = read_atom(src, head.next_pos);
+                    let num: NumResult = parse_mm_to_um(src, val);
+                    match num.ok && num.value > 0 {
+                        true -> {
+                            out.outline.thickness_um = num.value;
+                        },
+                        false -> fail_state(st, KICAD_ERR_INVALID_NUMBER)
+                    };
+                    let sk: SkipResult = skip_rest_of_list(src, val.next_pos);
+                    match sk.ok {
+                        true -> {
+                            st.pos = sk.pos;
+                        },
+                        false -> fail_state(st, KICAD_ERR_SYNTAX)
+                    };
+                },
+                false -> {
+                    let sk: SkipResult = skip_rest_of_list(src, p + 1);
+                    match sk.ok {
+                        true -> {
+                            st.pos = sk.pos;
+                        },
+                        false -> fail_state(st, KICAD_ERR_SYNTAX)
+                    };
+                }
+            };
+        },
+        _ -> {
+            let sk: SkipResult = skip_sexp(src, p);
+            match sk.ok {
+                true -> {
+                    st.pos = sk.pos;
+                },
+                false -> fail_state(st, KICAD_ERR_SYNTAX)
+            };
+        }
+    };
+    transition cont && st.error_code == KICAD_OK {
+        true -> parse_general(src, st, out, fuel - 1),
+        false -> {}
+    }
+}
+
+machine parse_net_form(
+    src: @[u8],
+    st: @mutable ParseState,
+    out: @mutable |pcb|::Board
+) {
+    let id_tok: TokSpan = read_atom(src, st.pos);
+    let name_tok: TokSpan = read_atom(src, id_tok.next_pos);
+    let id_res: U32Result = parse_u32(src, id_tok);
+    match id_res.ok && name_tok.ok && name_tok.start <= name_tok.end && name_tok.end <= src.length {
+        true -> {
+            match id_res.value > 0u32 {
+                true -> {
+                    let name_slice: @[u8] = @src[name_tok.start..name_tok.end];
+                    let ok: bool8 = |pcb|::add_net(out, id_res.value, name_slice);
+                    match ok {
+                        true -> {
+                            st.report.nets_parsed = st.report.nets_parsed +| 1u32;
+                        },
+                        false -> fail_state(st, KICAD_ERR_OVERFLOW)
+                    };
+                },
+                false -> {}
+            };
+            let sk: SkipResult = skip_rest_of_list(src, name_tok.next_pos);
+            match sk.ok {
+                true -> {
+                    st.pos = sk.pos;
+                },
+                false -> fail_state(st, KICAD_ERR_SYNTAX)
+            };
+        },
+        false -> fail_state(st, KICAD_ERR_SYNTAX)
+    };
+}
+
+data GrBoxAcc [copy] {
+    has_start: bool8;
+    has_end: bool8;
+    is_edge_cuts: bool8;
+    x0: i32;
+    y0: i32;
+    x1: i32;
+    y1: i32;
+}
+
+machine parse_gr_edge(
+    src: @[u8],
+    st: @mutable ParseState,
+    is_line: bool8
+) {
+    mutable acc: GrBoxAcc;
+    loop_children(src, st, @mutable acc, src.length);
+    match st.error_code == KICAD_OK && acc.is_edge_cuts && acc.has_start && acc.has_end {
+        true -> {
+            outline_include(@mutable st.outline, acc.x0, acc.y0);
+            outline_include(@mutable st.outline, acc.x1, acc.y1);
+            match is_line && (st.outline.seg_count as u64) < st.outline.segs.length {
+                true -> {
+                    let sidx: u64 = st.outline.seg_count as u64;
+                    st.outline.segs[sidx] = EdgeSeg { x0: acc.x0, y0: acc.y0, x1: acc.x1, y1: acc.y1 };
+                    st.outline.seg_count = st.outline.seg_count +| 1u32;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+
+    machine loop_children(
+        src: @[u8],
+        st: @mutable ParseState,
+        acc: @mutable GrBoxAcc,
+        fuel: u64
+    )
+        terminates by fuel
+    {
+        let p: u64 = skip_ws(src, st.pos);
+        let at_close: bool8 = p < src.length && src[p] == 41u8;
+        let cont: bool8 = st.error_code == KICAD_OK && fuel > 0 && p < src.length && !at_close;
+        match {
+            st.error_code != KICAD_OK -> {},
+            at_close -> {
+                st.pos = p + 1;
+            },
+            !cont -> fail_state(st, KICAD_ERR_SYNTAX),
+            src[p] == 40u8 -> {
+                let head: TokSpan = read_atom(src, p + 1);
+                match {
+                    span_eq(src, head, "start") -> {
+                        let tx: TokSpan = read_atom(src, head.next_pos);
+                        let ty: TokSpan = read_atom(src, tx.next_pos);
+                        let nx: NumResult = parse_mm_to_um(src, tx);
+                        let ny: NumResult = parse_mm_to_um(src, ty);
+                        match nx.ok && ny.ok {
+                            true -> {
+                                acc.has_start = true;
+                                acc.x0 = nx.value;
+                                acc.y0 = ny.value;
+                            },
+                            false -> fail_state(st, KICAD_ERR_INVALID_NUMBER)
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, ty.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    span_eq(src, head, "end") -> {
+                        let tx: TokSpan = read_atom(src, head.next_pos);
+                        let ty: TokSpan = read_atom(src, tx.next_pos);
+                        let nx: NumResult = parse_mm_to_um(src, tx);
+                        let ny: NumResult = parse_mm_to_um(src, ty);
+                        match nx.ok && ny.ok {
+                            true -> {
+                                acc.has_end = true;
+                                acc.x1 = nx.value;
+                                acc.y1 = ny.value;
+                            },
+                            false -> fail_state(st, KICAD_ERR_INVALID_NUMBER)
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, ty.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    span_eq(src, head, "layer") -> {
+                        let tl: TokSpan = read_atom(src, head.next_pos);
+                        match span_eq(src, tl, "Edge.Cuts") {
+                            true -> {
+                                acc.is_edge_cuts = true;
+                            },
+                            false -> {}
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, tl.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    _ -> {
+                        let sk: SkipResult = skip_rest_of_list(src, p + 1);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    }
+                };
+            },
+            _ -> {
+                let sk: SkipResult = skip_sexp(src, p);
+                match sk.ok {
+                    true -> {
+                        st.pos = sk.pos;
+                    },
+                    false -> fail_state(st, KICAD_ERR_SYNTAX)
+                };
+            }
+        };
+        transition cont && st.error_code == KICAD_OK {
+            true -> loop_children(src, st, acc, fuel - 1),
+            false -> {}
+        }
+    }
+}
+
+data SegAcc [copy] {
+    tr: |pcb|::Trace;
+    valid_layer: bool8;
+}
+
+machine parse_segment_form(
+    src: @[u8],
+    st: @mutable ParseState,
+    out: @mutable |pcb|::Board
+) {
+    mutable acc: SegAcc;
+    loop_children(src, st, @mutable acc, src.length);
+    match st.error_code == KICAD_OK && acc.valid_layer {
+        true -> {
+            match acc.tr.layer == |pcb|::LAYER_IN1 || acc.tr.layer == |pcb|::LAYER_IN2 {
+                true -> {
+                    out.outline.layer_count = 4u32;
+                },
+                false -> {}
+            };
+            let ok: bool8 = |pcb|::add_trace(out, acc.tr);
+            match ok {
+                true -> {
+                    st.report.traces_parsed = st.report.traces_parsed +| 1u32;
+                },
+                false -> fail_state(st, KICAD_ERR_OVERFLOW)
+            };
+        },
+        false -> {}
+    };
+
+    machine loop_children(
+        src: @[u8],
+        st: @mutable ParseState,
+        acc: @mutable SegAcc,
+        fuel: u64
+    )
+        terminates by fuel
+    {
+        let p: u64 = skip_ws(src, st.pos);
+        let at_close: bool8 = p < src.length && src[p] == 41u8;
+        let cont: bool8 = st.error_code == KICAD_OK && fuel > 0 && p < src.length && !at_close;
+        match {
+            st.error_code != KICAD_OK -> {},
+            at_close -> {
+                st.pos = p + 1;
+            },
+            !cont -> fail_state(st, KICAD_ERR_SYNTAX),
+            src[p] == 40u8 -> {
+                let head: TokSpan = read_atom(src, p + 1);
+                match {
+                    span_eq(src, head, "start") -> {
+                        let tx: TokSpan = read_atom(src, head.next_pos);
+                        let ty: TokSpan = read_atom(src, tx.next_pos);
+                        let nx: NumResult = parse_mm_to_um(src, tx);
+                        let ny: NumResult = parse_mm_to_um(src, ty);
+                        match nx.ok && ny.ok {
+                            true -> {
+                                acc.tr.x0_um = nx.value;
+                                acc.tr.y0_um = ny.value;
+                            },
+                            false -> fail_state(st, KICAD_ERR_INVALID_NUMBER)
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, ty.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    span_eq(src, head, "end") -> {
+                        let tx: TokSpan = read_atom(src, head.next_pos);
+                        let ty: TokSpan = read_atom(src, tx.next_pos);
+                        let nx: NumResult = parse_mm_to_um(src, tx);
+                        let ny: NumResult = parse_mm_to_um(src, ty);
+                        match nx.ok && ny.ok {
+                            true -> {
+                                acc.tr.x1_um = nx.value;
+                                acc.tr.y1_um = ny.value;
+                            },
+                            false -> fail_state(st, KICAD_ERR_INVALID_NUMBER)
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, ty.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    span_eq(src, head, "width") -> {
+                        let tw: TokSpan = read_atom(src, head.next_pos);
+                        let nw: NumResult = parse_mm_to_um(src, tw);
+                        match nw.ok && nw.value > 0 {
+                            true -> {
+                                acc.tr.width_um = nw.value;
+                            },
+                            false -> fail_state(st, KICAD_ERR_INVALID_NUMBER)
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, tw.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    span_eq(src, head, "layer") -> {
+                        let tl: TokSpan = read_atom(src, head.next_pos);
+                        match {
+                            span_eq(src, tl, "F.Cu") -> {
+                                acc.tr.layer = |pcb|::LAYER_TOP;
+                                acc.valid_layer = true;
+                            },
+                            span_eq(src, tl, "B.Cu") -> {
+                                acc.tr.layer = |pcb|::LAYER_BOTTOM;
+                                acc.valid_layer = true;
+                            },
+                            span_eq(src, tl, "In1.Cu") -> {
+                                acc.tr.layer = |pcb|::LAYER_IN1;
+                                acc.valid_layer = true;
+                            },
+                            span_eq(src, tl, "In2.Cu") -> {
+                                acc.tr.layer = |pcb|::LAYER_IN2;
+                                acc.valid_layer = true;
+                            },
+                            _ -> {}
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, tl.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    span_eq(src, head, "net") -> {
+                        let tn: TokSpan = read_atom(src, head.next_pos);
+                        let nr: U32Result = parse_u32(src, tn);
+                        match nr.ok {
+                            true -> {
+                                acc.tr.net_id = nr.value;
+                            },
+                            false -> fail_state(st, KICAD_ERR_INVALID_NUMBER)
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, tn.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    _ -> {
+                        let sk: SkipResult = skip_rest_of_list(src, p + 1);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    }
+                };
+            },
+            _ -> {
+                let sk: SkipResult = skip_sexp(src, p);
+                match sk.ok {
+                    true -> {
+                        st.pos = sk.pos;
+                    },
+                    false -> fail_state(st, KICAD_ERR_SYNTAX)
+                };
+            }
+        };
+        transition cont && st.error_code == KICAD_OK {
+            true -> loop_children(src, st, acc, fuel - 1),
+            false -> {}
+        }
+    }
+}
+
+data ViaAcc [copy] {
+    x_um: i32;
+    y_um: i32;
+    size_um: i32;
+    drill_um: i32;
+    net_id: u32;
+}
+
+machine parse_via_form(
+    src: @[u8],
+    st: @mutable ParseState,
+    out: @mutable |pcb|::Board
+) {
+    mutable acc: ViaAcc = ViaAcc { x_um: 0, y_um: 0, size_um: 700, drill_um: 300, net_id: 0u32 };
+    loop_children(src, st, @mutable acc, src.length);
+    match st.error_code == KICAD_OK {
+        true -> {
+            let diff: i32 = acc.size_um -| acc.drill_um;
+            let ann: i32 = match diff >= 200 {
+                true -> diff / 2,
+                false -> 100
+            };
+            let ok: bool8 = |pcb|::add_via(out, |pcb|::Via { x_um: acc.x_um, y_um: acc.y_um, drill_um: acc.drill_um, annular_um: ann, net_id: acc.net_id });
+            match ok {
+                true -> {
+                    st.report.vias_parsed = st.report.vias_parsed +| 1u32;
+                },
+                false -> fail_state(st, KICAD_ERR_OVERFLOW)
+            };
+        },
+        false -> {}
+    };
+
+    machine loop_children(
+        src: @[u8],
+        st: @mutable ParseState,
+        acc: @mutable ViaAcc,
+        fuel: u64
+    )
+        terminates by fuel
+    {
+        let p: u64 = skip_ws(src, st.pos);
+        let at_close: bool8 = p < src.length && src[p] == 41u8;
+        let cont: bool8 = st.error_code == KICAD_OK && fuel > 0 && p < src.length && !at_close;
+        match {
+            st.error_code != KICAD_OK -> {},
+            at_close -> {
+                st.pos = p + 1;
+            },
+            !cont -> fail_state(st, KICAD_ERR_SYNTAX),
+            src[p] == 40u8 -> {
+                let head: TokSpan = read_atom(src, p + 1);
+                match {
+                    span_eq(src, head, "at") -> {
+                        let tx: TokSpan = read_atom(src, head.next_pos);
+                        let ty: TokSpan = read_atom(src, tx.next_pos);
+                        let nx: NumResult = parse_mm_to_um(src, tx);
+                        let ny: NumResult = parse_mm_to_um(src, ty);
+                        match nx.ok && ny.ok {
+                            true -> {
+                                acc.x_um = nx.value;
+                                acc.y_um = ny.value;
+                            },
+                            false -> fail_state(st, KICAD_ERR_INVALID_NUMBER)
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, ty.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    span_eq(src, head, "size") -> {
+                        let ts: TokSpan = read_atom(src, head.next_pos);
+                        let ns: NumResult = parse_mm_to_um(src, ts);
+                        match ns.ok && ns.value > 0 {
+                            true -> {
+                                acc.size_um = ns.value;
+                            },
+                            false -> fail_state(st, KICAD_ERR_INVALID_NUMBER)
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, ts.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    span_eq(src, head, "drill") -> {
+                        let td: TokSpan = read_atom(src, head.next_pos);
+                        let nd: NumResult = parse_mm_to_um(src, td);
+                        match nd.ok && nd.value > 0 {
+                            true -> {
+                                acc.drill_um = nd.value;
+                            },
+                            false -> fail_state(st, KICAD_ERR_INVALID_NUMBER)
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, td.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    span_eq(src, head, "net") -> {
+                        let tn: TokSpan = read_atom(src, head.next_pos);
+                        let nr: U32Result = parse_u32(src, tn);
+                        match nr.ok {
+                            true -> {
+                                acc.net_id = nr.value;
+                            },
+                            false -> fail_state(st, KICAD_ERR_INVALID_NUMBER)
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, tn.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    _ -> {
+                        let sk: SkipResult = skip_rest_of_list(src, p + 1);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    }
+                };
+            },
+            _ -> {
+                let sk: SkipResult = skip_sexp(src, p);
+                match sk.ok {
+                    true -> {
+                        st.pos = sk.pos;
+                    },
+                    false -> fail_state(st, KICAD_ERR_SYNTAX)
+                };
+            }
+        };
+        transition cont && st.error_code == KICAD_OK {
+            true -> loop_children(src, st, acc, fuel - 1),
+            false -> {}
+        }
+    }
+}
+
+machine parse_pad_layers(
+    src: @[u8],
+    pos: u64,
+    mask: u32,
+    fuel: u64
+) -> U32Result
+    terminates by fuel
+{
+    let p: u64 = skip_ws(src, pos);
+    let at_close: bool8 = p < src.length && src[p] == 41u8;
+    let tok: TokSpan = match !at_close && p < src.length {
+        true -> read_atom(src, p),
+        false -> TokSpan { start: p, end: p, next_pos: p, ok: false }
+    };
+    let next_mask: u32 = match {
+        !tok.ok -> mask,
+        span_eq(src, tok, "F.Cu") -> mask | 1u32,
+        span_eq(src, tok, "B.Cu") -> mask | 2u32,
+        span_eq(src, tok, "*.Cu") -> mask | 3u32,
+        _ -> mask
+    };
+    transition {
+        at_close -> U32Result { value: mask, ok: true },
+        fuel == 0 || !tok.ok -> U32Result { value: next_mask, ok: false },
+        _ -> parse_pad_layers(src, tok.next_pos, next_mask, fuel - 1)
+    }
+}
+
+machine parse_pad_form(
+    src: @[u8],
+    st: @mutable ParseState,
+    fp: @mutable StagedFootprint
+) {
+    let num_tok: TokSpan = read_atom(src, st.pos);
+    let type_tok: TokSpan = read_atom(src, num_tok.next_pos);
+    let shape_tok: TokSpan = read_atom(src, type_tok.next_pos);
+    match num_tok.ok && type_tok.ok && shape_tok.ok {
+        true -> {
+            mutable pad: StagedPad;
+            let pin_res: U32Result = parse_u32(src, num_tok);
+            pad.pin = match pin_res.ok {
+                true -> pin_res.value,
+                false -> (fp.pad_count +| 1u32)
+            };
+            pad.is_npth = span_eq(src, type_tok, "np_thru_hole");
+            pad.is_tht = span_eq(src, type_tok, "thru_hole");
+            st.pos = shape_tok.next_pos;
+            loop_children(src, st, @mutable pad, src.length);
+            match st.error_code == KICAD_OK {
+                true -> {
+                    let idx: u64 = fp.pad_count as u64;
+                    match idx < fp.pads.length {
+                        true -> {
+                            fp.pads[idx] = pad;
+                            fp.pad_count = fp.pad_count +| 1u32;
+                        },
+                        false -> {
+                            fp.pad_overflow = true;
+                        }
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> fail_state(st, KICAD_ERR_SYNTAX)
+    };
+
+    machine loop_children(
+        src: @[u8],
+        st: @mutable ParseState,
+        pad: @mutable StagedPad,
+        fuel: u64
+    )
+        terminates by fuel
+    {
+        let p: u64 = skip_ws(src, st.pos);
+        let at_close: bool8 = p < src.length && src[p] == 41u8;
+        let cont: bool8 = st.error_code == KICAD_OK && fuel > 0 && p < src.length && !at_close;
+        match {
+            st.error_code != KICAD_OK -> {},
+            at_close -> {
+                st.pos = p + 1;
+            },
+            !cont -> fail_state(st, KICAD_ERR_SYNTAX),
+            src[p] == 40u8 -> {
+                let head: TokSpan = read_atom(src, p + 1);
+                match {
+                    span_eq(src, head, "at") -> {
+                        let tx: TokSpan = read_atom(src, head.next_pos);
+                        let ty: TokSpan = read_atom(src, tx.next_pos);
+                        let nx: NumResult = parse_mm_to_um(src, tx);
+                        let ny: NumResult = parse_mm_to_um(src, ty);
+                        match nx.ok && ny.ok {
+                            true -> {
+                                pad.dx_um = nx.value;
+                                pad.dy_um = ny.value;
+                            },
+                            false -> fail_state(st, KICAD_ERR_INVALID_NUMBER)
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, ty.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    span_eq(src, head, "size") -> {
+                        let tw: TokSpan = read_atom(src, head.next_pos);
+                        let th: TokSpan = read_atom(src, tw.next_pos);
+                        let nw: NumResult = parse_mm_to_um(src, tw);
+                        let nh: NumResult = parse_mm_to_um(src, th);
+                        match nw.ok && nh.ok && nw.value > 0 && nh.value > 0 {
+                            true -> {
+                                pad.w_um = nw.value;
+                                pad.h_um = nh.value;
+                            },
+                            false -> fail_state(st, KICAD_ERR_INVALID_NUMBER)
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, th.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    span_eq(src, head, "drill") -> {
+                        let td: TokSpan = read_atom(src, head.next_pos);
+                        let nd: NumResult = parse_mm_to_um(src, td);
+                        match nd.ok && nd.value > 0 {
+                            true -> {
+                                pad.drill_um = nd.value;
+                            },
+                            false -> {}
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, td.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    span_eq(src, head, "layers") -> {
+                        let lr: U32Result = parse_pad_layers(src, head.next_pos, 0u32, 32u64);
+                        pad.layer_mask = lr.value;
+                        let sk: SkipResult = skip_rest_of_list(src, head.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    span_eq(src, head, "net") -> {
+                        let tn: TokSpan = read_atom(src, head.next_pos);
+                        let nr: U32Result = parse_u32(src, tn);
+                        match nr.ok {
+                            true -> {
+                                pad.net_id = nr.value;
+                            },
+                            false -> fail_state(st, KICAD_ERR_INVALID_NUMBER)
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, tn.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    _ -> {
+                        let sk: SkipResult = skip_rest_of_list(src, p + 1);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    }
+                };
+            },
+            _ -> {
+                let sk: SkipResult = skip_sexp(src, p);
+                match sk.ok {
+                    true -> {
+                        st.pos = sk.pos;
+                    },
+                    false -> fail_state(st, KICAD_ERR_SYNTAX)
+                };
+            }
+        };
+        transition cont && st.error_code == KICAD_OK {
+            true -> loop_children(src, st, pad, fuel - 1),
+            false -> {}
+        }
+    }
+}
+
+machine parse_fp_rect(
+    src: @[u8],
+    st: @mutable ParseState,
+    fp: @mutable StagedFootprint
+) {
+    mutable acc: GrBoxAcc;
+    loop_children(src, st, @mutable acc, src.length);
+    match st.error_code == KICAD_OK && acc.has_start && acc.has_end && (acc.is_edge_cuts || !fp.has_crtyd) {
+        true -> {
+            let min_x: i32 = match acc.x0 < acc.x1 {
+                true -> acc.x0,
+                false -> acc.x1
+            };
+            let max_x: i32 = match acc.x0 > acc.x1 {
+                true -> acc.x0,
+                false -> acc.x1
+            };
+            let min_y: i32 = match acc.y0 < acc.y1 {
+                true -> acc.y0,
+                false -> acc.y1
+            };
+            let max_y: i32 = match acc.y0 > acc.y1 {
+                true -> acc.y0,
+                false -> acc.y1
+            };
+            fp.has_crtyd = true;
+            fp.crtyd_min_x = min_x;
+            fp.crtyd_max_x = max_x;
+            fp.crtyd_min_y = min_y;
+            fp.crtyd_max_y = max_y;
+        },
+        false -> {}
+    };
+
+    machine loop_children(
+        src: @[u8],
+        st: @mutable ParseState,
+        acc: @mutable GrBoxAcc,
+        fuel: u64
+    )
+        terminates by fuel
+    {
+        let p: u64 = skip_ws(src, st.pos);
+        let at_close: bool8 = p < src.length && src[p] == 41u8;
+        let cont: bool8 = st.error_code == KICAD_OK && fuel > 0 && p < src.length && !at_close;
+        match {
+            st.error_code != KICAD_OK -> {},
+            at_close -> {
+                st.pos = p + 1;
+            },
+            !cont -> fail_state(st, KICAD_ERR_SYNTAX),
+            src[p] == 40u8 -> {
+                let head: TokSpan = read_atom(src, p + 1);
+                match {
+                    span_eq(src, head, "start") -> {
+                        let tx: TokSpan = read_atom(src, head.next_pos);
+                        let ty: TokSpan = read_atom(src, tx.next_pos);
+                        let nx: NumResult = parse_mm_to_um(src, tx);
+                        let ny: NumResult = parse_mm_to_um(src, ty);
+                        match nx.ok && ny.ok {
+                            true -> {
+                                acc.has_start = true;
+                                acc.x0 = nx.value;
+                                acc.y0 = ny.value;
+                            },
+                            false -> fail_state(st, KICAD_ERR_INVALID_NUMBER)
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, ty.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    span_eq(src, head, "end") -> {
+                        let tx: TokSpan = read_atom(src, head.next_pos);
+                        let ty: TokSpan = read_atom(src, tx.next_pos);
+                        let nx: NumResult = parse_mm_to_um(src, tx);
+                        let ny: NumResult = parse_mm_to_um(src, ty);
+                        match nx.ok && ny.ok {
+                            true -> {
+                                acc.has_end = true;
+                                acc.x1 = nx.value;
+                                acc.y1 = ny.value;
+                            },
+                            false -> fail_state(st, KICAD_ERR_INVALID_NUMBER)
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, ty.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    span_eq(src, head, "layer") -> {
+                        let tl: TokSpan = read_atom(src, head.next_pos);
+                        match span_eq(src, tl, "F.CrtYd") || span_eq(src, tl, "B.CrtYd") {
+                            true -> {
+                                acc.is_edge_cuts = true;
+                            },
+                            false -> {}
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, tl.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    _ -> {
+                        let sk: SkipResult = skip_rest_of_list(src, p + 1);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    }
+                };
+            },
+            _ -> {
+                let sk: SkipResult = skip_sexp(src, p);
+                match sk.ok {
+                    true -> {
+                        st.pos = sk.pos;
+                    },
+                    false -> fail_state(st, KICAD_ERR_SYNTAX)
+                };
+            }
+        };
+        transition cont && st.error_code == KICAD_OK {
+            true -> loop_children(src, st, acc, fuel - 1),
+            false -> {}
+        }
+    }
+}
+
+// Normalize angle in millidegrees to quarter-turns (0=0, 1=90, 2=180, 3=270).
+machine quarter_turns(
+    rot_mdeg: i32
+) -> u32 {
+    let rem: i64 = (rot_mdeg as i64) % 360000;
+    let pos: i64 = match rem < 0 {
+        true -> rem +| 360000,
+        false -> rem
+    };
+    transition {
+        pos >= 45000 && pos < 135000 -> 1u32,
+        pos >= 135000 && pos < 225000 -> 2u32,
+        pos >= 225000 && pos < 315000 -> 3u32,
+        _ -> 0u32
+    }
+}
+
+machine rotate_dx(
+    dx: i32,
+    dy: i32,
+    qt: u32
+) -> i32 {
+    transition {
+        qt == 1u32 -> dy,
+        qt == 2u32 -> 0 -| dx,
+        qt == 3u32 -> 0 -| dy,
+        _ -> dx
+    }
+}
+
+machine rotate_dy(
+    dx: i32,
+    dy: i32,
+    qt: u32
+) -> i32 {
+    transition {
+        qt == 1u32 -> 0 -| dx,
+        qt == 2u32 -> 0 -| dy,
+        qt == 3u32 -> dx,
+        _ -> dy
+    }
+}
+
+machine count_copper_pads(
+    fp: @StagedFootprint,
+    i: u64,
+    acc: u32
+) -> u32
+    terminates by fp.pads.length -| i
+{
+    let count: u64 = fp.pad_count as u64;
+    let active: bool8 = i < count && i < fp.pads.length;
+    let next_acc: u32 = match active && !fp.pads[i].is_npth {
+        true -> acc +| 1u32,
+        false -> acc
+    };
+    transition active {
+        true -> count_copper_pads(fp, i + 1, next_acc),
+        false -> next_acc
+    }
+}
+
+machine compute_pad_bbox(
+    fp: @StagedFootprint,
+    acc: @mutable OutlineAcc,
+    i: u64
+)
+    terminates by fp.pads.length -| i
+{
+    let count: u64 = fp.pad_count as u64;
+    let active: bool8 = i < count && i < fp.pads.length;
+    match active && !fp.pads[i].is_npth {
+        true -> {
+            let sp: StagedPad = fp.pads[i];
+            let hw: i32 = sp.w_um / 2;
+            let hh: i32 = sp.h_um / 2;
+            outline_include(acc, sp.dx_um -| hw, sp.dy_um -| hh);
+            outline_include(acc, sp.dx_um +| hw, sp.dy_um +| hh);
+        },
+        false -> {}
+    };
+    transition active {
+        true -> compute_pad_bbox(fp, acc, i + 1),
+        false -> {}
+    }
+}
+
+machine commit_staged_fp(
+    fp: @StagedFootprint,
+    st: @mutable ParseState,
+    out: @mutable |pcb|::Board
+) {
+    let qt: u32 = quarter_turns(fp.rot_mdeg);
+    let swap_wh: bool8 = qt == 1u32 || qt == 3u32;
+    let copper_count: u32 = count_copper_pads(fp, 0, 0u32);
+    match copper_count == 0u32 && fp.pad_count > 0u32 {
+        true -> commit_holes(fp, qt, st, out, 0),
+        false -> {
+            let fp_id: u32 = st.next_fp_id;
+            st.next_fp_id = st.next_fp_id +| 1u32;
+            mutable raw_w: i32 = 2000;
+            mutable raw_h: i32 = 2000;
+            match fp.has_crtyd {
+                true -> {
+                    raw_w = fp.crtyd_max_x -| fp.crtyd_min_x;
+                    raw_h = fp.crtyd_max_y -| fp.crtyd_min_y;
+                },
+                false -> {
+                    mutable bb: OutlineAcc;
+                    compute_pad_bbox(fp, @mutable bb, 0);
+                    match bb.has_edge {
+                        true -> {
+                            raw_w = bb.max_x -| bb.min_x;
+                            raw_h = bb.max_y -| bb.min_y;
+                        },
+                        false -> {}
+                    };
+                }
+            };
+            let w_um: i32 = match swap_wh {
+                true -> raw_h,
+                false -> raw_w
+            };
+            let h_um: i32 = match swap_wh {
+                true -> raw_w,
+                false -> raw_h
+            };
+            let ok: bool8 = |pcb|::add_footprint(
+                out,
+                |pcb|::Footprint {
+                    id: fp_id,
+                    part_id: fp_id,
+                    kind: fp.kind,
+                    x_um: fp.x_um,
+                    y_um: fp.y_um,
+                    w_um: match w_um > 0 {
+                        true -> w_um,
+                        false -> 1000
+                    },
+                    h_um: match h_um > 0 {
+                        true -> h_um,
+                        false -> 1000
+                    },
+                    z_height_um: 1200,
+                    layer: fp.layer,
+                    ref_des: fp.ref_des
+                }
+            );
+            match ok {
+                true -> {
+                    st.report.footprints_parsed = st.report.footprints_parsed +| 1u32;
+                    commit_pads(fp, fp_id, qt, swap_wh, st, out, 0);
+                },
+                false -> fail_state(st, KICAD_ERR_OVERFLOW)
+            };
+        }
+    };
+
+    machine commit_holes(
+        fp: @StagedFootprint,
+        qt: u32,
+        st: @mutable ParseState,
+        out: @mutable |pcb|::Board,
+        i: u64
+    )
+        terminates by fp.pads.length -| i
+    {
+        let count: u64 = fp.pad_count as u64;
+        let active: bool8 = st.error_code == KICAD_OK && i < count && i < fp.pads.length;
+        match active && fp.pads[i].is_npth {
+            true -> {
+                let sp: StagedPad = fp.pads[i];
+                let hx: i32 = fp.x_um +| rotate_dx(sp.dx_um, sp.dy_um, qt);
+                let hy: i32 = fp.y_um +| rotate_dy(sp.dx_um, sp.dy_um, qt);
+                let d: i32 = match sp.drill_um > 0 {
+                    true -> sp.drill_um,
+                    false -> sp.w_um
+                };
+                match !|pcb|::add_hole(out, |pcb|::Hole { x_um: hx, y_um: hy, diameter_um: d }) {
+                    true -> fail_state(st, KICAD_ERR_OVERFLOW),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active && st.error_code == KICAD_OK {
+            true -> commit_holes(fp, qt, st, out, i + 1),
+            false -> {}
+        }
+    }
+
+    machine commit_pads(
+        fp: @StagedFootprint,
+        fp_id: u32,
+        qt: u32,
+        swap_wh: bool8,
+        st: @mutable ParseState,
+        out: @mutable |pcb|::Board,
+        i: u64
+    )
+        terminates by fp.pads.length -| i
+    {
+        let count: u64 = fp.pad_count as u64;
+        let active: bool8 = st.error_code == KICAD_OK && i < count && i < fp.pads.length;
+        match active {
+            true -> {
+                let sp: StagedPad = fp.pads[i];
+                let px: i32 = fp.x_um +| rotate_dx(sp.dx_um, sp.dy_um, qt);
+                let py: i32 = fp.y_um +| rotate_dy(sp.dx_um, sp.dy_um, qt);
+                let pw: i32 = match swap_wh {
+                    true -> sp.h_um,
+                    false -> sp.w_um
+                };
+                let ph: i32 = match swap_wh {
+                    true -> sp.w_um,
+                    false -> sp.h_um
+                };
+                match sp.is_npth {
+                    true -> {
+                        let d: i32 = match sp.drill_um > 0 {
+                            true -> sp.drill_um,
+                            false -> sp.w_um
+                        };
+                        match !|pcb|::add_hole(out, |pcb|::Hole { x_um: px, y_um: py, diameter_um: d }) {
+                            true -> fail_state(st, KICAD_ERR_OVERFLOW),
+                            false -> {}
+                        };
+                    },
+                    false -> {
+                        let mask: u32 = match sp.layer_mask == 0u32 {
+                            true ->
+                                match fp.layer == |pcb|::LAYER_TOP {
+                                    true -> 1u32,
+                                    false -> 2u32
+                                },
+                            false -> sp.layer_mask
+                        };
+                        let has_top: bool8 = (mask & 1u32) != 0u32;
+                        let has_bot: bool8 = (mask & 2u32) != 0u32;
+                        match has_top {
+                            true -> {
+                                let ok_t: bool8 = |pcb|::add_pad(
+                                    out,
+                                    |pcb|::Pad {
+                                        x_um: px,
+                                        y_um: py,
+                                        w_um: pw,
+                                        h_um: ph,
+                                        layer: |pcb|::LAYER_TOP,
+                                        net_id: sp.net_id,
+                                        footprint_id: fp_id,
+                                        pin: sp.pin
+                                    }
+                                );
+                                match ok_t {
+                                    true -> {
+                                        st.report.pads_parsed = st.report.pads_parsed +| 1u32;
+                                    },
+                                    false -> fail_state(st, KICAD_ERR_OVERFLOW)
+                                };
+                            },
+                            false -> {}
+                        };
+                        match has_bot && st.error_code == KICAD_OK {
+                            true -> {
+                                let ok_b: bool8 = |pcb|::add_pad(
+                                    out,
+                                    |pcb|::Pad {
+                                        x_um: px,
+                                        y_um: py,
+                                        w_um: pw,
+                                        h_um: ph,
+                                        layer: |pcb|::LAYER_BOTTOM,
+                                        net_id: sp.net_id,
+                                        footprint_id: fp_id,
+                                        pin: sp.pin
+                                    }
+                                );
+                                match ok_b {
+                                    true -> {
+                                        st.report.pads_parsed = st.report.pads_parsed +| 1u32;
+                                    },
+                                    false -> fail_state(st, KICAD_ERR_OVERFLOW)
+                                };
+                            },
+                            false -> {}
+                        };
+                        match sp.is_tht && has_top && has_bot && st.error_code == KICAD_OK {
+                            true -> {
+                                let d: i32 = match sp.drill_um > 0 {
+                                    true -> sp.drill_um,
+                                    false -> 600
+                                };
+                                let outer: i32 = match pw < ph {
+                                    true -> pw,
+                                    false -> ph
+                                };
+                                let ann: i32 = match (outer -| d) >= 200 {
+                                    true -> (outer -| d) / 2,
+                                    false -> 150
+                                };
+                                let ok_v: bool8 = |pcb|::add_via(out, |pcb|::Via { x_um: px, y_um: py, drill_um: d, annular_um: ann, net_id: sp.net_id });
+                                match ok_v {
+                                    true -> {
+                                        st.report.vias_parsed = st.report.vias_parsed +| 1u32;
+                                    },
+                                    false -> fail_state(st, KICAD_ERR_OVERFLOW)
+                                };
+                            },
+                            false -> {}
+                        };
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition active && st.error_code == KICAD_OK {
+            true -> commit_pads(fp, fp_id, qt, swap_wh, st, out, i + 1),
+            false -> {}
+        }
+    }
+}
+
+machine parse_footprint_form(
+    src: @[u8],
+    st: @mutable ParseState,
+    out: @mutable |pcb|::Board
+) {
+    let lib_tok: TokSpan = read_atom(src, st.pos);
+    match lib_tok.ok {
+        true -> {
+            mutable fp: StagedFootprint;
+            fp.kind = infer_kind(src, lib_tok);
+            fp.layer = |pcb|::LAYER_TOP;
+            st.pos = lib_tok.next_pos;
+            loop_children(src, st, @mutable fp, src.length);
+            match fp.pad_overflow {
+                true -> fail_state(st, KICAD_ERR_OVERFLOW),
+                false -> {}
+            };
+            match st.error_code == KICAD_OK {
+                true -> commit_staged_fp(@fp, st, out),
+                false -> {}
+            };
+        },
+        false -> fail_state(st, KICAD_ERR_SYNTAX)
+    };
+
+    machine loop_children(
+        src: @[u8],
+        st: @mutable ParseState,
+        fp: @mutable StagedFootprint,
+        fuel: u64
+    )
+        terminates by fuel
+    {
+        let p: u64 = skip_ws(src, st.pos);
+        let at_close: bool8 = p < src.length && src[p] == 41u8;
+        let cont: bool8 = st.error_code == KICAD_OK && fuel > 0 && p < src.length && !at_close;
+        match {
+            st.error_code != KICAD_OK -> {},
+            at_close -> {
+                st.pos = p + 1;
+            },
+            !cont -> fail_state(st, KICAD_ERR_SYNTAX),
+            src[p] == 40u8 -> {
+                let head: TokSpan = read_atom(src, p + 1);
+                match {
+                    span_eq(src, head, "layer") -> {
+                        let tl: TokSpan = read_atom(src, head.next_pos);
+                        match span_eq(src, tl, "B.Cu") {
+                            true -> {
+                                fp.layer = |pcb|::LAYER_BOTTOM;
+                            },
+                            false -> {
+                                fp.layer = |pcb|::LAYER_TOP;
+                            }
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, tl.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    span_eq(src, head, "at") -> {
+                        let tx: TokSpan = read_atom(src, head.next_pos);
+                        let ty: TokSpan = read_atom(src, tx.next_pos);
+                        let nx: NumResult = parse_mm_to_um(src, tx);
+                        let ny: NumResult = parse_mm_to_um(src, ty);
+                        match nx.ok && ny.ok {
+                            true -> {
+                                fp.x_um = nx.value;
+                                fp.y_um = ny.value;
+                            },
+                            false -> fail_state(st, KICAD_ERR_INVALID_NUMBER)
+                        };
+                        let tr: TokSpan = read_atom(src, ty.next_pos);
+                        let tail_pos: u64 = match tr.ok {
+                            true -> {
+                                let nr: NumResult = parse_mm_to_um(src, tr);
+                                match nr.ok {
+                                    true -> {
+                                        fp.rot_mdeg = nr.value;
+                                    },
+                                    false -> {}
+                                };
+                                tr.next_pos
+                            },
+                            false -> ty.next_pos
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, tail_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    span_eq(src, head, "property") -> {
+                        let ktok: TokSpan = read_atom(src, head.next_pos);
+                        let vtok: TokSpan = read_atom(src, ktok.next_pos);
+                        match span_eq(src, ktok, "Reference") && vtok.ok && vtok.start <= vtok.end && vtok.end <= src.length {
+                            true -> {
+                                fp.ref_des = |pcb|::label(@src[vtok.start..vtok.end]);
+                            },
+                            false -> {}
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, vtok.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    span_eq(src, head, "fp_text") -> {
+                        let ktok: TokSpan = read_atom(src, head.next_pos);
+                        let vtok: TokSpan = read_atom(src, ktok.next_pos);
+                        match span_eq(src, ktok, "reference") && vtok.ok && vtok.start <= vtok.end && vtok.end <= src.length {
+                            true -> {
+                                fp.ref_des = |pcb|::label(@src[vtok.start..vtok.end]);
+                            },
+                            false -> {}
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, vtok.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    span_eq(src, head, "fp_rect") -> {
+                        st.pos = head.next_pos;
+                        parse_fp_rect(src, st, fp);
+                    },
+                    span_eq(src, head, "pad") -> {
+                        st.pos = head.next_pos;
+                        parse_pad_form(src, st, fp);
+                    },
+                    _ -> {
+                        let sk: SkipResult = skip_rest_of_list(src, p + 1);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    }
+                };
+            },
+            _ -> {
+                let sk: SkipResult = skip_sexp(src, p);
+                match sk.ok {
+                    true -> {
+                        st.pos = sk.pos;
+                    },
+                    false -> fail_state(st, KICAD_ERR_SYNTAX)
+                };
+            }
+        };
+        transition cont && st.error_code == KICAD_OK {
+            true -> loop_children(src, st, fp, fuel - 1),
+            false -> {}
+        }
+    }
+}
+
+data ZoneAcc [copy] {
+    net_id: u32;
+    layer: u32;
+    clearance_um: i32;
+    min_x: i32;
+    max_x: i32;
+    min_y: i32;
+    max_y: i32;
+    has_pt: bool8;
+    valid_layer: bool8;
+}
+
+machine parse_layers_form(
+    src: @[u8],
+    st: @mutable ParseState,
+    out: @mutable |pcb|::Board,
+    fuel: u64
+)
+    terminates by fuel
+{
+    let p: u64 = skip_ws(src, st.pos);
+    let at_close: bool8 = p < src.length && src[p] == 41u8;
+    let cont: bool8 = st.error_code == KICAD_OK && fuel > 0 && p < src.length && !at_close;
+    match {
+        st.error_code != KICAD_OK -> {},
+        at_close -> {
+            st.pos = p + 1;
+        },
+        !cont -> fail_state(st, KICAD_ERR_SYNTAX),
+        src[p] == 40u8 -> {
+            let id_tok: TokSpan = read_atom(src, p + 1);
+            let name_tok: TokSpan = read_atom(src, id_tok.next_pos);
+            match span_eq(src, name_tok, "In1.Cu") || span_eq(src, name_tok, "In2.Cu") {
+                true -> {
+                    out.outline.layer_count = 4u32;
+                },
+                false -> {}
+            };
+            let sk: SkipResult = skip_rest_of_list(src, p + 1);
+            match sk.ok {
+                true -> {
+                    st.pos = sk.pos;
+                },
+                false -> fail_state(st, KICAD_ERR_SYNTAX)
+            };
+        },
+        _ -> {
+            let sk: SkipResult = skip_sexp(src, p);
+            match sk.ok {
+                true -> {
+                    st.pos = sk.pos;
+                },
+                false -> fail_state(st, KICAD_ERR_SYNTAX)
+            };
+        }
+    };
+    transition cont && st.error_code == KICAD_OK {
+        true -> parse_layers_form(src, st, out, fuel - 1),
+        false -> {}
+    }
+}
+
+machine parse_zone_pts(
+    src: @[u8],
+    st: @mutable ParseState,
+    acc: @mutable ZoneAcc,
+    fuel: u64
+)
+    terminates by fuel
+{
+    let p: u64 = skip_ws(src, st.pos);
+    let at_close: bool8 = p < src.length && src[p] == 41u8;
+    let cont: bool8 = st.error_code == KICAD_OK && fuel > 0 && p < src.length && !at_close;
+    match {
+        st.error_code != KICAD_OK -> {},
+        at_close -> {
+            st.pos = p + 1;
+        },
+        !cont -> fail_state(st, KICAD_ERR_SYNTAX),
+        src[p] == 40u8 -> {
+            let head: TokSpan = read_atom(src, p + 1);
+            match span_eq(src, head, "xy") {
+                true -> {
+                    let tx: TokSpan = read_atom(src, head.next_pos);
+                    let ty: TokSpan = read_atom(src, tx.next_pos);
+                    let nx: NumResult = parse_mm_to_um(src, tx);
+                    let ny: NumResult = parse_mm_to_um(src, ty);
+                    match nx.ok && ny.ok {
+                        true -> {
+                            match !acc.has_pt {
+                                true -> {
+                                    acc.min_x = nx.value;
+                                    acc.max_x = nx.value;
+                                    acc.min_y = ny.value;
+                                    acc.max_y = ny.value;
+                                    acc.has_pt = true;
+                                },
+                                false -> {
+                                    match nx.value < acc.min_x {
+                                        true -> {
+                                            acc.min_x = nx.value;
+                                        },
+                                        false -> {}
+                                    };
+                                    match nx.value > acc.max_x {
+                                        true -> {
+                                            acc.max_x = nx.value;
+                                        },
+                                        false -> {}
+                                    };
+                                    match ny.value < acc.min_y {
+                                        true -> {
+                                            acc.min_y = ny.value;
+                                        },
+                                        false -> {}
+                                    };
+                                    match ny.value > acc.max_y {
+                                        true -> {
+                                            acc.max_y = ny.value;
+                                        },
+                                        false -> {}
+                                    };
+                                }
+                            };
+                        },
+                        false -> fail_state(st, KICAD_ERR_INVALID_NUMBER)
+                    };
+                    let sk: SkipResult = skip_rest_of_list(src, ty.next_pos);
+                    match sk.ok {
+                        true -> {
+                            st.pos = sk.pos;
+                        },
+                        false -> fail_state(st, KICAD_ERR_SYNTAX)
+                    };
+                },
+                false -> {
+                    let sk: SkipResult = skip_rest_of_list(src, p + 1);
+                    match sk.ok {
+                        true -> {
+                            st.pos = sk.pos;
+                        },
+                        false -> fail_state(st, KICAD_ERR_SYNTAX)
+                    };
+                }
+            };
+        },
+        _ -> {
+            let sk: SkipResult = skip_sexp(src, p);
+            match sk.ok {
+                true -> {
+                    st.pos = sk.pos;
+                },
+                false -> fail_state(st, KICAD_ERR_SYNTAX)
+            };
+        }
+    };
+    transition cont && st.error_code == KICAD_OK {
+        true -> parse_zone_pts(src, st, acc, fuel - 1),
+        false -> {}
+    }
+}
+
+machine parse_zone_polygon(
+    src: @[u8],
+    st: @mutable ParseState,
+    acc: @mutable ZoneAcc,
+    fuel: u64
+)
+    terminates by fuel
+{
+    let p: u64 = skip_ws(src, st.pos);
+    let at_close: bool8 = p < src.length && src[p] == 41u8;
+    let cont: bool8 = st.error_code == KICAD_OK && fuel > 0 && p < src.length && !at_close;
+    match {
+        st.error_code != KICAD_OK -> {},
+        at_close -> {
+            st.pos = p + 1;
+        },
+        !cont -> fail_state(st, KICAD_ERR_SYNTAX),
+        src[p] == 40u8 -> {
+            let head: TokSpan = read_atom(src, p + 1);
+            match span_eq(src, head, "pts") {
+                true -> {
+                    st.pos = head.next_pos;
+                    parse_zone_pts(src, st, acc, src.length);
+                },
+                false -> {
+                    let sk: SkipResult = skip_rest_of_list(src, p + 1);
+                    match sk.ok {
+                        true -> {
+                            st.pos = sk.pos;
+                        },
+                        false -> fail_state(st, KICAD_ERR_SYNTAX)
+                    };
+                }
+            };
+        },
+        _ -> {
+            let sk: SkipResult = skip_sexp(src, p);
+            match sk.ok {
+                true -> {
+                    st.pos = sk.pos;
+                },
+                false -> fail_state(st, KICAD_ERR_SYNTAX)
+            };
+        }
+    };
+    transition cont && st.error_code == KICAD_OK {
+        true -> parse_zone_polygon(src, st, acc, fuel - 1),
+        false -> {}
+    }
+}
+
+machine parse_zone_connect_pads(
+    src: @[u8],
+    st: @mutable ParseState,
+    acc: @mutable ZoneAcc,
+    fuel: u64
+)
+    terminates by fuel
+{
+    let p: u64 = skip_ws(src, st.pos);
+    let at_close: bool8 = p < src.length && src[p] == 41u8;
+    let cont: bool8 = st.error_code == KICAD_OK && fuel > 0 && p < src.length && !at_close;
+    match {
+        st.error_code != KICAD_OK -> {},
+        at_close -> {
+            st.pos = p + 1;
+        },
+        !cont -> fail_state(st, KICAD_ERR_SYNTAX),
+        src[p] == 40u8 -> {
+            let head: TokSpan = read_atom(src, p + 1);
+            match span_eq(src, head, "clearance") {
+                true -> {
+                    let tc: TokSpan = read_atom(src, head.next_pos);
+                    let nc: NumResult = parse_mm_to_um(src, tc);
+                    match nc.ok && nc.value >= 0 {
+                        true -> {
+                            acc.clearance_um = nc.value;
+                        },
+                        false -> fail_state(st, KICAD_ERR_INVALID_NUMBER)
+                    };
+                    let sk: SkipResult = skip_rest_of_list(src, tc.next_pos);
+                    match sk.ok {
+                        true -> {
+                            st.pos = sk.pos;
+                        },
+                        false -> fail_state(st, KICAD_ERR_SYNTAX)
+                    };
+                },
+                false -> {
+                    let sk: SkipResult = skip_rest_of_list(src, p + 1);
+                    match sk.ok {
+                        true -> {
+                            st.pos = sk.pos;
+                        },
+                        false -> fail_state(st, KICAD_ERR_SYNTAX)
+                    };
+                }
+            };
+        },
+        _ -> {
+            let sk: SkipResult = skip_sexp(src, p);
+            match sk.ok {
+                true -> {
+                    st.pos = sk.pos;
+                },
+                false -> fail_state(st, KICAD_ERR_SYNTAX)
+            };
+        }
+    };
+    transition cont && st.error_code == KICAD_OK {
+        true -> parse_zone_connect_pads(src, st, acc, fuel - 1),
+        false -> {}
+    }
+}
+
+machine parse_zone_form(
+    src: @[u8],
+    st: @mutable ParseState,
+    out: @mutable |pcb|::Board
+) {
+    mutable acc: ZoneAcc;
+    loop_children(src, st, @mutable acc, src.length);
+    match st.error_code == KICAD_OK && acc.valid_layer && acc.has_pt {
+        true -> {
+            let zw: i32 = acc.max_x -| acc.min_x;
+            let zh: i32 = acc.max_y -| acc.min_y;
+            match zw > 0 && zh > 0 {
+                true -> {
+                    match acc.layer == |pcb|::LAYER_IN1 || acc.layer == |pcb|::LAYER_IN2 {
+                        true -> {
+                            out.outline.layer_count = 4u32;
+                        },
+                        false -> {}
+                    };
+                    let ok: bool8 = |pcb|::add_zone(
+                        out,
+                        |pcb|::CopperZone {
+                            x_um: acc.min_x,
+                            y_um: acc.min_y,
+                            w_um: zw,
+                            h_um: zh,
+                            layer: acc.layer,
+                            net_id: acc.net_id,
+                            clearance_um: acc.clearance_um
+                        }
+                    );
+                    match !ok {
+                        true -> fail_state(st, KICAD_ERR_OVERFLOW),
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+
+    machine loop_children(
+        src: @[u8],
+        st: @mutable ParseState,
+        acc: @mutable ZoneAcc,
+        fuel: u64
+    )
+        terminates by fuel
+    {
+        let p: u64 = skip_ws(src, st.pos);
+        let at_close: bool8 = p < src.length && src[p] == 41u8;
+        let cont: bool8 = st.error_code == KICAD_OK && fuel > 0 && p < src.length && !at_close;
+        match {
+            st.error_code != KICAD_OK -> {},
+            at_close -> {
+                st.pos = p + 1;
+            },
+            !cont -> fail_state(st, KICAD_ERR_SYNTAX),
+            src[p] == 40u8 -> {
+                let head: TokSpan = read_atom(src, p + 1);
+                match {
+                    span_eq(src, head, "net") -> {
+                        let tn: TokSpan = read_atom(src, head.next_pos);
+                        let nr: U32Result = parse_u32(src, tn);
+                        match nr.ok {
+                            true -> {
+                                acc.net_id = nr.value;
+                            },
+                            false -> fail_state(st, KICAD_ERR_INVALID_NUMBER)
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, tn.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    span_eq(src, head, "layer") -> {
+                        let tl: TokSpan = read_atom(src, head.next_pos);
+                        match {
+                            span_eq(src, tl, "F.Cu") -> {
+                                acc.layer = |pcb|::LAYER_TOP;
+                                acc.valid_layer = true;
+                            },
+                            span_eq(src, tl, "B.Cu") -> {
+                                acc.layer = |pcb|::LAYER_BOTTOM;
+                                acc.valid_layer = true;
+                            },
+                            span_eq(src, tl, "In1.Cu") -> {
+                                acc.layer = |pcb|::LAYER_IN1;
+                                acc.valid_layer = true;
+                            },
+                            span_eq(src, tl, "In2.Cu") -> {
+                                acc.layer = |pcb|::LAYER_IN2;
+                                acc.valid_layer = true;
+                            },
+                            _ -> {}
+                        };
+                        let sk: SkipResult = skip_rest_of_list(src, tl.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    },
+                    span_eq(src, head, "connect_pads") -> {
+                        st.pos = head.next_pos;
+                        parse_zone_connect_pads(src, st, acc, src.length);
+                    },
+                    span_eq(src, head, "polygon") -> {
+                        st.pos = head.next_pos;
+                        parse_zone_polygon(src, st, acc, src.length);
+                    },
+                    _ -> {
+                        let sk: SkipResult = skip_rest_of_list(src, p + 1);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> fail_state(st, KICAD_ERR_SYNTAX)
+                        };
+                    }
+                };
+            },
+            _ -> {
+                let sk: SkipResult = skip_sexp(src, p);
+                match sk.ok {
+                    true -> {
+                        st.pos = sk.pos;
+                    },
+                    false -> fail_state(st, KICAD_ERR_SYNTAX)
+                };
+            }
+        };
+        transition cont && st.error_code == KICAD_OK {
+            true -> loop_children(src, st, acc, fuel - 1),
+            false -> {}
+        }
+    }
+}
+
+machine parse_top_children(
+    src: @[u8],
+    st: @mutable ParseState,
+    out: @mutable |pcb|::Board,
+    fuel: u64
+)
+    terminates by fuel
+{
+    let p: u64 = skip_ws(src, st.pos);
+    let at_close: bool8 = p < src.length && src[p] == 41u8;
+    let cont: bool8 = st.error_code == KICAD_OK && fuel > 0 && p < src.length && !at_close;
+    match {
+        st.error_code != KICAD_OK -> {},
+        at_close -> {
+            st.pos = p + 1;
+        },
+        !cont -> fail_state(st, KICAD_ERR_SYNTAX),
+        src[p] == 40u8 -> {
+            let head: TokSpan = read_atom(src, p + 1);
+            match {
+                span_eq(src, head, "general") -> {
+                    st.pos = head.next_pos;
+                    parse_general(src, st, out, src.length);
+                },
+                span_eq(src, head, "layers") -> {
+                    st.pos = head.next_pos;
+                    parse_layers_form(src, st, out, src.length);
+                },
+                span_eq(src, head, "net") -> {
+                    st.pos = head.next_pos;
+                    parse_net_form(src, st, out);
+                },
+                span_eq(src, head, "gr_rect") -> {
+                    st.pos = head.next_pos;
+                    parse_gr_edge(src, st, false);
+                },
+                span_eq(src, head, "gr_line") -> {
+                    st.pos = head.next_pos;
+                    parse_gr_edge(src, st, true);
+                },
+                span_eq(src, head, "footprint") || span_eq(src, head, "module") -> {
+                    st.pos = head.next_pos;
+                    parse_footprint_form(src, st, out);
+                },
+                span_eq(src, head, "segment") -> {
+                    st.pos = head.next_pos;
+                    parse_segment_form(src, st, out);
+                },
+                span_eq(src, head, "via") -> {
+                    st.pos = head.next_pos;
+                    parse_via_form(src, st, out);
+                },
+                span_eq(src, head, "zone") -> {
+                    st.pos = head.next_pos;
+                    parse_zone_form(src, st, out);
+                },
+                _ -> {
+                    let sk: SkipResult = skip_rest_of_list(src, p + 1);
+                    match sk.ok {
+                        true -> {
+                            st.pos = sk.pos;
+                        },
+                        false -> fail_state(st, KICAD_ERR_SYNTAX)
+                    };
+                }
+            };
+        },
+        _ -> {
+            let sk: SkipResult = skip_sexp(src, p);
+            match sk.ok {
+                true -> {
+                    st.pos = sk.pos;
+                },
+                false -> fail_state(st, KICAD_ERR_SYNTAX)
+            };
+        }
+    };
+    transition cont && st.error_code == KICAD_OK {
+        true -> parse_top_children(src, st, out, fuel - 1),
+        false -> {}
+    }
+}
+
+machine shift_board_origin(
+    board: @mutable |pcb|::Board,
+    dx: i32,
+    dy: i32
+) {
+    shift_fps(board, dx, dy, 0);
+    shift_pads(board, dx, dy, 0);
+    shift_traces(board, dx, dy, 0);
+    shift_vias(board, dx, dy, 0);
+    shift_holes(board, dx, dy, 0);
+    shift_zones(board, dx, dy, 0);
+
+    machine shift_fps(
+        b: @mutable |pcb|::Board,
+        dx: i32,
+        dy: i32,
+        i: u64
+    )
+        terminates by b.footprints.length -| i
+    {
+        let active: bool8 = i < (b.footprint_count as u64) && i < b.footprints.length;
+        match active {
+            true -> {
+                b.footprints[i].x_um = b.footprints[i].x_um -| dx;
+                b.footprints[i].y_um = b.footprints[i].y_um -| dy;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> shift_fps(b, dx, dy, i + 1),
+            false -> {}
+        }
+    }
+
+    machine shift_pads(
+        b: @mutable |pcb|::Board,
+        dx: i32,
+        dy: i32,
+        i: u64
+    )
+        terminates by b.pads.length -| i
+    {
+        let active: bool8 = i < (b.pad_count as u64) && i < b.pads.length;
+        match active {
+            true -> {
+                b.pads[i].x_um = b.pads[i].x_um -| dx;
+                b.pads[i].y_um = b.pads[i].y_um -| dy;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> shift_pads(b, dx, dy, i + 1),
+            false -> {}
+        }
+    }
+
+    machine shift_traces(
+        b: @mutable |pcb|::Board,
+        dx: i32,
+        dy: i32,
+        i: u64
+    )
+        terminates by b.traces.length -| i
+    {
+        let active: bool8 = i < (b.trace_count as u64) && i < b.traces.length;
+        match active {
+            true -> {
+                b.traces[i].x0_um = b.traces[i].x0_um -| dx;
+                b.traces[i].y0_um = b.traces[i].y0_um -| dy;
+                b.traces[i].x1_um = b.traces[i].x1_um -| dx;
+                b.traces[i].y1_um = b.traces[i].y1_um -| dy;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> shift_traces(b, dx, dy, i + 1),
+            false -> {}
+        }
+    }
+
+    machine shift_vias(
+        b: @mutable |pcb|::Board,
+        dx: i32,
+        dy: i32,
+        i: u64
+    )
+        terminates by b.vias.length -| i
+    {
+        let active: bool8 = i < (b.via_count as u64) && i < b.vias.length;
+        match active {
+            true -> {
+                b.vias[i].x_um = b.vias[i].x_um -| dx;
+                b.vias[i].y_um = b.vias[i].y_um -| dy;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> shift_vias(b, dx, dy, i + 1),
+            false -> {}
+        }
+    }
+
+    machine shift_holes(
+        b: @mutable |pcb|::Board,
+        dx: i32,
+        dy: i32,
+        i: u64
+    )
+        terminates by b.holes.length -| i
+    {
+        let active: bool8 = i < (b.hole_count as u64) && i < b.holes.length;
+        match active {
+            true -> {
+                b.holes[i].x_um = b.holes[i].x_um -| dx;
+                b.holes[i].y_um = b.holes[i].y_um -| dy;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> shift_holes(b, dx, dy, i + 1),
+            false -> {}
+        }
+    }
+
+    machine shift_zones(
+        b: @mutable |pcb|::Board,
+        dx: i32,
+        dy: i32,
+        i: u64
+    )
+        terminates by b.zones.length -| i
+    {
+        let active: bool8 = i < (b.zone_count as u64) && i < b.zones.length;
+        match active {
+            true -> {
+                b.zones[i].x_um = b.zones[i].x_um -| dx;
+                b.zones[i].y_um = b.zones[i].y_um -| dy;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> shift_zones(b, dx, dy, i + 1),
+            false -> {}
+        }
+    }
+}
+
+machine has_edge_seg(
+    acc: @OutlineAcc,
+    ax: i32,
+    ay: i32,
+    bx: i32,
+    by: i32
+) -> bool8 {
+    scan(acc, ax, ay, bx, by, 0u64)
+
+    machine scan(
+        acc: @OutlineAcc,
+        ax: i32,
+        ay: i32,
+        bx: i32,
+        by: i32,
+        i: u64
+    ) -> bool8
+        terminates by acc.segs.length -| i
+    {
+        let count: u64 = acc.seg_count as u64;
+        let active: bool8 = i < count && i < acc.segs.length;
+        let hit: bool8 = match active {
+            true -> {
+                let s: EdgeSeg = acc.segs[i];
+                (s.x0 == ax && s.y0 == ay && s.x1 == bx && s.y1 == by) || (s.x0 == bx && s.y0 == by && s.x1 == ax && s.y1 == ay)
+            },
+            false -> false
+        };
+        transition {
+            hit -> true,
+            !active -> false,
+            _ -> scan(acc, ax, ay, bx, by, i + 1u64)
+        }
+    }
+}
+
+machine reconstruct_edge_notches(
+    acc: @OutlineAcc,
+    out: @mutable |pcb|::Board,
+    i: u64
+)
+    terminates by acc.segs.length -| i
+{
+    let count: u64 = acc.seg_count as u64;
+    let active: bool8 = i < count && i < acc.segs.length;
+    match active {
+        true -> {
+            let s: EdgeSeg = acc.segs[i];
+            match s.y0 == s.y1 && s.y0 > acc.min_y && s.y0 < acc.max_y {
+                true -> {
+                    let x_lo: i32 = match s.x0 < s.x1 {
+                        true -> s.x0,
+                        false -> s.x1
+                    };
+                    let x_hi: i32 = match s.x0 > s.x1 {
+                        true -> s.x0,
+                        false -> s.x1
+                    };
+                    let is_bot: bool8 = x_lo > acc.min_x && x_hi < acc.max_x && has_edge_seg(acc, x_lo, acc.min_y, x_lo, s.y0) && has_edge_seg(
+                        acc,
+                        x_hi,
+                        acc.min_y,
+                        x_hi,
+                        s.y0
+                    );
+                    let is_top: bool8 = !is_bot && x_lo > acc.min_x && x_hi < acc.max_x && has_edge_seg(acc, x_lo, s.y0, x_lo, acc.max_y) && has_edge_seg(
+                        acc,
+                        x_hi,
+                        s.y0,
+                        x_hi,
+                        acc.max_y
+                    );
+                    match {
+                        is_bot -> {
+                            _ = |pcb|::add_notch(out, |pcb|::BoardNotch { x_um: x_lo -| acc.min_x, y_um: 0, w_um: x_hi -| x_lo, h_um: s.y0 -| acc.min_y });
+                        },
+                        is_top -> {
+                            _ = |pcb|::add_notch(
+                                out,
+                                |pcb|::BoardNotch {
+                                    x_um: x_lo -| acc.min_x,
+                                    y_um: s.y0 -| acc.min_y,
+                                    w_um: x_hi -| x_lo,
+                                    h_um: acc.max_y -| s.y0
+                                }
+                            );
+                        },
+                        _ -> {}
+                    };
+                },
+                false -> {}
+            };
+            match s.x0 == s.x1 && s.x0 > acc.min_x && s.x0 < acc.max_x {
+                true -> {
+                    let y_lo: i32 = match s.y0 < s.y1 {
+                        true -> s.y0,
+                        false -> s.y1
+                    };
+                    let y_hi: i32 = match s.y0 > s.y1 {
+                        true -> s.y0,
+                        false -> s.y1
+                    };
+                    let is_lt: bool8 = y_lo > acc.min_y && y_hi < acc.max_y && has_edge_seg(acc, acc.min_x, y_lo, s.x0, y_lo) && has_edge_seg(
+                        acc,
+                        acc.min_x,
+                        y_hi,
+                        s.x0,
+                        y_hi
+                    );
+                    let is_rt: bool8 = !is_lt && y_lo > acc.min_y && y_hi < acc.max_y && has_edge_seg(acc, s.x0, y_lo, acc.max_x, y_lo) && has_edge_seg(
+                        acc,
+                        s.x0,
+                        y_hi,
+                        acc.max_x,
+                        y_hi
+                    );
+                    match {
+                        is_lt -> {
+                            _ = |pcb|::add_notch(out, |pcb|::BoardNotch { x_um: 0, y_um: y_lo -| acc.min_y, w_um: s.x0 -| acc.min_x, h_um: y_hi -| y_lo });
+                        },
+                        is_rt -> {
+                            _ = |pcb|::add_notch(
+                                out,
+                                |pcb|::BoardNotch {
+                                    x_um: s.x0 -| acc.min_x,
+                                    y_um: y_lo -| acc.min_y,
+                                    w_um: acc.max_x -| s.x0,
+                                    h_um: y_hi -| y_lo
+                                }
+                            );
+                        },
+                        _ -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> reconstruct_edge_notches(acc, out, i + 1u64),
+        false -> {}
+    }
+}
+
+// Parse a KiCad .kicad_pcb S-expression document into out.
+public machine parse_kicad_pcb(
+    src: @[u8],
+    out: @mutable |pcb|::Board
+) -> KicadParseReport {
+    let default_outline: |pcb|::BoardOutline = |pcb|::BoardOutline {
+        width_um: 0,
+        height_um: 0,
+        thickness_um: 1600,
+        solder_mask_color: 0x165e3du32,
+        min_trace_um: 200,
+        min_clearance_um: 200,
+        ..
+    };
+    out.outline = default_outline;
+    out.footprint_count = 0u32;
+    out.pad_count = 0u32;
+    out.trace_count = 0u32;
+    out.via_count = 0u32;
+    out.hole_count = 0u32;
+    out.net_count = 0u32;
+    out.zone_count = 0u32;
+    out.overflow = false;
+    mutable st: ParseState;
+    st.next_fp_id = 1u32;
+
+    let p0: u64 = skip_ws(src, 0);
+    match p0 < src.length && src[p0] == 40u8 {
+        true -> {
+            let head: TokSpan = read_atom(src, p0 + 1);
+            match span_eq(src, head, "kicad_pcb") {
+                true -> {
+                    st.pos = head.next_pos;
+                    parse_top_children(src, @mutable st, out, src.length);
+                },
+                false -> fail_state(@mutable st, KICAD_ERR_SYNTAX)
+            };
+        },
+        false -> fail_state(@mutable st, KICAD_ERR_SYNTAX)
+    };
+
+    match st.error_code == KICAD_OK {
+        true -> {
+            let w: i32 = st.outline.max_x -| st.outline.min_x;
+            let h: i32 = st.outline.max_y -| st.outline.min_y;
+            match st.outline.has_edge && w > 0 && h > 0 {
+                true -> {
+                    out.outline.width_um = w;
+                    out.outline.height_um = h;
+                    reconstruct_edge_notches(@st.outline, out, 0u64);
+                    match st.outline.min_x != 0 || st.outline.min_y != 0 {
+                        true -> shift_board_origin(out, st.outline.min_x, st.outline.min_y),
+                        false -> {}
+                    };
+                },
+                false -> fail_state(@mutable st, KICAD_ERR_NO_OUTLINE)
+            };
+        },
+        false -> {}
+    };
+
+    match out.overflow {
+        true -> fail_state(@mutable st, KICAD_ERR_OVERFLOW),
+        false -> {}
+    };
+
+    st.report.error_code = st.error_code;
+    st.report.ok = st.error_code == KICAD_OK;
+    st.report
+}

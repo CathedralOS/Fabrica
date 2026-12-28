@@ -1,0 +1,1111 @@
+// General netlist-driven DC circuit solver using fixed-capacity nodal relaxation.
+// Pure integer arithmetic in microvolts (uV), microsiemens (uS), milliohms (mOhm),
+// and microamps (uA). Zero floating point, zero heap allocation; deterministic
+// across Psi interpreter, native, and wasm32_freestanding.
+use network.omg as net;
+
+public const MAX_NODES: u32 = 32u32;
+public const MAX_ELEMENTS: u32 = 64u32;
+public const NODE_GND: u32 = 0u32;
+
+public const ELEM_VSOURCE: u32 = 1u32;
+public const ELEM_RESISTOR: u32 = 2u32;
+public const ELEM_SWITCH: u32 = 3u32;
+public const ELEM_LED: u32 = 4u32;
+public const ELEM_REGULATOR: u32 = 5u32;
+public const ELEM_PULLUP: u32 = 6u32;
+
+// Flashlight DC netlist node and element indices.
+public const FL_GND: u32 = 0u32;
+public const FL_BAT_MID: u32 = 1u32;
+public const FL_VBAT: u32 = 2u32;
+public const FL_VCC: u32 = 3u32;
+public const FL_LED_PIN: u32 = 4u32;
+public const FL_LED_ANODE: u32 = 5u32;
+public const FL_ELEM_LED: u32 = 6u32;
+
+// Handheld DC netlist node and element indices.
+public const HH_GND: u32 = 0u32;
+public const HH_BAT_MID: u32 = 1u32;
+public const HH_VBAT: u32 = 2u32;
+public const HH_VBAT_SW: u32 = 3u32;
+public const HH_VCC: u32 = 4u32;
+public const HH_LED_ANODE: u32 = 5u32;
+public const HH_KEY_BASE: u32 = 6u32;
+public const HH_ELEM_REG: u32 = 3u32;
+public const HH_ELEM_LED: u32 = 5u32;
+public const HH_ELEM_KEY_BASE: u32 = 6u32;
+
+const REG_OFF: u8 = 0u8;
+const REG_ACTIVE: u8 = 1u8;
+const REG_BROWNOUT: u8 = 2u8;
+
+public data DcElement [copy] {
+    kind: u32;
+    node_a: u32;
+    node_b: u32;
+    mv: i32;
+    min_in_mv: i32;
+    mohm: u64;
+    alt_mohm: u64;
+    load_ua: u32;
+    efficiency_pct: u32;
+    closed: bool8;
+}
+
+public data DcNetwork [copy] {
+    node_count: u32;
+    element_count: u32;
+    logic_threshold_mv: i32;
+    elements: [DcElement; 64];
+    overflow: bool8;
+}
+
+public data DcSolution [copy] {
+    converged: bool8;
+    iterations: u32;
+    node_mv: [i32; 32];
+    branch_ua: [i32; 64];
+    power_uw: [u32; 64];
+    digital_high_mask: u64;
+}
+
+data SolverWork {
+    v_uv: [i64; 32];
+    reg_state: [u8; 64];
+    led_on: [bool8; 64];
+}
+
+data KclAcc [copy] {
+    num: i64;
+    den: i64;
+}
+
+public machine empty_network(
+    node_count: u32,
+    logic_threshold_mv: i32
+) -> DcNetwork {
+    mutable nw: DcNetwork;
+    nw.node_count = match {
+        node_count == 0u32 -> 1u32,
+        node_count > MAX_NODES -> MAX_NODES,
+        _ -> node_count
+    };
+    nw.logic_threshold_mv = logic_threshold_mv;
+    nw
+}
+
+machine push_element(
+    nw: @mutable DcNetwork,
+    elem: DcElement
+) -> bool8 {
+    let idx: u64 = nw.element_count as u64;
+    let valid_nodes: bool8 = elem.node_a < nw.node_count && elem.node_b < nw.node_count;
+    let ok: bool8 = idx < nw.elements.length && valid_nodes;
+    match ok {
+        true -> {
+            nw.elements[idx] = elem;
+            nw.element_count = nw.element_count +| 1u32;
+        },
+        false -> {
+            nw.overflow = true;
+        }
+    };
+    ok
+}
+
+public machine add_vsource(
+    nw: @mutable DcNetwork,
+    node_pos: u32,
+    node_neg: u32,
+    mv: i32,
+    internal_mohm: u64,
+    enabled: bool8
+) -> bool8 {
+    push_element(
+        nw,
+        DcElement {
+            kind: ELEM_VSOURCE,
+            node_a: node_pos,
+            node_b: node_neg,
+            mv: mv,
+            min_in_mv: 0,
+            mohm: internal_mohm,
+            alt_mohm: 0u64,
+            load_ua: 0u32,
+            efficiency_pct: 0u32,
+            closed: enabled
+        }
+    )
+}
+
+public machine add_resistor(
+    nw: @mutable DcNetwork,
+    node_a: u32,
+    node_b: u32,
+    mohm: u64
+) -> bool8 {
+    push_element(
+        nw,
+        DcElement {
+            kind: ELEM_RESISTOR,
+            node_a: node_a,
+            node_b: node_b,
+            mv: 0,
+            min_in_mv: 0,
+            mohm: mohm,
+            alt_mohm: 0u64,
+            load_ua: 0u32,
+            efficiency_pct: 0u32,
+            closed: true
+        }
+    )
+}
+
+public machine add_switch(
+    nw: @mutable DcNetwork,
+    node_a: u32,
+    node_b: u32,
+    closed: bool8,
+    closed_mohm: u64,
+    open_mohm: u64
+) -> bool8 {
+    push_element(
+        nw,
+        DcElement {
+            kind: ELEM_SWITCH,
+            node_a: node_a,
+            node_b: node_b,
+            mv: 0,
+            min_in_mv: 0,
+            mohm: closed_mohm,
+            alt_mohm: open_mohm,
+            load_ua: 0u32,
+            efficiency_pct: 0u32,
+            closed: closed
+        }
+    )
+}
+
+public machine add_led(
+    nw: @mutable DcNetwork,
+    anode: u32,
+    cathode: u32,
+    vf_mv: i32,
+    series_mohm: u64,
+    nominal_ua: u32
+) -> bool8 {
+    push_element(
+        nw,
+        DcElement {
+            kind: ELEM_LED,
+            node_a: anode,
+            node_b: cathode,
+            mv: vf_mv,
+            min_in_mv: 0,
+            mohm: series_mohm,
+            alt_mohm: 0u64,
+            load_ua: nominal_ua,
+            efficiency_pct: 0u32,
+            closed: true
+        }
+    )
+}
+
+public machine add_regulator(
+    nw: @mutable DcNetwork,
+    node_in: u32,
+    node_out: u32,
+    min_in_mv: i32,
+    target_out_mv: i32,
+    load_ua: u32,
+    efficiency_pct: u32,
+    enabled: bool8
+) -> bool8 {
+    push_element(
+        nw,
+        DcElement {
+            kind: ELEM_REGULATOR,
+            node_a: node_in,
+            node_b: node_out,
+            mv: target_out_mv,
+            min_in_mv: min_in_mv,
+            mohm: 10u64,
+            alt_mohm: 0u64,
+            load_ua: load_ua,
+            efficiency_pct: efficiency_pct,
+            closed: enabled
+        }
+    )
+}
+
+public machine add_pullup(
+    nw: @mutable DcNetwork,
+    node_vcc: u32,
+    node_sig: u32,
+    pullup_mohm: u64,
+    switch_closed: bool8,
+    switch_mohm: u64
+) -> bool8 {
+    push_element(
+        nw,
+        DcElement {
+            kind: ELEM_PULLUP,
+            node_a: node_vcc,
+            node_b: node_sig,
+            mv: 0,
+            min_in_mv: 0,
+            mohm: pullup_mohm,
+            alt_mohm: switch_mohm,
+            load_ua: 0u32,
+            efficiency_pct: 0u32,
+            closed: switch_closed
+        }
+    )
+}
+
+machine abs_i64(
+    x: i64
+) -> i64 {
+    transition x < 0 {
+        true -> 0 -| x,
+        false -> x
+    }
+}
+
+machine clamp_i32(
+    x: i64
+) -> i32 {
+    transition {
+        x > 2147483647 -> 2147483647,
+        x < -2147483648 -> -2147483648,
+        _ -> x as i32
+    }
+}
+
+machine clamp_u32(
+    x: i64
+) -> u32 {
+    transition {
+        x <= 0 -> 0u32,
+        x > 4294967295 -> 4294967295u32,
+        _ -> x as u32
+    }
+}
+
+machine round_uv_to_mv(
+    uv: i64
+) -> i32 {
+    let rounded: i64 = match uv >= 0 {
+        true -> (uv +| 500) / 1000,
+        false -> (uv -| 500) / 1000
+    };
+    clamp_i32(rounded)
+}
+
+// Convert resistance in milliohms to conductance in microsiemens (1e9 / R_mohm).
+// Zero milliohms is clamped to 1 mOhm (1e9 uS) to keep KCL finite and overflow-free.
+machine mohm_to_us(
+    mohm: u64
+) -> i64 {
+    let g: u64 = match mohm == 0u64 {
+        true -> 1000000000u64,
+        false -> 1000000000u64 / mohm
+    };
+    transition g > 1000000000u64 {
+        true -> 1000000000,
+        false -> g as i64
+    }
+}
+
+// Compute current in uA: (dv_uv * 1000) / R_mohm, with R_mohm == 0 clamped to 1 mOhm.
+machine div_uv_by_mohm(
+    dv_uv: i64,
+    mohm: u64
+) -> i64 {
+    let r_clamped: u64 = match {
+        mohm == 0u64 -> 1u64,
+        mohm > 1000000000000u64 -> 1000000000000u64,
+        _ -> mohm
+    };
+    let r_pos: i64 = r_clamped as i64;
+    (dv_uv *| 1000) / r_pos
+}
+
+machine u32_to_i32_clamped(
+    v: u32
+) -> i32 {
+    transition v > 2147483647u32 {
+        true -> 2147483647,
+        false -> v as i32
+    }
+}
+
+machine node_v(
+    w: @SolverWork,
+    idx: u32
+) -> i64 {
+    let i: u64 = idx as u64;
+    transition i < w.v_uv.length {
+        true -> w.v_uv[i],
+        false -> 0
+    }
+}
+
+// Compute current (uA) leaving `node` into a single non-regulator element.
+machine elem_current_leaving_node(
+    e: DcElement,
+    w: @SolverWork,
+    node: u32
+) -> i64 {
+    let va: i64 = node_v(w, e.node_a);
+    let vb: i64 = node_v(w, e.node_b);
+    let dv: i64 = va -| vb;
+    let i_ab: i64 = match {
+        e.kind == ELEM_RESISTOR -> div_uv_by_mohm(dv, e.mohm),
+        e.kind == ELEM_SWITCH ->
+            match {
+                e.closed -> div_uv_by_mohm(dv, e.mohm),
+                e.alt_mohm > 0u64 -> div_uv_by_mohm(dv, e.alt_mohm),
+                _ -> 0
+            },
+        e.kind == ELEM_LED -> {
+            let vf_uv: i64 = (e.mv as i64) *| 1000;
+            match dv > vf_uv {
+                true -> div_uv_by_mohm(dv -| vf_uv, e.mohm),
+                false -> 0
+            }
+        },
+        e.kind == ELEM_PULLUP -> div_uv_by_mohm(dv, e.mohm),
+        e.kind == ELEM_VSOURCE && e.closed -> {
+            let emf: i64 = (e.mv as i64) *| 1000;
+            div_uv_by_mohm(dv -| emf, e.mohm)
+        },
+        _ -> 0
+    };
+    let out: i64 = match {
+        e.node_a == node && e.node_b == node -> 0,
+        e.node_a == node -> i_ab,
+        e.node_b == node -> 0 -| i_ab,
+        _ -> 0
+    };
+    out
+}
+
+machine sum_external_load_ua(
+    nw: @DcNetwork,
+    w: @SolverWork,
+    node: u32,
+    skip_idx: u64,
+    i: u64,
+    acc: i64
+) -> i64
+    terminates by nw.elements.length -| i
+{
+    let count: u64 = nw.element_count as u64;
+    let active: bool8 = i < count && i < nw.elements.length;
+    let contrib: i64 = match active && i != skip_idx {
+        true -> elem_current_leaving_node(nw.elements[i], w, node),
+        false -> 0
+    };
+    transition active {
+        true -> sum_external_load_ua(nw, w, node, skip_idx, i + 1, acc +| contrib),
+        false -> acc
+    }
+}
+
+machine reg_total_out_ua(
+    nw: @DcNetwork,
+    w: @SolverWork,
+    e: DcElement,
+    elem_idx: u64
+) -> i64 {
+    let ext: i64 = sum_external_load_ua(nw, w, e.node_b, elem_idx, 0, 0);
+    let pos_ext: i64 = match ext > 0 {
+        true -> ext,
+        false -> 0
+    };
+    (e.load_ua as i64) +| pos_ext
+}
+
+machine reg_input_ua(
+    nw: @DcNetwork,
+    w: @SolverWork,
+    e: DcElement,
+    elem_idx: u64
+) -> i64 {
+    let i_out: i64 = reg_total_out_ua(nw, w, e, elem_idx);
+    let v_in_mv: i64 = node_v(w, e.node_a) / 1000;
+    let eff: i64 = match e.efficiency_pct > 0u32 && e.efficiency_pct <= 100u32 {
+        true -> e.efficiency_pct as i64,
+        false -> 100
+    };
+    let denom: i64 = v_in_mv *| eff;
+    let i_in: i64 = match denom > 0 && e.mv > 0 {
+        true -> ((e.mv as i64) *| i_out *| 100) / denom,
+        false -> i_out
+    };
+    transition i_in > 0 {
+        true -> i_in,
+        false -> 0
+    }
+}
+
+machine accum_node_kcl(
+    nw: @DcNetwork,
+    w: @SolverWork,
+    node: u32,
+    acc: @mutable KclAcc,
+    i: u64
+)
+    terminates by nw.elements.length -| i
+{
+    let count: u64 = nw.element_count as u64;
+    let active: bool8 = i < count && i < nw.elements.length;
+    match active {
+        true -> {
+            let e: DcElement = nw.elements[i];
+            let va: i64 = node_v(w, e.node_a);
+            let vb: i64 = node_v(w, e.node_b);
+            match {
+                e.kind == ELEM_VSOURCE && e.closed -> {
+                    let g: i64 = mohm_to_us(e.mohm);
+                    let emf: i64 = (e.mv as i64) *| 1000;
+                    match e.node_a == node {
+                        true -> {
+                            acc.num = acc.num +| g *| (vb +| emf);
+                            acc.den = acc.den +| g;
+                        },
+                        false -> {}
+                    };
+                    match e.node_b == node {
+                        true -> {
+                            acc.num = acc.num +| g *| (va -| emf);
+                            acc.den = acc.den +| g;
+                        },
+                        false -> {}
+                    };
+                },
+                e.kind == ELEM_RESISTOR -> {
+                    let g: i64 = mohm_to_us(e.mohm);
+                    match e.node_a == node {
+                        true -> {
+                            acc.num = acc.num +| g *| vb;
+                            acc.den = acc.den +| g;
+                        },
+                        false -> {}
+                    };
+                    match e.node_b == node {
+                        true -> {
+                            acc.num = acc.num +| g *| va;
+                            acc.den = acc.den +| g;
+                        },
+                        false -> {}
+                    };
+                },
+                e.kind == ELEM_SWITCH -> {
+                    let has_path: bool8 = e.closed || e.alt_mohm > 0u64;
+                    match has_path {
+                        true -> {
+                            let r: u64 = match e.closed {
+                                true -> e.mohm,
+                                false -> e.alt_mohm
+                            };
+                            let g: i64 = mohm_to_us(r);
+                            match e.node_a == node {
+                                true -> {
+                                    acc.num = acc.num +| g *| vb;
+                                    acc.den = acc.den +| g;
+                                },
+                                false -> {}
+                            };
+                            match e.node_b == node {
+                                true -> {
+                                    acc.num = acc.num +| g *| va;
+                                    acc.den = acc.den +| g;
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                e.kind == ELEM_LED -> {
+                    let vf_uv: i64 = (e.mv as i64) *| 1000;
+                    match w.led_on[i] {
+                        true -> {
+                            let g: i64 = mohm_to_us(e.mohm);
+                            match e.node_a == node {
+                                true -> {
+                                    acc.num = acc.num +| g *| (vb +| vf_uv);
+                                    acc.den = acc.den +| g;
+                                },
+                                false -> {}
+                            };
+                            match e.node_b == node {
+                                true -> {
+                                    acc.num = acc.num +| g *| (va -| vf_uv);
+                                    acc.den = acc.den +| g;
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                e.kind == ELEM_REGULATOR -> {
+                    let st: u8 = w.reg_state[i];
+                    match st == REG_ACTIVE {
+                        true -> {
+                            match e.mv > 0 {
+                                true -> {
+                                    // Regulated voltage output rail + efficiency-coupled input draw.
+                                    match e.node_b == node {
+                                        true -> {
+                                            let g_reg: i64 = 100000000;
+                                            let target_uv: i64 = (e.mv as i64) *| 1000;
+                                            acc.num = acc.num +| g_reg *| target_uv;
+                                            acc.den = acc.den +| g_reg;
+                                        },
+                                        false -> {}
+                                    };
+                                    match e.node_a == node {
+                                        true -> {
+                                            let i_in: i64 = reg_input_ua(nw, w, e, i);
+                                            acc.num = acc.num -| i_in *| 1000000;
+                                        },
+                                        false -> {}
+                                    };
+                                },
+                                false -> {
+                                    // Brownout-gated pass-through switch (target_out_mv == 0, 100 mOhm).
+                                    let g_pass: i64 = 10000000;
+                                    match e.node_a == node {
+                                        true -> {
+                                            acc.num = acc.num +| g_pass *| vb;
+                                            acc.den = acc.den +| g_pass;
+                                        },
+                                        false -> {}
+                                    };
+                                    match e.node_b == node {
+                                        true -> {
+                                            acc.num = acc.num +| g_pass *| va;
+                                            acc.den = acc.den +| g_pass;
+                                        },
+                                        false -> {}
+                                    };
+                                }
+                            };
+                        },
+                        false -> {
+                            // Unpowered / brownout output actively discharges to GND.
+                            match e.node_b == node {
+                                true -> {
+                                    acc.den = acc.den +| 100000000;
+                                },
+                                false -> {}
+                            };
+                        }
+                    };
+                },
+                e.kind == ELEM_PULLUP -> {
+                    let g_pu: i64 = mohm_to_us(e.mohm);
+                    match e.node_a == node {
+                        true -> {
+                            acc.num = acc.num +| g_pu *| vb;
+                            acc.den = acc.den +| g_pu;
+                        },
+                        false -> {}
+                    };
+                    match e.node_b == node {
+                        true -> {
+                            acc.num = acc.num +| g_pu *| va;
+                            acc.den = acc.den +| g_pu;
+                            match e.closed {
+                                true -> {
+                                    let g_sw: i64 = mohm_to_us(e.alt_mohm);
+                                    acc.den = acc.den +| g_sw;
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> accum_node_kcl(nw, w, node, acc, i + 1),
+        false -> {}
+    }
+}
+
+machine update_nonlinear_modes(
+    nw: @DcNetwork,
+    w: @mutable SolverWork,
+    allow_latch: bool8,
+    i: u64,
+    changed: bool8
+) -> bool8
+    terminates by nw.elements.length -| i
+{
+    let count: u64 = nw.element_count as u64;
+    let active: bool8 = i < count && i < nw.elements.length;
+    mutable next_changed: bool8 = changed;
+    match active {
+        true -> {
+            let e: DcElement = nw.elements[i];
+            match {
+                e.kind == ELEM_LED -> {
+                    let dv: i64 = node_v(w, e.node_a) -| node_v(w, e.node_b);
+                    let vf_uv: i64 = (e.mv as i64) *| 1000;
+                    let want_on: bool8 = dv > vf_uv;
+                    match want_on != w.led_on[i] {
+                        true -> {
+                            w.led_on[i] = want_on;
+                            next_changed = true;
+                        },
+                        false -> {}
+                    };
+                },
+                e.kind == ELEM_REGULATOR -> {
+                    let cur: u8 = w.reg_state[i];
+                    let v_in: i64 = node_v(w, e.node_a);
+                    let min_uv: i64 = (e.min_in_mv as i64) *| 1000;
+                    let next_st: u8 = match {
+                        !e.closed -> REG_OFF,
+                        cur == REG_BROWNOUT -> REG_BROWNOUT,
+                        v_in >= min_uv -> REG_ACTIVE,
+                        cur == REG_ACTIVE && allow_latch -> REG_BROWNOUT,
+                        _ -> REG_OFF
+                    };
+                    match next_st != cur {
+                        true -> {
+                            w.reg_state[i] = next_st;
+                            next_changed = true;
+                            let out_idx: u64 = e.node_b as u64;
+                            match out_idx > 0 && out_idx < w.v_uv.length {
+                                true -> {
+                                    w.v_uv[out_idx] = match {
+                                        next_st == REG_ACTIVE && e.mv > 0 -> (e.mv as i64) *| 1000,
+                                        next_st == REG_ACTIVE -> v_in,
+                                        _ -> 0
+                                    };
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> update_nonlinear_modes(nw, w, allow_latch, i + 1, next_changed),
+        false -> next_changed
+    }
+}
+
+machine relax_one_node(
+    nw: @DcNetwork,
+    w: @mutable SolverWork,
+    n: u64
+) -> i64 {
+    let valid: bool8 = n > 0 && n < (nw.node_count as u64) && n < w.v_uv.length;
+    let delta: i64 = match valid {
+        false -> 0,
+        true -> {
+            mutable acc: KclAcc = KclAcc { num: 0, den: 0 };
+            accum_node_kcl(nw, w, n as u32, @mutable acc, 0);
+            let old_v: i64 = w.v_uv[n];
+            let gs_v: i64 = match acc.den > 0 {
+                true -> acc.num / acc.den,
+                false -> 0
+            };
+            let clamped_v: i64 = match {
+                gs_v > 100000000 -> 100000000,
+                gs_v < -100000000 -> -100000000,
+                _ -> gs_v
+            };
+            w.v_uv[n] = clamped_v;
+            abs_i64(clamped_v -| old_v)
+        }
+    };
+    delta
+}
+
+machine relax_nodes_forward(
+    nw: @DcNetwork,
+    w: @mutable SolverWork,
+    n: u64,
+    max_delta: i64
+) -> i64
+    terminates by w.v_uv.length -| n
+{
+    let count: u64 = nw.node_count as u64;
+    let active: bool8 = n < count && n < w.v_uv.length;
+    let d: i64 = match active {
+        true -> relax_one_node(nw, w, n),
+        false -> 0
+    };
+    let next_max: i64 = match d > max_delta {
+        true -> d,
+        false -> max_delta
+    };
+    transition active {
+        true -> relax_nodes_forward(nw, w, n + 1, next_max),
+        false -> next_max
+    }
+}
+
+machine relax_nodes_backward(
+    nw: @DcNetwork,
+    w: @mutable SolverWork,
+    n: u64,
+    max_delta: i64
+) -> i64
+    terminates by n
+{
+    let active: bool8 = n > 0;
+    let d: i64 = match active {
+        true -> relax_one_node(nw, w, n),
+        false -> 0
+    };
+    let next_max: i64 = match d > max_delta {
+        true -> d,
+        false -> max_delta
+    };
+    transition active {
+        true -> relax_nodes_backward(nw, w, n - 1, next_max),
+        false -> next_max
+    }
+}
+
+machine run_iterations(
+    nw: @DcNetwork,
+    w: @mutable SolverWork,
+    iter: u32,
+    max_iters: u32,
+    latch_after: u32,
+    sol: @mutable DcSolution
+)
+    terminates by max_iters -| iter
+{
+    let active: bool8 = iter < max_iters;
+    mutable converged_now: bool8 = false;
+    match active {
+        true -> {
+            let d_fwd: i64 = relax_nodes_forward(nw, w, 1, 0);
+            let last: u64 = match nw.node_count > 1u32 {
+                true -> (nw.node_count -| 1u32) as u64,
+                false -> 0
+            };
+            let max_delta: i64 = relax_nodes_backward(nw, w, last, d_fwd);
+            let allow_latch: bool8 = iter >= latch_after;
+            let mode_changed: bool8 = update_nonlinear_modes(nw, w, allow_latch, 0, false);
+            sol.iterations = iter +| 1u32;
+            converged_now = !mode_changed && max_delta <= 50;
+            match converged_now {
+                true -> {
+                    sol.converged = true;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active && !converged_now {
+        true -> run_iterations(nw, w, iter + 1u32, max_iters, latch_after, sol),
+        false -> {}
+    }
+}
+
+machine finalize_nodes(
+    nw: @DcNetwork,
+    w: @SolverWork,
+    sol: @mutable DcSolution,
+    i: u64
+)
+    terminates by sol.node_mv.length -| i
+{
+    let count: u64 = nw.node_count as u64;
+    let active: bool8 = i < count && i < sol.node_mv.length;
+    match active {
+        true -> {
+            let mv: i32 = match i == 0 {
+                true -> 0,
+                false -> round_uv_to_mv(w.v_uv[i])
+            };
+            sol.node_mv[i] = mv;
+            match mv >= nw.logic_threshold_mv {
+                true -> {
+                    sol.digital_high_mask = sol.digital_high_mask | (1u64 << i);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> finalize_nodes(nw, w, sol, i + 1),
+        false -> {}
+    }
+}
+
+machine finalize_branches(
+    nw: @DcNetwork,
+    w: @SolverWork,
+    sol: @mutable DcSolution,
+    i: u64
+)
+    terminates by sol.branch_ua.length -| i
+{
+    let count: u64 = nw.element_count as u64;
+    let active: bool8 = i < count && i < sol.branch_ua.length;
+    match active {
+        true -> {
+            let e: DcElement = nw.elements[i];
+            let va: i64 = node_v(w, e.node_a);
+            let vb: i64 = node_v(w, e.node_b);
+            let dv: i64 = va -| vb;
+            let i_ua: i64 = match {
+                e.kind == ELEM_VSOURCE && e.closed -> {
+                    let emf: i64 = (e.mv as i64) *| 1000;
+                    div_uv_by_mohm(emf -| dv, e.mohm)
+                },
+                e.kind == ELEM_RESISTOR -> div_uv_by_mohm(dv, e.mohm),
+                e.kind == ELEM_SWITCH ->
+                    match {
+                        e.closed -> div_uv_by_mohm(dv, e.mohm),
+                        e.alt_mohm > 0u64 -> div_uv_by_mohm(dv, e.alt_mohm),
+                        _ -> 0
+                    },
+                e.kind == ELEM_LED -> {
+                    let vf_uv: i64 = (e.mv as i64) *| 1000;
+                    match dv > vf_uv {
+                        true -> div_uv_by_mohm(dv -| vf_uv, e.mohm),
+                        false -> 0
+                    }
+                },
+                e.kind == ELEM_REGULATOR -> {
+                    match w.reg_state[i] == REG_ACTIVE {
+                        true ->
+                            match e.mv > 0 {
+                                true -> reg_total_out_ua(nw, w, e, i),
+                                false -> (dv *| 1000) / 100
+                            },
+                        false -> 0
+                    }
+                },
+                e.kind == ELEM_PULLUP -> div_uv_by_mohm(dv, e.mohm),
+                _ -> 0
+            };
+            let v_pow_uv: i64 = match e.kind == ELEM_REGULATOR {
+                true -> abs_i64(vb),
+                false -> abs_i64(dv)
+            };
+            let p_uw: i64 = (abs_i64(i_ua) *| v_pow_uv) / 1000000;
+            sol.branch_ua[i] = clamp_i32(i_ua);
+            sol.power_uw[i] = clamp_u32(p_uw);
+        },
+        false -> {}
+    };
+    transition active {
+        true -> finalize_branches(nw, w, sol, i + 1),
+        false -> {}
+    }
+}
+
+machine seed_voltages(
+    nw: @DcNetwork,
+    w: @mutable SolverWork,
+    passes: u32
+)
+    terminates by passes
+{
+    match passes > 0u32 {
+        true -> seed_pass(nw, w, 0),
+        false -> {}
+    };
+    transition passes > 0u32 {
+        true -> seed_voltages(nw, w, passes - 1u32),
+        false -> {}
+    }
+
+    machine seed_pass(
+        nw: @DcNetwork,
+        w: @mutable SolverWork,
+        i: u64
+    )
+        terminates by nw.elements.length -| i
+    {
+        let count: u64 = nw.element_count as u64;
+        let active: bool8 = i < count && i < nw.elements.length;
+        match active {
+            true -> {
+                let e: DcElement = nw.elements[i];
+                let ia: u64 = e.node_a as u64;
+                let ib: u64 = e.node_b as u64;
+                let valid: bool8 = ia < w.v_uv.length && ib < w.v_uv.length;
+                match {
+                    valid && e.kind == ELEM_VSOURCE && e.closed && ia > 0 && w.v_uv[ia] == 0 && (ib == 0 || w.v_uv[ib] != 0) -> {
+                        let emf: i64 = (e.mv as i64) *| 1000;
+                        w.v_uv[ia] = w.v_uv[ib] +| emf;
+                    },
+                    valid && e.kind == ELEM_SWITCH && e.closed -> {
+                        match {
+                            ia > 0 && w.v_uv[ia] != 0 && ib > 0 && w.v_uv[ib] == 0 -> {
+                                w.v_uv[ib] = w.v_uv[ia];
+                            },
+                            ib > 0 && w.v_uv[ib] != 0 && ia > 0 && w.v_uv[ia] == 0 -> {
+                                w.v_uv[ia] = w.v_uv[ib];
+                            },
+                            _ -> {}
+                        };
+                    },
+                    _ -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> seed_pass(nw, w, i + 1),
+            false -> {}
+        }
+    }
+}
+
+// Solve a DC netlist via iterative conductance-weighted nodal relaxation.
+public machine solve_dc(
+    nw: @DcNetwork,
+    max_iters: u32
+) -> DcSolution {
+    mutable sol: DcSolution;
+    mutable w: SolverWork;
+    let iters: u32 = match max_iters == 0u32 {
+        true -> 1u32,
+        false -> max_iters
+    };
+    seed_voltages(nw, @mutable w, 4u32);
+    let quarter: u32 = iters / 4u32;
+    let latch_after: u32 = match quarter < 16u32 {
+        true -> quarter,
+        false -> 16u32
+    };
+    run_iterations(nw, @mutable w, 0u32, iters, latch_after, @mutable sol);
+    finalize_nodes(nw, @w, @mutable sol, 0);
+    finalize_branches(nw, @w, @mutable sol, 0);
+    sol
+}
+
+// Scale an LED element's forward current to 0..255 brightness using its nominal_ua.
+public machine led_brightness(
+    nw: @DcNetwork,
+    sol: @DcSolution,
+    elem_idx: u32
+) -> u32 {
+    let i: u64 = elem_idx as u64;
+    let valid: bool8 = i < (nw.element_count as u64) && i < nw.elements.length;
+    let brightness: u32 = match valid {
+        false -> 0u32,
+        true -> {
+            let ua: i32 = sol.branch_ua[i];
+            let nom: u32 = nw.elements[i].load_ua;
+            match ua <= 0 || nom == 0u32 {
+                true -> 0u32,
+                false -> {
+                    let scaled: u64 = ((ua as u64) *| 255u64) / (nom as u64);
+                    match scaled > 255u64 {
+                        true -> 255u32,
+                        false -> scaled as u32
+                    }
+                }
+            }
+        }
+    };
+    brightness
+}
+
+// Build the 2xAA flashlight DC netlist (reverse-polarity protected cells,
+// power switch SW1, MCU idle load, 2.2V brownout-gated LED drive pin,
+// 100 Ohm current-limiting resistor R1, and 2.0V Vf LED D1).
+public machine build_flashlight_dc(
+    rear: |net|::BatteryCell,
+    front: |net|::BatteryCell,
+    switch_closed: bool8,
+    led_pin_high: bool8
+) -> DcNetwork {
+    mutable nw: DcNetwork = empty_network(6u32, 1500);
+    let cells_ok: bool8 = rear.state == |net|::SEATED && front.state == |net|::SEATED;
+    // Elem 0: BT1 rear AA cell (GND -> BAT_MID)
+    _ = add_vsource(@mutable nw, FL_BAT_MID, FL_GND, u32_to_i32_clamped(rear.open_circuit_mv), rear.internal_mohm as u64, cells_ok);
+    // Elem 1: BT2 front AA cell (BAT_MID -> VBAT)
+    _ = add_vsource(@mutable nw, FL_VBAT, FL_BAT_MID, u32_to_i32_clamped(front.open_circuit_mv), front.internal_mohm as u64, cells_ok);
+    // Elem 2: SW1 power switch (VBAT -> VCC, 50 mOhm closed)
+    _ = add_switch(@mutable nw, FL_VBAT, FL_VCC, switch_closed, 50u64, 0u64);
+    // Elem 3: U1 quiescent controller load (~500 uA at 3.0V -> 6 kOhm)
+    _ = add_resistor(@mutable nw, FL_VCC, FL_GND, 6000000u64);
+    // Elem 4: U1 LED output driver with 2.2V brownout lockout (pass-through target_out_mv = 0)
+    _ = add_regulator(@mutable nw, FL_VCC, FL_LED_PIN, 2200, 0, 0u32, 100u32, led_pin_high);
+    // Elem 5: R1 100 Ohm current-limiting resistor (LED_PIN -> LED_ANODE)
+    _ = add_resistor(@mutable nw, FL_LED_PIN, FL_LED_ANODE, 100000u64);
+    // Elem 6: D1 white/amber LED (LED_ANODE -> GND, Vf = 2.0V, nominal = 10 mA)
+    _ = add_led(@mutable nw, FL_LED_ANODE, FL_GND, 2000, 100u64, 10000u32);
+    nw
+}
+
+// Build the GBA-class handheld DC netlist (2xAA cells, power slide switch SW_PWR,
+// 3.3V boost regulator U4 with 2.2V UVLO & 120 mA logic load, power LED R1+D1,
+// and 10 active-low 10 kOhm pull-up button channels KEY_A..KEY_L).
+public machine build_handheld_dc(
+    cell_a: |net|::BatteryCell,
+    cell_b: |net|::BatteryCell,
+    switch_closed: bool8,
+    pressed_mask: u32
+) -> DcNetwork {
+    mutable nw: DcNetwork = empty_network(16u32, 1650);
+    let cells_ok: bool8 = cell_a.state == |net|::SEATED && cell_b.state == |net|::SEATED;
+    // Elem 0: BT1 AA cell A (GND -> BAT_MID)
+    _ = add_vsource(@mutable nw, HH_BAT_MID, HH_GND, u32_to_i32_clamped(cell_a.open_circuit_mv), cell_a.internal_mohm as u64, cells_ok);
+    // Elem 1: BT2 AA cell B (BAT_MID -> VBAT)
+    _ = add_vsource(@mutable nw, HH_VBAT, HH_BAT_MID, u32_to_i32_clamped(cell_b.open_circuit_mv), cell_b.internal_mohm as u64, cells_ok);
+    // Elem 2: SW_PWR slide switch (VBAT -> VBAT_SW, 80 mOhm)
+    _ = add_switch(@mutable nw, HH_VBAT, HH_VBAT_SW, switch_closed, 80u64, 0u64);
+    // Elem 3: U4 3.3V boost regulator (min_in = 2200 mV, load = 120 mA, eff = 85%)
+    _ = add_regulator(@mutable nw, HH_VBAT_SW, HH_VCC, 2200, 3300, 120000u32, 85u32, true);
+    // Elem 4: R1 330 Ohm power LED resistor (VCC -> LED_ANODE)
+    _ = add_resistor(@mutable nw, HH_VCC, HH_LED_ANODE, 330000u64);
+    // Elem 5: D1 green power LED (LED_ANODE -> GND, Vf = 2.0V, nominal = 4 mA)
+    _ = add_led(@mutable nw, HH_LED_ANODE, HH_GND, 2000, 100u64, 4000u32);
+    // Elems 6..15: 10 active-low 10 kOhm button pull-ups (nodes 6..15).
+    add_keys(@mutable nw, pressed_mask, 0u32);
+    nw
+
+    machine add_keys(
+        nw: @mutable DcNetwork,
+        pressed_mask: u32,
+        k: u32
+    )
+        terminates by 10u32 -| k
+    {
+        let active: bool8 = k < 10u32;
+        match active {
+            true -> {
+                let bit: u32 = 1u32 << k;
+                let pressed: bool8 = (pressed_mask & bit) != 0u32;
+                _ = add_pullup(nw, HH_VCC, HH_KEY_BASE +| k, 10000000u64, pressed, 50u64);
+            },
+            false -> {}
+        };
+        transition active {
+            true -> add_keys(nw, pressed_mask, k + 1u32),
+            false -> {}
+        }
+    }
+}

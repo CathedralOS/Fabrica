@@ -1,0 +1,722 @@
+// Hardware Metal Triangle-Mesh PBR Renderer using CathedralOS/Gpu:
+//   - Pass 1: 1024x1024 Depth-Only Directional Shadow Map (`begin_depth_only`)
+//   - Pass 2: 4x MSAA Resolve Main Pass (`begin_with_msaa_depth`)
+//       1. Studio gradient background
+//       2. Opaque GGX/ACES PBR with PCF 3x3 soft contact shadows, 3D baked PCB
+//          texture (`pcb_tex` slot 1), Display Optics (`lcd_tex` slot 0), and
+//          parent-child mat4 kinematics (`PartMatrix[64]` GPU buffer)
+//       3. Translucent Glacier / X-Ray / Glass pass
+//       4. Optional 2D RGBA8 UI overlay
+use {omega}/language/core/memory/unsafe.omg;
+use {gpu}/gpu.omg;
+use {gpu}/resources.omg;
+use {gpu}/recording.omg;
+use {gpu}/submission.omg;
+use {gpu}/contracts/commands.omg;
+use {fabrica_rendering}/mesh_packet.omg as mp;
+use mesh_shader.omg as ms_sh;
+
+public const SHADOW_MAP_SIZE: u32 = 1024u32;
+
+public data MetalMeshRenderer {
+    pipelines: |ms_sh|::MeshPipelines;
+    vertex_buf: |gpu|::Buffer;
+    index_buf: |gpu|::Buffer;
+    parts_buf: |gpu|::Buffer;
+    lcd_tex: |gpu|::Texture;
+    pcb_tex: |gpu|::Texture;
+    ui_tex: |gpu|::Texture;
+    dummy_tex: |gpu|::Texture;
+    shadow_depth: |gpu|::Texture;
+    msaa_color: |gpu|::Texture;
+    msaa_depth: |gpu|::Texture;
+    offscreen_color: |gpu|::Texture;
+    vertex_count: u32;
+    opaque_count: u32;
+    xray_count: u32;
+    trans_count: u32;
+    lcd_width: u32;
+    lcd_height: u32;
+    pcb_width: u32;
+    pcb_height: u32;
+    ui_width: u32;
+    ui_height: u32;
+    msaa_width: u32;
+    msaa_height: u32;
+    offscreen_width: u32;
+    offscreen_height: u32;
+    mesh_ready: bool8;
+    parts_ready: bool8;
+    opened: bool8;
+}
+
+public machine open(
+    r: @mutable MetalMeshRenderer,
+    device: @|gpu|::Device
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let dummy_rgba: [u8; 4] = [0u8, 0u8, 0u8, 255u8];
+    let created: bool8 = !r.opened && |ms_sh|::compile_all(device, @mutable r.pipelines) && |resources|::sampled_texture(
+        device,
+        @mutable r.dummy_tex,
+        1u32,
+        1u32,
+        @dummy_rgba[..]
+    ) && |resources|::create_shadow_depth_texture(device, @mutable r.shadow_depth, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
+    // Clear shadow_depth once so `r.shadow_depth.ready == true` before any frame.
+    let shadow_init: bool8 = match created {
+        false -> false,
+        true -> {
+            mutable spass: |recording|::Pass;
+            let sb: bool8 = |recording|::begin_depth_only(device, @mutable spass, @mutable r.shadow_depth, true);
+            match sb {
+                true -> |submission|::complete(@mutable spass, @mutable r.shadow_depth),
+                false -> false
+            }
+        }
+    };
+    match shadow_init {
+        true -> {
+            r.vertex_count = 0u32;
+            r.opaque_count = 0u32;
+            r.xray_count = 0u32;
+            r.trans_count = 0u32;
+            r.lcd_width = 0u32;
+            r.lcd_height = 0u32;
+            r.pcb_width = 0u32;
+            r.pcb_height = 0u32;
+            r.ui_width = 0u32;
+            r.ui_height = 0u32;
+            r.msaa_width = 0u32;
+            r.msaa_height = 0u32;
+            r.offscreen_width = 0u32;
+            r.offscreen_height = 0u32;
+            r.mesh_ready = false;
+            r.parts_ready = false;
+            r.opened = true;
+        },
+        false -> {
+            close(r);
+        }
+    };
+    shadow_init
+}
+
+public machine close(
+    r: @mutable MetalMeshRenderer
+)
+    reaches |unsafe|::ForeignCodeExecution
+{
+    |resources|::destroy_pipeline(@mutable r.pipelines.shadow);
+    |resources|::destroy_pipeline(@mutable r.pipelines.bg);
+    |resources|::destroy_pipeline(@mutable r.pipelines.opaque);
+    |resources|::destroy_pipeline(@mutable r.pipelines.translucent);
+    |resources|::destroy_pipeline(@mutable r.pipelines.ui);
+    |resources|::destroy_buffer(@mutable r.vertex_buf);
+    |resources|::destroy_buffer(@mutable r.index_buf);
+    |resources|::destroy_buffer(@mutable r.parts_buf);
+    _ = |resources|::destroy_texture(@mutable r.lcd_tex);
+    _ = |resources|::destroy_texture(@mutable r.pcb_tex);
+    _ = |resources|::destroy_texture(@mutable r.ui_tex);
+    _ = |resources|::destroy_texture(@mutable r.dummy_tex);
+    _ = |resources|::destroy_texture(@mutable r.shadow_depth);
+    _ = |resources|::destroy_texture(@mutable r.msaa_color);
+    _ = |resources|::destroy_texture(@mutable r.msaa_depth);
+    _ = |resources|::destroy_texture(@mutable r.offscreen_color);
+    r.vertex_count = 0u32;
+    r.opaque_count = 0u32;
+    r.xray_count = 0u32;
+    r.trans_count = 0u32;
+    r.lcd_width = 0u32;
+    r.lcd_height = 0u32;
+    r.pcb_width = 0u32;
+    r.pcb_height = 0u32;
+    r.ui_width = 0u32;
+    r.ui_height = 0u32;
+    r.msaa_width = 0u32;
+    r.msaa_height = 0u32;
+    r.offscreen_width = 0u32;
+    r.offscreen_height = 0u32;
+    r.mesh_ready = false;
+    r.parts_ready = false;
+    r.opened = false;
+}
+
+machine copy_u32_slice(
+    src: @[u32],
+    count: u64,
+    dst: @mutable [u32],
+    dst_offset: u64,
+    i: u64
+)
+    requires count <= src.length && i <= count
+    terminates by count - i
+{
+    match i < count {
+        true -> {
+            let d: u64 = dst_offset +| i;
+            match d < dst.length {
+                true -> {
+                    dst[d] = src[i];
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition i == count {
+        true -> {},
+        false -> copy_u32_slice(src, count, dst, dst_offset, i + 1u64)
+    }
+}
+
+// Upload static MeshVertex array and concatenated [opaque | xray | trans] 32-bit
+// index buffer once to GPU-resident buffers. Caller provides `scratch_words`
+// with length >= max(vcount * 10, opaque_icount + xray_icount + trans_icount).
+public machine upload_mesh(
+    r: @mutable MetalMeshRenderer,
+    device: @|gpu|::Device,
+    verts: @[|mp|::MeshVertex],
+    vcount: u32,
+    opaque_idx: @[u32],
+    opaque_icount: u32,
+    xray_idx: @[u32],
+    xray_icount: u32,
+    trans_idx: @[u32],
+    trans_icount: u32,
+    scratch_words: @mutable [u32]
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let v_words: u64 = (vcount as u64) *| |mp|::MESH_VERTEX_WORDS;
+    let oc: u64 = opaque_icount as u64;
+    let xc: u64 = xray_icount as u64;
+    let tc: u64 = trans_icount as u64;
+    let total_idx: u64 = oc +| xc +| tc;
+    let valid: bool8 = r.opened && vcount > 0u32 && total_idx > 0u64 && (vcount as u64) <= verts.length && oc <= opaque_idx.length && xc <= xray_idx.length
+        && tc <= trans_idx.length && v_words <= scratch_words.length && total_idx <= scratch_words.length;
+    let ok: bool8 = match valid {
+        false -> false,
+        true -> {
+            let packed_v: bool8 = |mp|::pack_mesh_vertices_words(verts, vcount, scratch_words);
+            |resources|::destroy_buffer(@mutable r.vertex_buf);
+            let vbuf_ok: bool8 = packed_v && |resources|::create_buffer(device, @mutable r.vertex_buf, @scratch_words[..v_words]);
+            match vbuf_ok {
+                true -> {
+                    copy_u32_slice(opaque_idx, oc, scratch_words, 0u64, 0u64);
+                    copy_u32_slice(xray_idx, xc, scratch_words, oc, 0u64);
+                    copy_u32_slice(trans_idx, tc, scratch_words, oc +| xc, 0u64);
+                },
+                false -> {}
+            };
+            |resources|::destroy_buffer(@mutable r.index_buf);
+            let ibuf_ok: bool8 = vbuf_ok && |resources|::create_buffer(device, @mutable r.index_buf, @scratch_words[..total_idx]);
+            match ibuf_ok {
+                true -> {
+                    r.vertex_count = vcount;
+                    r.opaque_count = opaque_icount;
+                    r.xray_count = xray_icount;
+                    r.trans_count = trans_icount;
+                    r.mesh_ready = true;
+                },
+                false -> {
+                    r.mesh_ready = false;
+                }
+            };
+            ibuf_ok
+        }
+    };
+    ok
+}
+
+// Upload resolved 64-part world matrices (`PartMatrix[64]`, 5120 bytes) to a
+// hazard-free GPU buffer for both shadow and main passes.
+public machine upload_part_matrices(
+    r: @mutable MetalMeshRenderer,
+    device: @|gpu|::Device,
+    parts: @[|mp|::PartMatrix]
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    mutable pwords: [u32; 1280];
+    let packed: bool8 = r.opened && |mp|::pack_part_matrices_words(parts, @mutable pwords[..]);
+    let ok: bool8 = match packed {
+        false -> false,
+        true -> {
+            |resources|::destroy_buffer(@mutable r.parts_buf);
+            let created: bool8 = |resources|::create_buffer(device, @mutable r.parts_buf, @pwords[..]);
+            r.parts_ready = created;
+            created
+        }
+    };
+    ok
+}
+
+// Upload/update live RGBA8 LCD framebuffer in-place (zero allocation after first call).
+public machine update_lcd_rgba(
+    r: @mutable MetalMeshRenderer,
+    device: @|gpu|::Device,
+    rgba: @[u8],
+    width: u32,
+    height: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let expected: u64 = (width as u64) *| (height as u64) *| 4u64;
+    let ok: bool8 = match {
+        !r.opened || width == 0u32 || height == 0u32 || rgba.length != expected -> false,
+        r.lcd_width == width && r.lcd_height == height -> |resources|::update_texture(@mutable r.lcd_tex, rgba),
+        _ -> {
+            let rel: bool8 = |resources|::destroy_texture(@mutable r.lcd_tex);
+            let created: bool8 = rel && |resources|::sampled_texture(device, @mutable r.lcd_tex, width, height, rgba);
+            match created {
+                true -> {
+                    r.lcd_width = width;
+                    r.lcd_height = height;
+                },
+                false -> {
+                    r.lcd_width = 0u32;
+                    r.lcd_height = 0u32;
+                }
+            };
+            created
+        }
+    };
+    ok
+}
+
+// Upload/update 3D baked PCB surface RGBA8 texture (e.g., 512x256) in-place.
+public machine update_pcb_rgba(
+    r: @mutable MetalMeshRenderer,
+    device: @|gpu|::Device,
+    rgba: @[u8],
+    width: u32,
+    height: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let expected: u64 = (width as u64) *| (height as u64) *| 4u64;
+    let ok: bool8 = match {
+        !r.opened || width == 0u32 || height == 0u32 || rgba.length != expected -> false,
+        r.pcb_width == width && r.pcb_height == height -> |resources|::update_texture(@mutable r.pcb_tex, rgba),
+        _ -> {
+            let rel: bool8 = |resources|::destroy_texture(@mutable r.pcb_tex);
+            let created: bool8 = rel && |resources|::sampled_texture(device, @mutable r.pcb_tex, width, height, rgba);
+            match created {
+                true -> {
+                    r.pcb_width = width;
+                    r.pcb_height = height;
+                },
+                false -> {
+                    r.pcb_width = 0u32;
+                    r.pcb_height = 0u32;
+                }
+            };
+            created
+        }
+    };
+    ok
+}
+
+// Convert live GBA BGR555 pixels into RGBA8 and update LCD texture in-place.
+public machine update_lcd_bgr555(
+    r: @mutable MetalMeshRenderer,
+    device: @|gpu|::Device,
+    screen_u16: @[u16],
+    width: u32,
+    height: u32,
+    scratch_rgba: @mutable [u8]
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let pix: u64 = (width as u64) *| (height as u64);
+    let expected: u64 = pix *| 4u64;
+    let valid: bool8 = r.opened && pix > 0u64 && pix <= screen_u16.length && expected <= scratch_rgba.length;
+    let ok: bool8 = match valid {
+        true -> {
+            convert_bgr555(screen_u16, pix, scratch_rgba, 0u64);
+            update_lcd_rgba(r, device, @scratch_rgba[..expected], width, height)
+        },
+        false -> false
+    };
+    ok
+
+    machine convert_bgr555(
+        src: @[u16],
+        pix: u64,
+        dst: @mutable [u8],
+        i: u64
+    )
+        requires pix <= src.length && i <= pix
+        terminates by pix - i
+    {
+        match i < pix {
+            true -> {
+                let raw: u32 = src[i] as u32;
+                let r5: u32 = raw & 31u32;
+                let g5: u32 = (raw >> 5u8) & 31u32;
+                let b5: u32 = (raw >> 10u8) & 31u32;
+                let r8: u8 = ((r5 *| 255u32 +| 15u32) / 31u32) as u8;
+                let g8: u8 = ((g5 *| 255u32 +| 15u32) / 31u32) as u8;
+                let b8: u8 = ((b5 *| 255u32 +| 15u32) / 31u32) as u8;
+                let o0: u64 = i *| 4u64;
+                let o1: u64 = o0 +| 1u64;
+                let o2: u64 = o0 +| 2u64;
+                let o3: u64 = o0 +| 3u64;
+                match o0 < dst.length && o1 < dst.length && o2 < dst.length && o3 < dst.length {
+                    true -> {
+                        dst[o0] = r8;
+                        dst[o1] = g8;
+                        dst[o2] = b8;
+                        dst[o3] = 255u8;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == pix {
+            true -> {},
+            false -> convert_bgr555(src, pix, dst, i + 1u64)
+        }
+    }
+}
+
+machine upload_ui_overlay(
+    r: @mutable MetalMeshRenderer,
+    device: @|gpu|::Device,
+    ui_rgba: @[u8],
+    width: u32,
+    height: u32,
+    out_has_ui: @mutable bool8
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let expected: u64 = (width as u64) *| (height as u64) *| 4u64;
+    let ok: bool8 = match {
+        ui_rgba.length == 0u64 -> {
+            $out_has_ui = false;
+            true
+        },
+        ui_rgba.length != expected -> {
+            $out_has_ui = false;
+            false
+        },
+        r.ui_width == width && r.ui_height == height && r.ui_width > 0u32 -> {
+            let updated: bool8 = |resources|::update_texture(@mutable r.ui_tex, ui_rgba);
+            $out_has_ui = updated;
+            updated
+        },
+        _ -> {
+            let rel: bool8 = |resources|::destroy_texture(@mutable r.ui_tex);
+            let created: bool8 = rel && |resources|::sampled_texture(device, @mutable r.ui_tex, width, height, ui_rgba);
+            match created {
+                true -> {
+                    r.ui_width = width;
+                    r.ui_height = height;
+                },
+                false -> {
+                    r.ui_width = 0u32;
+                    r.ui_height = 0u32;
+                }
+            };
+            $out_has_ui = created;
+            created
+        }
+    };
+    ok
+}
+
+// Pass 1: Upload resolved PartMatrix[64] and render opaque shadow casters into
+// the 1024x1024 Depth32Float shadow map. Call before opening the main 4x MSAA pass.
+public machine render_shadow_pass(
+    r: @mutable MetalMeshRenderer,
+    device: @|gpu|::Device,
+    uniforms: @|mp|::MeshUniforms,
+    parts: @[|mp|::PartMatrix]
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let uploaded: bool8 = r.opened && r.mesh_ready && upload_part_matrices(r, device, parts);
+    let ok: bool8 = match uploaded {
+        false -> false,
+        true -> {
+            let shadows_on: bool8 = (uniforms.flags & |mp|::MESH_UFLAG_HAS_SHADOWS) != 0u32;
+            match !shadows_on {
+                true -> true,
+                false -> {
+                    mutable uwords: [u32; 80];
+                    let packed: bool8 = |mp|::pack_uniforms_words(uniforms, @mutable uwords[..]);
+                    let xray_on: bool8 = (uniforms.flags & |mp|::MESH_UFLAG_XRAY) != 0u32;
+                    let op_count: u32 = match xray_on {
+                        true -> r.opaque_count,
+                        false -> r.opaque_count +| r.xray_count
+                    };
+                    mutable spass: |recording|::Pass;
+                    let began: bool8 = packed && |recording|::begin_depth_only(device, @mutable spass, @mutable r.shadow_depth, true);
+                    let drawn: bool8 = match {
+                        !began -> false,
+                        op_count == 0u32 -> true,
+                        _ -> {
+                            let sbatch: [|commands|::Command; 5] = [
+                                |commands|::Command::Pipeline { pipeline: @r.pipelines.shadow },
+                                |commands|::Command::Buffer { slot: 0u32, buffer: @r.vertex_buf, offset: 0u64 },
+                                |commands|::Command::VertexWords { slot: 1u32, words: @uwords[..] },
+                                |commands|::Command::Buffer { slot: 2u32, buffer: @r.parts_buf, offset: 0u64 },
+                                |commands|::Command::Indexed {
+                                    indices: @r.index_buf,
+                                    first: 0u32,
+                                    count: op_count,
+                                    instances: 1u32
+                                }
+                            ];
+                            |recording|::batch(@mutable spass, @sbatch[..])
+                        }
+                    };
+                    match {
+                        drawn -> |submission|::complete(@mutable spass, @mutable r.shadow_depth),
+                        began -> {
+                            _ = |submission|::cancel(@mutable spass, @mutable r.shadow_depth);
+                            false
+                        },
+                        _ -> false
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+// Ensure 4x MSAA color + depth render targets match `(width, height)` for both
+// offscreen rendering and live window presentation (`presentation::begin_with_msaa_depth`).
+public machine ensure_msaa_targets(
+    r: @mutable MetalMeshRenderer,
+    device: @|gpu|::Device,
+    width: u32,
+    height: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok: bool8 = match r.msaa_width == width && r.msaa_height == height && r.msaa_width > 0u32 {
+        true -> true,
+        false -> {
+            let rel_c: bool8 = |resources|::destroy_texture(@mutable r.msaa_color);
+            let rel_d: bool8 = |resources|::destroy_texture(@mutable r.msaa_depth);
+            let created: bool8 = rel_c && rel_d && |resources|::create_msaa_color_texture(device, @mutable r.msaa_color, width, height) && |resources|::create_msaa_depth_texture(
+                device,
+                @mutable r.msaa_depth,
+                width,
+                height
+            );
+            match created {
+                true -> {
+                    r.msaa_width = width;
+                    r.msaa_height = height;
+                },
+                false -> {
+                    r.msaa_width = 0u32;
+                    r.msaa_height = 0u32;
+                }
+            };
+            created
+        }
+    };
+    ok
+}
+
+// Pass 2: Record the complete 4x MSAA PBR triangle-mesh frame
+// (background -> opaque with PCF shadows & PCB tex -> translucent -> UI overlay)
+// into an open 4x MSAA depth pass (offscreen or window presentation!).
+// Note: Call `render_shadow_pass` (or `upload_part_matrices`) before opening the pass.
+public machine record(
+    r: @mutable MetalMeshRenderer,
+    device: @|gpu|::Device,
+    pass: @mutable |recording|::Pass,
+    uniforms: @|mp|::MeshUniforms,
+    ui_rgba: @[u8],
+    width: u32,
+    height: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    mutable has_ui: bool8 = false;
+    let ready: bool8 = r.opened && r.mesh_ready && r.parts_ready && width > 0u32 && height > 0u32 && upload_ui_overlay(
+        r,
+        device,
+        ui_rgba,
+        width,
+        height,
+        @mutable has_ui
+    );
+    let ok: bool8 = match ready {
+        false -> false,
+        true -> {
+            mutable uwords: [u32; 80];
+            let packed: bool8 = |mp|::pack_uniforms_words(uniforms, @mutable uwords[..]);
+            let xray_on: bool8 = (uniforms.flags & |mp|::MESH_UFLAG_XRAY) != 0u32;
+            let op_count: u32 = match xray_on {
+                true -> r.opaque_count,
+                false -> r.opaque_count +| r.xray_count
+            };
+            let tr_first: u32 = op_count;
+            let tr_count: u32 = match xray_on {
+                true -> r.xray_count +| r.trans_count,
+                false -> r.trans_count
+            };
+            let lcd_cmd: |commands|::Command = match r.lcd_width > 0u32 && r.lcd_height > 0u32 {
+                true -> |commands|::Command::Texture { slot: 0u32, texture: @r.lcd_tex },
+                false -> |commands|::Command::Texture { slot: 0u32, texture: @r.dummy_tex }
+            };
+            let pcb_cmd: |commands|::Command = match r.pcb_width > 0u32 && r.pcb_height > 0u32 {
+                true -> |commands|::Command::Texture { slot: 1u32, texture: @r.pcb_tex },
+                false -> |commands|::Command::Texture { slot: 1u32, texture: @r.dummy_tex }
+            };
+            let sh_cmd: |commands|::Command = |commands|::Command::Texture { slot: 2u32, texture: @r.shadow_depth };
+            // 1. Studio background quad.
+            let bg_batch: [|commands|::Command; 3] = [
+                |commands|::Command::Pipeline { pipeline: @r.pipelines.bg },
+                |commands|::Command::FragmentWords { slot: 0u32, words: @uwords[..] },
+                |commands|::Command::Draw { first: 0u32, count: 3u32, instances: 1u32 }
+            ];
+            let s1: bool8 = packed && |recording|::batch(pass, @bg_batch[..]);
+            // 2. Opaque PBR mesh pass (4x MSAA, depth test+write, PCF 3x3 shadows, PCB tex).
+            let s2: bool8 = match {
+                !s1 -> false,
+                op_count == 0u32 -> true,
+                _ -> {
+                    let op_batch: [|commands|::Command; 9] = [
+                        |commands|::Command::Pipeline { pipeline: @r.pipelines.opaque },
+                        |commands|::Command::Buffer { slot: 0u32, buffer: @r.vertex_buf, offset: 0u64 },
+                        |commands|::Command::VertexWords { slot: 1u32, words: @uwords[..] },
+                        |commands|::Command::Buffer { slot: 2u32, buffer: @r.parts_buf, offset: 0u64 },
+                        |commands|::Command::FragmentWords { slot: 0u32, words: @uwords[..] },
+                        lcd_cmd,
+                        pcb_cmd,
+                        sh_cmd,
+                        |commands|::Command::Indexed {
+                            indices: @r.index_buf,
+                            first: 0u32,
+                            count: op_count,
+                            instances: 1u32
+                        }
+                    ];
+                    |recording|::batch(pass, @op_batch[..])
+                }
+            };
+            // 3. Translucent PBR mesh pass (4x MSAA, depth test, no depth write, alpha blend).
+            let s3: bool8 = match {
+                !s2 -> false,
+                tr_count == 0u32 -> true,
+                _ -> {
+                    let tr_batch: [|commands|::Command; 9] = [
+                        |commands|::Command::Pipeline { pipeline: @r.pipelines.translucent },
+                        |commands|::Command::Buffer { slot: 0u32, buffer: @r.vertex_buf, offset: 0u64 },
+                        |commands|::Command::VertexWords { slot: 1u32, words: @uwords[..] },
+                        |commands|::Command::Buffer { slot: 2u32, buffer: @r.parts_buf, offset: 0u64 },
+                        |commands|::Command::FragmentWords { slot: 0u32, words: @uwords[..] },
+                        lcd_cmd,
+                        pcb_cmd,
+                        sh_cmd,
+                        |commands|::Command::Indexed {
+                            indices: @r.index_buf,
+                            first: tr_first,
+                            count: tr_count,
+                            instances: 1u32
+                        }
+                    ];
+                    |recording|::batch(pass, @tr_batch[..])
+                }
+            };
+            // 4. Optional 2D UI overlay in the exact same 4x MSAA render pass.
+            let s4: bool8 = match {
+                !s3 -> false,
+                !has_ui -> true,
+                _ -> {
+                    let ui_batch: [|commands|::Command; 3] = [
+                        |commands|::Command::Pipeline { pipeline: @r.pipelines.ui },
+                        |commands|::Command::Texture { slot: 0u32, texture: @r.ui_tex },
+                        |commands|::Command::Draw { first: 0u32, count: 3u32, instances: 1u32 }
+                    ];
+                    |recording|::batch(pass, @ui_batch[..])
+                }
+            };
+            s4
+        }
+    };
+    ok
+}
+
+machine ensure_offscreen_targets(
+    r: @mutable MetalMeshRenderer,
+    device: @|gpu|::Device,
+    width: u32,
+    height: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let msaa_ok: bool8 = ensure_msaa_targets(r, device, width, height);
+    let ok: bool8 = match {
+        !msaa_ok -> false,
+        r.offscreen_width == width && r.offscreen_height == height && r.offscreen_width > 0u32 -> true,
+        _ -> {
+            let rel_c: bool8 = |resources|::destroy_texture(@mutable r.offscreen_color);
+            let created: bool8 = rel_c && |resources|::create_texture(device, @mutable r.offscreen_color, width, height, true);
+            match created {
+                true -> {
+                    r.offscreen_width = width;
+                    r.offscreen_height = height;
+                },
+                false -> {
+                    r.offscreen_width = 0u32;
+                    r.offscreen_height = 0u32;
+                }
+            };
+            created
+        }
+    };
+    ok
+}
+
+// Render offscreen to a BGRA8 pixel buffer:
+//   Pass 1: 1024x1024 shadow map (`render_shadow_pass`)
+//   Pass 2: 4x MSAA resolve into `offscreen_color` + CPU readback
+public machine render_offscreen(
+    r: @mutable MetalMeshRenderer,
+    device: @|gpu|::Device,
+    uniforms: @|mp|::MeshUniforms,
+    parts: @[|mp|::PartMatrix],
+    ui_rgba: @[u8],
+    width: u32,
+    height: u32,
+    out_bgra: @mutable [u8]
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let expected: u64 = (width as u64) *| (height as u64) *| 4u64;
+    let ready: bool8 = r.opened && r.mesh_ready && width > 0u32 && height > 0u32 && out_bgra.length == expected && ensure_offscreen_targets(
+        r,
+        device,
+        width,
+        height
+    ) && render_shadow_pass(r, device, uniforms, parts);
+    let ok: bool8 = match ready {
+        false -> false,
+        true -> {
+            mutable pass: |recording|::Pass;
+            let began: bool8 = |recording|::begin_with_msaa_depth(device, @mutable pass, @mutable r.offscreen_color, @r.msaa_color, @r.msaa_depth, true, true);
+            let drawn: bool8 = began && record(r, device, @mutable pass, uniforms, ui_rgba, width, height);
+            let completed: bool8 = match {
+                drawn -> |submission|::complete(@mutable pass, @mutable r.offscreen_color),
+                began -> {
+                    _ = |submission|::cancel(@mutable pass, @mutable r.offscreen_color);
+                    false
+                },
+                _ -> false
+            };
+            completed && |resources|::readback(@r.offscreen_color, out_bgra)
+        }
+    };
+    ok
+}

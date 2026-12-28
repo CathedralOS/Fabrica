@@ -14,7 +14,7 @@ const wasm = 'wasm32_freestanding';
 function selectDisabled(consumer, files) {
   const recipe = readFileSync(join(root, consumer, 'build.omg'), 'utf8')
     .replace('use scenario.omg;', 'use disabled.omg;')
-    .replace('|scenario|::ResetAtThreshold', '|disabled|::Disabled');
+    .replaceAll('|scenario|::ResetAtThreshold', '|disabled|::Disabled');
   assert.match(recipe, /\|disabled\|::Disabled/);
   writeFileSync(build, recipe);
   for (const file of files) copyFileSync(join(root, consumer, file), join(stage, file));

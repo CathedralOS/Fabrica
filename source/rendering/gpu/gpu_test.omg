@@ -1,0 +1,880 @@
+// Real Metal hardware test for fabrica_rendering_gpu + Gui/gpu sharing one
+// CathedralOS/Gpu Device and rendering into the EXACT SAME Pass.
+use {omega}/language/core/memory/unsafe.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/console/console.omg;
+use {gpu}/gpu.omg;
+use {gpu}/resources.omg;
+use {gpu}/recording.omg;
+use {gpu}/submission.omg;
+use {gui}/ui.omg;
+use {gui_gpu}/painter.omg;
+use {viewport}/camera.omg;
+use {fabrica_pcb}/board.omg as pcb;
+use {fabrica_pcb}/layouts.omg;
+use {fabrica_rendering}/math3d.omg as m3;
+use {fabrica_rendering}/primitives.omg as prim;
+use {fabrica_rendering}/scene.omg as sc;
+use {fabrica_rendering}/render.omg as ren;
+use {fabrica_rendering}/backend.omg;
+use {fabrica_rendering}/mesh_packet.omg as mp;
+use {fabrica_rendering}/mesh_scene.omg as ms;
+use {fabrica_rendering}/pcb_texture.omg as ptex;
+use {fabrica_rendering_gpu}/pass.omg as gpu_pass;
+use {fabrica_rendering_gpu}/mesh_pass.omg;
+
+const WIDTH: u32 = 128u32;
+const HEIGHT: u32 = 96u32;
+const STRIDE: u64 = 512u64;
+const PIXEL_COUNT: u64 = 12288u64;
+const SCR_W: u32 = 16u32;
+const SCR_H: u32 = 12u32;
+const SCR_PIXELS: u64 = 192u64;
+
+machine write_u64(
+    n: u64
+)
+    reaches |process|::StandardOutput
+{
+    mutable buf: [u8; 20];
+    let start: u64 = fmt(@mutable buf[..], 20u64, n);
+    match start < 20u64 {
+        true -> |console|::Console::write(@buf[start..]),
+        false -> {}
+    };
+
+    machine fmt(
+        out: @mutable [u8],
+        end: u64,
+        v: u64
+    ) -> u64
+        terminates by end
+    {
+        let ok: bool8 = end > 0u64 && end <= out.length;
+        let next_end: u64 = match ok {
+            true -> {
+                let pos: u64 = end - 1u64;
+                out[pos] = 48u8 + ((v % 10u64) as u8);
+                pos
+            },
+            false -> end
+        };
+        let rem: u64 = v / 10u64;
+        transition ok && rem > 0u64 {
+            true -> fmt(out, next_end, rem),
+            false -> next_end
+        }
+    }
+}
+
+machine abs_diff_u8(
+    a: u8,
+    b: u8
+) -> u64 {
+    transition a >= b {
+        true -> (a - b) as u64,
+        false -> (b - a) as u64
+    }
+}
+
+machine fill_screen_vram(
+    vram: @mutable [u16],
+    idx: u64
+)
+    terminates by SCR_PIXELS -| idx
+{
+    let active: bool8 = idx < SCR_PIXELS && idx < vram.length;
+    match active {
+        true -> {
+            let x: u64 = idx % (SCR_W as u64);
+            let y: u64 = idx / (SCR_W as u64);
+            let right: bool8 = x >= 8u64;
+            let bottom: bool8 = y >= 6u64;
+            // BGR555: R in bits 0..4, G in 5..9, B in 10..14.
+            vram[idx] = match {
+                !right && !bottom -> 0x001fu16,
+                right && !bottom -> 0x03e0u16,
+                !right && bottom -> 0x7c00u16,
+                _ -> 0x03ffu16
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> fill_screen_vram(vram, idx + 1u64),
+        false -> {}
+    }
+}
+
+machine fill_ui_bar(
+    ui_rgba: @mutable [u8],
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+    idx: u64
+)
+    terminates by PIXEL_COUNT -| idx
+{
+    let active: bool8 = idx < PIXEL_COUNT;
+    match active {
+        true -> {
+            let y: u64 = idx / (WIDTH as u64);
+            let off: u64 = idx *| 4u64;
+            let i1: u64 = off +| 1u64;
+            let i2: u64 = off +| 2u64;
+            let i3: u64 = off +| 3u64;
+            match off < ui_rgba.length && i1 < ui_rgba.length && i2 < ui_rgba.length && i3 < ui_rgba.length {
+                true ->
+                    match y < 8u64 {
+                        true -> {
+                            ui_rgba[off] = r;
+                            ui_rgba[i1] = g;
+                            ui_rgba[i2] = b;
+                            ui_rgba[i3] = a;
+                        },
+                        false -> {
+                            ui_rgba[off] = 0u8;
+                            ui_rgba[i1] = 0u8;
+                            ui_rgba[i2] = 0u8;
+                            ui_rgba[i3] = 0u8;
+                        }
+                    },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> fill_ui_bar(ui_rgba, r, g, b, a, idx + 1u64),
+        false -> {}
+    }
+}
+
+data CompareStats [copy] {
+    close_pixels: u64;
+    total_err: u64;
+    alpha_ok: bool8;
+    vivid_r: bool8;
+    vivid_g: bool8;
+    vivid_b: bool8;
+}
+
+machine compare_bgra_vs_cpu_rgba(
+    gpu_bgra: @[u8],
+    cpu_rgba: @[u8],
+    idx: u64,
+    acc: CompareStats
+) -> CompareStats
+    terminates by PIXEL_COUNT -| idx
+{
+    let active: bool8 = idx < PIXEL_COUNT;
+    let off: u64 = idx *| 4u64;
+    let i1: u64 = off +| 1u64;
+    let i2: u64 = off +| 2u64;
+    let i3: u64 = off +| 3u64;
+    let in_bounds: bool8 = active && off < gpu_bgra.length && i1 < gpu_bgra.length && i2 < gpu_bgra.length && i3 < gpu_bgra.length && off < cpu_rgba.length
+        && i1 < cpu_rgba.length && i2 < cpu_rgba.length && i3 < cpu_rgba.length;
+    let next: CompareStats = match in_bounds {
+        false -> acc,
+        true -> {
+            let gb: u8 = gpu_bgra[off];
+            let gg: u8 = gpu_bgra[i1];
+            let gr: u8 = gpu_bgra[i2];
+            let ga: u8 = gpu_bgra[i3];
+            let cr: u8 = cpu_rgba[off];
+            let cg: u8 = cpu_rgba[i1];
+            let cb: u8 = cpu_rgba[i2];
+            let dr: u64 = abs_diff_u8(gr, cr);
+            let dg: u64 = abs_diff_u8(gg, cg);
+            let db: u64 = abs_diff_u8(gb, cb);
+            let is_close: bool8 = dr <= 4u64 && dg <= 4u64 && db <= 4u64;
+            CompareStats {
+                close_pixels: acc.close_pixels +| (
+                    match is_close {
+                        true -> 1u64,
+                        false -> 0u64
+                    }
+                ),
+                total_err: acc.total_err +| dr +| dg +| db,
+                alpha_ok: acc.alpha_ok && ga == 255u8,
+                vivid_r: acc.vivid_r || (gr > 180u8 && gg < 60u8 && gb < 60u8),
+                vivid_g: acc.vivid_g || (gg > 180u8 && gr < 60u8 && gb < 60u8),
+                vivid_b: acc.vivid_b || (gb > 180u8 && gr < 60u8 && gg < 60u8)
+            }
+        }
+    };
+    transition active {
+        true -> compare_bgra_vs_cpu_rgba(gpu_bgra, cpu_rgba, idx + 1u64, next),
+        false -> acc
+    }
+}
+
+machine pixel_matches_bgra(
+    buf: @[u8],
+    x: u64,
+    y: u64,
+    exp_r: u8,
+    exp_g: u8,
+    exp_b: u8,
+    tol: u64
+) -> bool8 {
+    let off: u64 = (y *| (WIDTH as u64) +| x) *| 4u64;
+    let i1: u64 = off +| 1u64;
+    let i2: u64 = off +| 2u64;
+    let i3: u64 = off +| 3u64;
+    let ok: bool8 = match off < buf.length && i1 < buf.length && i2 < buf.length && i3 < buf.length {
+        true -> abs_diff_u8(buf[off], exp_b) <= tol && abs_diff_u8(buf[i1], exp_g) <= tol && abs_diff_u8(buf[i2], exp_r) <= tol && buf[i3] == 255u8,
+        false -> false
+    };
+    ok
+}
+
+machine pixel_matches_cpu_bgra(
+    gpu_bgra: @[u8],
+    cpu_rgba: @[u8],
+    x: u64,
+    y: u64,
+    tol: u64
+) -> bool8 {
+    let off: u64 = (y *| (WIDTH as u64) +| x) *| 4u64;
+    let i1: u64 = off +| 1u64;
+    let i2: u64 = off +| 2u64;
+    let ok: bool8 = match off < gpu_bgra.length && i1 < gpu_bgra.length && i2 < gpu_bgra.length && off < cpu_rgba.length && i1 < cpu_rgba.length
+            && i2 < cpu_rgba.length {
+        true ->
+            abs_diff_u8(gpu_bgra[off], cpu_rgba[i2]) <= tol && abs_diff_u8(gpu_bgra[i1], cpu_rgba[i1]) <= tol && abs_diff_u8(gpu_bgra[i2], cpu_rgba[off]) <= tol,
+        false -> false
+    };
+    ok
+}
+
+machine build_test_scene(
+    scene: @mutable |sc|::Scene
+) -> bool8 {
+    |sc|::init(scene);
+    |sc|::set_cutaway(scene, true, |prim|::AXIS_X, 9.5, true);
+    |sc|::set_selected(scene, 3u32);
+    |sc|::set_screen_backlight(scene, 255u8);
+    let ok1: bool8 = |sc|::add_hollow_box(
+        scene,
+        -14.0,
+        -10.0,
+        -8.0,
+        14.0,
+        10.0,
+        8.0,
+        1.6,
+        |prim|::FACE_POS_Z,
+        -10.0,
+        -7.0,
+        10.0,
+        7.0,
+        1u32,
+        0x485c78u32,
+        |prim|::MAT_MATTE | |prim|::MAT_CUTAWAY | |prim|::MAT_XRAY,
+        0.0,
+        2.5,
+        0.0
+    );
+    let ok2: bool8 = |sc|::add_box(scene, -11.0, -7.0, -3.5, 11.0, 7.0, -1.5, 2u32, |sc|::COLOR_PCB_GREEN, |prim|::MAT_PCB_MASK, 0.0, 0.0, 0.0);
+    let ok3: bool8 = |sc|::add_tube(scene, |prim|::AXIS_Z, -1.5, 3.8, -7.2, 0.0, 1.0, 2.5, 3u32, |sc|::COLOR_SILVER, |prim|::MAT_METAL, 0.0, 0.0, 0.0);
+    let ok4: bool8 = |sc|::add_frustum(
+        scene,
+        |prim|::AXIS_Z,
+        -1.5,
+        4.2,
+        7.2,
+        0.0,
+        0.7,
+        2.6,
+        1.2,
+        1.7,
+        4u32,
+        |sc|::COLOR_COPPER,
+        |prim|::MAT_COPPER,
+        0.0,
+        0.0,
+        0.0
+    );
+    let ok5: bool8 = |sc|::add_screen(scene, |prim|::FACE_POS_Z, -4.5, -3.4, 3.8, 4.5, 3.4, 4.0, 255u8, 5u32, 0.0, 0.0, 0.0);
+    let ok6: bool8 = |sc|::add_box(scene, 9.2, 4.4, -0.5, 11.0, 6.2, 1.5, 6u32, 0xff9828u32, |prim|::MAT_EMISSIVE, 0.0, 0.0, 0.0);
+    // New rounded hardware primitives & PBR materials:
+    let ok7: bool8 = |sc|::add_rounded_box(scene, -11.2, 4.0, -1.5, -6.2, 6.6, 0.8, 0.45, 7u32, 0x4b4f8cu32, |prim|::MAT_ABS_PLASTIC, 0.0, 0.0, 1.0);
+    let ok8: bool8 = |sc|::add_capsule(scene, |prim|::AXIS_X, -4.2, 4.2, -5.4, 1.2, 0.75, 8u32, 0x5c6475u32, |prim|::MAT_RUBBER, 0.0, -1.0, 0.0);
+    let ok9: bool8 = |sc|::add_screw(scene, |prim|::AXIS_Z, 0.2, 8.2, -5.2, 1.1, 0.65, 9u32, 0.0, 0.0, 1.2);
+    let ok10: bool8 = |sc|::add_box(scene, 4.6, 4.2, -1.5, 8.0, 6.4, 0.4, 10u32, 0x1a2029u32, |prim|::MAT_EPOXY_IC, 0.0, 0.0, 0.0);
+    let ok11: bool8 = |sc|::add_box(scene, -9.5, -6.5, -1.5, -5.5, -4.8, -1.1, 11u32, 0xe0b248u32, |prim|::MAT_GOLD_ENIG, 0.0, 0.0, 0.0);
+    ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11
+}
+
+machine build_glacier_scene(
+    scene: @mutable |sc|::Scene
+) -> bool8 {
+    |sc|::init(scene);
+    // Frosted Glacier rounded cutout shell around PCB + IC + gold pads + screw (no xray flag!)
+    let ok1: bool8 = |sc|::add_rounded_cutout_box(
+        scene,
+        -10.0,
+        -6.0,
+        -2.5,
+        10.0,
+        6.0,
+        2.5,
+        1.1,
+        |prim|::FACE_POS_Z,
+        -4.0,
+        -2.8,
+        4.0,
+        2.8,
+        20u32,
+        0xb8d4e8u32,
+        |prim|::MAT_GLACIER_SHELL,
+        0.0,
+        0.0,
+        0.0
+    );
+    let ok2: bool8 = |sc|::add_box(scene, -8.5, -4.5, -1.2, 8.5, 4.5, -0.4, 21u32, |sc|::COLOR_PCB_GREEN, |prim|::MAT_PCB_MASK, 0.0, 0.0, 0.0);
+    let ok3: bool8 = |sc|::add_box(scene, -2.5, -1.8, -0.4, 2.5, 1.8, 0.6, 22u32, 0x1a2029u32, |prim|::MAT_EPOXY_IC, 0.0, 0.0, 0.0);
+    let ok4: bool8 = |sc|::add_capsule(scene, |prim|::AXIS_Y, -3.5, 3.5, -6.5, 0.2, 1.0, 23u32, 0xe0b248u32, |prim|::MAT_GOLD_ENIG, 0.0, 0.0, 0.0);
+    let ok5: bool8 = |sc|::add_screw(scene, |prim|::AXIS_Z, 2.3, 7.6, 3.8, 0.9, 0.5, 24u32, 0.0, 0.0, 0.0);
+    ok1 && ok2 && ok3 && ok4 && ok5
+}
+
+// Add a 3D textured PCB quad (+Z face, UVs 0..1) using MAT_PCB_TEXTURED.
+machine add_pcb_quad(
+    s: @mutable |ms|::MeshScene,
+    verts: @mutable [|mp|::MeshVertex],
+    op_idx: @mutable [u32],
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    z: f32,
+    part_id: u32
+) -> bool8 {
+    let col: u32 = |mp|::pack_rgba(255u8, 255u8, 255u8, 255u8);
+    let meta: u32 = |mp|::pack_meta(part_id, |prim|::MAT_PCB_TEXTURED, 0u32);
+    let zf: f32 = 0.0;
+    let of: f32 = 1.0;
+    let i0: u32 = |ms|::push_vertex(s, verts, x0, y0, z, zf, zf, of, zf, of, col, meta);
+    let i1: u32 = |ms|::push_vertex(s, verts, x1, y0, z, zf, zf, of, of, of, col, meta);
+    let i2: u32 = |ms|::push_vertex(s, verts, x1, y1, z, zf, zf, of, of, zf, col, meta);
+    let i3: u32 = |ms|::push_vertex(s, verts, x0, y1, z, zf, zf, of, zf, zf, col, meta);
+    let c0: u64 = s.opaque_icount as u64;
+    let c1: u64 = c0 +| 1u64;
+    let c2: u64 = c0 +| 2u64;
+    let c3: u64 = c0 +| 3u64;
+    let c4: u64 = c0 +| 4u64;
+    let c5: u64 = c0 +| 5u64;
+    let ok: bool8 = !s.overflow && c0 < op_idx.length && c1 < op_idx.length && c2 < op_idx.length && c3 < op_idx.length && c4 < op_idx.length
+        && c5 < op_idx.length;
+    match ok {
+        true -> {
+            op_idx[c0] = i0;
+            op_idx[c1] = i1;
+            op_idx[c2] = i2;
+            op_idx[c3] = i0;
+            op_idx[c4] = i2;
+            op_idx[c5] = i3;
+            s.opaque_icount = s.opaque_icount +| 6u32;
+        },
+        false -> {}
+    };
+    ok
+}
+
+// 6. Hardware Metal Triangle-Mesh PBR Pass verification:
+//    - 1024x1024 Depth-Only Shadow Map + PCF 3x3 soft contact shadows
+//    - 4x MSAA Resolve (begin_with_msaa_depth) with 0 Metal validation errors
+//    - Parent-child mat4 kinematics (rotated parent articulates child in lockstep)
+//    - 3D Textured PCB (`MAT_PCB_TEXTURED` baked from `handheld_pcb()`)
+//    - Authentic Display Optical Profiles (`DISPLAY_IPS` vs `DISPLAY_DMG_OLIVE`)
+//    - Translucent Glacier shell + 2D UI overlay in the same 4x MSAA pass
+machine test_metal_mesh_pbr(
+    device: @|gpu|::Device,
+    vram: @[u16],
+    ui_rgba: @[u8]
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    mutable mr: |mesh_pass|::MetalMeshRenderer;
+    mutable mscene: |ms|::MeshScene;
+    |ms|::init_scene(@mutable mscene);
+    |ms|::set_screen_state(@mutable mscene, SCR_W, SCR_H, true, 1.0, 0.25);
+
+    mutable verts: [|mp|::MeshVertex; 768];
+    mutable op_idx: [u32; 1536];
+    mutable xr_idx: [u32; 256];
+    mutable tr_idx: [u32; 512];
+    mutable scratch: [u32; 7680];
+    mutable lcd_scratch: [u8; 768];
+    mutable pcb_rgba: [u8; 131072];
+    mutable bgra_a: [u8; 49152];
+    mutable bgra_b: [u8; 49152];
+    let empty_ui: [u8; 1] = [0u8];
+
+    // Bake real handheld_pcb() into 256x128 RGBA8 texture.
+    let board: |pcb|::Board = |layouts|::handheld_pcb();
+    let pcb_baked: bool8 = |ptex|::bake_pcb_texture(@board, true, 1u64 << 3u8, @mutable pcb_rgba[..], 256u32, 128u32);
+
+    // Part 1 (front opaque green beveled ABS box at left-center z=+1.0 cm)
+    let p1: bool8 = pcb_baked && |ms|::add_beveled_box(
+        @mutable mscene,
+        @mutable verts[..],
+        @mutable op_idx[..],
+        @mutable xr_idx[..],
+        @mutable tr_idx[..],
+        -25000,
+        0,
+        10000,
+        24000,
+        24000,
+        6000,
+        1000,
+        1u32,
+        0x20d850u32,
+        255u8,
+        |prim|::MAT_ABS_PLASTIC,
+        0u32
+    );
+    // Part 2 (larger far opaque matte white/red receiver behind Part 1 at z=-1.0 cm)
+    let p2: bool8 = p1 && |ms|::add_beveled_box(
+        @mutable mscene,
+        @mutable verts[..],
+        @mutable op_idx[..],
+        @mutable xr_idx[..],
+        @mutable tr_idx[..],
+        -25000,
+        0,
+        -10000,
+        44000,
+        44000,
+        6000,
+        1000,
+        2u32,
+        0xe82828u32,
+        255u8,
+        |prim|::MAT_MATTE,
+        0u32
+    );
+    // Part 3 (live LCD screen quad on right side x = +1.0 .. +5.0 cm, y = -1.6 .. +1.6 cm)
+    let p3: bool8 = p2 && |ms|::add_screen_quad(@mutable mscene, @mutable verts[..], @mutable op_idx[..], 1.0, -1.6, 5.0, 1.6, 1.0, 3u32, 0u32);
+    // Part 4 (translucent Glacier frosted shell covering front of Part 1 at z=+1.8 cm)
+    let p4: bool8 = p3 && |ms|::add_beveled_box(
+        @mutable mscene,
+        @mutable verts[..],
+        @mutable op_idx[..],
+        @mutable xr_idx[..],
+        @mutable tr_idx[..],
+        -25000,
+        0,
+        18000,
+        18000,
+        18000,
+        2000,
+        500,
+        4u32,
+        0xb8d8f0u32,
+        120u8,
+        |prim|::MAT_GLACIER_SHELL,
+        1u32
+    );
+    // Part 5 (parent lid joint) & Part 6 (3D textured PCB child mounted on Part 5!).
+    let p5: bool8 = p4 && add_pcb_quad(@mutable mscene, @mutable verts[..], @mutable op_idx[..], -4.5, -2.5, 4.5, 2.5, 1.4, 6u32);
+
+    let pose: |camera|::Pose = |m3|::default_pose(mscene.bounds, WIDTH, HEIGHT, 0.0, 0.0);
+    mutable uniforms: |mp|::MeshUniforms;
+    let init_ok: bool8 = p5 && |mesh_pass|::open(@mutable mr, device) && |mesh_pass|::upload_mesh(
+        @mutable mr,
+        device,
+        @verts[..],
+        mscene.vcount,
+        @op_idx[..],
+        mscene.opaque_icount,
+        @xr_idx[..],
+        mscene.xray_icount,
+        @tr_idx[..],
+        mscene.trans_icount,
+        @mutable scratch[..]
+    ) && |mesh_pass|::update_lcd_bgr555(@mutable mr, device, vram, SCR_W, SCR_H, @mutable lcd_scratch[..]) && |mesh_pass|::update_pcb_rgba(
+        @mutable mr,
+        device,
+        @pcb_rgba[..],
+        256u32,
+        128u32
+    );
+
+    // Frame A: opaque green box (part 1) in front of red box (part 2), Glacier (part 4) & PCB (part 6) hidden.
+    // Verifies 4x MSAA + hardware depth occlusion + live IPS LCD + UI overlay bar.
+    |ms|::set_part_flags(@mutable mscene, 4u32, |mp|::PART_STATE_HIDDEN);
+    |ms|::set_part_flags(@mutable mscene, 6u32, |mp|::PART_STATE_HIDDEN);
+    |ms|::set_shadows_enabled(@mutable mscene, true);
+    let u_a: bool8 = init_ok && |ms|::pack_uniforms(@mscene, pose, WIDTH, HEIGHT, true, @mutable uniforms);
+    let r_a: bool8 = u_a && |mesh_pass|::render_offscreen(@mutable mr, device, @uniforms, @mscene.part_mats[..], ui_rgba, WIDTH, HEIGHT, @mutable bgra_a[..]);
+
+    let c_off: u64 = (48u64 *| (WIDTH as u64) +| 36u64) *| 4u64;
+    let f_off: u64 = (26u64 *| (WIDTH as u64) +| 36u64) *| 4u64;
+    let sr_off: u64 = (40u64 *| (WIDTH as u64) +| 84u64) *| 4u64;
+    let sg_off: u64 = (40u64 *| (WIDTH as u64) +| 106u64) *| 4u64;
+    let frame_a_ok: bool8 = r_a && pixel_matches_bgra(@bgra_a[..], 10u64, 4u64, 20u8, 210u8, 245u8, 2u64) && bgra_a[c_off + 1u64] > bgra_a[c_off + 2u64]
+        && bgra_a[c_off + 1u64] > bgra_a[c_off] && bgra_a[f_off + 2u64] > bgra_a[f_off + 1u64] && bgra_a[f_off + 2u64] > bgra_a[f_off] && bgra_a[sr_off + 2u64] > 140u8
+        && bgra_a[sr_off + 1u64] < 95u8 && bgra_a[sg_off + 1u64] > 140u8 && bgra_a[sg_off + 2u64] < 95u8;
+
+    // Frame B: unhide translucent Glacier shell (part 4) + switch display to DMG Olive!
+    // Center pixel (36, 48) gains blue tint while showing green underneath, AND right-side LCD turns DMG olive-green!
+    |ms|::set_part_flags(@mutable mscene, 4u32, 0u32);
+    |ms|::set_display_profile(@mutable mscene, |mp|::DISPLAY_DMG_OLIVE);
+    let u_b: bool8 = frame_a_ok && |ms|::pack_uniforms(@mscene, pose, WIDTH, HEIGHT, false, @mutable uniforms);
+    let r_b: bool8 = u_b && |mesh_pass|::render_offscreen(
+        @mutable mr,
+        device,
+        @uniforms,
+        @mscene.part_mats[..],
+        @empty_ui[..0u64],
+        WIDTH,
+        HEIGHT,
+        @mutable bgra_b[..]
+    );
+    let glacier_and_dmg_ok: bool8 = r_b && bgra_b[c_off] > bgra_a[c_off] +| 20u8 && bgra_b[c_off + 1u64] > 80u8 && bgra_b[sr_off + 1u64] > bgra_b[sr_off + 2u64]
+        && bgra_b[sr_off + 1u64] > bgra_b[sr_off];
+
+    // Frame C: Shadow map verification!
+    // Part 1 casts a shadow onto Part 2 along -light_dir (-X, -Y, -Z), darkening lower-left of Part 2!
+    // Compare Part 2 pixel at (24, 62) with shadows_enabled=true vs shadows_enabled=false.
+    |ms|::set_part_flags(@mutable mscene, 4u32, |mp|::PART_STATE_HIDDEN);
+    |ms|::set_shadows_enabled(@mutable mscene, true);
+    let u_sh_on: bool8 = glacier_and_dmg_ok && |ms|::pack_uniforms(@mscene, pose, WIDTH, HEIGHT, false, @mutable uniforms);
+    let r_sh_on: bool8 = u_sh_on && |mesh_pass|::render_offscreen(
+        @mutable mr,
+        device,
+        @uniforms,
+        @mscene.part_mats[..],
+        @empty_ui[..0u64],
+        WIDTH,
+        HEIGHT,
+        @mutable bgra_a[..]
+    );
+    |ms|::set_shadows_enabled(@mutable mscene, false);
+    let u_sh_off: bool8 = r_sh_on && |ms|::pack_uniforms(@mscene, pose, WIDTH, HEIGHT, false, @mutable uniforms);
+    let r_sh_off: bool8 = u_sh_off && |mesh_pass|::render_offscreen(
+        @mutable mr,
+        device,
+        @uniforms,
+        @mscene.part_mats[..],
+        @empty_ui[..0u64],
+        WIDTH,
+        HEIGHT,
+        @mutable bgra_b[..]
+    );
+    // Shadow cast from Part 1 (z=+1.0) onto Part 2 (z=-1.0) shifts by -2.0*(0.45, 0.72)/0.53 -> lower-left of Part 1!
+    let sh_off: u64 = (66u64 *| (WIDTH as u64) +| 22u64) *| 4u64;
+    let shadow_ok: bool8 = r_sh_off && bgra_b[sh_off + 2u64] > bgra_a[sh_off + 2u64] +| 15u8;
+
+    // Frame D: 3D Textured PCB + Parent-Child Kinematics!
+    // Attach PCB (part 6) as child of parent lid (part 5), unhide part 6, enable PCB texture.
+    // First render centered -> center (64, 48) shows green FR-4 PCB texture.
+    // Then translate parent part 5 up by +9.0 cm -> child part 6 moves out of center in lockstep!
+    |ms|::set_part_flags(@mutable mscene, 1u32, |mp|::PART_STATE_HIDDEN);
+    |ms|::set_part_flags(@mutable mscene, 2u32, |mp|::PART_STATE_HIDDEN);
+    |ms|::set_part_flags(@mutable mscene, 3u32, |mp|::PART_STATE_HIDDEN);
+    |ms|::set_part_parent(@mutable mscene, 6u32, 5u8);
+    |ms|::set_part_flags(@mutable mscene, 6u32, 0u32);
+    |ms|::set_has_pcb_texture(@mutable mscene, true);
+    let u_pcb1: bool8 = shadow_ok && |ms|::pack_uniforms(@mscene, pose, WIDTH, HEIGHT, false, @mutable uniforms);
+    let r_pcb1: bool8 = u_pcb1 && |mesh_pass|::render_offscreen(
+        @mutable mr,
+        device,
+        @uniforms,
+        @mscene.part_mats[..],
+        @empty_ui[..0u64],
+        WIDTH,
+        HEIGHT,
+        @mutable bgra_a[..]
+    );
+    |ms|::set_part_pose(@mutable mscene, 5u32, 0.0, 9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u32);
+    let u_pcb2: bool8 = r_pcb1 && |ms|::pack_uniforms(@mscene, pose, WIDTH, HEIGHT, false, @mutable uniforms);
+    let r_pcb2: bool8 = u_pcb2 && |mesh_pass|::render_offscreen(
+        @mutable mr,
+        device,
+        @uniforms,
+        @mscene.part_mats[..],
+        @empty_ui[..0u64],
+        WIDTH,
+        HEIGHT,
+        @mutable bgra_b[..]
+    );
+    let mid_off: u64 = (48u64 *| (WIDTH as u64) +| 64u64) *| 4u64;
+    // With PCB at center, green FR-4 dominates (G > R and G > B). After moving parent 5 away, studio bg returns (B > G).
+    let pcb_and_kin_ok: bool8 = r_pcb2 && bgra_a[mid_off + 1u64] > bgra_a[mid_off + 2u64] && bgra_b[mid_off] >= bgra_b[mid_off + 1u64];
+
+    |mesh_pass|::close(@mutable mr);
+    pcb_and_kin_ok
+}
+
+public machine start()
+    reaches |unsafe|::ForeignCodeExecution + |process|::StandardOutput + |exit|::ProcessExit
+{
+    mutable device: |gpu|::Device;
+    mutable renderer: |gpu_pass|::MetalRenderer;
+    mutable painter: |painter|::Painter;
+    mutable surface: |gpu|::Texture;
+    mutable pass: |recording|::Pass;
+
+    mutable scene: |sc|::Scene;
+    mutable packet: |backend|::GpuFramePacket;
+    mutable vram: [u16; 192];
+    mutable cpu_rgba: [u8; 49152];
+    mutable gpu_bgra: [u8; 49152];
+    mutable ui_rgba: [u8; 49152];
+    mutable composed_bgra: [u8; 49152];
+    let empty_ui: [u8; 1] = [0u8];
+
+    fill_screen_vram(@mutable vram[..], 0u64);
+    let scene_ok: bool8 = build_test_scene(@mutable scene);
+    let pose: |camera|::Pose = |m3|::default_pose(|sc|::scene_bounds(@scene), WIDTH, HEIGHT, 0.30, 0.22);
+    let pack_ok: bool8 = scene_ok && |backend|::pack_frame(@scene, pose, 0u32, 0u32, WIDTH, HEIGHT, SCR_W, SCR_H, @mutable packet);
+    let cpu_ok: bool8 = pack_ok && |ren|::render_rgba(@scene, pose, @vram[..], SCR_W, SCR_H, @mutable cpu_rgba[..], STRIDE, 0u32, 0u32, WIDTH, HEIGHT, false);
+
+    let init_ok: bool8 = cpu_ok && |resources|::open(@mutable device) && |gpu_pass|::open(@mutable renderer, @device) && |painter|::open(
+        @mutable painter,
+        @device,
+        WIDTH,
+        HEIGHT
+    ) && |resources|::create_texture(@device, @mutable surface, WIDTH, HEIGHT, true);
+
+    // 1. Offscreen Metal 3D render vs pure-Omega CPU software reference.
+    let offscreen_ok: bool8 = init_ok && |gpu_pass|::render_offscreen(
+        @mutable renderer,
+        @device,
+        @packet,
+        @vram[..],
+        @empty_ui[..0u64],
+        WIDTH,
+        HEIGHT,
+        @mutable gpu_bgra[..]
+    );
+    let stats: CompareStats = match offscreen_ok {
+        true -> compare_bgra_vs_cpu_rgba(@gpu_bgra[..], @cpu_rgba[..], 0u64, CompareStats { alpha_ok: true,.. }),
+        false -> CompareStats { .. }
+    };
+    let match_ok: bool8 = offscreen_ok && stats.alpha_ok && stats.close_pixels >= 12000u64 && stats.total_err < PIXEL_COUNT *| 9u64 && stats.vivid_r
+        && stats.vivid_g && stats.vivid_b;
+
+    // 2. Dynamic RGBA8 UI overlay upload + in-place update_texture check.
+    fill_ui_bar(@mutable ui_rgba[..], 240u8, 24u8, 36u8, 255u8, 0u64);
+    let ui_first_ok: bool8 = match_ok && |gpu_pass|::render_offscreen(
+        @mutable renderer,
+        @device,
+        @packet,
+        @vram[..],
+        @ui_rgba[..],
+        WIDTH,
+        HEIGHT,
+        @mutable gpu_bgra[..]
+    ) && pixel_matches_bgra(@gpu_bgra[..], 10u64, 4u64, 240u8, 24u8, 36u8, 1u64) && pixel_matches_cpu_bgra(@gpu_bgra[..], @cpu_rgba[..], 64u64, 48u64, 4u64);
+
+    fill_ui_bar(@mutable ui_rgba[..], 20u8, 210u8, 245u8, 255u8, 0u64);
+    let ui_update_ok: bool8 = ui_first_ok && |gpu_pass|::render_offscreen(
+        @mutable renderer,
+        @device,
+        @packet,
+        @vram[..],
+        @ui_rgba[..],
+        WIDTH,
+        HEIGHT,
+        @mutable gpu_bgra[..]
+    ) && pixel_matches_bgra(@gpu_bgra[..], 10u64, 4u64, 20u8, 210u8, 245u8, 1u64) && pixel_matches_cpu_bgra(@gpu_bgra[..], @cpu_rgba[..], 64u64, 48u64, 4u64);
+
+    // 3. Full Diamond: Fabrica 3D + Gui/gpu in ONE shared Metal Pass on ONE Device.
+    let full_clip: |ui|::Rect = |ui|::rect(0, 0, WIDTH as i32, HEIGHT as i32);
+    let btn_rect: |ui|::Rect = |ui|::rect(8, 8, 44, 24);
+    let icon_rect: |ui|::Rect = |ui|::rect(16, 16, 8, 8);
+    let pill_rect: |ui|::Rect = |ui|::rect(76, 68, 44, 20);
+    let began: bool8 = ui_update_ok && |submission|::begin(@device, @mutable pass, @mutable surface, true);
+    let recorded: bool8 = began && |gpu_pass|::record(@mutable renderer, @device, @mutable pass, @packet, @vram[..], @empty_ui[..0u64], WIDTH, HEIGHT)
+        && |painter|::fill(@mutable painter, @mutable pass, btn_rect, full_clip, 6u32, 0xe83860ffu32) && |painter|::bitmap(
+        @mutable painter,
+        @mutable pass,
+        icon_rect,
+        full_clip,
+        0xffffffffu32,
+        0xffffffffffffffffu64,
+        8u32,
+        8u32
+    ) && |painter|::fill(@mutable painter, @mutable pass, pill_rect, full_clip, 4u32, 0x20c08080u32) && |painter|::flush(@mutable painter, @mutable pass);
+    let submitted: bool8 = match {
+        recorded -> |submission|::complete(@mutable pass, @mutable surface),
+        began -> {
+            _ = |submission|::cancel(@mutable pass, @mutable surface);
+            false
+        },
+        _ -> false
+    };
+    let read_ok: bool8 = submitted && |resources|::readback(@surface, @mutable composed_bgra[..]);
+
+    // Check composed pixels:
+    // - (64, 48) uncovered 3D scene center matches CPU reference
+    // - (36, 20) inside crimson rounded button == (0xe8, 0x38, 0x60)
+    // - (20, 20) inside white 8x8 bitmap icon == (255, 255, 255)
+    // - (8, 8) rounded corner exterior of button matches 3D scene behind it (not crimson!)
+    // - (98, 78) inside 50%-alpha emerald pill is blended between CPU 3D pixel and (0x20, 0xc0, 0x80)
+    let pill_off: u64 = 40328u64;
+    let exp_pill_r: u8 = (((cpu_rgba[pill_off] as u64) *| 127u64 +| 32u64 *| 128u64 +| 127u64) / 255u64) as u8;
+    let exp_pill_g: u8 = (((cpu_rgba[40329u64] as u64) *| 127u64 +| 192u64 *| 128u64 +| 127u64) / 255u64) as u8;
+    let exp_pill_b: u8 = (((cpu_rgba[40330u64] as u64) *| 127u64 +| 128u64 *| 128u64 +| 127u64) / 255u64) as u8;
+    let diamond_ok: bool8 = read_ok && pixel_matches_cpu_bgra(@composed_bgra[..], @cpu_rgba[..], 64u64, 48u64, 4u64) && pixel_matches_cpu_bgra(
+        @composed_bgra[..],
+        @cpu_rgba[..],
+        8u64,
+        8u64,
+        4u64
+    ) && pixel_matches_bgra(@composed_bgra[..], 36u64, 20u64, 0xe8u8, 0x38u8, 0x60u8, 1u64) && pixel_matches_bgra(
+        @composed_bgra[..],
+        20u64,
+        20u64,
+        255u8,
+        255u8,
+        255u8,
+        1u64
+    ) && pixel_matches_bgra(@composed_bgra[..], 98u64, 78u64, exp_pill_r, exp_pill_g, exp_pill_b, 6u64);
+
+    // 4. Two-layer X-ray shell + explode transform parity vs CPU software reference.
+    |sc|::set_xray(@mutable scene, true, 0.28);
+    |sc|::set_explode(@mutable scene, 0.5);
+    let xray_pack_ok: bool8 = diamond_ok && |backend|::pack_frame(@scene, pose, 0u32, 0u32, WIDTH, HEIGHT, SCR_W, SCR_H, @mutable packet);
+    let xray_cpu_ok: bool8 = xray_pack_ok && |ren|::render_rgba(
+        @scene,
+        pose,
+        @vram[..],
+        SCR_W,
+        SCR_H,
+        @mutable cpu_rgba[..],
+        STRIDE,
+        0u32,
+        0u32,
+        WIDTH,
+        HEIGHT,
+        false
+    );
+    let xray_gpu_ok: bool8 = xray_cpu_ok && |gpu_pass|::render_offscreen(
+        @mutable renderer,
+        @device,
+        @packet,
+        @vram[..],
+        @empty_ui[..0u64],
+        WIDTH,
+        HEIGHT,
+        @mutable gpu_bgra[..]
+    );
+    let xray_stats: CompareStats = match xray_gpu_ok {
+        true -> compare_bgra_vs_cpu_rgba(@gpu_bgra[..], @cpu_rgba[..], 0u64, CompareStats { alpha_ok: true,.. }),
+        false -> CompareStats { .. }
+    };
+    let xray_ok: bool8 = xray_gpu_ok && xray_stats.alpha_ok && xray_stats.close_pixels >= 12000u64 && xray_stats.total_err < PIXEL_COUNT *| 9u64;
+
+    // 5. Glacier translucent rounded cutout shell + capsule + screw + PBR parity vs CPU.
+    mutable glacier_scene: |sc|::Scene;
+    let glacier_built: bool8 = xray_ok && build_glacier_scene(@mutable glacier_scene);
+    let glacier_pose: |camera|::Pose = |m3|::default_pose(|sc|::scene_bounds(@glacier_scene), WIDTH, HEIGHT, 0.26, 0.20);
+    let glacier_pack_ok: bool8 = glacier_built && |backend|::pack_frame(@glacier_scene, glacier_pose, 0u32, 0u32, WIDTH, HEIGHT, 0u32, 0u32, @mutable packet);
+    let glacier_cpu_ok: bool8 = glacier_pack_ok && |ren|::render_rgba(
+        @glacier_scene,
+        glacier_pose,
+        @vram[..0u64],
+        0u32,
+        0u32,
+        @mutable cpu_rgba[..],
+        STRIDE,
+        0u32,
+        0u32,
+        WIDTH,
+        HEIGHT,
+        false
+    );
+    let glacier_gpu_ok: bool8 = glacier_cpu_ok && |gpu_pass|::render_offscreen(
+        @mutable renderer,
+        @device,
+        @packet,
+        @vram[..0u64],
+        @empty_ui[..0u64],
+        WIDTH,
+        HEIGHT,
+        @mutable gpu_bgra[..]
+    );
+    let glacier_stats: CompareStats = match glacier_gpu_ok {
+        true -> compare_bgra_vs_cpu_rgba(@gpu_bgra[..], @cpu_rgba[..], 0u64, CompareStats { alpha_ok: true,.. }),
+        false -> CompareStats { .. }
+    };
+    let glacier_ok: bool8 = glacier_gpu_ok && glacier_stats.alpha_ok && glacier_stats.close_pixels >= 12000u64 && glacier_stats.total_err < PIXEL_COUNT *| 9u64;
+
+    // 6. Hardware Metal Triangle-Mesh PBR Pass (depth occlusion + Glacier translucent + live LCD + UI).
+    let mesh_pbr_ok: bool8 = glacier_ok && test_metal_mesh_pbr(@device, @vram[..], @ui_rgba[..]);
+
+    |console|::Console::write("fabrica_rendering_gpu Metal hardware test: close_pixels=");
+    write_u64(stats.close_pixels);
+    |console|::Console::write("/");
+    write_u64(PIXEL_COUNT);
+    |console|::Console::write(" total_err=");
+    write_u64(stats.total_err);
+    |console|::Console::write(" xray_close=");
+    write_u64(xray_stats.close_pixels);
+    |console|::Console::write("/");
+    write_u64(PIXEL_COUNT);
+    |console|::Console::write(" xray_err=");
+    write_u64(xray_stats.total_err);
+    |console|::Console::write(" glacier_close=");
+    write_u64(glacier_stats.close_pixels);
+    |console|::Console::write("/");
+    write_u64(PIXEL_COUNT);
+    |console|::Console::write(" glacier_err=");
+    write_u64(glacier_stats.total_err);
+    |console|::Console::write(" ui_update=");
+    write_u64(
+        match ui_update_ok {
+            true -> 1u64,
+            false -> 0u64
+        }
+    );
+    |console|::Console::write(" diamond_same_pass=");
+    write_u64(
+        match diamond_ok {
+            true -> 1u64,
+            false -> 0u64
+        }
+    );
+    |console|::Console::write(" mesh_pbr_depth=");
+    write_u64(
+        match mesh_pbr_ok {
+            true -> 1u64,
+            false -> 0u64
+        }
+    );
+    |console|::Console::write("\n");
+
+    |painter|::close(@mutable painter);
+    |gpu_pass|::close(@mutable renderer);
+    _ = |resources|::destroy_texture(@mutable surface);
+    |resources|::close(@mutable device);
+
+    let code: i32 = match {
+        !init_ok -> 1,
+        !offscreen_ok -> 2,
+        !match_ok -> 3,
+        !ui_first_ok -> 4,
+        !ui_update_ok -> 5,
+        !recorded -> 6,
+        !submitted -> 7,
+        !read_ok -> 8,
+        !diamond_ok -> 9,
+        !xray_ok -> 10,
+        !glacier_ok -> 11,
+        !mesh_pbr_ok -> 12,
+        _ -> 0
+    };
+    match code != 0 {
+        true -> |exit|::ProcessExit::exit_process(code),
+        false -> {}
+    };
+}

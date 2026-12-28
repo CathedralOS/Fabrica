@@ -8,17 +8,19 @@ The [project architecture](wiki/architecture/projects.md) describes the planned 
 
 ## Run the samples
 
-On **x86-64 Linux**, install [Omega](https://github.com/CathedralOS/Omega/blob/main/wiki/installation.md) and Make. If you built Omega from source, export `OMEGA_LIBRARY_ROOT` pointing to its `source/library` directory and put the compiler on your path. You can also pass `OMEGA=/path/to/omega` to Make.
+On **macOS ARM64** or **Linux x86-64 / ARM64**, install [Omega](https://github.com/CathedralOS/Omega/blob/main/wiki/installation.md) and Make, with sibling checkouts of [Vector](https://github.com/CathedralOS/Vector), [Scribe](https://github.com/CathedralOS/Scribe), [Gui](https://github.com/CathedralOS/Gui), and [Gpu](https://github.com/CathedralOS/Gpu) beside `Fabrica` for the native/Wasm workbench UI and hardware Metal GPU backend. (`Fabrica` itself has zero dependency on console emulators; the full sculpted AGB-001 Game Boy Advance workbench built on `Fabrica` lives in [`CathedralOS/Atlantis`](https://github.com/CathedralOS/Atlantis) under `apps/agb001/`.) If you built Omega from source, export `OMEGA_LIBRARY_ROOT` pointing to its `source/library` directory and put the compiler on your path (or pass `OMEGA=/path/to/omega`).
+
+```sh
+make flashlight-preview
+```
+
+- **Programmable Flashlight** ([guide](samples/flashlight/README.md)): Run `make flashlight-desktop` and launch **`build/flashlight-desktop`** (native Metal GPU via `CathedralOS/Gpu`, supports `--firmware FILE`), or run `make flashlight-preview` and open **`build/flashlight.html`** offline (full-screen WebGPU PBR + Canvas 2D fallback). Unifies the dimensioned `Turning` barrel/cap CAD housing, JEDEC-modeled 22-trace DRC/continuity-clean PCB, `mV`/`µA` DC electrical network, 256-step causal LED replay, live 3D/PCB/Fit/Logic views, and direct pure-Omega **3MF + JLCPCB 11-file `gerbers.zip` / CPL / LCSC BOM** export (also via `make flashlight-print`).
+- **Headless Agent CLI (`fabrica-headless`)**: Run `make fabrica-headless` to build **`build/fabrica-headless`**, supporting `inspect`, `render`, `kicad`, `kicad-check`, `kicad-render`, and `fab-pack` (11-file JLCPCB/PCBWay `gerbers.zip` with solder mask, silkscreen, solder paste, drill, CPL, and LCSC BOM) for deterministic LLM/agent hardware workflows.
+- **Sculpted AGB-001 GBA Workbench (`Atlantis/apps/agb001/`)**: Built cleanly on top of `Fabrica`'s lofted CAD, hardware triangle-mesh PBR renderer, multi-board PCB view, and 32-pin cartridge bus/RTL inspector alongside `CathedralOS/Atlantis` + `CathedralOS/Silicon`.
 
 ```sh
 make demo
 ```
-
-Run `make flashlight-desktop` and launch **`build/flashlight-desktop`** on Linux x86-64. The [native flashlight](samples/flashlight/README.md#desktop) draws the 3D assembly in Omega and presents pixels through Omega’s window library. Select a part in the model or outline to inspect its values. Drag to orbit, scroll to zoom, and click the orange switch. Press **C** for a cutaway and **X** to separate the parts.
-
-Run `make flashlight-preview` and open **`build/flashlight.html`** offline. Omega compiles the same workbench to WebAssembly. Press **P** to cycle the programs and **T** to step the controller. The browser forwards input and displays complete frames.
-
-The separate [diagnostic build](samples/flashlight/README.md#diagnostics) still provides scoped schematics, source inspection, [recordings](samples/flashlight/README.md#save-and-verify-a-replay) and [housing export](samples/flashlight/README.md#print-a-fit-prototype).
 
 For a first look at a single register, run `make counter-preview` with Node.js installed and open **`build/counter.html`**. The [counter scenario](samples/counter/README.md) runs an Omega script and checks two WebAssembly implementations on every edge.
 
@@ -124,9 +126,10 @@ Run `make format` to apply Omega's built-in formatter to the build plan, source 
 | Command | Coverage | Additional tools |
 | --- | --- | --- |
 | `make check-format` | Check Omega source formatting without changing files | Omega |
-| `make test` | Native and Psi package tests, cartridge builds, CLI diagnostics, library imports, artifact round trips, display timing, memory behavior and WebAssembly comparisons | Node.js 18+ |
-| `make test-flashlight-preview` | Check the offline Wasm workbench against the native screenshot and exercise the controls | Omega, Make, base64, sed, Python 3 with Pillow and Playwright, Chromium |
-| `make test-flashlight` | Compare native, Psi, both Wasm compilers and the reference simulator. Check the exported 3MF parts | Omega, Node.js, Python 3, optionally lib3mf |
+| `make test` | Native and Psi package tests (geometry/lofts, design, manufacturing/3MF/fab-pack, electrical, PCB/DRC/continuity/KiCad/JEDEC/JLCPCB, 3D/Mesh PBR rendering, multi-board Gui desktop UI, headless CLI, circuit, simulation, compilers), cartridge builds, CLI diagnostics, library imports, artifact round trips, display timing, memory behavior and WebAssembly comparisons | Node.js 18+ |
+| `make test-gpu` | Hardware Metal GPU rendering verification via `CathedralOS/Gpu` under `MTL_DEBUG_LAYER=1` (PBR/X-Ray/Glacier pixel parity, `Gui/gpu` diamond composition, and Depth32Float triangle-mesh PBR pass) | Omega, macOS Metal |
+| `make test-headless` | Build `build/fabrica-headless` and validate `inspect`, `render`, `kicad`, `kicad-check`, `kicad-render`, and 11-file JLCPCB `fab-pack` ZIP outputs | Omega, Python 3 |
+| `make test-flashlight` | Build WebGPU/Wasm offline preview, pure-Omega 3MF/Gerber CLI (`flashlight-print`), catalog, replay, `physical_test`, `view_check`, native/Psi verifier, and Python 3MF manifold checks | Omega, Node.js, Python 3, optionally lib3mf |
 | `make test-counter` | Check native and Psi runs, compare both Wasm compilers against reference traces and test provider selection | Omega, Node.js |
 | `make scenario-components` | [Export the counter and handheld scripts](wiki/design/scripting.md#export-the-scripts) as standalone Psi packages | Omega with Psi 330 |
 | `make test-host OMEGA_REPO=/path/to/Omega` | Inspect suppliers and execute saved Psi in a [native scenario host](wiki/design/scripting.md#run-the-native-host) and test input, authority and execution limits | Omega with Psi 330, Node.js, Python 3, local Omega checkout, Git, tar, GNU timeout |
@@ -160,4 +163,4 @@ flowchart LR
 | Current formats | [Source and circuit formats](wiki/design/artifact.md) · [Trace and WebAssembly](wiki/design/trace.md) |
 | Code generation | [Compiled Omega simulation](wiki/design/compiled_simulation.md) · [SystemVerilog](wiki/design/rtl.md) |
 | Package ownership | [Repository architecture](wiki/architecture/repository_layout.md) · [Precedents](wiki/architecture/precedents.md) |
-| Design direction | [Circuit language](wiki/design/circuit.md) · [Simulation](wiki/design/simulation.md) · [Workbench](wiki/design/workbench.md) |
+| Design direction | [Circuit language](wiki/design/circuit.md) · [Simulation](wiki/design/simulation.md) · [Workbench](wiki/design/workbench.md) · [3D & GPU Rendering](wiki/design/rendering.md) |
