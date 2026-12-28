@@ -1,0 +1,1194 @@
+// Watertight 3D CAD Mesh Builder, 128-Part Parent-Child Kinematics Solver,
+// 512x256 3D Textured PCB Baker, and Manufacturing Exporters (STL / OBJ / 3MF)
+// for the 88-Key Concert Digital Piano + Exact-Width Tilting Panoramic TV.
+//
+// Scale convention: 1.0 scene unit = 100 mm (1 dm).
+//   X : width (-6.60..+6.60 = 1,320 mm cabinet; -6.136..+6.136 = 1,227.2 mm 88-key & OLED)
+//   Y : height UP from floor (0.00 = floor; 7.30 = white keytops; 9.75 = TV tilt axle; 12.55 = TV top)
+//   Z : depth (+Z = front toward player, -Z = rear toward wall)
+//
+// Right-handed LoftVertex (cm, +Y rear, +Z up) -> MeshVertex (dm, +Y up, +Z front) mapping:
+//   (mx, my, mz) = (lv.px * 0.1, lv.pz * 0.1, -lv.py * 0.1)
+//   (nx, ny, nz) = (lv.nx, lv.nz, -lv.ny)
+//   det = +1 -> outward CCW triangle winding is 100% preserved!
+use {omega}/language/core/float/float_operations.omg as floats;
+use {viewport}/camera.omg;
+use {geometry}/loft.omg;
+use {geometry}/solid.omg;
+use {geometry}/structural.omg;
+use {fabrica_pcb}/board.omg as pcb;
+use {fabrica_manufacturing}/obj.omg;
+use {fabrica_manufacturing}/plate_3mf.omg;
+use {fabrica_manufacturing}/stl.omg;
+use {fabrica_rendering}/math3d.omg as m3;
+use {fabrica_rendering}/mesh_packet.omg as mp;
+use {fabrica_rendering}/mesh_scene.omg as ms;
+use {fabrica_rendering}/pcb_texture.omg as pcb_tex;
+use {fabrica_rendering}/primitives.omg as prim;
+use piano_model.omg as pm;
+use panoramic_display.omg as disp;
+
+// Generous zero-heap GPU/CPU mesh pool capacities.
+public const MAX_VERTS: u64 = 16384u64;
+public const MAX_OPAQUE_IDX: u64 = 32768u64;
+public const MAX_XRAY_IDX: u64 = 8192u64;
+public const MAX_TRANS_IDX: u64 = 2048u64;
+public const MAX_GPU_IDX: u64 = 43008u64;
+
+public const PCB_TEX_W: u32 = 512u32;
+public const PCB_TEX_H: u32 = 256u32;
+public const PCB_TEX_BYTES: u64 = 524288u64;
+
+// Articulated part IDs (1..110, all within MAX_MESH_PARTS = 128).
+//   1..88  : Individual 88 piano keys (A0 = 1, Middle C4 = 40, C8 = 88)
+public const PART_KEY_FIRST: u32 = 1u32;
+public const PART_KEY_C4: u32 = 40u32;
+public const PART_KEY_LAST: u32 = 88u32;
+
+public const PART_CABINET_WOOD: u32 = 89u32;
+public const PART_CABINET_TRIM: u32 = 90u32;
+public const PART_FELT_STRIP: u32 = 91u32;
+public const PART_SPEAKER_GRILLES: u32 = 92u32;
+public const PART_VOLUME_KNOB: u32 = 93u32;
+public const PART_STAND_FRAME: u32 = 94u32;
+public const PART_TRUNNIONS: u32 = 95u32;
+public const PART_TV_FRAME: u32 = 96u32;
+public const PART_TV_SCREEN: u32 = 97u32;
+public const PART_TV_GLASS: u32 = 98u32;
+public const PART_TV_SPINE: u32 = 99u32;
+public const PART_TV_PCB: u32 = 100u32;
+public const PART_PIANO_DSP_PCB: u32 = 101u32;
+public const PART_REAR_IO: u32 = 102u32;
+public const PART_KEYSCAN_BANKS: u32 = 103u32;
+public const PART_SPEAKERS: u32 = 104u32;
+public const PART_PEDAL_LYRE: u32 = 107u32;
+public const PART_PEDAL_SOFT: u32 = 108u32;
+public const PART_PEDAL_SOSTENUTO: u32 = 109u32;
+public const PART_PEDAL_DAMPER: u32 = 110u32;
+
+// Exact keybed & TV pivot coordinates in scene units (1 unit = 100 mm).
+public const KEY_PIVOT_Y: f64 = 7.30;
+public const KEY_PIVOT_Z: f64 = -0.35;
+public const TV_PIVOT_Y: f64 = 9.75;
+public const TV_PIVOT_Z: f64 = -2.15;
+public const PEDAL_PIVOT_Y: f64 = 0.72;
+public const PEDAL_PIVOT_Z: f64 = -1.15;
+
+// Exact active panoramic OLED screen bounds in scene units (width = 12.272 = 1,227.2 mm!).
+public const SCREEN_X0: f64 = -6.136;
+public const SCREEN_X1: f64 = 6.136;
+public const SCREEN_Y0: f64 = 8.955;
+public const SCREEN_Y1: f64 = 12.405;
+public const SCREEN_Z: f64 = -1.785;
+
+const KEY_MAX_DIP_RAD: f64 = 0.0663; // ~3.8 deg -> ~10 mm front key dip
+const PEDAL_MAX_DIP_RAD: f64 = 0.14; // ~8.0 deg pedal press
+
+// Material palette (hex 0xRRGGBB).
+const COL_IVORY_KEY: u32 = 0xf4f1eau32;
+const COL_EBONY_KEY: u32 = 0x181a1fu32;
+const COL_WALNUT_SATIN: u32 = 0x5c3a24u32;
+const COL_WALNUT_DARK: u32 = 0x452a19u32;
+const COL_ALUM_BRUSHED: u32 = 0xc6ccd4u32;
+const COL_CRIMSON_FELT: u32 = 0x9e1b24u32;
+const COL_GRILLE_DARK: u32 = 0x22262eu32;
+const COL_AMBER_LED: u32 = 0xf5a63bu32;
+const COL_STEEL_FRAME: u32 = 0x262b34u32;
+const COL_CAST_IRON: u32 = 0x191d24u32;
+const COL_RUBBER_FOOT: u32 = 0x14171cu32;
+const COL_TRUNNION_BILLET: u32 = 0xc8ced6u32;
+const COL_TV_BLACK_TI: u32 = 0x1e222au32;
+const COL_TV_SPINE_STEEL: u32 = 0x2c323du32;
+const COL_TV_PCB_BLUE: u32 = 0x163868u32;
+const COL_DSP_PCB_SUBSTRATE: u32 = 0x16191fu32;
+const COL_KEYSCAN_GREEN: u32 = 0x165a34u32;
+const COL_IC_EPOXY: u32 = 0x1c2026u32;
+const COL_GOLD_ENIG: u32 = 0xdcb452u32;
+const COL_SPEAKER_CONE: u32 = 0x20242cu32;
+const COL_BRASS_PEDAL: u32 = 0xd6ab48u32;
+
+public data MeshPool {
+    verts: [|mp|::MeshVertex; 16384];
+    opaque_idx: [u32; 32768];
+    xray_idx: [u32; 8192];
+    trans_idx: [u32; 2048];
+    gpu_indices: [u32; 43008];
+    pcb_tex: [u8; 524288];
+}
+
+machine f32_of(
+    v: f64
+) -> f32 {
+    |floats|::F32::from_f64(v)
+}
+
+machine f64_of(
+    v: f32
+) -> f64 {
+    |floats|::F64::from_f32(v)
+}
+
+// Ingest LoftVertex (cm, +Y rear, +Z up) into MeshScene (dm = 100mm, +Y up, +Z front).
+// Orthogonal rotation det = +1 preserves outward CCW winding identically.
+machine ingest_loft_rotated(
+    s: @mutable |ms|::MeshScene,
+    pool: @mutable MeshPool,
+    src_verts: @[|loft|::LoftVertex],
+    src_vcount: u32,
+    src_indices: @[u32],
+    src_icount: u32,
+    part_id: u32,
+    rgb24: u32,
+    alpha: u8,
+    mat_flags: u32,
+    group_id: u32
+) -> bool8 {
+    let vc: u64 = src_vcount as u64;
+    let ic: u64 = src_icount as u64;
+    let valid: bool8 = !s.overflow && (src_icount % 3u32) == 0u32 && vc <= src_verts.length && ic <= src_indices.length;
+    match valid {
+        true -> {
+            let base: u32 = s.vcount;
+            let color: u32 = |mp|::pack_rgb_hex(rgb24, alpha);
+            let meta: u32 = |mp|::pack_meta(part_id, mat_flags, group_id);
+            let bucket: u32 = |ms|::classify_bucket(mat_flags, alpha);
+            copy_v(s, @mutable pool.verts[..], src_verts, vc, color, meta, 0u64);
+            copy_t(s, pool, src_indices, base, bucket, ic / 3u64, 0u64);
+        },
+        false -> {}
+    };
+    valid && !s.overflow
+
+    machine copy_v(
+        s: @mutable |ms|::MeshScene,
+        verts: @mutable [|mp|::MeshVertex],
+        src: @[|loft|::LoftVertex],
+        vc: u64,
+        color: u32,
+        meta: u32,
+        i: u64
+    )
+        requires vc <= src.length && i <= vc
+        terminates by vc - i
+    {
+        match i < vc {
+            true -> {
+                let lv: |loft|::LoftVertex = src[i];
+                let mx: f32 = f32_of(f64_of(lv.px) * 0.1);
+                let my: f32 = f32_of(f64_of(lv.pz) * 0.1);
+                let mz: f32 = f32_of(0.0 - f64_of(lv.py) * 0.1);
+                let mnx: f32 = lv.nx;
+                let mny: f32 = lv.nz;
+                let mnz: f32 = f32_of(0.0 - f64_of(lv.ny));
+                _ = |ms|::push_vertex(s, verts, mx, my, mz, mnx, mny, mnz, lv.u, lv.v, color, meta);
+            },
+            false -> {}
+        };
+        transition i == vc {
+            true -> {},
+            false -> copy_v(s, verts, src, vc, color, meta, i + 1u64)
+        }
+    }
+
+    machine push_tri_bucket(
+        s: @mutable |ms|::MeshScene,
+        pool: @mutable MeshPool,
+        bucket: u32,
+        a: u32,
+        b: u32,
+        c: u32
+    ) {
+        match bucket {
+            0u32 -> {
+                let i0: u64 = s.opaque_icount as u64;
+                let i1: u64 = i0 +| 1u64;
+                let i2: u64 = i0 +| 2u64;
+                match !s.overflow && i0 < pool.opaque_idx.length && i1 < pool.opaque_idx.length && i2 < pool.opaque_idx.length {
+                    true -> {
+                        pool.opaque_idx[i0] = a;
+                        pool.opaque_idx[i1] = b;
+                        pool.opaque_idx[i2] = c;
+                        s.opaque_icount = s.opaque_icount +| 3u32;
+                    },
+                    false -> {
+                        s.overflow = true;
+                    }
+                };
+            },
+            1u32 -> {
+                let i0: u64 = s.xray_icount as u64;
+                let i1: u64 = i0 +| 1u64;
+                let i2: u64 = i0 +| 2u64;
+                match !s.overflow && i0 < pool.xray_idx.length && i1 < pool.xray_idx.length && i2 < pool.xray_idx.length {
+                    true -> {
+                        pool.xray_idx[i0] = a;
+                        pool.xray_idx[i1] = b;
+                        pool.xray_idx[i2] = c;
+                        s.xray_icount = s.xray_icount +| 3u32;
+                    },
+                    false -> {
+                        s.overflow = true;
+                    }
+                };
+            },
+            _ -> {
+                let i0: u64 = s.trans_icount as u64;
+                let i1: u64 = i0 +| 1u64;
+                let i2: u64 = i0 +| 2u64;
+                match !s.overflow && i0 < pool.trans_idx.length && i1 < pool.trans_idx.length && i2 < pool.trans_idx.length {
+                    true -> {
+                        pool.trans_idx[i0] = a;
+                        pool.trans_idx[i1] = b;
+                        pool.trans_idx[i2] = c;
+                        s.trans_icount = s.trans_icount +| 3u32;
+                    },
+                    false -> {
+                        s.overflow = true;
+                    }
+                };
+            }
+        };
+    }
+
+    machine copy_t(
+        s: @mutable |ms|::MeshScene,
+        pool: @mutable MeshPool,
+        src: @[u32],
+        base: u32,
+        bucket: u32,
+        tc: u64,
+        i: u64
+    )
+        requires i <= tc
+        terminates by tc - i
+    {
+        match i < tc {
+            true -> {
+                let k0: u64 = i *| 3u64;
+                let k1: u64 = k0 +| 1u64;
+                let k2: u64 = k0 +| 2u64;
+                match k0 < src.length && k1 < src.length && k2 < src.length {
+                    true -> push_tri_bucket(s, pool, bucket, base +| src[k0], base +| src[k1], base +| src[k2]),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == tc {
+            true -> {},
+            false -> copy_t(s, pool, src, base, bucket, tc, i + 1u64)
+        }
+    }
+}
+
+// Helper: beveled box specified directly in scene millimetres (X=width, Y=up, Z=front).
+machine add_scene_box(
+    s: @mutable |ms|::MeshScene,
+    pool: @mutable MeshPool,
+    cx_mm: i32,
+    cy_mm: i32,
+    cz_mm: i32,
+    sx_mm: i32,
+    sy_mm: i32,
+    sz_mm: i32,
+    bevel_mm: i32,
+    part_id: u32,
+    rgb24: u32,
+    alpha: u8,
+    mat_flags: u32
+) {
+    mutable lv: [|loft|::LoftVertex; 128];
+    mutable li: [u32; 256];
+    mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+    let ok: bool8 = |loft|::append_beveled_box(
+        cx_mm *| 1000,
+        (0 -| cz_mm) *| 1000,
+        cy_mm *| 1000,
+        sx_mm *| 1000,
+        sz_mm *| 1000,
+        sy_mm *| 1000,
+        bevel_mm *| 1000,
+        @mutable lv[..],
+        @mutable li[..],
+        @mutable cur
+    );
+    match ok {
+        true -> {
+            _ = ingest_loft_rotated(s, pool, @lv[..], cur.vcount, @li[..], cur.icount, part_id, rgb24, alpha, mat_flags, 0u32);
+        },
+        false -> {
+            s.overflow = true;
+        }
+    };
+}
+
+// Helper: cylinder specified in scene millimetres; scene_axis 0=X, 1=Y(up), 2=Z(front).
+// Cylinder starts at (x0_mm, y0_mm, z0_mm) and extends +len_mm along +scene_axis.
+machine add_scene_cyl(
+    s: @mutable |ms|::MeshScene,
+    pool: @mutable MeshPool,
+    x0_mm: i32,
+    y0_mm: i32,
+    z0_mm: i32,
+    radius_mm: i32,
+    len_mm: i32,
+    scene_axis: u32,
+    sides: u32,
+    part_id: u32,
+    rgb24: u32,
+    mat_flags: u32
+) {
+    mutable lv: [|loft|::LoftVertex; 256];
+    mutable li: [u32; 512];
+    mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+    let loft_axis: u32 = match scene_axis {
+        0u32 -> |solid|::AXIS_X,
+        1u32 -> |solid|::AXIS_Z,
+        _ -> |solid|::AXIS_Y
+    };
+    let lx_um: i32 = x0_mm *| 1000;
+    let ly_um: i32 = match scene_axis == 2u32 {
+        true -> (0 -| (z0_mm +| len_mm)) *| 1000,
+        false -> (0 -| z0_mm) *| 1000
+    };
+    let lz_um: i32 = y0_mm *| 1000;
+    let ok: bool8 = |loft|::append_cylinder_mesh(
+        lx_um,
+        ly_um,
+        lz_um,
+        radius_mm *| 1000,
+        len_mm *| 1000,
+        loft_axis,
+        sides,
+        true,
+        true,
+        @mutable lv[..],
+        @mutable li[..],
+        @mutable cur
+    );
+    match ok {
+        true -> {
+            _ = ingest_loft_rotated(s, pool, @lv[..], cur.vcount, @li[..], cur.icount, part_id, rgb24, 255u8, mat_flags, 0u32);
+        },
+        false -> {
+            s.overflow = true;
+        }
+    };
+}
+
+// Helper: hollow structural steel rectangular tube in scene millimetres.
+// scene_axis: 0 = along X (width), 1 = along Y (vertical), 2 = along Z (depth).
+machine add_steel_tube(
+    s: @mutable |ms|::MeshScene,
+    pool: @mutable MeshPool,
+    cx_mm: i32,
+    cy_mm: i32,
+    cz_mm: i32,
+    outer_w_mm: i32,
+    outer_d_mm: i32,
+    wall_mm: i32,
+    len_mm: i32,
+    scene_axis: u32,
+    part_id: u32,
+    rgb24: u32
+) {
+    mutable lv: [|loft|::LoftVertex; 128];
+    mutable li: [u32; 256];
+    mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+    let loft_axis: u32 = match scene_axis {
+        0u32 -> |solid|::AXIS_X,
+        1u32 -> |solid|::AXIS_Z,
+        _ -> |solid|::AXIS_Y
+    };
+    let ok: bool8 = |structural|::append_hollow_rect_tube(
+        cx_mm *| 1000,
+        (0 -| cz_mm) *| 1000,
+        cy_mm *| 1000,
+        outer_w_mm *| 1000,
+        outer_d_mm *| 1000,
+        wall_mm *| 1000,
+        len_mm *| 1000,
+        loft_axis,
+        @mutable lv[..],
+        @mutable li[..],
+        @mutable cur
+    );
+    match ok {
+        true -> {
+            _ = ingest_loft_rotated(s, pool, @lv[..], cur.vcount, @li[..], cur.icount, part_id, rgb24, 255u8, |prim|::MAT_METAL, 0u32);
+        },
+        false -> {
+            s.overflow = true;
+        }
+    };
+}
+
+// Emit horizontal textured PCB top face (+Y normal) with MAT_PCB_TEXTURED UVs (0..1, 0..1).
+machine add_textured_pcb_top_quad(
+    s: @mutable |ms|::MeshScene,
+    pool: @mutable MeshPool,
+    x0: f64,
+    x1: f64,
+    z0: f64,
+    z1: f64,
+    y_top: f64,
+    part_id: u32
+) {
+    let color: u32 = |mp|::pack_rgba(255u8, 255u8, 255u8, 255u8);
+    let meta: u32 = |mp|::pack_meta(part_id, |prim|::MAT_PCB_TEXTURED, 0u32);
+    let fx0: f32 = f32_of(x0);
+    let fx1: f32 = f32_of(x1);
+    let fz0: f32 = f32_of(z0);
+    let fz1: f32 = f32_of(z1);
+    let fy: f32 = f32_of(y_top);
+    let zf: f32 = f32_of(0.0);
+    let of: f32 = f32_of(1.0);
+    // Outward +Y CCW order: (x0,z1) -> (x1,z1) -> (x1,z0) -> (x0,z0).
+    let i0: u32 = |ms|::push_vertex(s, @mutable pool.verts[..], fx0, fy, fz1, zf, of, zf, zf, of, color, meta);
+    let i1: u32 = |ms|::push_vertex(s, @mutable pool.verts[..], fx1, fy, fz1, zf, of, zf, of, of, color, meta);
+    let i2: u32 = |ms|::push_vertex(s, @mutable pool.verts[..], fx1, fy, fz0, zf, of, zf, of, zf, color, meta);
+    let i3: u32 = |ms|::push_vertex(s, @mutable pool.verts[..], fx0, fy, fz0, zf, of, zf, zf, zf, color, meta);
+    let q0: u64 = s.opaque_icount as u64;
+    let q1: u64 = q0 +| 1u64;
+    let q2: u64 = q0 +| 2u64;
+    let q3: u64 = q0 +| 3u64;
+    let q4: u64 = q0 +| 4u64;
+    let q5: u64 = q0 +| 5u64;
+    match !s.overflow && q0 < pool.opaque_idx.length && q1 < pool.opaque_idx.length && q2 < pool.opaque_idx.length && q3 < pool.opaque_idx.length
+            && q4 < pool.opaque_idx.length && q5 < pool.opaque_idx.length {
+        true -> {
+            pool.opaque_idx[q0] = i0;
+            pool.opaque_idx[q1] = i1;
+            pool.opaque_idx[q2] = i2;
+            pool.opaque_idx[q3] = i0;
+            pool.opaque_idx[q4] = i2;
+            pool.opaque_idx[q5] = i3;
+            s.opaque_icount = s.opaque_icount +| 6u32;
+        },
+        false -> {
+            s.overflow = true;
+        }
+    };
+}
+
+// 1. Emit all 88 DIN 8996 concert keys (part_id = 1..88).
+machine build_88_keys(
+    s: @mutable |ms|::MeshScene,
+    pool: @mutable MeshPool,
+    k: u32
+)
+    requires k <= 88u32
+    terminates by 88u32 - k
+{
+    match k < 88u32 {
+        true -> {
+            mutable lv: [|loft|::LoftVertex; 128];
+            mutable li: [u32; 256];
+            mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+            let cx_um: i32 = |structural|::piano_key_center_x_um(k);
+            let is_blk: bool8 = |structural|::piano_key_is_black(k);
+            let pid: u32 = PART_KEY_FIRST +| k;
+            // Rear of keys at loft y = +35,000 um -> scene z = -0.35 (-35 mm).
+            let ok: bool8 = match is_blk {
+                false -> {
+                    let shape: u32 = |structural|::piano_key_white_shape(k);
+                    |structural|::append_piano_white_key(cx_um, 35000, 712000, shape, @mutable lv[..], @mutable li[..], @mutable cur)
+                },
+                true -> |structural|::append_piano_black_key(cx_um, 35000, 730000, @mutable lv[..], @mutable li[..], @mutable cur)
+            };
+            let col: u32 = match is_blk {
+                true -> COL_EBONY_KEY,
+                false -> COL_IVORY_KEY
+            };
+            let mat: u32 = match is_blk {
+                true -> |prim|::MAT_MATTE,
+                false -> |prim|::MAT_ABS_PLASTIC
+            };
+            match ok {
+                true -> {
+                    _ = ingest_loft_rotated(s, pool, @lv[..], cur.vcount, @li[..], cur.icount, pid, col, 255u8, mat, 1u32);
+                },
+                false -> {
+                    s.overflow = true;
+                }
+            };
+        },
+        false -> {}
+    };
+    transition k == 88u32 {
+        true -> {},
+        false -> build_88_keys(s, pool, k + 1u32)
+    }
+}
+
+// 2. Boutique satin walnut piano cabinet + brushed aluminum keyslip + crimson felt + grilles + volume knob.
+machine build_piano_cabinet(
+    s: @mutable |ms|::MeshScene,
+    pool: @mutable MeshPool
+) {
+    let wood_mat: u32 = |prim|::MAT_WOOD_SATIN | |prim|::MAT_XRAY | |prim|::MAT_CUTAWAY;
+    // Left & right sculpted satin walnut cheek blocks (46 mm wide each: -660..-614 & +614..+660).
+    add_scene_box(s, pool, -637, 686, -35, 46, 152, 330, 5, PART_CABINET_WOOD, COL_WALNUT_SATIN, 255u8, wood_mat);
+    add_scene_box(s, pool, 637, 686, -35, 46, 152, 330, 5, PART_CABINET_WOOD, COL_WALNUT_SATIN, 255u8, wood_mat);
+    // Lower satin walnut keybed plinth (1,320 x 82 x 328 mm, y = 610..692).
+    add_scene_box(s, pool, 0, 651, -36, 1320, 82, 328, 4, PART_CABINET_WOOD, COL_WALNUT_DARK, 255u8, wood_mat);
+    // Rear hardwood upper deck & fallboard housing behind keys (z = -200..-37, y = 762..820 top cap + rear wall).
+    add_scene_box(s, pool, 0, 796, -119, 1228, 48, 164, 4, PART_CABINET_WOOD, COL_WALNUT_SATIN, 255u8, wood_mat);
+    add_scene_box(s, pool, 0, 738, -192, 1228, 96, 16, 2, PART_CABINET_WOOD, COL_WALNUT_DARK, 255u8, wood_mat);
+    add_scene_box(s, pool, 0, 742, -45, 1228, 86, 16, 2, PART_CABINET_WOOD, COL_WALNUT_DARK, 255u8, wood_mat);
+
+    // Front brushed-aluminum keyslip rail (flush across full 1,228 mm keybed front lip).
+    add_scene_box(s, pool, 0, 700, 126, 1228, 22, 10, 2, PART_CABINET_TRIM, COL_ALUM_BRUSHED, 255u8, |prim|::MAT_BRUSHED_METAL);
+
+    // Recessed concert crimson acoustic keybed felt strip right behind key pivot line.
+    add_scene_box(s, pool, 0, 738, -36, 1228, 16, 6, 1, PART_FELT_STRIP, COL_CRIMSON_FELT, 255u8, |prim|::MAT_RUBBER);
+
+    // Twin anodized perforated top acoustic speaker grilles (left & right upper deck).
+    add_scene_box(s, pool, -435, 821, -120, 230, 5, 110, 1, PART_SPEAKER_GRILLES, COL_GRILLE_DARK, 255u8, |prim|::MAT_BRUSHED_METAL);
+    add_scene_box(s, pool, 435, 821, -120, 230, 5, 110, 1, PART_SPEAKER_GRILLES, COL_GRILLE_DARK, 255u8, |prim|::MAT_BRUSHED_METAL);
+
+    // Single minimalist machined-aluminum master volume knob + warm amber power ring LED on left cheek.
+    add_scene_cyl(s, pool, -637, 762, -80, 14, 18, 1u32, 20u32, PART_VOLUME_KNOB, COL_ALUM_BRUSHED, |prim|::MAT_BRUSHED_METAL);
+    add_scene_cyl(s, pool, -637, 761, -80, 16, 3, 1u32, 20u32, PART_VOLUME_KNOB, COL_AMBER_LED, |prim|::MAT_EMISSIVE);
+}
+
+// 3. Heavy counterweighted anti-tip steel H-frame stand + twin CNC billet trunnion yokes.
+machine build_steel_stand_and_trunnions(
+    s: @mutable |ms|::MeshScene,
+    pool: @mutable MeshPool
+) {
+    // Wide outer floor outrigger feet (60 x 45 mm steel tube, 820 mm depth: z in [-560, +260], center z = -150).
+    add_steel_tube(s, pool, -540, 32, -150, 45, 60, 4, 820, 2u32, PART_STAND_FRAME, COL_STEEL_FRAME);
+    add_steel_tube(s, pool, 540, 32, -150, 45, 60, 4, 820, 2u32, PART_STAND_FRAME, COL_STEEL_FRAME);
+    // Inner floor stabilizer rails tying the twin vertical TV columns cleanly to front/rear floor bars.
+    add_steel_tube(s, pool, -380, 32, -150, 45, 50, 4, 820, 2u32, PART_STAND_FRAME, COL_STEEL_FRAME);
+    add_steel_tube(s, pool, 380, 32, -150, 45, 50, 4, 820, 2u32, PART_STAND_FRAME, COL_STEEL_FRAME);
+    // Lower horizontal floor cross-members (front stretcher z = -160, rear tie z = -520).
+    add_steel_tube(s, pool, 0, 32, -160, 50, 45, 4, 1080, 0u32, PART_STAND_FRAME, COL_STEEL_FRAME);
+    add_steel_tube(s, pool, 0, 32, -520, 50, 45, 4, 1080, 0u32, PART_STAND_FRAME, COL_STEEL_FRAME);
+
+    // 4 low-profile vulcanized rubber leveling floor feet pads (y = 0..10 mm).
+    add_scene_box(s, pool, -540, 5, 225, 64, 10, 64, 2, PART_STAND_FRAME, COL_RUBBER_FOOT, 255u8, |prim|::MAT_RUBBER);
+    add_scene_box(s, pool, 540, 5, 225, 64, 10, 64, 2, PART_STAND_FRAME, COL_RUBBER_FOOT, 255u8, |prim|::MAT_RUBBER);
+    add_scene_box(s, pool, -540, 5, -525, 64, 10, 64, 2, PART_STAND_FRAME, COL_RUBBER_FOOT, 255u8, |prim|::MAT_RUBBER);
+    add_scene_box(s, pool, 540, 5, -525, 64, 10, 64, 2, PART_STAND_FRAME, COL_RUBBER_FOOT, 255u8, |prim|::MAT_RUBBER);
+
+    // Heavy cast-iron rear anti-tip counterweight beam bolted across rear floor rails (z = -390).
+    add_scene_box(s, pool, 0, 55, -390, 1040, 66, 90, 5, PART_STAND_FRAME, COL_CAST_IRON, 255u8, |prim|::MAT_METAL);
+
+    // Outer piano-support vertical legs (x = +-540, z = -45, y = 55..610) & under-plinth steel cradle beam.
+    add_steel_tube(s, pool, -540, 332, -45, 45, 60, 4, 555, 1u32, PART_STAND_FRAME, COL_STEEL_FRAME);
+    add_steel_tube(s, pool, 540, 332, -45, 45, 60, 4, 555, 1u32, PART_STAND_FRAME, COL_STEEL_FRAME);
+    add_steel_tube(s, pool, 0, 588, -45, 45, 55, 4, 1120, 0u32, PART_STAND_FRAME, COL_STEEL_FRAME);
+
+    // Twin heavy-gauge vertical welded steel TV columns (75 x 45 mm box tube, x = +-380, z = -215, y = 55..940).
+    add_steel_tube(s, pool, -380, 497, -215, 75, 45, 4, 885, 1u32, PART_STAND_FRAME, COL_STEEL_FRAME);
+    add_steel_tube(s, pool, 380, 497, -215, 75, 45, 4, 885, 1u32, PART_STAND_FRAME, COL_STEEL_FRAME);
+    // Mid-height rear stabilizer tie bar between vertical TV columns (y = 420, z = -215).
+    add_steel_tube(s, pool, 0, 420, -215, 45, 45, 4, 760, 0u32, PART_STAND_FRAME, COL_STEEL_FRAME);
+
+    // Twin CNC billet-aluminum trunnion tilt yokes atop columns (x = +-380, y = 975, z = -215 -> loft y = +215000, z = +975000).
+    emit_trunnion(s, pool, -380000);
+    emit_trunnion(s, pool, 380000);
+    // Hardened steel continuous cross-axle shaft linking left & right trunnion hubs.
+    add_scene_cyl(s, pool, -395, 975, -215, 13, 790, 0u32, 20u32, PART_TRUNNIONS, COL_ALUM_BRUSHED, |prim|::MAT_METAL);
+
+    machine emit_trunnion(
+        s: @mutable |ms|::MeshScene,
+        pool: @mutable MeshPool,
+        cx_um: i32
+    ) {
+        mutable lv: [|loft|::LoftVertex; 1024];
+        mutable li: [u32; 2048];
+        mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+        let ok: bool8 = |structural|::append_cnc_trunnion_yoke(
+            cx_um,
+            215000,
+            975000,
+            36000,
+            64000,
+            72000,
+            16000,
+            @mutable lv[..],
+            @mutable li[..],
+            @mutable cur
+        );
+        match ok {
+            true -> {
+                _ = ingest_loft_rotated(
+                    s,
+                    pool,
+                    @lv[..],
+                    cur.vcount,
+                    @li[..],
+                    cur.icount,
+                    PART_TRUNNIONS,
+                    COL_TRUNNION_BILLET,
+                    255u8,
+                    |prim|::MAT_BRUSHED_METAL,
+                    0u32
+                );
+            },
+            false -> {
+                s.overflow = true;
+            }
+        };
+    }
+}
+
+// 4. Exact-width tilting panoramic OLED TV assembly (width = 1,227.2 mm active / 1,256 mm bezel).
+// All sub-parts parented to PART_TV_FRAME so they pivot in rigid lockstep around (0, 9.75, -2.15)!
+machine build_panoramic_tv(
+    s: @mutable |ms|::MeshScene,
+    pool: @mutable MeshPool
+) {
+    let tv_mat: u32 = |prim|::MAT_BRUSHED_METAL | |prim|::MAT_XRAY | |prim|::MAT_CUTAWAY;
+    // Unibody anodized black-titanium rear backplate (1,256 x 374 x 12 mm, z = -202..-190, y = 881..1255).
+    add_scene_box(s, pool, 0, 1068, -196, 1256, 374, 12, 3, PART_TV_FRAME, COL_TV_BLACK_TI, 255u8, tv_mat);
+    // 4 machined 14.4 mm symmetrical micro-bezel perimeter rails (z = -190..-178, framing exact 1,227.2 x 345.0 mm OLED).
+    add_scene_box(s, pool, 0, 1248, -184, 1256, 14, 12, 2, PART_TV_FRAME, COL_TV_BLACK_TI, 255u8, |prim|::MAT_BRUSHED_METAL);
+    add_scene_box(s, pool, 0, 888, -184, 1256, 14, 12, 2, PART_TV_FRAME, COL_TV_BLACK_TI, 255u8, |prim|::MAT_BRUSHED_METAL);
+    add_scene_box(s, pool, -621, 1068, -184, 14, 346, 12, 2, PART_TV_FRAME, COL_TV_BLACK_TI, 255u8, |prim|::MAT_BRUSHED_METAL);
+    add_scene_box(s, pool, 621, 1068, -184, 14, 346, 12, 2, PART_TV_FRAME, COL_TV_BLACK_TI, 255u8, |prim|::MAT_BRUSHED_METAL);
+
+    // Active panoramic OLED display surface: EXACTLY 1,227.2 mm x 345.0 mm (1:1 over all 88 keys!).
+    _ = |ms|::add_screen_quad(
+        s,
+        @mutable pool.verts[..],
+        @mutable pool.opaque_idx[..],
+        SCREEN_X0,
+        SCREEN_Y0,
+        SCREEN_X1,
+        SCREEN_Y1,
+        SCREEN_Z,
+        PART_TV_SCREEN,
+        0u32
+    );
+
+    // Ultra-thin anti-reflective optical cover glass (translucent bucket).
+    add_scene_box(s, pool, 0, 1068, -177, 1250, 368, 2, 0, PART_TV_GLASS, 0xd8e8f8u32, 26u8, |prim|::MAT_GLASS);
+
+    // Rear VESA 400x200 structural steel mounting spine + trunnion saddle arms + top cooling fins + rear I/O bay.
+    add_scene_box(s, pool, 0, 1068, -214, 810, 205, 22, 3, PART_TV_SPINE, COL_TV_SPINE_STEEL, 255u8, |prim|::MAT_METAL);
+    // Saddle brackets engaging left/right trunnion hubs at x = +-380, y = 975, z = -215.
+    add_scene_box(s, pool, -380, 1005, -215, 58, 95, 42, 3, PART_TV_SPINE, COL_TV_SPINE_STEEL, 255u8, |prim|::MAT_METAL);
+    add_scene_box(s, pool, 380, 1005, -215, 58, 95, 42, 3, PART_TV_SPINE, COL_TV_SPINE_STEEL, 255u8, |prim|::MAT_METAL);
+    // Machined cooling fin bank along upper rear spine.
+    add_cooling_fins(s, pool, 0u32);
+    // Rear TV I/O bay (HDMI 2.1, DisplayPort 1.4, IEC C14).
+    add_scene_box(s, pool, -260, 995, -229, 130, 38, 12, 2, PART_TV_SPINE, COL_GRILLE_DARK, 255u8, |prim|::MAT_ABS_PLASTIC);
+    add_scene_box(s, pool, -295, 995, -234, 18, 8, 6, 1, PART_TV_SPINE, COL_GOLD_ENIG, 255u8, |prim|::MAT_GOLD_ENIG);
+    add_scene_box(s, pool, -262, 995, -234, 18, 8, 6, 1, PART_TV_SPINE, COL_GOLD_ENIG, 255u8, |prim|::MAT_GOLD_ENIG);
+    add_scene_box(s, pool, -218, 995, -234, 28, 18, 8, 1, PART_TV_SPINE, COL_ALUM_BRUSHED, 255u8, |prim|::MAT_METAL);
+
+    // Internal 4-layer blue TV-PANORAMA-MAIN eDP T-Con & CathedralOS SoM carrier PCB (240 x 130 mm).
+    add_scene_box(s, pool, 0, 1068, -187, 240, 130, 3, 0, PART_TV_PCB, COL_TV_PCB_BLUE, 255u8, |prim|::MAT_PCB_MASK);
+    // CathedralOS Compute SoM module + copper/black heatsink & eDP/HDMI IC packages inside TV cavity.
+    add_scene_box(s, pool, -48, 1068, -183, 72, 56, 6, 1, PART_TV_PCB, COL_IC_EPOXY, 255u8, |prim|::MAT_EPOXY_IC);
+    add_scene_box(s, pool, 48, 1072, -184, 34, 34, 4, 1, PART_TV_PCB, COL_IC_EPOXY, 255u8, |prim|::MAT_EPOXY_IC);
+    add_scene_box(s, pool, 0, 1118, -184, 66, 10, 4, 1, PART_TV_PCB, COL_GOLD_ENIG, 255u8, |prim|::MAT_GOLD_ENIG);
+
+    machine add_cooling_fins(
+        s: @mutable |ms|::MeshScene,
+        pool: @mutable MeshPool,
+        i: u32
+    )
+        requires i <= 8u32
+        terminates by 8u32 - i
+    {
+        match i < 8u32 {
+            true -> {
+                let fx: i32 = -245 +% ((i as i32) *% 70);
+                add_scene_box(s, pool, fx, 1178, -220, 8, 36, 18, 1, PART_TV_SPINE, COL_ALUM_BRUSHED, 255u8, |prim|::MAT_BRUSHED_METAL);
+            },
+            false -> {}
+        };
+        transition i == 8u32 {
+            true -> {},
+            false -> add_cooling_fins(s, pool, i + 1u32)
+        }
+    }
+}
+
+// 5. Internal Piano Electronics: Live 3D Textured PIANO-DSP-MAIN 4L PCB, 4x Optical Keyscan Banks,
+//    Balanced XLR / TRS / USB-C Rear I/O, and Twin Bi-Amp Acoustic Drivers.
+machine build_piano_electronics(
+    s: @mutable |ms|::MeshScene,
+    pool: @mutable MeshPool
+) {
+    // Live 3D textured PIANO-DSP-MAIN 4-layer matte-black PCB (220 x 120 mm, mounted horizontally inside rear deck).
+    add_scene_box(s, pool, 0, 738, -122, 220, 3, 120, 0, PART_PIANO_DSP_PCB, COL_DSP_PCB_SUBSTRATE, 255u8, |prim|::MAT_PCB_MASK);
+    add_textured_pcb_top_quad(s, pool, -1.10, 1.10, -1.82, -0.62, 7.402, PART_PIANO_DSP_PCB);
+    // 3D IC packages & audio filter caps seated on the DSP board (Audio DSP QFP, AK4493 DAC, dual OPA1612, caps).
+    add_scene_box(s, pool, -48, 744, -124, 24, 6, 24, 1, PART_PIANO_DSP_PCB, COL_IC_EPOXY, 255u8, |prim|::MAT_EPOXY_IC);
+    add_scene_box(s, pool, 8, 743, -124, 14, 5, 16, 1, PART_PIANO_DSP_PCB, COL_IC_EPOXY, 255u8, |prim|::MAT_EPOXY_IC);
+    add_scene_box(s, pool, 52, 743, -110, 10, 4, 10, 1, PART_PIANO_DSP_PCB, COL_IC_EPOXY, 255u8, |prim|::MAT_EPOXY_IC);
+    add_scene_box(s, pool, 52, 743, -138, 10, 4, 10, 1, PART_PIANO_DSP_PCB, COL_IC_EPOXY, 255u8, |prim|::MAT_EPOXY_IC);
+    add_scene_cyl(s, pool, 74, 740, -96, 6, 12, 1u32, 14u32, PART_PIANO_DSP_PCB, COL_ALUM_BRUSHED, |prim|::MAT_METAL);
+    add_scene_cyl(s, pool, 74, 740, -148, 6, 12, 1u32, 14u32, PART_PIANO_DSP_PCB, COL_ALUM_BRUSHED, |prim|::MAT_METAL);
+
+    // Rear studio I/O jack panel (z = -203): Neutrik XLR L/R collars, 6.35 mm TRS, USB-C, 24V DC.
+    add_scene_box(s, pool, 0, 748, -201, 210, 44, 6, 1, PART_REAR_IO, COL_GRILLE_DARK, 255u8, |prim|::MAT_BRUSHED_METAL);
+    add_scene_cyl(s, pool, -62, 748, -214, 11, 14, 2u32, 16u32, PART_REAR_IO, COL_ALUM_BRUSHED, |prim|::MAT_METAL);
+    add_scene_cyl(s, pool, -28, 748, -214, 11, 14, 2u32, 16u32, PART_REAR_IO, COL_ALUM_BRUSHED, |prim|::MAT_METAL);
+    add_scene_cyl(s, pool, 12, 748, -212, 6, 12, 2u32, 14u32, PART_REAR_IO, COL_GOLD_ENIG, |prim|::MAT_GOLD_ENIG);
+    add_scene_box(s, pool, 44, 748, -208, 14, 7, 10, 1, PART_REAR_IO, COL_ALUM_BRUSHED, 255u8, |prim|::MAT_METAL);
+    add_scene_cyl(s, pool, 78, 748, -212, 6, 12, 2u32, 14u32, PART_REAR_IO, COL_ALUM_BRUSHED, |prim|::MAT_METAL);
+
+    // 4 modular green KEYSCAN-22-OPTICAL contactless sensor strips (4 x 306 mm = 1,224 mm) directly under all 88 keys!
+    add_keyscan_bank(s, pool, -459);
+    add_keyscan_bank(s, pool, -153);
+    add_keyscan_bank(s, pool, 153);
+    add_keyscan_bank(s, pool, 459);
+
+    // Twin studio bi-amp acoustic drivers inside left & right upper deck cavities (x = +-435, z = -120).
+    add_speaker_driver(s, pool, -435);
+    add_speaker_driver(s, pool, 435);
+
+    machine add_keyscan_bank(
+        s: @mutable |ms|::MeshScene,
+        pool: @mutable MeshPool,
+        cx_mm: i32
+    ) {
+        add_scene_box(s, pool, cx_mm, 698, -2, 302, 3, 45, 0, PART_KEYSCAN_BANKS, COL_KEYSCAN_GREEN, 255u8, |prim|::MAT_PCB_MASK);
+        // Gold optical sensor array bar along the bank centerline.
+        add_scene_box(s, pool, cx_mm, 701, -2, 286, 3, 10, 0, PART_KEYSCAN_BANKS, COL_GOLD_ENIG, 255u8, |prim|::MAT_GOLD_ENIG);
+    }
+
+    machine add_speaker_driver(
+        s: @mutable |ms|::MeshScene,
+        pool: @mutable MeshPool,
+        cx_mm: i32
+    ) {
+        // Woofer basket + magnet + tweeter dome.
+        add_scene_cyl(s, pool, cx_mm -| 36, 756, -120, 48, 22, 1u32, 20u32, PART_SPEAKERS, COL_SPEAKER_CONE, |prim|::MAT_RUBBER);
+        add_scene_cyl(s, pool, cx_mm -| 36, 738, -120, 26, 20, 1u32, 18u32, PART_SPEAKERS, COL_ALUM_BRUSHED, |prim|::MAT_METAL);
+        add_scene_cyl(s, pool, cx_mm +| 54, 762, -120, 24, 16, 1u32, 16u32, PART_SPEAKERS, COL_GOLD_ENIG, |prim|::MAT_METAL);
+    }
+}
+
+// 6. Concert Grand Pedal Lyre & 3 Sculpted Brass Pedals (Una Corda, Sostenuto, Damper).
+machine build_pedal_lyre(
+    s: @mutable |ms|::MeshScene,
+    pool: @mutable MeshPool
+) {
+    // Pedal box housing (y = 55..105, z = -155..-85, x = -135..+135).
+    add_scene_box(s, pool, 0, 80, -120, 270, 52, 74, 4, PART_PEDAL_LYRE, COL_WALNUT_DARK, 255u8, |prim|::MAT_WOOD_SATIN);
+    // Twin vertical satin-steel lyre columns linking under-plinth (y = 610) down to pedal box (y = 105).
+    add_steel_tube(s, pool, -98, 355, -120, 24, 24, 3, 505, 1u32, PART_PEDAL_LYRE, COL_STEEL_FRAME);
+    add_steel_tube(s, pool, 98, 355, -120, 24, 24, 3, 505, 1u32, PART_PEDAL_LYRE, COL_STEEL_FRAME);
+    // Rear angled steel brace tying pedal box to lower floor stretcher (z = -160).
+    add_scene_box(s, pool, 0, 52, -142, 196, 18, 44, 2, PART_PEDAL_LYRE, COL_STEEL_FRAME, 255u8, |prim|::MAT_METAL);
+
+    // 3 sculpted tapered concert brass pedals (Una Corda = left, Sostenuto = center, Damper = right).
+    emit_pedal(s, pool, -70000, PART_PEDAL_SOFT);
+    emit_pedal(s, pool, 0, PART_PEDAL_SOSTENUTO);
+    emit_pedal(s, pool, 70000, PART_PEDAL_DAMPER);
+
+    machine emit_pedal(
+        s: @mutable |ms|::MeshScene,
+        pool: @mutable MeshPool,
+        cx_um: i32,
+        part_id: u32
+    ) {
+        mutable lv: [|loft|::LoftVertex; 256];
+        mutable li: [u32; 1024];
+        mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+        // Centered at loft y = +45,000 um (scene z = -0.45, extending from -1.175 rear shaft to +0.275 front paddle).
+        let ok: bool8 = |structural|::append_concert_pedal(cx_um, 45000, 72000, 145000, 32000, 14000, @mutable lv[..], @mutable li[..], @mutable cur);
+        match ok {
+            true -> {
+                _ = ingest_loft_rotated(s, pool, @lv[..], cur.vcount, @li[..], cur.icount, part_id, COL_BRASS_PEDAL, 255u8, |prim|::MAT_GOLD_ENIG, 0u32);
+            },
+            false -> {
+                s.overflow = true;
+            }
+        };
+    }
+}
+
+// Configure static parent-child kinematic topology & exploded-view vectors across all 128 joints.
+machine setup_kinematic_topology(
+    s: @mutable |ms|::MeshScene
+) {
+    setup_key_joints(s, 0u32);
+
+    // Cabinet & internal electronics explode vectors.
+    s.joints[PART_CABINET_WOOD as u64].explode_y = f32_of(-0.45);
+    s.joints[PART_CABINET_WOOD as u64].explode_z = f32_of(0.30);
+
+    s.joints[PART_CABINET_TRIM as u64].explode_y = f32_of(-0.15);
+    s.joints[PART_CABINET_TRIM as u64].explode_z = f32_of(1.25);
+
+    s.joints[PART_FELT_STRIP as u64].explode_y = f32_of(0.55);
+    s.joints[PART_FELT_STRIP as u64].explode_z = f32_of(0.15);
+
+    s.joints[PART_SPEAKER_GRILLES as u64].explode_y = f32_of(1.65);
+    s.joints[PART_SPEAKER_GRILLES as u64].explode_z = f32_of(-0.20);
+
+    s.joints[PART_VOLUME_KNOB as u64].explode_x = f32_of(-0.60);
+    s.joints[PART_VOLUME_KNOB as u64].explode_y = f32_of(0.75);
+
+    s.joints[PART_STAND_FRAME as u64].explode_y = f32_of(-0.90);
+    s.joints[PART_STAND_FRAME as u64].explode_z = f32_of(-0.45);
+
+    s.joints[PART_TRUNNIONS as u64].explode_z = f32_of(-0.65);
+
+    // Tilting panoramic TV parent-child chain around CNC trunnion axle (0.0, 9.75, -2.15).
+    s.joints[PART_TV_FRAME as u64].pivot_x = f32_of(0.0);
+    s.joints[PART_TV_FRAME as u64].pivot_y = f32_of(TV_PIVOT_Y);
+    s.joints[PART_TV_FRAME as u64].pivot_z = f32_of(TV_PIVOT_Z);
+    s.joints[PART_TV_FRAME as u64].explode_y = f32_of(1.00);
+
+    s.joints[PART_TV_SCREEN as u64].parent_part = PART_TV_FRAME as u8;
+    s.joints[PART_TV_SCREEN as u64].explode_z = f32_of(0.85);
+
+    s.joints[PART_TV_GLASS as u64].parent_part = PART_TV_FRAME as u8;
+    s.joints[PART_TV_GLASS as u64].explode_z = f32_of(1.55);
+
+    s.joints[PART_TV_SPINE as u64].parent_part = PART_TV_FRAME as u8;
+    s.joints[PART_TV_SPINE as u64].explode_z = f32_of(-0.95);
+
+    s.joints[PART_TV_PCB as u64].parent_part = PART_TV_FRAME as u8;
+    s.joints[PART_TV_PCB as u64].explode_z = f32_of(-0.45);
+
+    // Piano internal electronics explode vectors (lifts DSP PCB & keyscan strips clearly into view!).
+    s.joints[PART_PIANO_DSP_PCB as u64].explode_y = f32_of(1.50);
+    s.joints[PART_PIANO_DSP_PCB as u64].explode_z = f32_of(-0.40);
+
+    s.joints[PART_REAR_IO as u64].explode_y = f32_of(0.35);
+    s.joints[PART_REAR_IO as u64].explode_z = f32_of(-1.20);
+
+    s.joints[PART_KEYSCAN_BANKS as u64].explode_y = f32_of(0.35);
+    s.joints[PART_KEYSCAN_BANKS as u64].explode_z = f32_of(0.55);
+
+    s.joints[PART_SPEAKERS as u64].explode_y = f32_of(1.15);
+    s.joints[PART_SPEAKERS as u64].explode_z = f32_of(-0.15);
+
+    // Concert pedal lyre & 3 pivoted brass pedals.
+    s.joints[PART_PEDAL_LYRE as u64].explode_y = f32_of(-0.75);
+    s.joints[PART_PEDAL_LYRE as u64].explode_z = f32_of(0.45);
+
+    setup_pedal_joint(s, PART_PEDAL_SOFT);
+    setup_pedal_joint(s, PART_PEDAL_SOSTENUTO);
+    setup_pedal_joint(s, PART_PEDAL_DAMPER);
+
+    machine setup_key_joints(
+        s: @mutable |ms|::MeshScene,
+        k: u32
+    )
+        requires k <= 88u32
+        terminates by 88u32 - k
+    {
+        match k < 88u32 {
+            true -> {
+                let idx: u64 = (PART_KEY_FIRST +| k) as u64;
+                s.joints[idx].parent_part = 0u8;
+                s.joints[idx].pivot_x = f32_of(0.0);
+                s.joints[idx].pivot_y = f32_of(KEY_PIVOT_Y);
+                s.joints[idx].pivot_z = f32_of(KEY_PIVOT_Z);
+                s.joints[idx].explode_y = f32_of(0.95);
+                s.joints[idx].explode_z = f32_of(1.05);
+            },
+            false -> {}
+        };
+        transition k == 88u32 {
+            true -> {},
+            false -> setup_key_joints(s, k + 1u32)
+        }
+    }
+
+    machine setup_pedal_joint(
+        s: @mutable |ms|::MeshScene,
+        pid: u32
+    ) {
+        let idx: u64 = pid as u64;
+        match idx < 128u64 {
+            true -> {
+                s.joints[idx].parent_part = PART_PEDAL_LYRE as u8;
+                s.joints[idx].pivot_x = f32_of(0.0);
+                s.joints[idx].pivot_y = f32_of(PEDAL_PIVOT_Y);
+                s.joints[idx].pivot_z = f32_of(PEDAL_PIVOT_Z);
+                s.joints[idx].explode_z = f32_of(0.55);
+            },
+            false -> {}
+        };
+    }
+}
+
+// Concatenate [opaque | xray | trans] into `pool.gpu_indices` for single-upload WebGPU/WebGL2 bridge.
+machine sync_gpu_indices(
+    s: @|ms|::MeshScene,
+    pool: @mutable MeshPool
+) {
+    let oc: u64 = s.opaque_icount as u64;
+    let xc: u64 = s.xray_icount as u64;
+    let tc: u64 = s.trans_icount as u64;
+    copy_slice(@pool.opaque_idx[..], oc, @mutable pool.gpu_indices[..], 0u64, 0u64);
+    copy_slice(@pool.xray_idx[..], xc, @mutable pool.gpu_indices[..], oc, 0u64);
+    copy_slice(@pool.trans_idx[..], tc, @mutable pool.gpu_indices[..], oc +| xc, 0u64);
+
+    machine copy_slice(
+        src: @[u32],
+        count: u64,
+        dst: @mutable [u32],
+        off: u64,
+        i: u64
+    )
+        requires i <= count
+        terminates by count - i
+    {
+        match i < count && i < src.length {
+            true -> {
+                let d: u64 = off +| i;
+                match d < dst.length {
+                    true -> {
+                        dst[d] = src[i];
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == count {
+            true -> {},
+            false -> copy_slice(src, count, dst, off, i + 1u64)
+        }
+    }
+}
+
+// Build the complete watertight 3D Concert Piano + Tilting Panoramic TV MeshScene once!
+public machine build_concert_piano_mesh(
+    s: @mutable |ms|::MeshScene,
+    pool: @mutable MeshPool,
+    dsp_board: @|pcb|::Board
+) -> bool8 {
+    |ms|::init_scene(s);
+    |ms|::set_background(s, 0x1b212cu32, 0x0e1218u32);
+    |ms|::set_display_profile(s, |mp|::DISPLAY_OLED);
+    |ms|::set_shadows_enabled(s, true);
+    |ms|::set_has_pcb_texture(s, true);
+    |ms|::set_screen_state(s, |disp|::SCREEN_W, |disp|::SCREEN_H, true, 1.08, 0.25);
+
+    build_88_keys(s, pool, 0u32);
+    build_piano_cabinet(s, pool);
+    build_steel_stand_and_trunnions(s, pool);
+    build_panoramic_tv(s, pool);
+    build_piano_electronics(s, pool);
+    build_pedal_lyre(s, pool);
+
+    setup_kinematic_topology(s);
+    |ms|::resolve_kinematics(s);
+    sync_gpu_indices(s, pool);
+
+    let tex_ok: bool8 = bake_dsp_pcb_texture(dsp_board, 0x0eu64, @mutable pool.pcb_tex[..]);
+    !s.overflow && tex_ok
+}
+
+public machine bake_dsp_pcb_texture(
+    board: @|pcb|::Board,
+    net_high_mask: u64,
+    out_rgba: @mutable [u8]
+) -> bool8 {
+    |pcb_tex|::bake_pcb_texture(board, true, net_high_mask, out_rgba, PCB_TEX_W, PCB_TEX_H)
+}
+
+// Update all 128 articulated joints (TV tilt, 88 live key dips, 3 brass pedals, explode)
+// and solve parent-child world PartMatrix[128] without rebuilding any mesh geometry!
+public machine update_piano_kinematics(
+    s: @mutable |ms|::MeshScene,
+    synth: @|disp|::ConcertSynth,
+    tilt_deg: f64,
+    explode_factor: f64
+) {
+    // Negative rot_x_rad tilts the top of the TV BACKWARD toward -Z (matching statics::TiltPivot!).
+    let tilt_rad: f64 = |pm|::tilt_deg_to_rad(tilt_deg);
+    s.joints[PART_TV_FRAME as u64].rot_x_rad = f32_of(0.0 - tilt_rad);
+
+    // Update all 88 individual key dips from live velocity.
+    apply_keys(s, synth, 0u32);
+
+    // Update 3 concert brass pedals.
+    s.joints[PART_PEDAL_SOFT as u64].rot_x_rad = f32_of(
+        match synth.soft_pedal {
+            true -> PEDAL_MAX_DIP_RAD,
+            false -> 0.0
+        }
+    );
+    s.joints[PART_PEDAL_SOSTENUTO as u64].rot_x_rad = f32_of(
+        match synth.sostenuto_pedal {
+            true -> PEDAL_MAX_DIP_RAD,
+            false -> 0.0
+        }
+    );
+    s.joints[PART_PEDAL_DAMPER as u64].rot_x_rad = f32_of(
+        match synth.sustain_pedal {
+            true -> PEDAL_MAX_DIP_RAD,
+            false -> 0.0
+        }
+    );
+
+    // Resolve all 128 parent-child chains in one fast pass.
+    |ms|::set_explode(s, explode_factor);
+
+    machine apply_keys(
+        s: @mutable |ms|::MeshScene,
+        synth: @|disp|::ConcertSynth,
+        k: u32
+    )
+        requires k <= 88u32
+        terminates by 88u32 - k
+    {
+        match k < 88u32 {
+            true -> {
+                let vel: u8 = synth.key_vel[k as u64];
+                let dip: f64 = (|floats|::F64::from_u8(vel) / 255.0) * KEY_MAX_DIP_RAD;
+                let idx: u64 = (PART_KEY_FIRST +| k) as u64;
+                // Positive rot_x_rad dips the front (+Z) of each key downward (-Y).
+                s.joints[idx].rot_x_rad = f32_of(dip);
+            },
+            false -> {}
+        };
+        transition k == 88u32 {
+            true -> {},
+            false -> apply_keys(s, synth, k + 1u32)
+        }
+    }
+}
+
+// Pack 320-byte MeshUniforms v2 with tight orthographic shadow bounds framing the 1.32m x 1.26m piano + TV.
+public machine pack_piano_uniforms(
+    s: @|ms|::MeshScene,
+    pose: |camera|::Pose,
+    full_w: u32,
+    full_h: u32,
+    vx: u32,
+    vy: u32,
+    vw: u32,
+    vh: u32,
+    has_ui: bool8,
+    out: @mutable |mp|::MeshUniforms
+) -> bool8 {
+    let ok: bool8 = |ms|::pack_uniforms_subrect(s, pose, full_w, full_h, vx, vy, vw, vh, has_ui, out);
+    match ok {
+        true -> {
+            // Tighten shadow map orthographic frustum around the concert piano + panoramic TV footprint.
+            let tight_bounds: |m3|::Bounds = |m3|::Bounds {
+                min_x: -6.8,
+                min_y: 0.0,
+                min_z: -5.8,
+                max_x: 6.8,
+                max_y: 13.0,
+                max_z: 2.8
+            };
+            let key_dir: |m3|::Vec3 = |m3|::normalize(|m3|::vec3(0.45, 0.72, 0.53));
+            out.light_vp = |mp|::build_light_view_proj(tight_bounds, key_dir);
+        },
+        false -> {}
+    };
+    ok
+}
+
+// ============================================================================
+// Direct Send-to-Fab CAD Exporters (STL / OBJ / Multi-Part Print Plate 3MF)
+// ============================================================================
+
+public machine export_trunnion_stl(
+    out: @mutable [u8]
+) -> u64 {
+    mutable lv: [|loft|::LoftVertex; 1024];
+    mutable li: [u32; 2048];
+    mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+    let ok: bool8 = |structural|::append_cnc_trunnion_yoke(0, 0, 72000, 36000, 64000, 72000, 16000, @mutable lv[..], @mutable li[..], @mutable cur);
+    transition ok {
+        true -> |stl|::write_binary_stl(@lv[..], cur.vcount, @li[..], cur.icount, "Fabrica CNC Billet Trunnion Yoke (mm)", out),
+        false -> 0u64
+    }
+}
+
+public machine export_trunnion_obj(
+    out: @mutable [u8]
+) -> u64 {
+    mutable lv: [|loft|::LoftVertex; 1024];
+    mutable li: [u32; 2048];
+    mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+    let ok: bool8 = |structural|::append_cnc_trunnion_yoke(0, 0, 72000, 36000, 64000, 72000, 16000, @mutable lv[..], @mutable li[..], @mutable cur);
+    transition ok {
+        true -> |obj|::write_obj(@lv[..], cur.vcount, @li[..], cur.icount, "cnc_trunnion_yoke", out),
+        false -> 0u64
+    }
+}
+
+// Export a full 12-key concert octave (C4..B4: 7 notched white keys + 5 sloped black keys)
+// shelf-packed flat onto z = 0 as a multi-part `.3mf` 3D-printer build plate!
+public machine export_key_octave_plate_3mf(
+    out: @mutable [u8]
+) -> u64 {
+    mutable lv: [|loft|::LoftVertex; 1024];
+    mutable li: [u32; 2048];
+    mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+    mutable specs: [|plate_3mf|::PrintPartSpec; 12];
+    let ok: bool8 = build_octave(@mutable lv[..], @mutable li[..], @mutable cur, @mutable specs[..], 0u32);
+    transition ok {
+        true -> |plate_3mf|::write_multi_part_plate_3mf(@lv[..], @li[..], @specs[..], 4000, out),
+        false -> 0u64
+    }
+
+    machine octave_name(
+        semi: u32
+    ) -> @[u8] {
+        transition semi {
+            0u32 -> "Key_C4_White",
+            1u32 -> "Key_Cs4_Black",
+            2u32 -> "Key_D4_White",
+            3u32 -> "Key_Ds4_Black",
+            4u32 -> "Key_E4_White",
+            5u32 -> "Key_F4_White",
+            6u32 -> "Key_Fs4_Black",
+            7u32 -> "Key_G4_White",
+            8u32 -> "Key_Gs4_Black",
+            9u32 -> "Key_A4_White",
+            10u32 -> "Key_As4_Black",
+            _ -> "Key_B4_White"
+        }
+    }
+
+    machine build_octave(
+        lv: @mutable [|loft|::LoftVertex],
+        li: @mutable [u32],
+        cur: @mutable |loft|::MeshCursor,
+        specs: @mutable [|plate_3mf|::PrintPartSpec],
+        semi: u32
+    ) -> bool8
+        requires semi <= 12u32
+        terminates by 12u32 - semi
+    {
+        let ok: bool8 = match semi < 12u32 {
+            false -> !cur.overflow,
+            true -> {
+                let k: u32 = 39u32 +| semi; // C4..B4 (midi_idx 39..50)
+                let v0: u32 = cur.vcount;
+                let i0: u32 = cur.icount;
+                let added: bool8 = match |structural|::piano_key_is_black(k) {
+                    true -> |structural|::append_piano_black_key(0, 95000, 0, lv, li, cur),
+                    false -> {
+                        let sh: u32 = |structural|::piano_key_white_shape(k);
+                        |structural|::append_piano_white_key(0, 150000, 0, sh, lv, li, cur)
+                    }
+                };
+                let s_idx: u64 = semi as u64;
+                match s_idx < specs.length {
+                    true -> {
+                        specs[s_idx] = |plate_3mf|::make_part_spec(v0, cur.vcount -| v0, i0, cur.icount -| i0, octave_name(semi));
+                    },
+                    false -> {}
+                };
+                added
+            }
+        };
+        transition semi == 12u32 || !ok {
+            true -> ok,
+            false -> build_octave(lv, li, cur, specs, semi + 1u32)
+        }
+    }
+}

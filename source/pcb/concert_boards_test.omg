@@ -1,0 +1,362 @@
+// Verification tests for all 3 send-to-JLCPCB concert hardware PCBs
+// (piano_dsp_mainboard, keyscan_optical_bank, tv_panorama_mainboard)
+// and both cross-board interconnect links.
+use {omega}/language/core/collections/slice.omg;
+use board.omg as pcb;
+use concert_boards.omg as concert;
+use connectivity.omg as conn;
+use drc.omg;
+use gerber.omg;
+use gerber_verify.omg as gv;
+use interconnect.omg as ic;
+use kicad.omg;
+
+public trait ConcertBoardsTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+
+machine contains_in(
+    buf: @[u8],
+    used: u64,
+    needle: @[u8]
+) -> bool8 {
+    let found: bool8 = match {
+        used > buf.length -> false,
+        needle.length == 0 -> true,
+        needle.length > used -> false,
+        _ -> scan(@buf[..used], needle, 0)
+    };
+    found
+
+    machine scan(
+        haystack: @[u8],
+        needle: @[u8],
+        i: u64
+    ) -> bool8
+        requires needle.length <= haystack.length
+        terminates by haystack.length -| i
+    {
+        let limit: u64 = haystack.length - needle.length;
+        let hit: bool8 = match i <= limit {
+            true -> |slice|::bytes_equal(@haystack[i..(i + needle.length)], needle),
+            false -> false
+        };
+        transition {
+            hit -> true,
+            i >= limit -> false,
+            _ -> scan(haystack, needle, i + 1)
+        }
+    }
+}
+
+machine verify_gerber_slice(
+    buf: @[u8],
+    used: u64
+) -> |gv|::GerberAudit {
+    let safe_n: u64 = match used <= buf.length {
+        true -> used,
+        false -> 0
+    };
+    |gv|::verify_gerber(@buf[..safe_n])
+}
+
+machine verify_drill_slice(
+    buf: @[u8],
+    used: u64
+) -> |gv|::DrillAudit {
+    let safe_n: u64 = match used <= buf.length {
+        true -> used,
+        false -> 0
+    };
+    |gv|::verify_drill(@buf[..safe_n])
+}
+
+machine parse_kicad_slice(
+    buf: @[u8],
+    used: u64,
+    out: @mutable |pcb|::Board
+) -> |kicad|::KicadParseReport {
+    let safe_n: u64 = match used <= buf.length {
+        true -> used,
+        false -> 0
+    };
+    |kicad|::parse_kicad_pcb(@buf[..safe_n], out)
+}
+
+// 1. Piano DSP 4-layer mainboard: DRC, connectivity, 4-layer Gerbers, mask/silk/drill, KiCad 8 round-trip.
+public machine piano_dsp_mainboard_drc_connectivity_gerbers_and_kicad()
+    satisfies ConcertBoardsTests::run
+    crashes? Trap
+{
+    let b: |pcb|::Board = |concert|::piano_dsp_mainboard();
+    check(!b.overflow);
+    check(b.outline.width_um == 220000 && b.outline.height_um == 120000 && b.outline.thickness_um == 1600);
+    check(b.outline.layer_count == 4u32);
+    check(b.zone_count == 3u32);
+    check(b.hole_count == 4u32);
+    check(b.footprint_count == 34u32);
+    check(b.net_count == 39u32);
+
+    let drc_rep: |drc|::DrcReport = |drc|::check_board(@b);
+    check(drc_rep.passed && drc_rep.violation_count == 0u32);
+
+    let conn_rep: |conn|::ConnectivityReport = |conn|::check_connectivity(@b);
+    check(conn_rep.passed);
+    check(conn_rep.open_net_count == 0u32);
+    check(conn_rep.short_count == 0u32);
+    check(conn_rep.disconnected_pad_count == 0u32);
+    check(conn_rep.total_nets == 39u32 && conn_rep.routed_nets == 39u32);
+
+    // Verify all 4 copper layers, solder masks, silkscreens, outline, and Excellon drill.
+    mutable gbuf: [u8; 49152];
+    let n_fcu: u64 = |gerber|::emit_gerber_top(@b, @mutable gbuf[..]);
+    let a_fcu: |gv|::GerberAudit = verify_gerber_slice(@gbuf[..], n_fcu);
+    check(a_fcu.valid && a_fcu.has_file_function && a_fcu.draw_count >= 40u32 && a_fcu.flash_count >= 100u32);
+
+    let n_in1: u64 = |gerber|::emit_gerber_in1(@b, @mutable gbuf[..]);
+    let a_in1: |gv|::GerberAudit = verify_gerber_slice(@gbuf[..], n_in1);
+    check(a_in1.valid && a_in1.has_file_function && a_in1.region_count == 1u32);
+
+    let n_in2: u64 = |gerber|::emit_gerber_in2(@b, @mutable gbuf[..]);
+    let a_in2: |gv|::GerberAudit = verify_gerber_slice(@gbuf[..], n_in2);
+    check(a_in2.valid && a_in2.has_file_function && a_in2.region_count == 2u32);
+
+    let n_bcu: u64 = |gerber|::emit_gerber_bottom(@b, @mutable gbuf[..]);
+    let a_bcu: |gv|::GerberAudit = verify_gerber_slice(@gbuf[..], n_bcu);
+    check(a_bcu.valid && a_bcu.has_file_function && a_bcu.draw_count >= 10u32);
+
+    let n_fmask: u64 = |gerber|::write_solder_mask(@b, |pcb|::LAYER_TOP, @mutable gbuf[..]);
+    check(verify_gerber_slice(@gbuf[..], n_fmask).valid);
+
+    let n_bmask: u64 = |gerber|::write_solder_mask(@b, |pcb|::LAYER_BOTTOM, @mutable gbuf[..]);
+    check(verify_gerber_slice(@gbuf[..], n_bmask).valid);
+
+    let n_fsilk: u64 = |gerber|::write_silkscreen(@b, |pcb|::LAYER_TOP, @mutable gbuf[..]);
+    let a_fsilk: |gv|::GerberAudit = verify_gerber_slice(@gbuf[..], n_fsilk);
+    check(a_fsilk.valid && a_fsilk.draw_count >= 200u32);
+
+    let n_bsilk: u64 = |gerber|::write_silkscreen(@b, |pcb|::LAYER_BOTTOM, @mutable gbuf[..]);
+    check(verify_gerber_slice(@gbuf[..], n_bsilk).valid);
+
+    let n_edge: u64 = |gerber|::emit_gerber_outline(@b, @mutable gbuf[..]);
+    check(verify_gerber_slice(@gbuf[..], n_edge).valid);
+
+    let n_drl: u64 = |gerber|::emit_excellon(@b, @mutable gbuf[..]);
+    let a_drl: |gv|::DrillAudit = verify_drill_slice(@gbuf[..], n_drl);
+    check(a_drl.valid && a_drl.tool_count >= 2u32 && a_drl.hit_count == (b.via_count +| b.hole_count));
+
+    // Lossless KiCad 8 4-layer round-trip.
+    mutable kbuf: [u8; 65536];
+    let klen: u64 = |kicad|::emit_kicad_pcb(@b, @mutable kbuf[..]);
+    check(klen > 2000 && klen <= kbuf.length);
+    check(contains_in(@kbuf[..], klen, "(1 \"In1.Cu\" power)"));
+    check(contains_in(@kbuf[..], klen, "(2 \"In2.Cu\" power)"));
+    check(contains_in(@kbuf[..], klen, "(property \"Reference\" \"U1\")"));
+    check(contains_in(@kbuf[..], klen, "(property \"Reference\" \"Y1\")"));
+    check(contains_in(@kbuf[..], klen, "(property \"Reference\" \"Y2\")"));
+    check(contains_in(@kbuf[..], klen, "(property \"Reference\" \"J7\")"));
+
+    mutable rt: |pcb|::Board;
+    let rep: |kicad|::KicadParseReport = parse_kicad_slice(@kbuf[..], klen, @mutable rt);
+    check(rep.ok && rep.error_code == |kicad|::KICAD_OK);
+    check(rt.outline.layer_count == 4u32 && rt.zone_count == 3u32);
+    check(rep.nets_parsed == b.net_count);
+    check(rep.footprints_parsed == b.footprint_count);
+    check(rep.pads_parsed == b.pad_count);
+    check(rep.traces_parsed == b.trace_count);
+    check(rep.vias_parsed == b.via_count);
+    check(rt.hole_count == b.hole_count);
+    check(|drc|::check_board(@rt).passed);
+    check(|conn|::check_connectivity(@rt).passed);
+}
+
+// 2. Modular 22-key optical/Hall keyscan bank: DRC, connectivity, Gerbers, KiCad 8 round-trip.
+public machine keyscan_optical_bank_drc_connectivity_gerbers_and_kicad()
+    satisfies ConcertBoardsTests::run
+    crashes? Trap
+{
+    let b: |pcb|::Board = |concert|::keyscan_optical_bank();
+    check(!b.overflow);
+    check(b.outline.width_um == 306000 && b.outline.height_um == 45000 && b.outline.thickness_um == 1600);
+    check(b.outline.layer_count == 2u32);
+    check(b.hole_count == 4u32);
+    check(b.footprint_count == 27u32);
+    check(b.net_count == 15u32);
+
+    // Verify 22 evenly pitched key sensors S1..S22 across the 306 mm strip.
+    check(b.footprints[0].x_um == 20700);
+    check(b.footprints[1].x_um -| b.footprints[0].x_um == 12600);
+    check(b.footprints[21].x_um == 285300);
+
+    let drc_rep: |drc|::DrcReport = |drc|::check_board(@b);
+    check(drc_rep.passed && drc_rep.violation_count == 0u32);
+
+    let conn_rep: |conn|::ConnectivityReport = |conn|::check_connectivity(@b);
+    check(conn_rep.passed);
+    check(conn_rep.open_net_count == 0u32);
+    check(conn_rep.short_count == 0u32);
+    check(conn_rep.disconnected_pad_count == 0u32);
+    check(conn_rep.total_nets == 15u32 && conn_rep.routed_nets == 15u32);
+
+    // Verify 2-layer copper, mask, silkscreen, outline, and Excellon drill Gerbers.
+    mutable gbuf: [u8; 49152];
+    let n_fcu: u64 = |gerber|::emit_gerber_top(@b, @mutable gbuf[..]);
+    check(verify_gerber_slice(@gbuf[..], n_fcu).valid);
+    let n_bcu: u64 = |gerber|::emit_gerber_bottom(@b, @mutable gbuf[..]);
+    check(verify_gerber_slice(@gbuf[..], n_bcu).valid);
+    let n_fmask: u64 = |gerber|::write_solder_mask(@b, |pcb|::LAYER_TOP, @mutable gbuf[..]);
+    check(verify_gerber_slice(@gbuf[..], n_fmask).valid);
+    let n_bmask: u64 = |gerber|::write_solder_mask(@b, |pcb|::LAYER_BOTTOM, @mutable gbuf[..]);
+    check(verify_gerber_slice(@gbuf[..], n_bmask).valid);
+    let n_fsilk: u64 = |gerber|::write_silkscreen(@b, |pcb|::LAYER_TOP, @mutable gbuf[..]);
+    check(verify_gerber_slice(@gbuf[..], n_fsilk).valid);
+    let n_bsilk: u64 = |gerber|::write_silkscreen(@b, |pcb|::LAYER_BOTTOM, @mutable gbuf[..]);
+    check(verify_gerber_slice(@gbuf[..], n_bsilk).valid);
+    let n_edge: u64 = |gerber|::emit_gerber_outline(@b, @mutable gbuf[..]);
+    check(verify_gerber_slice(@gbuf[..], n_edge).valid);
+    let n_drl: u64 = |gerber|::emit_excellon(@b, @mutable gbuf[..]);
+    let a_drl: |gv|::DrillAudit = verify_drill_slice(@gbuf[..], n_drl);
+    check(a_drl.valid && a_drl.tool_count >= 2u32 && a_drl.hit_count == (b.via_count +| b.hole_count));
+
+    // Lossless KiCad 8 round-trip.
+    mutable kbuf: [u8; 65536];
+    let klen: u64 = |kicad|::emit_kicad_pcb(@b, @mutable kbuf[..]);
+    check(klen > 2000 && klen <= kbuf.length);
+    check(contains_in(@kbuf[..], klen, "(property \"Reference\" \"S1\")"));
+    check(contains_in(@kbuf[..], klen, "(property \"Reference\" \"S22\")"));
+    check(contains_in(@kbuf[..], klen, "(property \"Reference\" \"J_IN\")"));
+    check(contains_in(@kbuf[..], klen, "(property \"Reference\" \"J_OUT\")"));
+
+    mutable rt: |pcb|::Board;
+    let rep: |kicad|::KicadParseReport = parse_kicad_slice(@kbuf[..], klen, @mutable rt);
+    check(rep.ok && rep.error_code == |kicad|::KICAD_OK);
+    check(rep.nets_parsed == b.net_count);
+    check(rep.footprints_parsed == b.footprint_count);
+    check(rep.pads_parsed == b.pad_count);
+    check(rep.traces_parsed == b.trace_count);
+    check(rep.vias_parsed == b.via_count);
+    check(|drc|::check_board(@rt).passed);
+    check(|conn|::check_connectivity(@rt).passed);
+}
+
+// 3. Panoramic TV & CathedralOS SoM 4-layer mainboard: DRC, connectivity, 4-layer Gerbers, KiCad 8 round-trip.
+public machine tv_panorama_mainboard_drc_connectivity_gerbers_and_kicad()
+    satisfies ConcertBoardsTests::run
+    crashes? Trap
+{
+    let b: |pcb|::Board = |concert|::tv_panorama_mainboard();
+    check(!b.overflow);
+    check(b.outline.width_um == 240000 && b.outline.height_um == 130000 && b.outline.thickness_um == 1600);
+    check(b.outline.layer_count == 4u32);
+    check(b.zone_count == 3u32);
+    check(b.hole_count == 4u32);
+    check(b.footprint_count == 12u32);
+    check(b.net_count == 26u32);
+
+    let drc_rep: |drc|::DrcReport = |drc|::check_board(@b);
+    check(drc_rep.passed && drc_rep.violation_count == 0u32);
+
+    let conn_rep: |conn|::ConnectivityReport = |conn|::check_connectivity(@b);
+    check(conn_rep.passed);
+    check(conn_rep.open_net_count == 0u32);
+    check(conn_rep.short_count == 0u32);
+    check(conn_rep.disconnected_pad_count == 0u32);
+    check(conn_rep.total_nets == 26u32 && conn_rep.routed_nets == 26u32);
+
+    // Verify all 4 copper layers, masks, silkscreens, outline, and Excellon drill.
+    mutable gbuf: [u8; 49152];
+    let n_fcu: u64 = |gerber|::emit_gerber_top(@b, @mutable gbuf[..]);
+    check(verify_gerber_slice(@gbuf[..], n_fcu).valid);
+    let n_in1: u64 = |gerber|::emit_gerber_in1(@b, @mutable gbuf[..]);
+    let a_in1: |gv|::GerberAudit = verify_gerber_slice(@gbuf[..], n_in1);
+    check(a_in1.valid && a_in1.region_count == 1u32);
+    let n_in2: u64 = |gerber|::emit_gerber_in2(@b, @mutable gbuf[..]);
+    let a_in2: |gv|::GerberAudit = verify_gerber_slice(@gbuf[..], n_in2);
+    check(a_in2.valid && a_in2.region_count == 2u32);
+    let n_bcu: u64 = |gerber|::emit_gerber_bottom(@b, @mutable gbuf[..]);
+    check(verify_gerber_slice(@gbuf[..], n_bcu).valid);
+    let n_fmask: u64 = |gerber|::write_solder_mask(@b, |pcb|::LAYER_TOP, @mutable gbuf[..]);
+    check(verify_gerber_slice(@gbuf[..], n_fmask).valid);
+    let n_bmask: u64 = |gerber|::write_solder_mask(@b, |pcb|::LAYER_BOTTOM, @mutable gbuf[..]);
+    check(verify_gerber_slice(@gbuf[..], n_bmask).valid);
+    let n_fsilk: u64 = |gerber|::write_silkscreen(@b, |pcb|::LAYER_TOP, @mutable gbuf[..]);
+    check(verify_gerber_slice(@gbuf[..], n_fsilk).valid);
+    let n_bsilk: u64 = |gerber|::write_silkscreen(@b, |pcb|::LAYER_BOTTOM, @mutable gbuf[..]);
+    check(verify_gerber_slice(@gbuf[..], n_bsilk).valid);
+    let n_edge: u64 = |gerber|::emit_gerber_outline(@b, @mutable gbuf[..]);
+    check(verify_gerber_slice(@gbuf[..], n_edge).valid);
+    let n_drl: u64 = |gerber|::emit_excellon(@b, @mutable gbuf[..]);
+    let a_drl: |gv|::DrillAudit = verify_drill_slice(@gbuf[..], n_drl);
+    check(a_drl.valid && a_drl.tool_count >= 2u32 && a_drl.hit_count == (b.via_count +| b.hole_count));
+
+    // Lossless KiCad 8 4-layer round-trip.
+    mutable kbuf: [u8; 65536];
+    let klen: u64 = |kicad|::emit_kicad_pcb(@b, @mutable kbuf[..]);
+    check(klen > 2000 && klen <= kbuf.length);
+    check(contains_in(@kbuf[..], klen, "(property \"Reference\" \"J_SOM\")"));
+    check(contains_in(@kbuf[..], klen, "(property \"Reference\" \"J_HDMI\")"));
+    check(contains_in(@kbuf[..], klen, "(property \"Reference\" \"J_EDP\")"));
+    check(contains_in(@kbuf[..], klen, "(property \"Reference\" \"J_MIDI\")"));
+
+    mutable rt: |pcb|::Board;
+    let rep: |kicad|::KicadParseReport = parse_kicad_slice(@kbuf[..], klen, @mutable rt);
+    check(rep.ok && rep.error_code == |kicad|::KICAD_OK);
+    check(rt.outline.layer_count == 4u32 && rt.zone_count == 3u32);
+    check(rep.nets_parsed == b.net_count);
+    check(rep.footprints_parsed == b.footprint_count);
+    check(rep.pads_parsed == b.pad_count);
+    check(rep.traces_parsed == b.trace_count);
+    check(rep.vias_parsed == b.via_count);
+    check(|drc|::check_board(@rt).passed);
+    check(|conn|::check_connectivity(@rt).passed);
+}
+
+// 4. Cross-board interconnect verification: Piano <-> Keyscan & Piano <-> Panoramic TV.
+public machine concert_cross_board_interconnect_links_verify()
+    satisfies ConcertBoardsTests::run
+    crashes? Trap
+{
+    let piano: |pcb|::Board = |concert|::piano_dsp_mainboard();
+    let keyscan: |pcb|::Board = |concert|::keyscan_optical_bank();
+    let tv: |pcb|::Board = |concert|::tv_panorama_mainboard();
+
+    // Link 1: PIANO-DSP-MAIN::J7 <-> KEYSCAN-22-OPTICAL::J_IN (5 pins).
+    let ks_link: |ic|::BoardLink = |concert|::piano_to_keyscan_link();
+    let ks_rep: |ic|::InterconnectReport = |ic|::verify_board_link(@piano, @keyscan, @ks_link);
+    check(ks_rep.passed);
+    check(ks_rep.links_checked == 1u32);
+    check(ks_rep.pins_verified == 5u32);
+    check(ks_rep.missing_pins == 0u32);
+    check(ks_rep.voltage_mismatches == 0u32);
+    check(ks_rep.unconnected_nets == 0u32);
+
+    // Link 2: PIANO-DSP-MAIN::J4 <-> TV-PANORAMA-MAIN::J_MIDI (4 pins).
+    let tv_link: |ic|::BoardLink = |concert|::piano_to_tv_midi_link();
+    let tv_rep: |ic|::InterconnectReport = |ic|::verify_board_link(@piano, @tv, @tv_link);
+    check(tv_rep.passed);
+    check(tv_rep.links_checked == 1u32);
+    check(tv_rep.pins_verified == 4u32);
+    check(tv_rep.missing_pins == 0u32);
+    check(tv_rep.voltage_mismatches == 0u32);
+    check(tv_rep.unconnected_nets == 0u32);
+
+    // Negative check: injecting a 5V vs 3.3V domain conflict on keyscan link is caught cleanly.
+    mutable bad_ks: |ic|::BoardLink = ks_link;
+    bad_ks.pins[0].mv_b = 5000;
+    let bad_rep: |ic|::InterconnectReport = |ic|::verify_board_link(@piano, @keyscan, @bad_ks);
+    check(!bad_rep.passed && bad_rep.voltage_mismatches == 1u32);
+}

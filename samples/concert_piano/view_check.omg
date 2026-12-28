@@ -1,0 +1,307 @@
+// Headless Visual & Interactive Verifier for the 88-Key Concert Digital Piano
+// + Exact-Width Tilting Panoramic OLED TV Workbench.
+//
+// Renders and verifies all 4 Studio workbench views + interactive states:
+//   1. 3D Upright (0 deg)        -> build/concert_piano/views/piano_3d_upright.png
+//   2. 3D Tilted (18 deg)        -> build/concert_piano/views/piano_3d_tilted18.png
+//   3. 3D Exploded + 3D PCB      -> build/concert_piano/views/piano_3d_exploded.png
+//   4. PCB 4-Layer View          -> build/concert_piano/views/piano_pcb_4L.png
+//   5. Statics UL-1678 CoG View  -> build/concert_piano/views/piano_statics.png
+//   6. Power 6-Rail View         -> build/concert_piano/views/piano_power.png
+//   7. Direct 3D key picking across the 88-key keybed (verifies hitting a key part_id 1..88!)
+//   8. In-memory 13-file 4-layer JLCPCB Gerber ZIP export (PK\x03\x04)
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {fabrica_headless}/png.omg;
+use {fabrica_inspector}/chrome.omg;
+use piano_mesh.omg as pmesh;
+use workbench.omg as wb;
+
+const RGBA_BYTES: u64 = 3136000u64; // 1120 * 700 * 4
+const PNG_CAP: u64 = 4194304u64;
+
+machine check(
+    cond: bool8
+)
+    crashes? Trap
+{
+    transition cond {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+
+machine write_u64(
+    n: u64
+)
+    reaches |process|::StandardOutput
+{
+    mutable buf: [u8; 20];
+    let start: u64 = fmt(@mutable buf[..], 20u64, n);
+    match start < 20u64 {
+        true -> |console|::Console::write(@buf[start..]),
+        false -> {}
+    };
+
+    machine fmt(
+        out: @mutable [u8],
+        end: u64,
+        v: u64
+    ) -> u64
+        terminates by end
+    {
+        let ok: bool8 = end > 0u64 && end <= out.length;
+        match ok {
+            true -> {
+                out[end - 1u64] = (48u64 + v % 10u64) as u8;
+            },
+            false -> {}
+        };
+        transition {
+            !ok -> out.length,
+            v < 10u64 -> end - 1u64,
+            _ -> fmt(out, end - 1u64, v / 10u64)
+        }
+    }
+}
+
+machine count_non_bg(
+    rgba: @[u8],
+    total: u64,
+    px: u64,
+    acc: u64
+) -> u64
+    terminates by total -| px
+{
+    let b0: u64 = px *| 4u64;
+    let b1: u64 = b0 +| 1u64;
+    let b2: u64 = b0 +| 2u64;
+    let active: bool8 = px < total && b0 < rgba.length && b1 < rgba.length && b2 < rgba.length;
+    let diff: bool8 = active && (rgba[b0] != 18u8 || rgba[b1] != 21u8 || rgba[b2] != 27u8);
+    let next: u64 = match diff {
+        true -> acc +| 1u64,
+        false -> acc
+    };
+    transition active {
+        true -> count_non_bg(rgba, total, px + 1u64, next),
+        false -> acc
+    }
+}
+
+machine write_png_file(
+    path: @[u8],
+    rgba: @[u8],
+    w: u32,
+    h: u32,
+    png_buf: @mutable [u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let n: u64 = |png|::encode_rgba(rgba, w, h, png_buf);
+    let ok: bool8 = match n > 32u64 && n <= png_buf.length && |bytes|::no_nul(path) {
+        false -> false,
+        true ->
+            match blocks? |fs|::Filesystem::write_all(path as + |paths|::Path, @png_buf[..n]) {
+                |fs|::UnitResult::Ok -> true,
+                _ -> false
+            }
+    };
+    ok
+}
+
+// Scan horizontal/vertical grid across the 3D viewport to verify direct 3D key picking!
+machine find_any_picked_key(
+    session: @|wb|::Session,
+    bufs: @|wb|::SessionBuffers,
+    vw: u32,
+    vh: u32,
+    row: u32,
+    col: u32
+) -> u32
+    terminates?
+{
+    let active: bool8 = row < 20u32 && col < 20u32;
+    let pid: u32 = match active {
+        false -> 0u32,
+        true -> {
+            let fx: f64 = (|floats|::F64::from_u32(col) + 0.5) / 20.0 * |floats|::F64::from_u32(vw);
+            let fy: f64 = (0.35 + (|floats|::F64::from_u32(row) / 20.0) * 0.45) * |floats|::F64::from_u32(vh);
+            |wb|::pick_3d_part(session, bufs, fx, fy)
+        }
+    };
+    let is_key: bool8 = pid >= |pmesh|::PART_KEY_FIRST && pid <= |pmesh|::PART_KEY_LAST;
+    let next_col: u32 = match col +| 1u32 < 20u32 {
+        true -> col +| 1u32,
+        false -> 0u32
+    };
+    let next_row: u32 = match col +| 1u32 < 20u32 {
+        true -> row,
+        false -> row +| 1u32
+    };
+    transition {
+        is_key -> pid,
+        !active -> 0u32,
+        _ -> find_any_picked_key(session, bufs, vw, vh, next_row, next_col)
+    }
+}
+
+machine run_checks(
+    session: @mutable |wb|::Session,
+    bufs: @mutable |wb|::SessionBuffers,
+    rgba: @mutable [u8],
+    png_buf: @mutable [u8]
+)
+    blocks?
+    crashes? Trap
+    terminates?
+    reaches |process|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let dir: @[u8] = "build/concert_piano/views";
+    _ = blocks? |fs|::Filesystem::create_dir_all(dir as + |paths|::Path);
+
+    |wb|::boot(session, bufs, |wb|::DEFAULT_WIDTH, |wb|::DEFAULT_HEIGHT);
+    check(!session.mesh_scene.overflow);
+    check(session.mesh_scene.vcount >= 9000u32);
+    check(session.boards_audit.all_pass);
+    check(session.stab_sweep.ul_tip_pass);
+
+    // Advance concert demo a few frames so waterfall trails & live key dips are visible.
+    |wb|::tick(session, bufs);
+    |wb|::tick(session, bufs);
+    |wb|::tick(session, bufs);
+    |wb|::tick(session, bufs);
+
+    // 1. 3D Upright (0 deg).
+    session.tilt_mdeg = 0;
+    session.studio.active_view = |wb|::VIEW_3D;
+    session.ui_dirty = true;
+    |wb|::tick(session, bufs);
+    check(|wb|::paint_rgba(session, bufs, rgba));
+    check(count_non_bg(rgba, rgba.length / 4u64, 0u64, 0u64) > 200000u64);
+    check(blocks? write_png_file("build/concert_piano/views/piano_3d_upright.png", rgba, |wb|::DEFAULT_WIDTH, |wb|::DEFAULT_HEIGHT, png_buf));
+
+    // 2. 3D Tilted 18 deg + CathedralOS OLED mode!
+    session.tilt_mdeg = 18000;
+    session.synth.tv_mode = 1u32;
+    session.ui_dirty = true;
+    |wb|::tick(session, bufs);
+    check(|wb|::paint_rgba(session, bufs, rgba));
+    check(blocks? write_png_file("build/concert_piano/views/piano_3d_tilted18.png", rgba, |wb|::DEFAULT_WIDTH, |wb|::DEFAULT_HEIGHT, png_buf));
+
+    // 3. 3D Exploded + X-Ray showing 3D textured PIANO-DSP-MAIN PCB!
+    session.studio.explode_milli = 800;
+    session.studio.xray = true;
+    session.synth.tv_mode = 0u32;
+    session.ui_dirty = true;
+    |wb|::tick(session, bufs);
+    check(|wb|::paint_rgba(session, bufs, rgba));
+    check(blocks? write_png_file("build/concert_piano/views/piano_3d_exploded.png", rgba, |wb|::DEFAULT_WIDTH, |wb|::DEFAULT_HEIGHT, png_buf));
+
+    // Restore assembled state & verify direct 3D key picking hits one of the 88 keys!
+    session.studio.explode_milli = 0;
+    session.studio.xray = false;
+    session.tilt_mdeg = 12000;
+    |wb|::tick(session, bufs);
+    let lay: |chrome|::WorkbenchLayout = |chrome|::layout(|wb|::DEFAULT_WIDTH as i32, |wb|::DEFAULT_HEIGHT as i32);
+    let vw: u32 = match lay.viewport.w > 0 {
+        true -> lay.viewport.w as u32,
+        false -> 1u32
+    };
+    let vh: u32 = match lay.viewport.h > 0 {
+        true -> lay.viewport.h as u32,
+        false -> 1u32
+    };
+    let picked_key: u32 = find_any_picked_key(session, bufs, vw, vh, 0u32, 0u32);
+    check(picked_key >= |pmesh|::PART_KEY_FIRST && picked_key <= |pmesh|::PART_KEY_LAST);
+
+    // 4. PCB 4-Layer View.
+    session.studio.active_view = |wb|::VIEW_PCB;
+    session.ui_dirty = true;
+    check(|wb|::paint_rgba(session, bufs, rgba));
+    check(blocks? write_png_file("build/concert_piano/views/piano_pcb_4L.png", rgba, |wb|::DEFAULT_WIDTH, |wb|::DEFAULT_HEIGHT, png_buf));
+
+    // 5. Statics UL-1678 CoG View.
+    session.studio.active_view = |wb|::VIEW_STATICS;
+    session.ui_dirty = true;
+    check(|wb|::paint_rgba(session, bufs, rgba));
+    check(blocks? write_png_file("build/concert_piano/views/piano_statics.png", rgba, |wb|::DEFAULT_WIDTH, |wb|::DEFAULT_HEIGHT, png_buf));
+
+    // 6. Power 6-Rail View.
+    session.studio.active_view = |wb|::VIEW_POWER;
+    session.ui_dirty = true;
+    check(|wb|::paint_rgba(session, bufs, rgba));
+    check(blocks? write_png_file("build/concert_piano/views/piano_power.png", rgba, |wb|::DEFAULT_WIDTH, |wb|::DEFAULT_HEIGHT, png_buf));
+
+    // 7. In-memory 13-file 4-layer Gerber ZIP export check.
+    check(|wb|::trigger_export_gerber_pack(session, bufs));
+    check(session.export_len > 2000u64);
+
+    |console|::Console::write("Concert Piano view_check PASS (verts=");
+    write_u64(session.mesh_scene.vcount as u64);
+    |console|::Console::write(", tris=");
+    let total_tris: u64 = ((session.mesh_scene.opaque_icount +| session.mesh_scene.xray_icount +| session.mesh_scene.trans_icount) / 3u32) as u64;
+    write_u64(total_tris);
+    |console|::Console::write(", picked_key=");
+    write_u64(picked_key as u64);
+    |console|::Console::write(", gerber_zip=");
+    write_u64(session.export_len);
+    |console|::Console::write_line(" B)");
+}
+
+public machine main()
+    blocks?
+    crashes? Trap
+    terminates?
+    reaches |vm|::OsPageMemory + |process|::StandardOutput + |exit|::ProcessExit + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable app: |wb|::Session;
+    let ok: bool8 = match |pages|::allocate_zeroed::<|wb|::SessionBuffers>(1u64) {
+        |pages|::ZeroedAllocation::Failed -> false,
+        |pages|::ZeroedAllocation::Ready { storage as bbuf } -> {
+            mutable bstore: |pages|::PageBuffer<|wb|::SessionBuffers> = move bbuf;
+            let r0: bool8 = match |pages|::allocate_zeroed::<u8>(RGBA_BYTES) {
+                |pages|::ZeroedAllocation::Failed -> false,
+                |pages|::ZeroedAllocation::Ready { storage as rbuf } -> {
+                    mutable rstore: |pages|::PageBuffer<u8> = move rbuf;
+                    let r1: bool8 = match |pages|::allocate_zeroed::<u8>(PNG_CAP) {
+                        |pages|::ZeroedAllocation::Failed -> false,
+                        |pages|::ZeroedAllocation::Ready { storage as pbuf } -> {
+                            mutable pstore: |pages|::PageBuffer<u8> = move pbuf;
+                            let bs: @mutable [|wb|::SessionBuffers] = |pages|::as_mut_slice::<|wb|::SessionBuffers>(@mutable bstore);
+                            let rs: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable rstore);
+                            let ps: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable pstore);
+                            match bs.length >= 1u64 {
+                                true -> blocks? run_checks(@mutable app, @mutable bs[0], rs, ps),
+                                false -> {}
+                            };
+                            |pages|::release_plain::<u8>(move pstore);
+                            bs.length >= 1u64
+                        }
+                    };
+                    |pages|::release_plain::<u8>(move rstore);
+                    r1
+                }
+            };
+            |pages|::release_plain::<|wb|::SessionBuffers>(move bstore);
+            r0
+        }
+    };
+    |exit|::ProcessExit::exit_process(
+        match ok {
+            true -> 0i32,
+            false -> 1i32
+        }
+    );
+}
