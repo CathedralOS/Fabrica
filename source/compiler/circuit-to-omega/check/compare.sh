@@ -33,7 +33,13 @@ ln -s "$PWD/source/circuit" "$work/source/circuit"
 ln -s "$PWD/source/simulation" "$work/source/simulation"
 "$FABRICA" build "$1" > "$work/board.fabc"
 "$FABRICA" omega "$1" > "$work/generated.omg"
-"$OMEGA" build --target linux_x86_64 --build-dir "$work/out" "$work/build.omg"
+case "$(uname -s):$(uname -m)" in
+    Darwin:arm64) default_target=macos_arm64 ;;
+    Darwin:*) default_target=macos_x86_64 ;;
+    *:aarch64|*:arm64) default_target=linux_arm64 ;;
+    *) default_target=linux_x86_64 ;;
+esac
+"$OMEGA" build --target "${HOST_TARGET:-$default_target}" --build-dir "$work/out" "$work/build.omg"
 shift
 "$work/out/omega-program" "$work/board.fabc" "$@"
 printf 'ok: initial state and %s edges agree\n' "$edges"

@@ -1,0 +1,835 @@
+// Orthogonal CAD cross-section and tolerance fit views using Illumination + Scribe.
+// Supports both lathe-turned cylindrical housings (Turning) and rectangular
+// clamshell enclosures (Shell + EnclosureComponents + FitReport).
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use {gui}/ui.omg;
+use {gui_software}/painter.omg;
+use {illumination}/draw.omg;
+use {illumination}/path.omg;
+use {illumination}/pen.omg;
+use {geometry}/turning.omg;
+use {geometry}/solid.omg;
+use {geometry}/fit.omg;
+use chrome.omg;
+
+const COL_BARREL: u32 = 0x5c728effu32;
+const COL_CAP: u32 = 0x7c93b0ffu32;
+const COL_CELL_FILL: u32 = 0xd98a3666u32;
+const COL_CELL_EDGE: u32 = 0xf5a63bffu32;
+const COL_SHELL_WALL: u32 = 0x4b5c73ffu32;
+const COL_UPPER_WALL: u32 = 0x627794ffu32;
+const COL_CAVITY: u32 = 0x161b24ffu32;
+const COL_PCB_FILL: u32 = 0x1e6b4ca8u32;
+const COL_PCB_EDGE: u32 = 0x34c77bffu32;
+const COL_SCREEN_FILL: u32 = 0x2a6c8fa8u32;
+const COL_SCREEN_EDGE: u32 = 0x4cc9f0ffu32;
+const COL_CART_FILL: u32 = 0x6b4b94a8u32;
+const COL_CART_EDGE: u32 = 0xb18cffFFu32;
+const COL_CUTOUT: u32 = 0x12151bffu32;
+const COL_AXIS: u32 = 0x48566b99u32;
+
+public data TurningFitSpec [copy] {
+    barrel: |turning|::Turning;
+    cap: |turning|::Turning;
+    cell_diameter_um: i32;
+    cell_length_um: i32;
+    cell_count: u32;
+    radial_clearance_um: i32;
+    axial_clearance_um: i32;
+    cap_clearance_um: i32;
+    min_wall_um: i32;
+    fits: bool8;
+}
+
+machine append_u32(
+    buf: @mutable [u8],
+    pos: u64,
+    value: u32
+) -> u64 {
+    mutable digits: [u8; 10];
+    let count: u64 = extract(value, @mutable digits[..], 0u64);
+    write_rev(@digits[..], count, buf, pos)
+
+    machine extract(
+        v: u32,
+        d: @mutable [u8],
+        n: u64
+    ) -> u64
+        terminates by d.length -| n
+    {
+        let active: bool8 = n < d.length && (n == 0u64 || v > 0u32);
+        match active {
+            true -> {
+                d[n] = (48u32 +% (v % 10u32)) as u8;
+            },
+            false -> {}
+        };
+        let next_n: u64 = match active {
+            true -> n +| 1u64,
+            false -> n
+        };
+        transition active && (v / 10u32) > 0u32 {
+            true -> extract(v / 10u32, d, n + 1u64),
+            false -> next_n
+        }
+    }
+
+    machine write_rev(
+        d: @[u8],
+        rem: u64,
+        out: @mutable [u8],
+        at: u64
+    ) -> u64
+        terminates by rem
+    {
+        let active: bool8 = rem > 0u64 && rem <= d.length && at < out.length;
+        match active {
+            true -> {
+                out[at] = d[rem -| 1u64];
+            },
+            false -> {}
+        };
+        transition active {
+            true -> write_rev(d, rem -| 1u64, out, at +| 1u64),
+            false -> at
+        }
+    }
+}
+
+machine append_str(
+    buf: @mutable [u8],
+    pos: u64,
+    text: @[u8]
+) -> u64 {
+    step(buf, pos, text, 0u64)
+
+    machine step(
+        out: @mutable [u8],
+        at: u64,
+        src: @[u8],
+        i: u64
+    ) -> u64
+        terminates by src.length -| i
+    {
+        let active: bool8 = i < src.length && at < out.length;
+        match active {
+            true -> {
+                out[at] = src[i];
+            },
+            false -> {}
+        };
+        transition active {
+            true -> step(out, at +| 1u64, src, i + 1u64),
+            false -> at
+        }
+    }
+}
+
+// Format micrometres as signed millimeters with 2 decimal places (e.g. "+1.60mm").
+machine append_mm2(
+    buf: @mutable [u8],
+    pos: u64,
+    um: i32,
+    show_plus: bool8
+) -> u64 {
+    let p0: u64 = match {
+        um < 0 -> append_str(buf, pos, "-"),
+        show_plus -> append_str(buf, pos, "+"),
+        _ -> pos
+    };
+    let abs_um: u32 = match um < 0 {
+        true -> (0 -| um) as u32,
+        false -> um as u32
+    };
+    let hundredths: u32 = (abs_um +| 5u32) / 10u32;
+    let whole: u32 = hundredths / 100u32;
+    let frac: u32 = hundredths % 100u32;
+    let p1: u64 = append_u32(buf, p0, whole);
+    let p2: u64 = append_str(buf, p1, ".");
+    let p3: u64 = match frac < 10u32 {
+        true -> append_str(buf, p2, "0"),
+        false -> p2
+    };
+    let p4: u64 = append_u32(buf, p3, frac);
+    append_str(buf, p4, "mm")
+}
+
+machine max_i32(
+    a: i32,
+    b: i32
+) -> i32 {
+    transition a > b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine div_pos(
+    num: i64,
+    den: i64
+) -> i64 {
+    transition den > 0 {
+        true -> num / den,
+        false -> 0
+    }
+}
+
+machine map_coord_sub(
+    origin_px: i32,
+    val_um: i64,
+    s_num: i64,
+    s_den: i64
+) -> i32 {
+    let sub: i64 = (origin_px as i64) *| 64 +| div_pos(val_um *| s_num *| 64, s_den);
+    |cv|::narrow_i64_to_i32_saturating(sub)
+}
+
+machine map_coord_px(
+    origin_px: i32,
+    val_um: i64,
+    s_num: i64,
+    s_den: i64
+) -> i32 {
+    let px: i64 = (origin_px as i64) +| div_pos(val_um *| s_num, s_den);
+    |cv|::narrow_i64_to_i32_saturating(px)
+}
+
+machine paint_turning_half(
+    p: @mutable |painter|::Painter,
+    s: |draw|::Surface,
+    part: |turning|::Turning,
+    z_offset_um: i64,
+    flip_z: bool8,
+    ox_px: i32,
+    axis_y_px: i32,
+    sign_y: i64,
+    s_num: i64,
+    s_den: i64,
+    fill_rgba: u32
+) -> bool8
+    terminates?
+{
+    let n: i32 = |turning|::vertices(part);
+    let ok: bool8 = match n < 3 {
+        true -> true,
+        false -> {
+            let v0: |turning|::Point = |turning|::vertex(part, 0);
+            let z0: i64 = match flip_z {
+                true -> z_offset_um -| (v0.z as i64),
+                false -> z_offset_um +| (v0.z as i64)
+            };
+            let x0: i32 = map_coord_sub(ox_px, z0, s_num, s_den);
+            let y0: i32 = map_coord_sub(axis_y_px, sign_y *| (v0.radius as i64), s_num, s_den);
+            mutable edges: [|path|::Edge; 32];
+            mutable work: [i32; 3072];
+            let start_pen: |pen|::Pen = |pen|::begin(x0, y0);
+            let end_pen: |pen|::Pen = trace_verts(@mutable edges[..], start_pen, part, z_offset_um, flip_z, ox_px, axis_y_px, sign_y, s_num, s_den, 1, n);
+            let closed: |pen|::Pen = |pen|::close(@mutable edges[..], end_pen);
+            match closed.count <= edges.length {
+                true -> |draw|::fill(p.pixels, s, @edges[..closed.count], false, fill_rgba, @mutable work[..]),
+                false -> false
+            }
+        }
+    };
+    ok
+
+    machine trace_verts(
+        edges: @mutable [|path|::Edge],
+        cur: |pen|::Pen,
+        part: |turning|::Turning,
+        z_offset_um: i64,
+        flip_z: bool8,
+        ox_px: i32,
+        axis_y_px: i32,
+        sign_y: i64,
+        s_num: i64,
+        s_den: i64,
+        idx: i32,
+        count: i32
+    ) -> |pen|::Pen
+        terminates?
+    {
+        let active: bool8 = idx < count;
+        let next: |pen|::Pen = match active {
+            false -> cur,
+            true -> {
+                let pt: |turning|::Point = |turning|::vertex(part, idx);
+                let z: i64 = match flip_z {
+                    true -> z_offset_um -| (pt.z as i64),
+                    false -> z_offset_um +| (pt.z as i64)
+                };
+                let x: i32 = map_coord_sub(ox_px, z, s_num, s_den);
+                let y: i32 = map_coord_sub(axis_y_px, sign_y *| (pt.radius as i64), s_num, s_den);
+                |pen|::line_to(edges, cur, x, y)
+            }
+        };
+        transition active {
+            true -> trace_verts(edges, next, part, z_offset_um, flip_z, ox_px, axis_y_px, sign_y, s_num, s_den, idx +% 1, count),
+            false -> cur
+        }
+    }
+}
+
+machine paint_cells(
+    p: @mutable |painter|::Painter,
+    s: |draw|::Surface,
+    spec: @TurningFitSpec,
+    ox_px: i32,
+    axis_y_px: i32,
+    s_num: i64,
+    s_den: i64,
+    i: u32
+) -> bool8
+    terminates?
+{
+    let active: bool8 = i < spec.cell_count && i < 4u32 && spec.cell_length_um > 0 && spec.cell_diameter_um > 0;
+    let ok: bool8 = match active {
+        false -> true,
+        true -> {
+            let z0: i64 = (spec.barrel.seat as i64) +| (i as i64) *| (spec.cell_length_um as i64);
+            let z1: i64 = z0 +| (spec.cell_length_um as i64) -| 400;
+            let r_um: i64 = (spec.cell_diameter_um as i64) / 2;
+            let x0: i32 = map_coord_px(ox_px, z0, s_num, s_den);
+            let x1: i32 = map_coord_px(ox_px, z1, s_num, s_den);
+            let y0: i32 = map_coord_px(axis_y_px, 0 -| r_um, s_num, s_den);
+            let y1: i32 = map_coord_px(axis_y_px, r_um, s_num, s_den);
+            let r: |ui|::Rect = |ui|::rect(x0, y0, x1 -% x0, y1 -% y0);
+            |chrome|::bordered_rect(p, s, r, 4, COL_CELL_FILL, COL_CELL_EDGE) && match r.w >= 26 && r.h >= 16 {
+                true -> |painter|::centered(p, s, r, "AA", 12u64, |chrome|::COL_TEXT),
+                false -> true
+            }
+        }
+    };
+    transition active && ok {
+        true -> paint_cells(p, s, spec, ox_px, axis_y_px, s_num, s_den, i +| 1u32),
+        false -> ok
+    }
+}
+
+machine paint_metric_cell(
+    p: @mutable |painter|::Painter,
+    s: |draw|::Surface,
+    x: i32,
+    y: i32,
+    w: i32,
+    label: @[u8],
+    value: @[u8],
+    ok_flag: bool8
+) -> bool8
+    terminates?
+{
+    let val_col: u32 = match ok_flag {
+        true -> |chrome|::COL_PASS,
+        false -> |chrome|::COL_FAIL
+    };
+    |painter|::text(p, s, label, x, y +% 14, 11u64, |chrome|::COL_MUTED) && |painter|::text(p, s, value, x, y +% 34, 13u64, val_col)
+}
+
+public machine paint_turning_fit(
+    p: @mutable |painter|::Painter,
+    surf: |draw|::Surface,
+    area: |ui|::Rect,
+    spec: @TurningFitSpec
+) -> bool8
+    terminates?
+{
+    let s: |draw|::Surface = |painter|::clip(surf, area);
+    let bg_ok: bool8 = |painter|::fill(p, s, area, 0, |chrome|::COL_BG);
+
+    let cap_overlap: i64 = match |turning|::valid(spec.cap) {
+        true -> (spec.cap.height -| spec.cap.seat) as i64,
+        false -> 0
+    };
+    let cap_end_z: i64 = match |turning|::valid(spec.cap) {
+        true -> (spec.barrel.height as i64) +| (spec.cap.seat as i64),
+        false -> spec.barrel.height as i64
+    };
+    let max_r: i64 = max_i32(spec.barrel.base_radius, spec.cap.base_radius) as i64;
+    let total_z: i64 = match cap_end_z > 0 {
+        true -> cap_end_z,
+        false -> 1
+    };
+    let total_d: i64 = match max_r > 0 {
+        true -> max_r *| 2,
+        false -> 1
+    };
+
+    let pad_x: i32 = 28;
+    let draw_top: i32 = area.y +% 46;
+    let draw_bot: i32 = |ui|::bottom(area) -% 72;
+    let avail_w: i64 = (area.w -% pad_x *% 2) as i64;
+    let avail_h: i64 = (draw_bot -% draw_top -% 24) as i64;
+    let can_draw: bool8 = avail_w > 24 && avail_h > 24 && |turning|::valid(spec.barrel);
+
+    let fit_by_w: bool8 = avail_w *| total_d <= avail_h *| total_z;
+    let s_num: i64 = match fit_by_w {
+        true -> avail_w,
+        false -> avail_h
+    };
+    let s_den: i64 = match fit_by_w {
+        true -> total_z,
+        false -> total_d
+    };
+    let drawn_w: i32 = |cv|::narrow_i64_to_i32_saturating(div_pos(total_z *| s_num, s_den));
+    let ox_px: i32 = area.x +% pad_x +% ((area.w -% pad_x *% 2 -% drawn_w) / 2);
+    let axis_y: i32 = draw_top +% ((draw_bot -% draw_top) / 2);
+
+    let section_ok: bool8 = match bg_ok && can_draw {
+        false -> bg_ok,
+        true -> {
+            let axis_ok: bool8 = |draw|::rect(p.pixels, s, ox_px -% 10, axis_y, drawn_w +% 20, 1, 0, COL_AXIS);
+            let barrel_ok: bool8 = axis_ok && paint_turning_half(p, s, spec.barrel, 0, false, ox_px, axis_y, -1, s_num, s_den, COL_BARREL) && paint_turning_half(
+                p,
+                s,
+                spec.barrel,
+                0,
+                false,
+                ox_px,
+                axis_y,
+                1,
+                s_num,
+                s_den,
+                COL_BARREL
+            );
+            let cap_ok: bool8 = match barrel_ok && |turning|::valid(spec.cap) {
+                true -> {
+                    let cap_z: i64 = (spec.barrel.height as i64) +| (spec.cap.seat as i64);
+                    let _keep: i64 = cap_overlap;
+                    paint_turning_half(p, s, spec.cap, cap_z, true, ox_px, axis_y, -1, s_num, s_den, COL_CAP) && paint_turning_half(
+                        p,
+                        s,
+                        spec.cap,
+                        cap_z,
+                        true,
+                        ox_px,
+                        axis_y,
+                        1,
+                        s_num,
+                        s_den,
+                        COL_CAP
+                    )
+                },
+                false -> barrel_ok
+            };
+            cap_ok && paint_cells(p, s, spec, ox_px, axis_y, s_num, s_den, 0u32)
+        }
+    };
+
+    // Header + FIT PASS/FAIL badge.
+    let badge_r: |ui|::Rect = |ui|::rect(|ui|::right(area) -% 114, area.y +% 10, 100, 24);
+    let fit_bg: u32 = match spec.fits {
+        true -> |chrome|::COL_PASS_BG,
+        false -> |chrome|::COL_FAIL_BG
+    };
+    let fit_fg: u32 = match spec.fits {
+        true -> |chrome|::COL_PASS,
+        false -> |chrome|::COL_FAIL
+    };
+    let fit_txt: @[u8] = match spec.fits {
+        true -> "FIT PASS",
+        false -> "FIT FAIL"
+    };
+
+    // Bottom clearance readout card.
+    let card_r: |ui|::Rect = |ui|::rect(area.x +% 14, |ui|::bottom(area) -% 62, area.w -% 28, 50);
+    let col_w: i32 = (card_r.w -% 24) / 4;
+
+    mutable b_rad: [u8; 20];
+    let n_rad: u64 = append_mm2(@mutable b_rad[..], 0u64, spec.radial_clearance_um, true);
+    mutable b_ax: [u8; 20];
+    let n_ax: u64 = append_mm2(@mutable b_ax[..], 0u64, spec.axial_clearance_um, true);
+    mutable b_cap: [u8; 20];
+    let n_cap: u64 = append_mm2(@mutable b_cap[..], 0u64, spec.cap_clearance_um, true);
+    mutable b_wall: [u8; 20];
+    let n_wall: u64 = append_mm2(@mutable b_wall[..], 0u64, spec.min_wall_um, false);
+
+    section_ok && |painter|::text(p, s, "AXIAL SECTION & TOLERANCE FIT", area.x +% 16, area.y +% 26, 13u64, |chrome|::COL_TEXT) && |chrome|::pill(
+        p,
+        s,
+        badge_r,
+        fit_txt,
+        12u64,
+        fit_bg,
+        fit_fg,
+        fit_fg
+    ) && |chrome|::bordered_rect(p, s, card_r, 5, |chrome|::COL_PANEL_ALT, |chrome|::COL_BORDER) && n_rad <= b_rad.length && paint_metric_cell(
+        p,
+        s,
+        card_r.x +% 12,
+        card_r.y +% 6,
+        col_w,
+        "Radial Clr",
+        @b_rad[..n_rad],
+        spec.radial_clearance_um >= 0
+    ) && n_ax <= b_ax.length && paint_metric_cell(p, s, card_r.x +% 12 +% col_w, card_r.y +% 6, col_w, "Axial Clr", @b_ax[..n_ax], spec.axial_clearance_um >= 0)
+        && n_cap <= b_cap.length && paint_metric_cell(
+        p,
+        s,
+        card_r.x +% 12 +% col_w *% 2,
+        card_r.y +% 6,
+        col_w,
+        "Cap Fit",
+        @b_cap[..n_cap],
+        spec.cap_clearance_um >= 0
+    ) && n_wall <= b_wall.length && paint_metric_cell(
+        p,
+        s,
+        card_r.x +% 12 +% col_w *% 3,
+        card_r.y +% 6,
+        col_w,
+        "Min Wall",
+        @b_wall[..n_wall],
+        spec.min_wall_um >= 1000
+    )
+}
+
+machine rect_xy(
+    ox: i32,
+    oy: i32,
+    sy_um: i64,
+    s_num: i64,
+    s_den: i64,
+    b: |solid|::Bounds
+) -> |ui|::Rect {
+    let x0: i32 = map_coord_px(ox, b.min_x as i64, s_num, s_den);
+    let x1: i32 = map_coord_px(ox, b.max_x as i64, s_num, s_den);
+    let y0: i32 = map_coord_px(oy, sy_um -| (b.max_y as i64), s_num, s_den);
+    let y1: i32 = map_coord_px(oy, sy_um -| (b.min_y as i64), s_num, s_den);
+    |ui|::rect(x0, y0, max_i32(2, x1 -% x0), max_i32(2, y1 -% y0))
+}
+
+machine rect_xz(
+    ox: i32,
+    oy: i32,
+    sz_um: i64,
+    s_num: i64,
+    s_den: i64,
+    b: |solid|::Bounds
+) -> |ui|::Rect {
+    let x0: i32 = map_coord_px(ox, b.min_x as i64, s_num, s_den);
+    let x1: i32 = map_coord_px(ox, b.max_x as i64, s_num, s_den);
+    let y0: i32 = map_coord_px(oy, sz_um -| (b.max_z as i64), s_num, s_den);
+    let y1: i32 = map_coord_px(oy, sz_um -| (b.min_z as i64), s_num, s_den);
+    |ui|::rect(x0, y0, max_i32(2, x1 -% x0), max_i32(2, y1 -% y0))
+}
+
+machine paint_cutouts_xy(
+    p: @mutable |painter|::Painter,
+    s: |draw|::Surface,
+    shell: |solid|::Shell,
+    ox: i32,
+    oy: i32,
+    s_num: i64,
+    s_den: i64,
+    i: u64
+) -> bool8
+    terminates?
+{
+    let count: u64 = shell.cutout_count as u64;
+    let active: bool8 = i < count && i < shell.cutouts.length;
+    let ok: bool8 = match active {
+        false -> true,
+        true -> {
+            let c: |solid|::Cutout = shell.cutouts[i];
+            match c.face == |solid|::FACE_BOTTOM {
+                false -> true,
+                true -> {
+                    let b: |solid|::Bounds = |solid|::Bounds {
+                        min_x: c.u,
+                        min_y: c.v,
+                        min_z: 0,
+                        max_x: c.u +| c.su,
+                        max_y: c.v +| c.sv,
+                        max_z: 1
+                    };
+                    let r: |ui|::Rect = rect_xy(ox, oy, shell.sy as i64, s_num, s_den, b);
+                    |chrome|::bordered_rect(p, s, r, 2, COL_CUTOUT, |chrome|::COL_DIM)
+                }
+            }
+        }
+    };
+    transition active && ok {
+        true -> paint_cutouts_xy(p, s, shell, ox, oy, s_num, s_den, i +| 1u64),
+        false -> ok
+    }
+}
+
+machine paint_batteries_proj(
+    p: @mutable |painter|::Painter,
+    s: |draw|::Surface,
+    comp: @|fit|::EnclosureComponents,
+    ox: i32,
+    oy: i32,
+    span_v: i64,
+    s_num: i64,
+    s_den: i64,
+    is_xz: bool8,
+    i: u64
+) -> bool8
+    terminates?
+{
+    let count: u64 = comp.battery_count as u64;
+    let active: bool8 = i < count && i < comp.batteries.length;
+    let ok: bool8 = match active {
+        false -> true,
+        true -> {
+            let b: |solid|::Bounds = |solid|::cylinder_bounds(comp.batteries[i]);
+            let r: |ui|::Rect = match is_xz {
+                true -> rect_xz(ox, oy, span_v, s_num, s_den, b),
+                false -> rect_xy(ox, oy, span_v, s_num, s_den, b)
+            };
+            |chrome|::bordered_rect(p, s, r, 3, COL_CELL_FILL, COL_CELL_EDGE)
+        }
+    };
+    transition active && ok {
+        true -> paint_batteries_proj(p, s, comp, ox, oy, span_v, s_num, s_den, is_xz, i +| 1u64),
+        false -> ok
+    }
+}
+
+machine paint_extras_proj(
+    p: @mutable |painter|::Painter,
+    s: |draw|::Surface,
+    extras: @|fit|::PartList,
+    ox: i32,
+    oy: i32,
+    span_v: i64,
+    s_num: i64,
+    s_den: i64,
+    is_xz: bool8,
+    i: u64
+) -> bool8
+    terminates?
+{
+    let count: u64 = extras.count as u64;
+    let active: bool8 = i < count && i < extras.parts.length;
+    let ok: bool8 = match active {
+        false -> true,
+        true -> {
+            let b: |solid|::Bounds = extras.parts[i];
+            let r: |ui|::Rect = match is_xz {
+                true -> rect_xz(ox, oy, span_v, s_num, s_den, b),
+                false -> rect_xy(ox, oy, span_v, s_num, s_den, b)
+            };
+            |chrome|::bordered_rect(p, s, r, 1, 0x3b485ca8u32, |chrome|::COL_MUTED)
+        }
+    };
+    transition active && ok {
+        true -> paint_extras_proj(p, s, extras, ox, oy, span_v, s_num, s_den, is_xz, i +| 1u64),
+        false -> ok
+    }
+}
+
+machine paint_components_proj(
+    p: @mutable |painter|::Painter,
+    s: |draw|::Surface,
+    comp: @|fit|::EnclosureComponents,
+    ox: i32,
+    oy: i32,
+    span_v: i64,
+    s_num: i64,
+    s_den: i64,
+    is_xz: bool8
+) -> bool8
+    terminates?
+{
+    let pcb_ok: bool8 = match comp.has_pcb {
+        true -> {
+            let r: |ui|::Rect = match is_xz {
+                true -> rect_xz(ox, oy, span_v, s_num, s_den, comp.pcb),
+                false -> rect_xy(ox, oy, span_v, s_num, s_den, comp.pcb)
+            };
+            |chrome|::bordered_rect(p, s, r, 2, COL_PCB_FILL, COL_PCB_EDGE)
+        },
+        false -> true
+    };
+    let cart_ok: bool8 = match pcb_ok && comp.has_cartridge {
+        true -> {
+            let r: |ui|::Rect = match is_xz {
+                true -> rect_xz(ox, oy, span_v, s_num, s_den, comp.cartridge),
+                false -> rect_xy(ox, oy, span_v, s_num, s_den, comp.cartridge)
+            };
+            |chrome|::bordered_rect(p, s, r, 2, COL_CART_FILL, COL_CART_EDGE)
+        },
+        false -> pcb_ok
+    };
+    let bat_ok: bool8 = cart_ok && paint_batteries_proj(p, s, comp, ox, oy, span_v, s_num, s_den, is_xz, 0u64);
+    let scr_ok: bool8 = match bat_ok && comp.has_screen {
+        true -> {
+            let r: |ui|::Rect = match is_xz {
+                true -> rect_xz(ox, oy, span_v, s_num, s_den, comp.screen),
+                false -> rect_xy(ox, oy, span_v, s_num, s_den, comp.screen)
+            };
+            |chrome|::bordered_rect(p, s, r, 2, COL_SCREEN_FILL, COL_SCREEN_EDGE)
+        },
+        false -> bat_ok
+    };
+    scr_ok && paint_extras_proj(p, s, @comp.extras, ox, oy, span_v, s_num, s_den, is_xz, 0u64)
+}
+
+public machine paint_enclosure_fit(
+    p: @mutable |painter|::Painter,
+    surf: |draw|::Surface,
+    area: |ui|::Rect,
+    lower: |solid|::Shell,
+    upper: |solid|::Shell,
+    has_upper: bool8,
+    components: @|fit|::EnclosureComponents,
+    report: |fit|::FitReport
+) -> bool8
+    terminates?
+{
+    let s: |draw|::Surface = |painter|::clip(surf, area);
+    let bg_ok: bool8 = |painter|::fill(p, s, area, 0, |chrome|::COL_BG);
+
+    let total_z: i64 = match has_upper {
+        true -> (lower.sz as i64) +| (upper.sz as i64),
+        false -> lower.sz as i64
+    };
+    let sx: i64 = lower.sx as i64;
+    let sy: i64 = lower.sy as i64;
+    let can_draw: bool8 = |solid|::valid_shell_envelope(lower) && sx > 0 && sy > 0 && total_z > 0 && area.w > 80 && area.h > 180;
+
+    // Shared uniform scale so Top (XY) and Side (XZ) views align horizontally!
+    let pad_x: i32 = 28;
+    let top_y: i32 = area.y +% 48;
+    let footer_h: i32 = 66;
+    let gap_views: i32 = 28;
+    let avail_w: i64 = (area.w -% pad_x *% 2) as i64;
+    let avail_h: i64 = (area.h -% 48 -% footer_h -% gap_views -% 16) as i64;
+    let sum_yz: i64 = sy +| total_z;
+
+    let fit_by_w: bool8 = avail_w *| sum_yz <= avail_h *| sx;
+    let s_num: i64 = match fit_by_w {
+        true -> avail_w,
+        false -> avail_h
+    };
+    let s_den: i64 = match fit_by_w {
+        true -> sx,
+        false -> sum_yz
+    };
+    let w_px: i32 = |cv|::narrow_i64_to_i32_saturating(div_pos(sx *| s_num, s_den));
+    let xy_h: i32 = |cv|::narrow_i64_to_i32_saturating(div_pos(sy *| s_num, s_den));
+    let xz_h: i32 = |cv|::narrow_i64_to_i32_saturating(div_pos(total_z *| s_num, s_den));
+    let ox: i32 = area.x +% pad_x +% ((area.w -% pad_x *% 2 -% w_px) / 2);
+    let xy_y: i32 = top_y +% 12;
+    let xz_y: i32 = xy_y +% xy_h +% gap_views;
+
+    let views_ok: bool8 = match bg_ok && can_draw && s_den > 0 {
+        false -> bg_ok,
+        true -> {
+            // 1. Top view (XY section).
+            let outer_xy: |ui|::Rect = |ui|::rect(ox, xy_y, w_px, xy_h);
+            let cav_b: |solid|::Bounds = match has_upper {
+                true -> |fit|::clamshell_cavity(lower, upper),
+                false -> |solid|::shell_cavity(lower)
+            };
+            let cav_xy: |ui|::Rect = rect_xy(ox, xy_y, sy, s_num, s_den, cav_b);
+            let top_ok: bool8 = |painter|::text(p, s, "TOP SECTION (XY)", ox, xy_y -% 4, 11u64, |chrome|::COL_MUTED) && |chrome|::bordered_rect(
+                p,
+                s,
+                outer_xy,
+                4,
+                COL_SHELL_WALL,
+                |chrome|::COL_MUTED
+            ) && |painter|::fill(p, s, cav_xy, 2, COL_CAVITY) && paint_cutouts_xy(p, s, lower, ox, xy_y, s_num, s_den, 0u64) && (!has_upper || paint_cutouts_xy(
+                p,
+                s,
+                upper,
+                ox,
+                xy_y,
+                s_num,
+                s_den,
+                0u64
+            )) && paint_components_proj(p, s, components, ox, xy_y, sy, s_num, s_den, false);
+
+            // 2. Side view (XZ section).
+            let low_h_px: i32 = |cv|::narrow_i64_to_i32_saturating(div_pos((lower.sz as i64) *| s_num, s_den));
+            let up_h_px: i32 = xz_h -% low_h_px;
+            let low_r: |ui|::Rect = |ui|::rect(ox, xz_y +% up_h_px, w_px, low_h_px);
+            let up_r: |ui|::Rect = |ui|::rect(ox, xz_y, w_px, up_h_px);
+            let cav_xz: |ui|::Rect = rect_xz(ox, xz_y, total_z, s_num, s_den, cav_b);
+            let side_ok: bool8 = top_ok && |painter|::text(p, s, "SIDE SECTION (XZ)", ox, xz_y -% 4, 11u64, |chrome|::COL_MUTED) && (!has_upper
+                || |chrome|::bordered_rect(p, s, up_r, 3, COL_UPPER_WALL, |chrome|::COL_MUTED)) && |chrome|::bordered_rect(
+                p,
+                s,
+                low_r,
+                3,
+                COL_SHELL_WALL,
+                |chrome|::COL_MUTED
+            ) && |painter|::fill(p, s, cav_xz, 1, COL_CAVITY) && (!has_upper || |draw|::rect(
+                p.pixels,
+                s,
+                ox -% 6,
+                xz_y +% up_h_px,
+                w_px +% 12,
+                1,
+                0,
+                |chrome|::COL_ACCENT
+            )) && paint_components_proj(p, s, components, ox, xz_y, total_z, s_num, s_den, true);
+            side_ok
+        }
+    };
+
+    // Header + FIT PASS / FAIL badge.
+    let badge_r: |ui|::Rect = |ui|::rect(|ui|::right(area) -% 114, area.y +% 10, 100, 24);
+    let fit_bg: u32 = match report.fits {
+        true -> |chrome|::COL_PASS_BG,
+        false -> |chrome|::COL_FAIL_BG
+    };
+    let fit_fg: u32 = match report.fits {
+        true -> |chrome|::COL_PASS,
+        false -> |chrome|::COL_FAIL
+    };
+    let fit_txt: @[u8] = match report.fits {
+        true -> "FIT PASS",
+        false -> "FIT FAIL"
+    };
+
+    // Footer clearance metrics card (5 columns).
+    let card_r: |ui|::Rect = |ui|::rect(area.x +% 14, |ui|::bottom(area) -% 58, area.w -% 28, 48);
+    let col_w: i32 = (card_r.w -% 20) / 5;
+    mutable b_wall: [u8; 20];
+    let n_wall: u64 = append_mm2(@mutable b_wall[..], 0u64, report.effective_wall, false);
+    mutable b_xy: [u8; 20];
+    let n_xy: u64 = append_mm2(@mutable b_xy[..], 0u64, report.min_cavity_xy, true);
+    mutable b_z: [u8; 20];
+    let n_z: u64 = append_mm2(@mutable b_z[..], 0u64, report.min_cavity_z, true);
+    mutable b_gap: [u8; 20];
+    let n_gap: u64 = append_mm2(@mutable b_gap[..], 0u64, report.min_part_gap, true);
+    let bed_txt: @[u8] = match report.bed_ok {
+        true -> "BED OK",
+        false -> "OVER BED"
+    };
+
+    views_ok && |painter|::text(p, s, "ENCLOSURE FIT & CLEARANCE", area.x +% 16, area.y +% 26, 13u64, |chrome|::COL_TEXT) && |chrome|::pill(
+        p,
+        s,
+        badge_r,
+        fit_txt,
+        12u64,
+        fit_bg,
+        fit_fg,
+        fit_fg
+    ) && |chrome|::bordered_rect(p, s, card_r, 5, |chrome|::COL_PANEL_ALT, |chrome|::COL_BORDER) && n_wall <= b_wall.length && paint_metric_cell(
+        p,
+        s,
+        card_r.x +% 10,
+        card_r.y +% 5,
+        col_w,
+        "Eff Wall",
+        @b_wall[..n_wall],
+        report.wall_ok
+    ) && n_xy <= b_xy.length && paint_metric_cell(p, s, card_r.x +% 10 +% col_w, card_r.y +% 5, col_w, "Cavity XY", @b_xy[..n_xy], report.cavity_ok)
+        && n_z <= b_z.length && paint_metric_cell(p, s, card_r.x +% 10 +% col_w *% 2, card_r.y +% 5, col_w, "Cavity Z", @b_z[..n_z], report.cavity_ok)
+        && n_gap <= b_gap.length && paint_metric_cell(
+        p,
+        s,
+        card_r.x +% 10 +% col_w *% 3,
+        card_r.y +% 5,
+        col_w,
+        "Part Gap",
+        @b_gap[..n_gap],
+        report.interference_ok
+    ) && paint_metric_cell(p, s, card_r.x +% 10 +% col_w *% 4, card_r.y +% 5, col_w, "Print Bed", bed_txt, report.bed_ok)
+}

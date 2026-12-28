@@ -1,0 +1,391 @@
+// Hardware-accelerated GPU rendering backend contract and unified scene
+// dispatch for fabrica_rendering.
+//
+// Defines a fixed-size, 16-byte aligned, std140/WGSL/SPIR-V/MSL-compatible
+// GpuFramePacket (24,704 bytes: 128-byte GpuHeader + 256 x 96-byte
+// GpuPrimitive) that uploads zero-copy from Wasm linear memory or native RAM
+// straight to WebGPU, Vulkan, or Metal while keeping the pure-Omega CPU
+// raytracer as the deterministic software reference and fallback.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {viewport}/camera.omg;
+use math3d.omg as m3;
+use primitives.omg as prim;
+use scene.omg as sc;
+use render.omg as ren;
+
+// Rendering backend modalities.
+public const BACKEND_SOFTWARE: u32 = 0u32;
+public const BACKEND_WEBGPU: u32 = 1u32;
+public const BACKEND_VULKAN: u32 = 2u32;
+public const BACKEND_METAL: u32 = 3u32;
+
+// Binary packet identification ("FGPU" = 0x46475055).
+public const GPU_PACKET_MAGIC: u32 = 0x46475055u32;
+public const GPU_PACKET_VERSION: u32 = 1u32;
+
+// Bitflags packed into GpuHeader.flags.
+public const GPU_FLAG_CUTAWAY: u32 = 1u32;
+public const GPU_FLAG_CUTAWAY_KEEP_LESS: u32 = 2u32;
+public const GPU_FLAG_XRAY: u32 = 4u32;
+public const GPU_FLAG_HAS_SCREEN: u32 = 8u32;
+public const GPU_FLAG_HAS_GLACIER: u32 = 16u32;
+
+// 32 x 4-byte words = 128 bytes (8 x vec4, 16-byte aligned).
+public data GpuHeader [copy] {
+    magic: u32;
+    version: u32;
+    prim_count: u32;
+    flags: u32;
+    vx: u32;
+    vy: u32;
+    vw: u32;
+    vh: u32;
+    cut_axis: u32;
+    selected_part_id: u32;
+    bg_top: u32;
+    bg_bottom: u32;
+    screen_w: u32;
+    screen_h: u32;
+    screen_backlight: u32;
+    reserved0: u32;
+    eye_x: f32;
+    eye_y: f32;
+    eye_z: f32;
+    focal: f32;
+    right_x: f32;
+    right_y: f32;
+    right_z: f32;
+    cut_plane: f32;
+    up_x: f32;
+    up_y: f32;
+    up_z: f32;
+    explode_amount: f32;
+    back_x: f32;
+    back_y: f32;
+    back_z: f32;
+    xray_alpha: f32;
+}
+
+// 24 x 4-byte words = 96 bytes (6 x vec4, 16-byte aligned).
+public data GpuPrimitive [copy] {
+    kind: u32;
+    part_id: u32;
+    color: u32;
+    material: u32;
+    axis: u32;
+    pad0: u32;
+    pad1: u32;
+    pad2: u32;
+    x0: f32;
+    y0: f32;
+    z0: f32;
+    x1: f32;
+    y1: f32;
+    z1: f32;
+    p0: f32;
+    p1: f32;
+    p2: f32;
+    p3: f32;
+    p4: f32;
+    pad3: f32;
+    ex: f32;
+    ey: f32;
+    ez: f32;
+    pad4: f32;
+}
+
+// 128 + 256 * 96 = 24,704 bytes constant-size GPU upload packet.
+public data GpuFramePacket [copy] {
+    header: GpuHeader;
+    primitives: [GpuPrimitive; 256];
+}
+
+machine to_f32(
+    v: f64
+) -> f32 {
+    |floats|::F32::from_f64(v)
+}
+
+public machine packet_bytes(
+) -> u64 {
+    size_of::<GpuFramePacket>()
+}
+
+machine pack_primitive(
+    p: @|prim|::Primitive
+) -> GpuPrimitive {
+    let zero: f32 = to_f32(0.0);
+    GpuPrimitive {
+        kind: p.kind,
+        part_id: p.part_id,
+        color: p.color,
+        material: p.material,
+        axis: p.axis,
+        pad0: 0u32,
+        pad1: 0u32,
+        pad2: 0u32,
+        x0: to_f32(p.x0),
+        y0: to_f32(p.y0),
+        z0: to_f32(p.z0),
+        x1: to_f32(p.x1),
+        y1: to_f32(p.y1),
+        z1: to_f32(p.z1),
+        p0: to_f32(p.p0),
+        p1: to_f32(p.p1),
+        p2: to_f32(p.p2),
+        p3: to_f32(p.p3),
+        p4: to_f32(p.p4),
+        pad3: zero,
+        ex: to_f32(p.ex),
+        ey: to_f32(p.ey),
+        ez: to_f32(p.ez),
+        pad4: zero
+    }
+}
+
+machine pack_primitives_loop(
+    scene: @|sc|::Scene,
+    count: u64,
+    idx: u64,
+    out: @mutable GpuFramePacket
+)
+    terminates by count -| idx
+{
+    let active: bool8 = idx < count && idx < scene.primitives.length && idx < out.primitives.length;
+    match active {
+        true -> {
+            let p: |prim|::Primitive = scene.primitives[idx];
+            out.primitives[idx] = pack_primitive(@p);
+        },
+        false -> {}
+    };
+    transition active {
+        true -> pack_primitives_loop(scene, count, idx + 1u64, out),
+        false -> {}
+    }
+}
+
+public machine pack_frame(
+    scene: @|sc|::Scene,
+    pose: |camera|::Pose,
+    vx: u32,
+    vy: u32,
+    vw: u32,
+    vh: u32,
+    screen_w: u32,
+    screen_h: u32,
+    out: @mutable GpuFramePacket
+) -> bool8 {
+    let ok: bool8 = vw > 0u32 && vh > 0u32;
+    match ok {
+        true -> {
+            let cam: |m3|::CameraRays = |m3|::camera_rays(pose, vw, vh);
+            let cap_a: u64 = match scene.count < |sc|::MAX_PRIMITIVES {
+                true -> scene.count,
+                false -> |sc|::MAX_PRIMITIVES
+            };
+            let cap_b: u64 = match cap_a < scene.primitives.length {
+                true -> cap_a,
+                false -> scene.primitives.length
+            };
+            let count: u64 = match cap_b < out.primitives.length {
+                true -> cap_b,
+                false -> out.primitives.length
+            };
+            let f_cut: u32 = match scene.cutaway.enabled {
+                true -> GPU_FLAG_CUTAWAY,
+                false -> 0u32
+            };
+            let f_less: u32 = match scene.cutaway.keep_less {
+                true -> GPU_FLAG_CUTAWAY_KEEP_LESS,
+                false -> 0u32
+            };
+            let f_xray: u32 = match scene.xray_enabled {
+                true -> GPU_FLAG_XRAY,
+                false -> 0u32
+            };
+            let f_scr: u32 = match screen_w > 0u32 && screen_h > 0u32 {
+                true -> GPU_FLAG_HAS_SCREEN,
+                false -> 0u32
+            };
+            let f_glacier: u32 = match scene.has_glacier {
+                true -> GPU_FLAG_HAS_GLACIER,
+                false -> 0u32
+            };
+            out.header = GpuHeader {
+                magic: GPU_PACKET_MAGIC,
+                version: GPU_PACKET_VERSION,
+                prim_count: count as u32,
+                flags: f_cut | f_less | f_xray | f_scr | f_glacier,
+                vx: vx,
+                vy: vy,
+                vw: vw,
+                vh: vh,
+                cut_axis: scene.cutaway.axis,
+                selected_part_id: scene.selected_part_id,
+                bg_top: scene.bg_top_color,
+                bg_bottom: scene.bg_bottom_color,
+                screen_w: screen_w,
+                screen_h: screen_h,
+                screen_backlight: scene.screen_backlight as u32,
+                reserved0: 0u32,
+                eye_x: to_f32(cam.eye.x),
+                eye_y: to_f32(cam.eye.y),
+                eye_z: to_f32(cam.eye.z),
+                focal: to_f32(cam.focal),
+                right_x: to_f32(cam.right.x),
+                right_y: to_f32(cam.right.y),
+                right_z: to_f32(cam.right.z),
+                cut_plane: to_f32(scene.cutaway.plane),
+                up_x: to_f32(cam.up.x),
+                up_y: to_f32(cam.up.y),
+                up_z: to_f32(cam.up.z),
+                explode_amount: to_f32(scene.explode_amount),
+                back_x: to_f32(cam.back.x),
+                back_y: to_f32(cam.back.y),
+                back_z: to_f32(cam.back.z),
+                xray_alpha: to_f32(scene.xray_alpha)
+            };
+            pack_primitives_loop(scene, count, 0u64, out);
+        },
+        false -> {}
+    };
+    ok
+}
+
+machine valid_viewport(
+    dst_len: u64,
+    stride_bytes: u64,
+    vx: u32,
+    vy: u32,
+    vw: u32,
+    vh: u32
+) -> bool8 {
+    let x_end: u64 = ((vx as u64) +| (vw as u64)) *| 4u64;
+    let y_end: u64 = (vy as u64) +| (vh as u64);
+    let max_rows: u64 = match stride_bytes > 0u64 {
+        true -> dst_len / stride_bytes,
+        false -> 0u64
+    };
+    vw > 0u32 && vh > 0u32 && stride_bytes >= 4u64 && x_end <= stride_bytes && y_end <= max_rows
+}
+
+machine clear_row_zero(
+    dst_rgba: @mutable [u8],
+    row_base: u64,
+    lx: u32,
+    vw: u32
+)
+    terminates by vw -| lx
+{
+    let active: bool8 = lx < vw;
+    match active {
+        true -> {
+            let off: u64 = row_base +| (lx as u64) *| 4u64;
+            let i1: u64 = off +| 1u64;
+            let i2: u64 = off +| 2u64;
+            let i3: u64 = off +| 3u64;
+            match off < dst_rgba.length && i1 < dst_rgba.length && i2 < dst_rgba.length && i3 < dst_rgba.length {
+                true -> {
+                    dst_rgba[off] = 0u8;
+                    dst_rgba[i1] = 0u8;
+                    dst_rgba[i2] = 0u8;
+                    dst_rgba[i3] = 0u8;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> clear_row_zero(dst_rgba, row_base, lx + 1u32, vw),
+        false -> {}
+    }
+}
+
+machine clear_rows_zero(
+    dst_rgba: @mutable [u8],
+    stride_bytes: u64,
+    vx_bytes: u64,
+    vy: u32,
+    ly: u32,
+    vw: u32,
+    vh: u32
+)
+    terminates by vh -| ly
+{
+    let active: bool8 = ly < vh;
+    match active {
+        true -> {
+            let row_base: u64 = ((vy as u64) +| (ly as u64)) *| stride_bytes +| vx_bytes;
+            clear_row_zero(dst_rgba, row_base, 0u32, vw);
+        },
+        false -> {}
+    };
+    transition active {
+        true -> clear_rows_zero(dst_rgba, stride_bytes, vx_bytes, vy, ly + 1u32, vw, vh),
+        false -> {}
+    }
+}
+
+// Clear the 3D viewport sub-rectangle to transparent (0, 0, 0, 0) so a
+// hardware GPU 3D pass composites cleanly beneath 2D UI chrome.
+public machine clear_viewport_alpha(
+    dst_rgba: @mutable [u8],
+    stride_bytes: u64,
+    vx: u32,
+    vy: u32,
+    vw: u32,
+    vh: u32
+) -> bool8 {
+    let ok: bool8 = valid_viewport(dst_rgba.length, stride_bytes, vx, vy, vw, vh);
+    match ok {
+        true -> {
+            let vx_bytes: u64 = (vx as u64) *| 4u64;
+            clear_rows_zero(dst_rgba, stride_bytes, vx_bytes, vy, 0u32, vw, vh);
+        },
+        false -> {}
+    };
+    ok
+}
+
+// Unified scene render dispatch: software CPU raytracer when backend ==
+// BACKEND_SOFTWARE, or zero-CPU-raytrace GPU packet packing + viewport alpha
+// clear when a hardware backend (WebGPU, Vulkan, Metal) is active.
+public machine render_scene(
+    backend: u32,
+    scene: @|sc|::Scene,
+    pose: |camera|::Pose,
+    screen_pixels: @[u16],
+    screen_w: u32,
+    screen_h: u32,
+    dst_rgba: @mutable [u8],
+    dst_stride_bytes: u64,
+    vx: u32,
+    vy: u32,
+    vw: u32,
+    vh: u32,
+    coarse: bool8,
+    gpu_out: @mutable GpuFramePacket
+) -> bool8 {
+    let res: bool8 = match backend == BACKEND_SOFTWARE {
+        true -> |ren|::render_rgba(scene, pose, screen_pixels, screen_w, screen_h, dst_rgba, dst_stride_bytes, vx, vy, vw, vh, coarse),
+        false -> {
+            let cleared: bool8 = clear_viewport_alpha(dst_rgba, dst_stride_bytes, vx, vy, vw, vh);
+            let has_scr: bool8 = screen_w > 0u32 && screen_h > 0u32 && screen_pixels.length > 0u64;
+            let eff_sw: u32 = match has_scr {
+                true -> screen_w,
+                false -> 0u32
+            };
+            let eff_sh: u32 = match has_scr {
+                true -> screen_h,
+                false -> 0u32
+            };
+            match cleared {
+                true -> pack_frame(scene, pose, vx, vy, vw, vh, eff_sw, eff_sh, gpu_out),
+                false -> false
+            }
+        }
+    };
+    res
+}

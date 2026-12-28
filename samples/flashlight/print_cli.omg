@@ -1,0 +1,485 @@
+// Pure-Omega manufacturing CLI replacing samples/flashlight/print.mjs + three-mf.js.
+// Usage: flashlight_print [gap_um] [out_3mf_path] [--gerber-dir DIR]
+//   - Evaluates |housing|::design(gap_um) (default 400 um)
+//   - Refuses with exit code 1 (leaving any existing output untouched) if fit fails
+//   - Exports 96-sided outward-wound watertight 3MF via |three_mf|::export_turning_pair
+//   - Optionally exports RS-274X Gerbers, Excellon drill, BOM, JLCPCB BOM/CPL, and 11-file JLCPCB ZIP for flashlight_pcb()
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/arguments/arguments.omg as argv;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg as err;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {fabrica_manufacturing}/fab_pack.omg;
+use {fabrica_manufacturing}/three_mf.omg;
+use {fabrica_pcb}/board.omg as pcb;
+use {fabrica_pcb}/drc.omg;
+use {fabrica_pcb}/gerber.omg;
+use {fabrica_pcb}/layouts.omg;
+use housing.omg;
+
+const DEFAULT_GAP_UM: i32 = 400;
+
+data CliArgs {
+    ok: bool8;
+    gap_um: i32;
+    out_path: [u8; 1024];
+    out_len: u64;
+    has_gerber: bool8;
+    gerber_dir: [u8; 1024];
+    gerber_len: u64;
+}
+
+machine copy_str(
+    dst: @mutable [u8],
+    src: @[u8]
+) -> u64 {
+    let ok: bool8 = src.length <= dst.length;
+    let written: u64 = match ok {
+        true -> {
+            _ = |slice|::copy_range::<u8>(src, dst, 0u64, 0u64, src.length);
+            src.length
+        },
+        false -> 0u64
+    };
+    written
+}
+
+machine parse_gap(
+    text: @[u8]
+) -> i32 {
+    let ok: bool8 = text.length > 0u64 && text.length <= 6u64;
+    transition ok {
+        false -> -1,
+        true -> scan(text, 0u64, 0)
+    }
+
+    machine scan(
+        s: @[u8],
+        i: u64,
+        acc: i32
+    ) -> i32
+        requires i <= s.length
+        terminates by s.length - i
+    {
+        let done: bool8 = i == s.length;
+        let ch: u8 = match !done {
+            true -> s[i],
+            false -> 48u8
+        };
+        let is_digit: bool8 = ch >= 48u8 && ch <= 57u8;
+        let next: i32 = acc *| 10 +| ((ch -| 48u8) as i32);
+        transition {
+            done -> acc,
+            !is_digit -> -1,
+            _ -> scan(s, i + 1u64, next)
+        }
+    }
+}
+
+machine parse_args(
+) -> CliArgs
+    reaches |process|::ProcessArguments
+{
+    mutable cfg: CliArgs = CliArgs {
+        ok: true,
+        gap_um: DEFAULT_GAP_UM,
+        out_len: 0u64,
+        has_gerber: false,
+        gerber_len: 0u64,
+        ..
+    };
+    cfg.out_len = copy_str(@mutable cfg.out_path[..], "build/flashlight.3mf");
+    parse_loop(@mutable cfg, 1u64, 0u32);
+    cfg
+
+    machine parse_loop(
+        cfg: @mutable CliArgs,
+        idx: u64,
+        pos_count: u32
+    )
+        requires idx <= 16u64
+        reaches |process|::ProcessArguments
+        terminates by 16u64 - idx
+    {
+        let active: bool8 = cfg.ok && idx < 16u64;
+        mutable buf: [u8; 1024];
+        let rd: |argv|::ArgumentRead = match active {
+            true -> |argv|::ProcessArgumentReader::read_argument(idx, @mutable buf[..]),
+            false -> |argv|::ArgumentRead::End
+        };
+        let next_step: u64 = match rd {
+            |argv|::ArgumentRead::End -> 0u64,
+            |argv|::ArgumentRead::Ok { length } if length <= buf.length -> {
+                let arg: @[u8] = @buf[..length];
+                let is_gerber: bool8 = |slice|::bytes_equal(arg, "--gerber-dir");
+                match is_gerber {
+                    true -> {
+                        mutable dir_buf: [u8; 1024];
+                        let drd: |argv|::ArgumentRead = |argv|::ProcessArgumentReader::read_argument(idx +| 1u64, @mutable dir_buf[..]);
+                        match drd {
+                            |argv|::ArgumentRead::Ok { length as dlen } if dlen > 0u64 && dlen <= dir_buf.length && !cfg.has_gerber -> {
+                                cfg.gerber_len = copy_str(@mutable cfg.gerber_dir[..], @dir_buf[..dlen]);
+                                cfg.has_gerber = true;
+                                2u64
+                            },
+                            _ -> {
+                                cfg.ok = false;
+                                0u64
+                            }
+                        }
+                    },
+                    false -> {
+                        let starts_dash: bool8 = length > 0u64 && buf[0] == 45u8;
+                        match {
+                            starts_dash -> {
+                                cfg.ok = false;
+                                0u64
+                            },
+                            pos_count == 0u32 -> {
+                                let g: i32 = parse_gap(arg);
+                                match g < 0 {
+                                    true -> {
+                                        cfg.ok = false;
+                                        0u64
+                                    },
+                                    false -> {
+                                        cfg.gap_um = g;
+                                        1u64
+                                    }
+                                }
+                            },
+                            pos_count == 1u32 -> {
+                                match length > 0u64 {
+                                    true -> {
+                                        cfg.out_len = copy_str(@mutable cfg.out_path[..], arg);
+                                        1u64
+                                    },
+                                    false -> {
+                                        cfg.ok = false;
+                                        0u64
+                                    }
+                                }
+                            },
+                            _ -> {
+                                cfg.ok = false;
+                                0u64
+                            }
+                        }
+                    }
+                }
+            },
+            _ -> {
+                cfg.ok = false;
+                0u64
+            }
+        };
+        let next_pos: u32 = match next_step == 1u64 {
+            true -> pos_count +| 1u32,
+            false -> pos_count
+        };
+        let next_idx: u64 = match active && next_step > 0u64 && next_step <= 16u64 - idx {
+            true -> idx + next_step,
+            false -> 16u64
+        };
+        transition active && next_step > 0u64 {
+            true -> parse_loop(cfg, next_idx, next_pos),
+            false -> {}
+        }
+    }
+}
+
+machine write_u64_stdout(
+    value: u64
+)
+    reaches |process|::StandardOutput
+{
+    mutable digits: [u8; 20];
+    let first: u64 = fill(@mutable digits[..], 20u64, value);
+    match first < digits.length {
+        true -> |console|::Console::write(@digits[first..]),
+        false -> {}
+    };
+
+    machine fill(
+        buf: @mutable [u8],
+        end: u64,
+        n: u64
+    ) -> u64
+        terminates by end
+    {
+        let ok: bool8 = end > 0u64 && end <= buf.length;
+        match ok {
+            true -> {
+                buf[end - 1u64] = (48u64 + (n % 10u64)) as u8;
+            },
+            false -> {}
+        };
+        transition {
+            !ok -> buf.length,
+            n < 10u64 -> end - 1u64,
+            _ -> fill(buf, end - 1u64, n / 10u64)
+        }
+    }
+}
+
+machine print_mm_line(
+    name: @[u8],
+    um: i32
+)
+    reaches |process|::StandardOutput
+{
+    |console|::Console::write(name);
+    |console|::Console::write(" ");
+    let neg: bool8 = um < 0;
+    match neg {
+        true -> |console|::Console::write("-"),
+        false -> {}
+    };
+    let mag: u64 = match neg {
+        true -> (0i64 -| (um as i64)) as u64,
+        false -> um as u64
+    };
+    write_u64_stdout(mag / 1000u64);
+    let frac: u64 = mag % 1000u64;
+    mutable dec: [u8; 4];
+    dec[0] = 46u8;
+    dec[1] = (48u64 + ((frac / 100u64) % 10u64)) as u8;
+    dec[2] = (48u64 + ((frac / 10u64) % 10u64)) as u8;
+    dec[3] = (48u64 + (frac % 10u64)) as u8;
+    |console|::Console::write_line(@dec[..]);
+}
+
+machine write_file_bytes(
+    path: @[u8],
+    data: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let ok_path: bool8 = path.length > 0u64 && |bytes|::no_nul(path);
+    let written: bool8 = match ok_path {
+        false -> false,
+        true ->
+            match blocks? |fs|::Filesystem::write_all(path as + |paths|::Path, data) {
+                |fs|::UnitResult::Ok -> true,
+                _ -> false
+            }
+    };
+    written
+}
+
+machine ensure_dir(
+    dir: @[u8]
+) -> bool8
+    blocks?
+    reaches |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation + |files|::FilesystemMetadataQuery
+{
+    let ok_dir: bool8 = dir.length > 0u64 && |bytes|::no_nul(dir);
+    let created: bool8 = match ok_dir {
+        false -> false,
+        true ->
+            match blocks? |fs|::Filesystem::create_dir_all(dir as + |paths|::Path) {
+                |fs|::UnitResult::Ok -> true,
+                |fs|::UnitResult::Error { kind } ->
+                    match kind {
+                        |fs|::ErrorKind::AlreadyExists -> true,
+                        _ -> false
+                    }
+            }
+    };
+    created
+}
+
+machine join_path(
+    dst: @mutable [u8],
+    dir: @[u8],
+    name: @[u8]
+) -> u64 {
+    let has_slash: bool8 = dir.length > 0u64 && dir[dir.length - 1u64] == 47u8;
+    let extra: u64 = match has_slash {
+        true -> 0u64,
+        false -> 1u64
+    };
+    let fits: bool8 = dir.length > 0u64 && dir.length <= dst.length && extra <= dst.length - dir.length && name.length <= dst.length - dir.length - extra;
+    let len: u64 = match !fits {
+        true -> 0u64,
+        false -> {
+            _ = |slice|::copy_range::<u8>(dir, dst, 0u64, 0u64, dir.length);
+            let pos: u64 = match has_slash {
+                true -> dir.length,
+                false -> {
+                    _ = |slice|::copy_range::<u8>("/", dst, 0u64, dir.length, 1u64);
+                    dir.length +| 1u64
+                }
+            };
+            _ = |slice|::copy_range::<u8>(name, dst, 0u64, pos, name.length);
+            pos +| name.length
+        }
+    };
+    len
+}
+
+machine export_3mf_to_file(
+    model: @|housing|::Housing,
+    out_path: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable buf: [u8; 262144];
+    let res: |three_mf|::ExportResult = |three_mf|::export_turning_pair("Barrel", model.barrel, "Cap", model.cap, |three_mf|::DEFAULT_SIDES, @mutable buf[..]);
+    let ok_len: bool8 = res.ok && res.bytes_written > 0u64 && res.bytes_written <= buf.length;
+    transition ok_len {
+        false -> false,
+        true -> blocks? write_file_bytes(out_path, @buf[..res.bytes_written])
+    }
+}
+
+machine export_gerber_file(
+    dir: @[u8],
+    filename: @[u8],
+    data: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable path: [u8; 1280];
+    let plen: u64 = join_path(@mutable path[..], dir, filename);
+    transition plen > 0u64 && plen <= path.length && data.length > 0u64 {
+        false -> false,
+        true -> blocks? write_file_bytes(@path[..plen], data)
+    }
+}
+
+machine export_gerber_bundle(
+    dir: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let board: |pcb|::Board = |layouts|::flashlight_pcb();
+    let drc_report: |drc|::DrcReport = |drc|::check_board(@board);
+    let dir_ok: bool8 = drc_report.passed && blocks? ensure_dir(dir);
+    let ok: bool8 = match !dir_ok {
+        true -> false,
+        false -> {
+            mutable buf: [u8; 32768];
+            let n_top: u64 = |gerber|::emit_gerber_top(@board, @mutable buf[..]);
+            let ok_top: bool8 = n_top > 0u64 && n_top <= buf.length && blocks? export_gerber_file(dir, "flashlight_top.gbr", @buf[..n_top]);
+
+            let n_bot: u64 = match ok_top {
+                true -> |gerber|::emit_gerber_bottom(@board, @mutable buf[..]),
+                false -> 0u64
+            };
+            let ok_bot: bool8 = ok_top && n_bot > 0u64 && n_bot <= buf.length && blocks? export_gerber_file(dir, "flashlight_bottom.gbr", @buf[..n_bot]);
+
+            let n_out: u64 = match ok_bot {
+                true -> |gerber|::emit_gerber_outline(@board, @mutable buf[..]),
+                false -> 0u64
+            };
+            let ok_out: bool8 = ok_bot && n_out > 0u64 && n_out <= buf.length && blocks? export_gerber_file(dir, "flashlight_outline.gbr", @buf[..n_out]);
+
+            let n_drl: u64 = match ok_out {
+                true -> |gerber|::emit_excellon(@board, @mutable buf[..]),
+                false -> 0u64
+            };
+            let ok_drl: bool8 = ok_out && n_drl > 0u64 && n_drl <= buf.length && blocks? export_gerber_file(dir, "flashlight.drl", @buf[..n_drl]);
+
+            let n_bom: u64 = match ok_drl {
+                true -> |gerber|::emit_bom_csv(@board, @mutable buf[..]),
+                false -> 0u64
+            };
+            let ok_bom: bool8 = ok_drl && n_bom > 0u64 && n_bom <= buf.length && blocks? export_gerber_file(dir, "flashlight_bom.csv", @buf[..n_bom]);
+
+            let n_cpl: u64 = match ok_bom {
+                true -> |gerber|::write_cpl(@board, @mutable buf[..]),
+                false -> 0u64
+            };
+            let ok_cpl: bool8 = ok_bom && n_cpl > 0u64 && n_cpl <= buf.length && blocks? export_gerber_file(dir, "flashlight_cpl.csv", @buf[..n_cpl]);
+
+            let n_jbom: u64 = match ok_cpl {
+                true -> |gerber|::write_jlcpcb_bom(@board, @mutable buf[..]),
+                false -> 0u64
+            };
+            let ok_jbom: bool8 = ok_cpl && n_jbom > 0u64 && n_jbom <= buf.length && blocks? export_gerber_file(dir, "flashlight_jlcpcb_bom.csv", @buf[..n_jbom]);
+
+            mutable zip_buf: [u8; 131072];
+            let n_zip: u64 = match ok_jbom {
+                true -> |fab_pack|::write_gerber_zip(@board, @mutable zip_buf[..]),
+                false -> 0u64
+            };
+            let zip_magic: bool8 = n_zip > 22u64 && n_zip <= zip_buf.length && zip_buf[0] == 0x50u8 && zip_buf[1] == 0x4bu8 && zip_buf[2] == 0x03u8
+                && zip_buf[3] == 0x04u8;
+            let ok_zip: bool8 = ok_jbom && zip_magic && blocks? export_gerber_file(dir, "flashlight_gerbers.zip", @zip_buf[..n_zip]);
+            ok_zip
+        }
+    };
+    ok
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let cfg: CliArgs = parse_args();
+    let code: i32 = match !cfg.ok || cfg.out_len == 0u64 || cfg.out_len > cfg.out_path.length {
+        true -> {
+            |err|::ErrorConsole::write_line("Usage: flashlight_print [gap_um] [out_3mf_path] [--gerber-dir DIR]");
+            2i32
+        },
+        false -> {
+            let model: |housing|::Housing = |housing|::design(cfg.gap_um);
+            match !model.valid {
+                true -> {
+                    |err|::ErrorConsole::write_line("Invalid housing gap (expected 0..600 um in 50 um steps). Output left unchanged.");
+                    1i32
+                },
+                false -> {
+                    |console|::Console::write_line("Worst-case dimensions in mm");
+                    print_mm_line("cell", model.cell);
+                    print_mm_line("stack", model.stack);
+                    print_mm_line("joint", model.joint);
+                    print_mm_line("wall", model.wall);
+                    match !model.fits {
+                        true -> {
+                            |err|::ErrorConsole::write_line("Housing fit failed. Output left unchanged.");
+                            1i32
+                        },
+                        false -> {
+                            let ok_3mf: bool8 = blocks? export_3mf_to_file(@model, @cfg.out_path[..cfg.out_len]);
+                            match !ok_3mf {
+                                true -> {
+                                    |err|::ErrorConsole::write_line("Failed to write 3MF archive.");
+                                    1i32
+                                },
+                                false ->
+                                    match cfg.has_gerber && cfg.gerber_len > 0u64 && cfg.gerber_len <= cfg.gerber_dir.length {
+                                        false -> 0i32,
+                                        true ->
+                                            match blocks? export_gerber_bundle(@cfg.gerber_dir[..cfg.gerber_len]) {
+                                                true -> 0i32,
+                                                false -> {
+                                                    |err|::ErrorConsole::write_line("Failed to export Gerber/Excellon/BOM bundle.");
+                                                    1i32
+                                                }
+                                            }
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    |exit|::ProcessExit::exit_process(code);
+}

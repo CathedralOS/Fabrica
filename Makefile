@@ -1,5 +1,25 @@
 OMEGA ?= omega
 VERILATOR ?= verilator
+ifdef OMEGA_LIBRARY_ROOT
+export OMEGA_LIBRARY_ROOT
+endif
+HOST_OS := $(shell uname -s)
+HOST_ARCH := $(shell uname -m)
+ifeq ($(HOST_OS),Darwin)
+  ifeq ($(HOST_ARCH),arm64)
+    HOST_TARGET ?= macos_arm64
+  else
+    HOST_TARGET ?= macos_x86_64
+  endif
+else
+  ifeq ($(HOST_ARCH),aarch64)
+    HOST_TARGET ?= linux_arm64
+  else ifeq ($(HOST_ARCH),arm64)
+    HOST_TARGET ?= linux_arm64
+  else
+    HOST_TARGET ?= linux_x86_64
+  endif
+endif
 FABRICA = build/omega-program
 SAMPLE = samples/cartridge_boot
 DRIVES = --edges 30 --rom $(SAMPLE)/program.rom \
@@ -54,12 +74,12 @@ SPRITES_DRIVES = --edges 1536 --rom $(SPRITES)/program.rom --set 256 right 1 --s
 LIFE = samples/life
 LIFE_DRIVES = --edges 96 --set 32 pause 1 --set 48 pause 0 --set 76 reset 1 --set 77 reset 0 \
     --framebuffer screen 16 16
-PACKAGES = geometry electrical circuit compiler/source-to-circuit simulation platform/session platform/trace platform/projects platform/inspection \
+PACKAGES = geometry design manufacturing electrical pcb rendering distribution/desktop platform/headless circuit compiler/source-to-circuit simulation platform/session platform/trace platform/projects platform/inspection \
     compiler/circuit-to-omega compiler/circuit-to-rtl compiler/circuit-to-wasm
 
 .PHONY: all format check-format cartridges demo test test-viewer compare-omega compare-rtl counter-preview test-counter scenario-host test-host
 all:
-	"$(OMEGA)" build --target linux_x86_64 --build-dir build build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build build.omg
 
 OMEGA_SOURCES = build.omg source samples
 
@@ -92,13 +112,13 @@ counter-component: counter-interface
 	mkdir -p $(COUNTER_OUT)/component
 	cp $(SCENARIO)/scenario.omg $(COUNTER_OUT)/component/
 	cp $(SCENARIO)/component_build.omg $(COUNTER_OUT)/component/build.omg
-	"$(OMEGA)" --target linux_x86_64 --emit-psi $(COUNTER_OUT)/component.psi $(COUNTER_OUT)/component/build.omg
+	"$(OMEGA)" --target $(HOST_TARGET) --emit-psi $(COUNTER_OUT)/component.psi $(COUNTER_OUT)/component/build.omg
 
 handheld-component: handheld-interface
 	mkdir -p $(BUTTON_OUT)/component
 	cp $(HANDHELD)/addresses.omg $(BUTTON)/button.omg $(BUTTON_OUT)/component/
 	cp $(BUTTON)/component_build.omg $(BUTTON_OUT)/component/build.omg
-	"$(OMEGA)" --target linux_x86_64 --emit-psi $(BUTTON_OUT)/component.psi $(BUTTON_OUT)/component/build.omg
+	"$(OMEGA)" --target $(HOST_TARGET) --emit-psi $(BUTTON_OUT)/component.psi $(BUTTON_OUT)/component/build.omg
 
 # Stage the generated source beside each independent Omega build root.
 counter-preview: all counter-interface
@@ -117,7 +137,7 @@ counter-preview: all counter-interface
 	node $(COUNTER)/publish.mjs $(COUNTER_OUT) > build/counter.html
 
 test-counter: counter-preview counter-component
-	"$(OMEGA)" build --target linux_x86_64 --build-dir $(COUNTER_OUT)/verify/out $(COUNTER_OUT)/verify/build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir $(COUNTER_OUT)/verify/out $(COUNTER_OUT)/verify/build.omg
 	$(COUNTER_OUT)/verify/out/omega-program
 	"$(OMEGA)" run $(COUNTER_OUT)/verify/build.omg
 	"$(OMEGA)" --emit-psi $(COUNTER_OUT)/verify/check.psi $(COUNTER_OUT)/verify/build.omg
@@ -141,7 +161,7 @@ test-handheld-scenario: handheld-scenario handheld-component
 	cp $(BUTTON)/verify_build.omg $(BUTTON_OUT)/verify/build.omg
 	$(FABRICA) omega $(HANDHELD)/board.fab > $(BUTTON_OUT)/verify/handheld.omg
 	node $(BUTTON)/prepare.mjs $(BUTTON_OUT) $(HANDHELD)/program.rom
-	"$(OMEGA)" build --target linux_x86_64 --build-dir $(BUTTON_OUT)/verify/out $(BUTTON_OUT)/verify/build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir $(BUTTON_OUT)/verify/out $(BUTTON_OUT)/verify/build.omg
 	$(BUTTON_OUT)/verify/out/omega-program
 	"$(OMEGA)" run $(BUTTON_OUT)/verify/build.omg
 	"$(OMEGA)" --emit-psi $(BUTTON_OUT)/verify/check.psi $(BUTTON_OUT)/verify/build.omg
@@ -151,8 +171,8 @@ test-handheld-scenario: handheld-scenario handheld-component
 FLASHLIGHT = samples/flashlight
 FLASHLIGHT_OUT = build/flashlight
 
-FLASHLIGHT_VIEW = $(addprefix $(FLASHLIGHT)/,device.omg assembly.omg ray.omg projection.omg)
-.PHONY: flashlight-desktop flashlight-wasm test-flashlight-view
+FLASHLIGHT_VIEW = $(addprefix $(FLASHLIGHT)/,housing.omg device_v2.omg physical_scene.omg workbench.omg)
+.PHONY: flashlight-desktop flashlight-wasm test-flashlight-view flashlight-print flashlight-physical-test
 
 flashlight-desktop: FLASHLIGHT_ENTRY = desktop
 flashlight-desktop: FLASHLIGHT_HOST = $(FLASHLIGHT)/firmware_file.omg
@@ -161,22 +181,35 @@ flashlight-wasm: FLASHLIGHT_ENTRY = wasm
 flashlight-desktop test-flashlight-view flashlight-wasm: all
 	mkdir -p $(FLASHLIGHT_OUT)/$@
 	$(FABRICA) omega $(FLASHLIGHT)/controller.fab > $(FLASHLIGHT_OUT)/$@/controller.omg
-	cp $(FLASHLIGHT_VIEW) $(FLASHLIGHT)/view.omg $(FLASHLIGHT)/inspector.omg $(FLASHLIGHT)/workbench.omg $(FLASHLIGHT_OUT)/$@/
+	cp $(FLASHLIGHT_VIEW) $(FLASHLIGHT_OUT)/$@/
 	cp $(FLASHLIGHT)/$(FLASHLIGHT_ENTRY).omg $(FLASHLIGHT_HOST) $(FLASHLIGHT_OUT)/$@/
 	cp $(FLASHLIGHT)/$(FLASHLIGHT_ENTRY)_build.omg $(FLASHLIGHT_OUT)/$@/build.omg
-	"$(OMEGA)" build --target $(if $(filter flashlight-wasm,$@),wasm32_freestanding,linux_x86_64) --build-dir $(FLASHLIGHT_OUT)/$@/out $(FLASHLIGHT_OUT)/$@/build.omg
-	$(if $(filter-out flashlight-wasm,$@),cp $(FLASHLIGHT_OUT)/$@/out/omega-program build/$@)
+	"$(OMEGA)" build --target $(if $(filter flashlight-wasm,$@),wasm32_freestanding,$(HOST_TARGET)) --build-dir $(FLASHLIGHT_OUT)/$@/out $(FLASHLIGHT_OUT)/$@/build.omg
+	$(if $(filter-out flashlight-wasm,$@),rm -f build/$@ && cp $(FLASHLIGHT_OUT)/$@/out/omega-program build/$@)
 	$(if $(filter test-flashlight-view,$@),build/$@)
 
-.PHONY: flashlight-preview flashlight-catalog flashlight-replay test-catalog-psi test-flashlight
+flashlight-print:
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir $(FLASHLIGHT_OUT)/print $(FLASHLIGHT)/print_build.omg
+	mkdir -p $(FLASHLIGHT_OUT)/gerber
+	$(FLASHLIGHT_OUT)/print/omega-program 400 build/flashlight.3mf --gerber-dir $(FLASHLIGHT_OUT)/gerber
+
+flashlight-physical-test: all
+	mkdir -p $(FLASHLIGHT_OUT)/physical_test
+	$(FABRICA) omega $(FLASHLIGHT)/controller.fab > $(FLASHLIGHT_OUT)/physical_test/controller.omg
+	cp $(FLASHLIGHT)/housing.omg $(FLASHLIGHT)/device_v2.omg $(FLASHLIGHT)/physical_scene.omg $(FLASHLIGHT)/physical_test.omg $(FLASHLIGHT_OUT)/physical_test/
+	cp $(FLASHLIGHT)/physical_test_build.omg $(FLASHLIGHT_OUT)/physical_test/build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir $(FLASHLIGHT_OUT)/physical_test/out $(FLASHLIGHT_OUT)/physical_test/build.omg
+	$(FLASHLIGHT_OUT)/physical_test/out/omega-program
+
+.PHONY: flashlight-preview flashlight-html flashlight-catalog flashlight-replay test-catalog-psi test-flashlight
 
 flashlight-catalog:
-	"$(OMEGA)" build --target linux_x86_64 --build-dir $(FLASHLIGHT_OUT)/catalog $(FLASHLIGHT)/catalog/build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir $(FLASHLIGHT_OUT)/catalog $(FLASHLIGHT)/catalog/build.omg
 	$(FLASHLIGHT_OUT)/catalog/omega-program > $(FLASHLIGHT_OUT)/components.fic
 
 test-catalog-psi: flashlight-catalog
 	@test -n "$$OMEGA_HOST_PACKAGE_LOCK" && test -n "$$OMEGA_HOST_PACKAGE_LOCK_BLAKE3" || { echo "Set the reviewed Omega host lock and digest for the console provider." >&2; exit 1; }
-	"$(OMEGA)" --emit-psi $(FLASHLIGHT_OUT)/catalog.psi --target linux_x86_64 $(FLASHLIGHT)/catalog/build.omg
+	"$(OMEGA)" --emit-psi $(FLASHLIGHT_OUT)/catalog.psi --target $(HOST_TARGET) $(FLASHLIGHT)/catalog/build.omg
 	"$(OMEGA)" run $(FLASHLIGHT_OUT)/catalog.psi > $(FLASHLIGHT_OUT)/saved.fic
 	cmp $(FLASHLIGHT_OUT)/components.fic $(FLASHLIGHT_OUT)/saved.fic
 
@@ -184,45 +217,82 @@ flashlight-preview: flashlight-wasm
 	base64 < $(FLASHLIGHT_OUT)/flashlight-wasm/out/workbench.wasm > $(FLASHLIGHT_OUT)/workbench.base64
 	sed '/^<script id="module"/r $(FLASHLIGHT_OUT)/workbench.base64' source/distribution/desktop/wasm.html.in > build/flashlight.html
 
+flashlight-html: flashlight-preview
+
 .PHONY: test-flashlight-preview
 test-flashlight-preview: flashlight-preview
 	python3 tests/flashlight_surface.py
-
-.PHONY: flashlight-diagnostics
-flashlight-diagnostics: all flashlight-catalog
-	mkdir -p $(FLASHLIGHT_OUT)/browser $(FLASHLIGHT_OUT)/verify
-	$(FABRICA) origins $(FLASHLIGHT)/controller.fab > $(FLASHLIGHT_OUT)/controller.fso
-	$(FABRICA) omega $(FLASHLIGHT)/controller.fab > $(FLASHLIGHT_OUT)/browser/controller.omg
-	$(FABRICA) wasm $(FLASHLIGHT)/controller.fab > $(FLASHLIGHT_OUT)/direct.wasm
-	cp $(FLASHLIGHT_VIEW) $(FLASHLIGHT)/viewport_host.omg $(FLASHLIGHT)/housing.omg $(FLASHLIGHT_OUT)/browser/
-	cp $(FLASHLIGHT)/browser_build.omg $(FLASHLIGHT_OUT)/browser/build.omg
-	"$(OMEGA)" build --target wasm32_freestanding --build-dir $(FLASHLIGHT_OUT)/browser/out $(FLASHLIGHT_OUT)/browser/build.omg
-	node $(FLASHLIGHT)/print.mjs $(FLASHLIGHT_OUT)/browser/out/flashlight.wasm build/flashlight.3mf
-	node $(FLASHLIGHT)/publish.mjs $(FLASHLIGHT_OUT) > build/flashlight-diagnostics.html
 
 flashlight-replay: all
 	mkdir -p $(FLASHLIGHT_OUT)/replay
 	$(FABRICA) omega $(FLASHLIGHT)/controller.fab > $(FLASHLIGHT_OUT)/replay/controller.omg
 	cp $(FLASHLIGHT)/device.omg $(FLASHLIGHT)/replay.omg $(FLASHLIGHT)/replay_main.omg $(FLASHLIGHT_OUT)/replay/
 	cp $(FLASHLIGHT)/replay_build.omg $(FLASHLIGHT_OUT)/replay/build.omg
-	"$(OMEGA)" build --target linux_x86_64 --build-dir $(FLASHLIGHT_OUT)/replay/out $(FLASHLIGHT_OUT)/replay/build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir $(FLASHLIGHT_OUT)/replay/out $(FLASHLIGHT_OUT)/replay/build.omg
 
-test-flashlight: flashlight-preview flashlight-diagnostics flashlight-replay test-flashlight-view
+test-flashlight: flashlight-preview flashlight-catalog flashlight-print flashlight-replay flashlight-physical-test test-flashlight-view
 	"$(OMEGA)" run $(FLASHLIGHT)/catalog/build.omg > $(FLASHLIGHT_OUT)/interpreted.fic
 	cmp $(FLASHLIGHT_OUT)/components.fic $(FLASHLIGHT_OUT)/interpreted.fic
 	node tests/catalog.cjs $(FLASHLIGHT_OUT)/components.fic
-	node tests/flashlight-locations.cjs $(FLASHLIGHT_OUT)
-	cp $(FLASHLIGHT_OUT)/browser/controller.omg $(FLASHLIGHT)/device.omg $(FLASHLIGHT)/housing.omg $(FLASHLIGHT)/replay.omg $(FLASHLIGHT)/verify.omg $(FLASHLIGHT_OUT)/verify/
+	mkdir -p $(FLASHLIGHT_OUT)/verify
+	$(FABRICA) omega $(FLASHLIGHT)/controller.fab > $(FLASHLIGHT_OUT)/verify/controller.omg
+	cp $(FLASHLIGHT)/device.omg $(FLASHLIGHT)/housing.omg $(FLASHLIGHT)/replay.omg $(FLASHLIGHT)/verify.omg $(FLASHLIGHT_OUT)/verify/
 	cp $(FLASHLIGHT)/verify_build.omg $(FLASHLIGHT_OUT)/verify/build.omg
-	"$(OMEGA)" build --target linux_x86_64 --build-dir $(FLASHLIGHT_OUT)/verify/out $(FLASHLIGHT_OUT)/verify/build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir $(FLASHLIGHT_OUT)/verify/out $(FLASHLIGHT_OUT)/verify/build.omg
 	$(FLASHLIGHT_OUT)/verify/out/omega-program
 	"$(OMEGA)" run $(FLASHLIGHT_OUT)/verify/build.omg
 	"$(OMEGA)" --emit-psi $(FLASHLIGHT_OUT)/verify/check.psi $(FLASHLIGHT_OUT)/verify/build.omg
 	"$(OMEGA)" run $(FLASHLIGHT_OUT)/verify/check.psi
-	node tests/flashlight.mjs $(FABRICA) $(FLASHLIGHT_OUT)
-	node tests/replay.cjs $(FLASHLIGHT_OUT)
-	node tests/housing.mjs $(FLASHLIGHT_OUT)/browser/out/flashlight.wasm
-	python3 tests/flashlight_print.py build/flashlight.3mf
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir $(FLASHLIGHT_OUT)/verify_print $(FLASHLIGHT)/verify_print_build.omg
+	$(FLASHLIGHT_OUT)/verify_print/omega-program build/flashlight.3mf $(FLASHLIGHT_OUT)/gerber 400
+
+.PHONY: test-gpu fabrica-headless test-headless
+
+test-gpu:
+	mkdir -p build/gpu_test
+	cp source/rendering/gpu/gpu_test.omg build/gpu_test/
+	cp source/rendering/gpu/gpu_test_build.omg build/gpu_test/build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/gpu_test/out build/gpu_test/build.omg
+	MTL_DEBUG_LAYER=1 build/gpu_test/out/omega-program
+
+fabrica-headless:
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/headless_cli source/platform/headless/studio_build.omg
+	rm -f build/fabrica-headless && cp build/headless_cli/omega-program build/fabrica-headless
+
+test-headless: fabrica-headless
+	mkdir -p build/headless_out
+	build/fabrica-headless inspect flashlight > build/headless_out/flashlight.json
+	build/fabrica-headless inspect handheld > build/headless_out/handheld.json
+	build/fabrica-headless render flashlight build/headless_out/flashlight.png
+	build/fabrica-headless render handheld build/headless_out/handheld.png
+	build/fabrica-headless kicad flashlight build/headless_out/flashlight.kicad_pcb
+	build/fabrica-headless kicad handheld build/headless_out/handheld.kicad_pcb
+	build/fabrica-headless kicad cartridge build/headless_out/cartridge.kicad_pcb
+	build/fabrica-headless kicad-check build/headless_out/flashlight.kicad_pcb > build/headless_out/flashlight_kicad_check.json
+	build/fabrica-headless kicad-check build/headless_out/handheld.kicad_pcb > build/headless_out/handheld_kicad_check.json
+	build/fabrica-headless kicad-check build/headless_out/cartridge.kicad_pcb > build/headless_out/cartridge_kicad_check.json
+	build/fabrica-headless kicad-render build/headless_out/flashlight.kicad_pcb build/headless_out/flashlight_pcb.png
+	build/fabrica-headless kicad-render build/headless_out/handheld.kicad_pcb build/headless_out/handheld_pcb.png
+	build/fabrica-headless kicad-render build/headless_out/cartridge.kicad_pcb build/headless_out/cartridge_pcb.png
+	build/fabrica-headless fab-pack flashlight build/headless_out/flashlight_gerbers.zip
+	build/fabrica-headless fab-pack handheld build/headless_out/handheld_gerbers.zip
+	build/fabrica-headless fab-pack cartridge build/headless_out/cartridge_gerbers.zip
+	build/fabrica-headless fab-pack ags_sp build/headless_out/ags_sp_gerbers.zip
+	build/fabrica-headless dfm-check flashlight > build/headless_out/flashlight_dfm.json
+	build/fabrica-headless dfm-check handheld > build/headless_out/handheld_dfm.json
+	build/fabrica-headless dfm-check ags_sp > build/headless_out/ags_sp_dfm.json
+	build/fabrica-headless auto-route ags_sp build/headless_out/ags_sp_routed.kicad_pcb > build/headless_out/ags_sp_autoroute.json
+	build/fabrica-headless interconnect-check > build/headless_out/interconnect_check.json
+	build/fabrica-headless stl flashlight build/headless_out/flashlight.stl
+	build/fabrica-headless stl handheld build/headless_out/handheld.stl
+	build/fabrica-headless obj flashlight build/headless_out/flashlight.obj
+	build/fabrica-headless obj handheld build/headless_out/handheld.obj
+	build/fabrica-headless pcb-tex flashlight build/headless_out/flashlight_pcb_tex.png
+	build/fabrica-headless pcb-tex handheld build/headless_out/handheld_pcb_tex.png
+	build/fabrica-headless pcb-tex cartridge build/headless_out/cartridge_pcb_tex.png
+	build/fabrica-headless pcb-tex ags_sp build/headless_out/ags_sp_pcb_tex.png
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/verify_outputs source/platform/headless/verify_outputs_build.omg
+	build/verify_outputs/omega-program build/headless_out
 
 scenario-host:
 	OMEGA="$(OMEGA)" OMEGA_REPO="$(OMEGA_REPO)" sh source/platform/scenario-host/build.sh
@@ -231,36 +301,36 @@ test-host: test-counter test-handheld-scenario test-flashlight scenario-host
 	OMEGA="$(OMEGA)" sh source/platform/scenario-host/check/run.sh
 
 cartridges:
-	"$(OMEGA)" build --target linux_x86_64 --build-dir build/cartridges $(HANDHELD)/build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/cartridges $(HANDHELD)/build.omg
 	build/cartridges/omega-program < $(HANDHELD)/heart.txt > build/heart.rom
 	build/cartridges/omega-program < $(HANDHELD)/rocket.txt > build/rocket.rom
-	"$(OMEGA)" build --target linux_x86_64 --build-dir build/animation $(ANIMATION)/build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/animation $(ANIMATION)/build.omg
 	build/animation/omega-program > build/frames.rom
-	"$(OMEGA)" build --target linux_x86_64 --build-dir build/scrolling $(SCROLLING)/build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/scrolling $(SCROLLING)/build.omg
 	build/scrolling/omega-program > build/scrolling.rom
-	"$(OMEGA)" build --target linux_x86_64 --build-dir build/sprites $(SPRITES)/build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/sprites $(SPRITES)/build.omg
 	build/sprites/omega-program > build/sprites.rom
-	"$(OMEGA)" build --target linux_x86_64 --build-dir build/tiles $(TILES)/build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/tiles $(TILES)/build.omg
 	build/tiles/omega-program > build/tiles.rom
-	"$(OMEGA)" build --target linux_x86_64 --build-dir build/interrupts $(INTERRUPTS)/build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/interrupts $(INTERRUPTS)/build.omg
 	build/interrupts/omega-program > build/interrupts.rom
-	"$(OMEGA)" build --target linux_x86_64 --build-dir build/chart $(LCD)/build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/chart $(LCD)/build.omg
 	build/chart/omega-program > build/chart.rom
-	"$(OMEGA)" build --target linux_x86_64 --build-dir build/scene $(DMA)/build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/scene $(DMA)/build.omg
 	build/scene/omega-program > build/scene.rom
-	"$(OMEGA)" build --target linux_x86_64 --build-dir build/lake $(VRAM)/build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/lake $(VRAM)/build.omg
 	build/lake/omega-program > build/lake.rom
-	"$(OMEGA)" build --target linux_x86_64 --build-dir build/thumb $(THUMB)/build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/thumb $(THUMB)/build.omg
 	build/thumb/omega-program > build/thumb.rom
-	"$(OMEGA)" build --target linux_x86_64 --build-dir build/scope $(THUMB)/scope_build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/scope $(THUMB)/scope_build.omg
 	build/scope/omega-program > build/scope.rom
-	"$(OMEGA)" build --target linux_x86_64 --build-dir build/road $(THUMB)/road_build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/road $(THUMB)/road_build.omg
 	build/road/omega-program > build/road.rom
-	"$(OMEGA)" build --target linux_x86_64 --build-dir build/keypad $(THUMB)/keypad_build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/keypad $(THUMB)/keypad_build.omg
 	build/keypad/omega-program > build/keypad.rom
-	"$(OMEGA)" build --target linux_x86_64 --build-dir build/train $(THUMB)/train_build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/train $(THUMB)/train_build.omg
 	build/train/omega-program > build/train.rom
-	"$(OMEGA)" build --target linux_x86_64 --build-dir build/waterfall $(THUMB)/waterfall_build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/waterfall $(THUMB)/waterfall_build.omg
 	build/waterfall/omega-program > build/waterfall.rom
 
 demo: all
@@ -376,14 +446,10 @@ test: all cartridges
 	node tests/origins.cjs $(FABRICA)
 	@set -e; for package in $(PACKAGES); do \
 	    echo "Testing $$package"; \
-	    "$(OMEGA)" build --compare-tests --target linux_x86_64 --build-dir "build/tests/$$package" "source/$$package/build.omg"; \
+	    "$(OMEGA)" build --compare-tests --target $(HOST_TARGET) --build-dir "build/tests/$$package" "source/$$package/build.omg"; \
 	done
 
 test-viewer: demo test-counter test-handheld-scenario test-flashlight
-	node tests/inspector.cjs
-	node tests/flashlight.cjs build/flashlight-diagnostics.html
-	node tests/flashlight-replay.cjs build/flashlight-diagnostics.html
-	node tests/trackpad.cjs build/flashlight-diagnostics.html
 	node tests/counter.cjs build/counter.html
 	node tests/handheld-scenario.cjs $(BUTTON_OUT)
 	FABRICA="$(FABRICA)" node tests/viewer.cjs

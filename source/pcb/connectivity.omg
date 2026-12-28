@@ -1,0 +1,1112 @@
+// Copper net-continuity and short-circuit verifier for 2-layer and 4-layer PCBs.
+// Uses exact integer geometry and a fixed-capacity Union-Find over all
+// pads, traces, vias, and copper pour zones (zero heap allocation, zero floating point).
+use board.omg as pcb;
+
+const PAD_OFFSET: u32 = 0u32;
+const TRACE_OFFSET: u32 = 384u32;
+const VIA_OFFSET: u32 = 768u32;
+const ZONE_OFFSET: u32 = 896u32;
+const MAX_ITEMS: u32 = 904u32;
+
+public data ConnectivityReport [copy] {
+    passed: bool8;
+    total_nets: u32;
+    routed_nets: u32;
+    open_net_count: u32;
+    first_open_net: u32;
+    short_count: u32;
+    first_short_net_a: u32;
+    first_short_net_b: u32;
+    disconnected_pad_count: u32;
+}
+
+data UnionFind {
+    parent: [u32; 904];
+    rank: [u8; 904];
+}
+
+data NetList {
+    ids: [u32; 64];
+    count: u32;
+}
+
+machine abs_i64(
+    x: i64
+) -> i64 {
+    transition x < 0 {
+        true -> 0 -| x,
+        false -> x
+    }
+}
+
+machine max_i64(
+    a: i64,
+    b: i64
+) -> i64 {
+    transition a > b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine min_i64(
+    a: i64,
+    b: i64
+) -> i64 {
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine orient(
+    ax: i64,
+    ay: i64,
+    bx: i64,
+    by: i64,
+    cx: i64,
+    cy: i64
+) -> i64 {
+    let val: i64 = (bx -| ax) *| (cy -| ay) -| (by -| ay) *| (cx -| ax);
+    transition {
+        val > 0 -> 1,
+        val < 0 -> -1,
+        _ -> 0
+    }
+}
+
+machine on_segment(
+    ax: i64,
+    ay: i64,
+    bx: i64,
+    by: i64,
+    px: i64,
+    py: i64
+) -> bool8 {
+    px >= min_i64(ax, bx) && px <= max_i64(ax, bx) && py >= min_i64(ay, by) && py <= max_i64(ay, by)
+}
+
+machine segments_intersect(
+    ax0: i64,
+    ay0: i64,
+    ax1: i64,
+    ay1: i64,
+    bx0: i64,
+    by0: i64,
+    bx1: i64,
+    by1: i64
+) -> bool8 {
+    let o1: i64 = orient(ax0, ay0, ax1, ay1, bx0, by0);
+    let o2: i64 = orient(ax0, ay0, ax1, ay1, bx1, by1);
+    let o3: i64 = orient(bx0, by0, bx1, by1, ax0, ay0);
+    let o4: i64 = orient(bx0, by0, bx1, by1, ax1, ay1);
+    let cross: bool8 = ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0));
+    let touch1: bool8 = (o1 == 0 && on_segment(ax0, ay0, ax1, ay1, bx0, by0)) || (o2 == 0 && on_segment(ax0, ay0, ax1, ay1, bx1, by1));
+    let touch2: bool8 = (o3 == 0 && on_segment(bx0, by0, bx1, by1, ax0, ay0)) || (o4 == 0 && on_segment(bx0, by0, bx1, by1, ax1, ay1));
+    cross || touch1 || touch2
+}
+
+// Exact overflow-free test for: 2 * dist(P, segment(S0, S1)) <= two_d.
+machine point_to_segment_le(
+    px: i64,
+    py: i64,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    two_d: i64
+) -> bool8 {
+    let ux: i64 = x1 -| x0;
+    let uy: i64 = y1 -| y0;
+    let vx: i64 = px -| x0;
+    let vy: i64 = py -| y0;
+    let l2: i64 = ux *| ux +| uy *| uy;
+    let dot: i64 = vx *| ux +| vy *| uy;
+    let close: bool8 = match {
+        two_d < 0 -> false,
+        l2 == 0 || dot <= 0 -> {
+            let d2: i64 = vx *| vx +| vy *| vy;
+            4 *| d2 <= two_d *| two_d
+        },
+        dot >= l2 -> {
+            let wx: i64 = px -| x1;
+            let wy: i64 = py -| y1;
+            let d2: i64 = wx *| wx +| wy *| wy;
+            4 *| d2 <= two_d *| two_d
+        },
+        two_d == 0 -> (ux *| vy -| uy *| vx) == 0,
+        _ -> {
+            let cross: i64 = abs_i64(ux *| vy -| uy *| vx);
+            let two_c: i64 = 2 *| cross;
+            let q: i64 = two_c / two_d;
+            let r: i64 = two_c % two_d;
+            match {
+                q > 2000000000 -> false,
+                q *| q > l2 -> false,
+                q *| q == l2 -> r == 0,
+                (q +| 1) *| (q +| 1) <= l2 -> true,
+                _ -> {
+                    let q2: i64 = q *| q;
+                    let lhs: i64 = 2 *| q *| r *| two_d +| r *| r;
+                    let rhs: i64 = two_d *| two_d *| (l2 -| q2);
+                    lhs <= rhs
+                }
+            }
+        }
+    };
+    close
+}
+
+// Exact test for: 2 * dist(segment A, segment B) <= two_d.
+machine segments_touch(
+    ax0: i64,
+    ay0: i64,
+    ax1: i64,
+    ay1: i64,
+    bx0: i64,
+    by0: i64,
+    bx1: i64,
+    by1: i64,
+    two_d: i64
+) -> bool8 {
+    let min_ax: i64 = min_i64(ax0, ax1);
+    let max_ax: i64 = max_i64(ax0, ax1);
+    let min_ay: i64 = min_i64(ay0, ay1);
+    let max_ay: i64 = max_i64(ay0, ay1);
+    let min_bx: i64 = min_i64(bx0, bx1);
+    let max_bx: i64 = max_i64(bx0, bx1);
+    let min_by: i64 = min_i64(by0, by1);
+    let max_by: i64 = max_i64(by0, by1);
+    let pad: i64 = (two_d +| 1) / 2;
+    let bbox_ok: bool8 = (min_ax -| pad) <= max_bx && (min_bx -| pad) <= max_ax && (min_ay -| pad) <= max_by && (min_by -| pad) <= max_ay;
+    let result: bool8 = match bbox_ok {
+        false -> false,
+        true -> {
+            let hit: bool8 = segments_intersect(ax0, ay0, ax1, ay1, bx0, by0, bx1, by1);
+            let e1: bool8 = point_to_segment_le(ax0, ay0, bx0, by0, bx1, by1, two_d);
+            let e2: bool8 = point_to_segment_le(ax1, ay1, bx0, by0, bx1, by1, two_d);
+            let e3: bool8 = point_to_segment_le(bx0, by0, ax0, ay0, ax1, ay1, two_d);
+            let e4: bool8 = point_to_segment_le(bx1, by1, ax0, ay0, ax1, ay1, two_d);
+            hit || e1 || e2 || e3 || e4
+        }
+    };
+    result
+}
+
+machine point_to_rect_le(
+    px: i64,
+    py: i64,
+    rx0: i64,
+    ry0: i64,
+    rx1: i64,
+    ry1: i64,
+    two_d: i64
+) -> bool8 {
+    let dx: i64 = max_i64(0, max_i64(rx0 -| px, px -| rx1));
+    let dy: i64 = max_i64(0, max_i64(ry0 -| py, py -| ry1));
+    let d2: i64 = dx *| dx +| dy *| dy;
+    two_d >= 0 && 4 *| d2 <= two_d *| two_d
+}
+
+// Copper touch between a trace and a pad on the same layer.
+// Uses doubled coordinates so pad half-sizes and trace half-width are exact.
+machine trace_touches_pad(
+    tr: |pcb|::Trace,
+    pad: |pcb|::Pad
+) -> bool8 {
+    let ax0: i64 = (tr.x0_um as i64) *| 2;
+    let ay0: i64 = (tr.y0_um as i64) *| 2;
+    let ax1: i64 = (tr.x1_um as i64) *| 2;
+    let ay1: i64 = (tr.y1_um as i64) *| 2;
+    let rx0: i64 = (pad.x_um as i64) *| 2 -| (pad.w_um as i64);
+    let rx1: i64 = (pad.x_um as i64) *| 2 +| (pad.w_um as i64);
+    let ry0: i64 = (pad.y_um as i64) *| 2 -| (pad.h_um as i64);
+    let ry1: i64 = (pad.y_um as i64) *| 2 +| (pad.h_um as i64);
+    let tw: i64 = tr.width_um as i64;
+    let bbox_ok: bool8 = (min_i64(ax0, ax1) -| tw) <= rx1 && (max_i64(ax0, ax1) +| tw) >= rx0 && (min_i64(ay0, ay1) -| tw) <= ry1 && (max_i64(ay0, ay1) +| tw) >= ry0;
+    let hit: bool8 = match bbox_ok {
+        false -> false,
+        true -> {
+            // Required distance in doubled coordinates is tw (i.e. trace.width_um / 2 in um);
+            // point_to_*_le expects 2 * that threshold.
+            let two_d: i64 = 2 *| tw;
+            let edge_hit: bool8 = segments_intersect(ax0, ay0, ax1, ay1, rx0, ry0, rx1, ry0) || segments_intersect(ax0, ay0, ax1, ay1, rx1, ry0, rx1, ry1)
+                || segments_intersect(ax0, ay0, ax1, ay1, rx1, ry1, rx0, ry1) || segments_intersect(ax0, ay0, ax1, ay1, rx0, ry1, rx0, ry0);
+            let end_hit: bool8 = point_to_rect_le(ax0, ay0, rx0, ry0, rx1, ry1, two_d) || point_to_rect_le(ax1, ay1, rx0, ry0, rx1, ry1, two_d);
+            let corner_hit: bool8 = point_to_segment_le(rx0, ry0, ax0, ay0, ax1, ay1, two_d) || point_to_segment_le(rx1, ry0, ax0, ay0, ax1, ay1, two_d)
+                || point_to_segment_le(rx1, ry1, ax0, ay0, ax1, ay1, two_d) || point_to_segment_le(rx0, ry1, ax0, ay0, ax1, ay1, two_d);
+            edge_hit || end_hit || corner_hit
+        }
+    };
+    hit
+}
+
+machine pads_touch(
+    a: |pcb|::Pad,
+    b: |pcb|::Pad
+) -> bool8 {
+    let ax0: i64 = (a.x_um as i64) *| 2 -| (a.w_um as i64);
+    let ax1: i64 = (a.x_um as i64) *| 2 +| (a.w_um as i64);
+    let ay0: i64 = (a.y_um as i64) *| 2 -| (a.h_um as i64);
+    let ay1: i64 = (a.y_um as i64) *| 2 +| (a.h_um as i64);
+    let bx0: i64 = (b.x_um as i64) *| 2 -| (b.w_um as i64);
+    let bx1: i64 = (b.x_um as i64) *| 2 +| (b.w_um as i64);
+    let by0: i64 = (b.y_um as i64) *| 2 -| (b.h_um as i64);
+    let by1: i64 = (b.y_um as i64) *| 2 +| (b.h_um as i64);
+    ax0 <= bx1 && bx0 <= ax1 && ay0 <= by1 && by0 <= ay1
+}
+
+machine traces_touch(
+    a: |pcb|::Trace,
+    b: |pcb|::Trace
+) -> bool8 {
+    let two_d: i64 = (a.width_um as i64) +| (b.width_um as i64);
+    segments_touch(a.x0_um as i64, a.y0_um as i64, a.x1_um as i64, a.y1_um as i64, b.x0_um as i64, b.y0_um as i64, b.x1_um as i64, b.y1_um as i64, two_d)
+}
+
+machine via_touches_pad(
+    v: |pcb|::Via,
+    p: |pcb|::Pad
+) -> bool8 {
+    let vx2: i64 = (v.x_um as i64) *| 2;
+    let vy2: i64 = (v.y_um as i64) *| 2;
+    let rx0: i64 = (p.x_um as i64) *| 2 -| (p.w_um as i64);
+    let rx1: i64 = (p.x_um as i64) *| 2 +| (p.w_um as i64);
+    let ry0: i64 = (p.y_um as i64) *| 2 -| (p.h_um as i64);
+    let ry1: i64 = (p.y_um as i64) *| 2 +| (p.h_um as i64);
+    let outer: i64 = (v.drill_um as i64) +| 2 *| (v.annular_um as i64);
+    point_to_rect_le(vx2, vy2, rx0, ry0, rx1, ry1, 2 *| outer)
+}
+
+machine via_touches_trace(
+    v: |pcb|::Via,
+    t: |pcb|::Trace
+) -> bool8 {
+    let outer: i64 = (v.drill_um as i64) +| 2 *| (v.annular_um as i64);
+    let two_d: i64 = outer +| (t.width_um as i64);
+    point_to_segment_le(v.x_um as i64, v.y_um as i64, t.x0_um as i64, t.y0_um as i64, t.x1_um as i64, t.y1_um as i64, two_d)
+}
+
+machine vias_touch(
+    a: |pcb|::Via,
+    b: |pcb|::Via
+) -> bool8 {
+    let dx: i64 = (a.x_um as i64) -| (b.x_um as i64);
+    let dy: i64 = (a.y_um as i64) -| (b.y_um as i64);
+    let oa: i64 = (a.drill_um as i64) +| 2 *| (a.annular_um as i64);
+    let ob: i64 = (b.drill_um as i64) +| 2 *| (b.annular_um as i64);
+    let two_d: i64 = oa +| ob;
+    4 *| (dx *| dx +| dy *| dy) <= two_d *| two_d
+}
+
+machine uf_init(
+    uf: @mutable UnionFind,
+    i: u64
+)
+    terminates by uf.parent.length -| i
+{
+    let active: bool8 = i < uf.parent.length;
+    match active {
+        true -> {
+            uf.parent[i] = i as u32;
+            uf.rank[i] = 0u8;
+        },
+        false -> {}
+    };
+    transition active {
+        true -> uf_init(uf, i + 1),
+        false -> {}
+    }
+}
+
+machine uf_find(
+    uf: @UnionFind,
+    x: u32
+) -> u32 {
+    climb(uf, x, MAX_ITEMS)
+
+    machine climb(
+        uf: @UnionFind,
+        cur: u32,
+        fuel: u32
+    ) -> u32
+        terminates by fuel
+    {
+        let idx: u64 = cur as u64;
+        let valid: bool8 = idx < uf.parent.length;
+        let p: u32 = match valid {
+            true -> uf.parent[idx],
+            false -> cur
+        };
+        transition {
+            fuel == 0u32 || !valid || p == cur -> cur,
+            _ -> climb(uf, p, fuel - 1u32)
+        }
+    }
+}
+
+machine uf_union(
+    uf: @mutable UnionFind,
+    a: u32,
+    b: u32
+) {
+    let ra: u32 = uf_find(uf, a);
+    let rb: u32 = uf_find(uf, b);
+    let ia: u64 = ra as u64;
+    let ib: u64 = rb as u64;
+    match ra != rb && ia < uf.parent.length && ib < uf.parent.length {
+        true -> {
+            let rka: u8 = uf.rank[ia];
+            let rkb: u8 = uf.rank[ib];
+            match {
+                rka < rkb -> {
+                    uf.parent[ia] = rb;
+                },
+                rka > rkb -> {
+                    uf.parent[ib] = ra;
+                },
+                _ -> {
+                    uf.parent[ib] = ra;
+                    uf.rank[ia] = rka +| 1u8;
+                }
+            };
+        },
+        false -> {}
+    };
+}
+
+machine record_short(
+    report: @mutable ConnectivityReport,
+    net_a: u32,
+    net_b: u32
+) {
+    match report.short_count == 0u32 {
+        true -> {
+            report.first_short_net_a = net_a;
+            report.first_short_net_b = net_b;
+        },
+        false -> {}
+    };
+    report.short_count = report.short_count +| 1u32;
+    report.passed = false;
+}
+
+machine link_or_short(
+    uf: @mutable UnionFind,
+    report: @mutable ConnectivityReport,
+    idx_a: u32,
+    net_a: u32,
+    idx_b: u32,
+    net_b: u32
+) {
+    match net_a == net_b {
+        true -> {
+            match net_a != 0u32 {
+                true -> uf_union(uf, idx_a, idx_b),
+                false -> {}
+            };
+        },
+        false -> record_short(report, net_a, net_b)
+    };
+}
+
+machine process_pad_pairs(
+    board: @|pcb|::Board,
+    uf: @mutable UnionFind,
+    report: @mutable ConnectivityReport,
+    i: u64
+)
+    terminates by board.pads.length -| i
+{
+    let count: u64 = board.pad_count as u64;
+    let active: bool8 = i < count && i < board.pads.length;
+    match active {
+        true -> inner(board, uf, report, i, i + 1),
+        false -> {}
+    };
+    transition active {
+        true -> process_pad_pairs(board, uf, report, i + 1),
+        false -> {}
+    }
+
+    machine inner(
+        board: @|pcb|::Board,
+        uf: @mutable UnionFind,
+        report: @mutable ConnectivityReport,
+        i: u64,
+        j: u64
+    )
+        terminates by board.pads.length -| j
+    {
+        let count: u64 = board.pad_count as u64;
+        let active: bool8 = i < board.pads.length && j < count && j < board.pads.length;
+        match active {
+            true -> {
+                let a: |pcb|::Pad = board.pads[i];
+                let b: |pcb|::Pad = board.pads[j];
+                match a.layer == b.layer && pads_touch(a, b) {
+                    true -> link_or_short(uf, report, PAD_OFFSET +| (i as u32), a.net_id, PAD_OFFSET +| (j as u32), b.net_id),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> inner(board, uf, report, i, j + 1),
+            false -> {}
+        }
+    }
+}
+
+machine process_trace_pairs(
+    board: @|pcb|::Board,
+    uf: @mutable UnionFind,
+    report: @mutable ConnectivityReport,
+    i: u64
+)
+    terminates by board.traces.length -| i
+{
+    let count: u64 = board.trace_count as u64;
+    let active: bool8 = i < count && i < board.traces.length;
+    match active {
+        true -> inner(board, uf, report, i, i + 1),
+        false -> {}
+    };
+    transition active {
+        true -> process_trace_pairs(board, uf, report, i + 1),
+        false -> {}
+    }
+
+    machine inner(
+        board: @|pcb|::Board,
+        uf: @mutable UnionFind,
+        report: @mutable ConnectivityReport,
+        i: u64,
+        j: u64
+    )
+        terminates by board.traces.length -| j
+    {
+        let count: u64 = board.trace_count as u64;
+        let active: bool8 = i < board.traces.length && j < count && j < board.traces.length;
+        match active {
+            true -> {
+                let a: |pcb|::Trace = board.traces[i];
+                let b: |pcb|::Trace = board.traces[j];
+                match a.layer == b.layer && traces_touch(a, b) {
+                    true -> link_or_short(uf, report, TRACE_OFFSET +| (i as u32), a.net_id, TRACE_OFFSET +| (j as u32), b.net_id),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> inner(board, uf, report, i, j + 1),
+            false -> {}
+        }
+    }
+}
+
+machine process_trace_vs_pads(
+    board: @|pcb|::Board,
+    uf: @mutable UnionFind,
+    report: @mutable ConnectivityReport,
+    i: u64
+)
+    terminates by board.traces.length -| i
+{
+    let count: u64 = board.trace_count as u64;
+    let active: bool8 = i < count && i < board.traces.length;
+    match active {
+        true -> inner(board, uf, report, i, 0),
+        false -> {}
+    };
+    transition active {
+        true -> process_trace_vs_pads(board, uf, report, i + 1),
+        false -> {}
+    }
+
+    machine inner(
+        board: @|pcb|::Board,
+        uf: @mutable UnionFind,
+        report: @mutable ConnectivityReport,
+        i: u64,
+        j: u64
+    )
+        terminates by board.pads.length -| j
+    {
+        let pcount: u64 = board.pad_count as u64;
+        let active: bool8 = i < board.traces.length && j < pcount && j < board.pads.length;
+        match active {
+            true -> {
+                let t: |pcb|::Trace = board.traces[i];
+                let p: |pcb|::Pad = board.pads[j];
+                match t.layer == p.layer && trace_touches_pad(t, p) {
+                    true -> link_or_short(uf, report, TRACE_OFFSET +| (i as u32), t.net_id, PAD_OFFSET +| (j as u32), p.net_id),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> inner(board, uf, report, i, j + 1),
+            false -> {}
+        }
+    }
+}
+
+machine process_vias(
+    board: @|pcb|::Board,
+    uf: @mutable UnionFind,
+    report: @mutable ConnectivityReport,
+    i: u64
+)
+    terminates by board.vias.length -| i
+{
+    let count: u64 = board.via_count as u64;
+    let active: bool8 = i < count && i < board.vias.length;
+    match active {
+        true -> {
+            via_vs_pads(board, uf, report, i, 0);
+            via_vs_traces(board, uf, report, i, 0);
+            via_vs_vias(board, uf, report, i, i + 1);
+        },
+        false -> {}
+    };
+    transition active {
+        true -> process_vias(board, uf, report, i + 1),
+        false -> {}
+    }
+
+    machine via_vs_pads(
+        board: @|pcb|::Board,
+        uf: @mutable UnionFind,
+        report: @mutable ConnectivityReport,
+        i: u64,
+        j: u64
+    )
+        terminates by board.pads.length -| j
+    {
+        let pcount: u64 = board.pad_count as u64;
+        let active: bool8 = i < board.vias.length && j < pcount && j < board.pads.length;
+        match active {
+            true -> {
+                let v: |pcb|::Via = board.vias[i];
+                let p: |pcb|::Pad = board.pads[j];
+                let eff_layers: u32 = |pcb|::effective_layer_count(board.outline);
+                match p.layer < eff_layers && via_touches_pad(v, p) {
+                    true -> link_or_short(uf, report, VIA_OFFSET +| (i as u32), v.net_id, PAD_OFFSET +| (j as u32), p.net_id),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> via_vs_pads(board, uf, report, i, j + 1),
+            false -> {}
+        }
+    }
+
+    machine via_vs_traces(
+        board: @|pcb|::Board,
+        uf: @mutable UnionFind,
+        report: @mutable ConnectivityReport,
+        i: u64,
+        j: u64
+    )
+        terminates by board.traces.length -| j
+    {
+        let tcount: u64 = board.trace_count as u64;
+        let active: bool8 = i < board.vias.length && j < tcount && j < board.traces.length;
+        match active {
+            true -> {
+                let v: |pcb|::Via = board.vias[i];
+                let t: |pcb|::Trace = board.traces[j];
+                let eff_layers: u32 = |pcb|::effective_layer_count(board.outline);
+                match t.layer < eff_layers && via_touches_trace(v, t) {
+                    true -> link_or_short(uf, report, VIA_OFFSET +| (i as u32), v.net_id, TRACE_OFFSET +| (j as u32), t.net_id),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> via_vs_traces(board, uf, report, i, j + 1),
+            false -> {}
+        }
+    }
+
+    machine via_vs_vias(
+        board: @|pcb|::Board,
+        uf: @mutable UnionFind,
+        report: @mutable ConnectivityReport,
+        i: u64,
+        j: u64
+    )
+        terminates by board.vias.length -| j
+    {
+        let vcount: u64 = board.via_count as u64;
+        let active: bool8 = i < board.vias.length && j < vcount && j < board.vias.length;
+        match active {
+            true -> {
+                let a: |pcb|::Via = board.vias[i];
+                let b: |pcb|::Via = board.vias[j];
+                match vias_touch(a, b) {
+                    true -> link_or_short(uf, report, VIA_OFFSET +| (i as u32), a.net_id, VIA_OFFSET +| (j as u32), b.net_id),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> via_vs_vias(board, uf, report, i, j + 1),
+            false -> {}
+        }
+    }
+}
+
+machine pad_in_zone(
+    p: |pcb|::Pad,
+    z: |pcb|::CopperZone
+) -> bool8 {
+    let px0: i64 = (p.x_um as i64) *| 2 -| (p.w_um as i64);
+    let px1: i64 = (p.x_um as i64) *| 2 +| (p.w_um as i64);
+    let py0: i64 = (p.y_um as i64) *| 2 -| (p.h_um as i64);
+    let py1: i64 = (p.y_um as i64) *| 2 +| (p.h_um as i64);
+    let zx0: i64 = (z.x_um as i64) *| 2;
+    let zx1: i64 = ((z.x_um as i64) +| (z.w_um as i64)) *| 2;
+    let zy0: i64 = (z.y_um as i64) *| 2;
+    let zy1: i64 = ((z.y_um as i64) +| (z.h_um as i64)) *| 2;
+    px0 <= zx1 && zx0 <= px1 && py0 <= zy1 && zy0 <= py1
+}
+
+machine via_in_zone(
+    v: |pcb|::Via,
+    z: |pcb|::CopperZone
+) -> bool8 {
+    let vx2: i64 = (v.x_um as i64) *| 2;
+    let vy2: i64 = (v.y_um as i64) *| 2;
+    let zx0: i64 = (z.x_um as i64) *| 2;
+    let zx1: i64 = ((z.x_um as i64) +| (z.w_um as i64)) *| 2;
+    let zy0: i64 = (z.y_um as i64) *| 2;
+    let zy1: i64 = ((z.y_um as i64) +| (z.h_um as i64)) *| 2;
+    let outer: i64 = (v.drill_um as i64) +| 2 *| (v.annular_um as i64);
+    point_to_rect_le(vx2, vy2, zx0, zy0, zx1, zy1, 2 *| outer)
+}
+
+machine trace_in_zone(
+    tr: |pcb|::Trace,
+    z: |pcb|::CopperZone
+) -> bool8 {
+    let ax0: i64 = (tr.x0_um as i64) *| 2;
+    let ay0: i64 = (tr.y0_um as i64) *| 2;
+    let ax1: i64 = (tr.x1_um as i64) *| 2;
+    let ay1: i64 = (tr.y1_um as i64) *| 2;
+    let zx0: i64 = (z.x_um as i64) *| 2;
+    let zx1: i64 = ((z.x_um as i64) +| (z.w_um as i64)) *| 2;
+    let zy0: i64 = (z.y_um as i64) *| 2;
+    let zy1: i64 = ((z.y_um as i64) +| (z.h_um as i64)) *| 2;
+    let tw: i64 = tr.width_um as i64;
+    let bbox_ok: bool8 = (min_i64(ax0, ax1) -| tw) <= zx1 && (max_i64(ax0, ax1) +| tw) >= zx0 && (min_i64(ay0, ay1) -| tw) <= zy1 && (max_i64(ay0, ay1) +| tw) >= zy0;
+    let hit: bool8 = match bbox_ok {
+        false -> false,
+        true -> {
+            let two_d: i64 = 2 *| tw;
+            let edge_hit: bool8 = segments_intersect(ax0, ay0, ax1, ay1, zx0, zy0, zx1, zy0) || segments_intersect(ax0, ay0, ax1, ay1, zx1, zy0, zx1, zy1)
+                || segments_intersect(ax0, ay0, ax1, ay1, zx1, zy1, zx0, zy1) || segments_intersect(ax0, ay0, ax1, ay1, zx0, zy1, zx0, zy0);
+            let end_hit: bool8 = point_to_rect_le(ax0, ay0, zx0, zy0, zx1, zy1, two_d) || point_to_rect_le(ax1, ay1, zx0, zy0, zx1, zy1, two_d);
+            let corner_hit: bool8 = point_to_segment_le(zx0, zy0, ax0, ay0, ax1, ay1, two_d) || point_to_segment_le(zx1, zy0, ax0, ay0, ax1, ay1, two_d)
+                || point_to_segment_le(zx1, zy1, ax0, ay0, ax1, ay1, two_d) || point_to_segment_le(zx0, zy1, ax0, ay0, ax1, ay1, two_d);
+            edge_hit || end_hit || corner_hit
+        }
+    };
+    hit
+}
+
+machine zones_overlap(
+    a: |pcb|::CopperZone,
+    b: |pcb|::CopperZone
+) -> bool8 {
+    let ax0: i64 = a.x_um as i64;
+    let ax1: i64 = ax0 +| (a.w_um as i64);
+    let ay0: i64 = a.y_um as i64;
+    let ay1: i64 = ay0 +| (a.h_um as i64);
+    let bx0: i64 = b.x_um as i64;
+    let bx1: i64 = bx0 +| (b.w_um as i64);
+    let by0: i64 = b.y_um as i64;
+    let by1: i64 = by0 +| (b.h_um as i64);
+    a.layer == b.layer && ax0 <= bx1 && bx0 <= ax1 && ay0 <= by1 && by0 <= ay1
+}
+
+machine process_zones(
+    board: @|pcb|::Board,
+    uf: @mutable UnionFind,
+    report: @mutable ConnectivityReport,
+    i: u64
+)
+    terminates by board.zones.length -| i
+{
+    let count: u64 = board.zone_count as u64;
+    let active: bool8 = i < count && i < board.zones.length;
+    match active {
+        true -> {
+            let z: |pcb|::CopperZone = board.zones[i];
+            let eff_layers: u32 = |pcb|::effective_layer_count(board.outline);
+            match z.layer < eff_layers && z.net_id != 0u32 {
+                true -> {
+                    let zi_u32: u32 = i as u32;
+                    zone_vs_pads(board, uf, zi_u32, z, 0);
+                    zone_vs_vias(board, uf, zi_u32, z, 0);
+                    zone_vs_traces(board, uf, zi_u32, z, 0);
+                    zone_vs_zones(board, uf, report, zi_u32, z, i + 1);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> process_zones(board, uf, report, i + 1),
+        false -> {}
+    }
+
+    machine zone_vs_pads(
+        board: @|pcb|::Board,
+        uf: @mutable UnionFind,
+        zi: u32,
+        z: |pcb|::CopperZone,
+        j: u64
+    )
+        terminates by board.pads.length -| j
+    {
+        let pcount: u64 = board.pad_count as u64;
+        let active: bool8 = j < pcount && j < board.pads.length;
+        match active {
+            true -> {
+                let p: |pcb|::Pad = board.pads[j];
+                match p.layer == z.layer && p.net_id == z.net_id && pad_in_zone(p, z) {
+                    true -> uf_union(uf, ZONE_OFFSET +| zi, PAD_OFFSET +| (j as u32)),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> zone_vs_pads(board, uf, zi, z, j + 1),
+            false -> {}
+        }
+    }
+
+    machine zone_vs_vias(
+        board: @|pcb|::Board,
+        uf: @mutable UnionFind,
+        zi: u32,
+        z: |pcb|::CopperZone,
+        j: u64
+    )
+        terminates by board.vias.length -| j
+    {
+        let vcount: u64 = board.via_count as u64;
+        let active: bool8 = j < vcount && j < board.vias.length;
+        match active {
+            true -> {
+                let v: |pcb|::Via = board.vias[j];
+                match v.net_id == z.net_id && via_in_zone(v, z) {
+                    true -> uf_union(uf, ZONE_OFFSET +| zi, VIA_OFFSET +| (j as u32)),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> zone_vs_vias(board, uf, zi, z, j + 1),
+            false -> {}
+        }
+    }
+
+    machine zone_vs_traces(
+        board: @|pcb|::Board,
+        uf: @mutable UnionFind,
+        zi: u32,
+        z: |pcb|::CopperZone,
+        j: u64
+    )
+        terminates by board.traces.length -| j
+    {
+        let tcount: u64 = board.trace_count as u64;
+        let active: bool8 = j < tcount && j < board.traces.length;
+        match active {
+            true -> {
+                let t: |pcb|::Trace = board.traces[j];
+                match t.layer == z.layer && t.net_id == z.net_id && trace_in_zone(t, z) {
+                    true -> uf_union(uf, ZONE_OFFSET +| zi, TRACE_OFFSET +| (j as u32)),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> zone_vs_traces(board, uf, zi, z, j + 1),
+            false -> {}
+        }
+    }
+
+    machine zone_vs_zones(
+        board: @|pcb|::Board,
+        uf: @mutable UnionFind,
+        report: @mutable ConnectivityReport,
+        zi: u32,
+        za: |pcb|::CopperZone,
+        j: u64
+    )
+        terminates by board.zones.length -| j
+    {
+        let zcount: u64 = board.zone_count as u64;
+        let active: bool8 = j < zcount && j < board.zones.length;
+        match active {
+            true -> {
+                let zb: |pcb|::CopperZone = board.zones[j];
+                match zones_overlap(za, zb) {
+                    true -> link_or_short(uf, report, ZONE_OFFSET +| zi, za.net_id, ZONE_OFFSET +| (j as u32), zb.net_id),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> zone_vs_zones(board, uf, report, zi, za, j + 1),
+            false -> {}
+        }
+    }
+}
+
+machine net_list_add(
+    list: @mutable NetList,
+    net_id: u32
+) {
+    match net_id != 0u32 {
+        true -> scan(list, net_id, 0),
+        false -> {}
+    };
+
+    machine scan(
+        list: @mutable NetList,
+        net_id: u32,
+        i: u64
+    )
+        terminates by list.ids.length -| i
+    {
+        let count: u64 = list.count as u64;
+        let at_end: bool8 = i >= count || i >= list.ids.length;
+        let found: bool8 = !at_end && list.ids[i] == net_id;
+        match at_end && count < list.ids.length {
+            true -> {
+                list.ids[count] = net_id;
+                list.count = list.count +| 1u32;
+            },
+            false -> {}
+        };
+        transition {
+            found || at_end -> {},
+            _ -> scan(list, net_id, i + 1)
+        }
+    }
+}
+
+machine collect_declared_nets(
+    board: @|pcb|::Board,
+    list: @mutable NetList,
+    i: u64
+)
+    terminates by board.nets.length -| i
+{
+    let count: u64 = board.net_count as u64;
+    let active: bool8 = i < count && i < board.nets.length;
+    match active {
+        true -> net_list_add(list, board.nets[i].id),
+        false -> {}
+    };
+    transition active {
+        true -> collect_declared_nets(board, list, i + 1),
+        false -> {}
+    }
+}
+
+machine collect_pad_nets(
+    board: @|pcb|::Board,
+    list: @mutable NetList,
+    i: u64
+)
+    terminates by board.pads.length -| i
+{
+    let count: u64 = board.pad_count as u64;
+    let active: bool8 = i < count && i < board.pads.length;
+    match active {
+        true -> net_list_add(list, board.pads[i].net_id),
+        false -> {}
+    };
+    transition active {
+        true -> collect_pad_nets(board, list, i + 1),
+        false -> {}
+    }
+}
+
+// Count how many pads of net_id share a given Union-Find root.
+machine count_pads_with_root(
+    board: @|pcb|::Board,
+    uf: @UnionFind,
+    net_id: u32,
+    root: u32,
+    i: u64,
+    acc: u32
+) -> u32
+    terminates by board.pads.length -| i
+{
+    let count: u64 = board.pad_count as u64;
+    let active: bool8 = i < count && i < board.pads.length;
+    let next_acc: u32 = match active && board.pads[i].net_id == net_id {
+        true -> {
+            let r: u32 = uf_find(uf, PAD_OFFSET +| (i as u32));
+            match r == root {
+                true -> acc +| 1u32,
+                false -> acc
+            }
+        },
+        false -> acc
+    };
+    transition active {
+        true -> count_pads_with_root(board, uf, net_id, root, i + 1, next_acc),
+        false -> next_acc
+    }
+}
+
+data NetScanAcc [copy] {
+    total_pads: u32;
+    best_component: u32;
+}
+
+// Evaluate connectivity for a single net: find total pads on the net and the
+// size of its largest connected pad component.
+machine evaluate_net(
+    board: @|pcb|::Board,
+    uf: @UnionFind,
+    net_id: u32,
+    report: @mutable ConnectivityReport
+) {
+    mutable acc: NetScanAcc = NetScanAcc { total_pads: 0u32, best_component: 0u32 };
+    scan(board, uf, net_id, 0, @mutable acc);
+    report.total_nets = report.total_nets +| 1u32;
+    match acc.total_pads >= 2u32 {
+        true -> {
+            let disconnected: u32 = acc.total_pads -| acc.best_component;
+            match disconnected == 0u32 {
+                true -> {
+                    report.routed_nets = report.routed_nets +| 1u32;
+                },
+                false -> {
+                    match report.open_net_count == 0u32 {
+                        true -> {
+                            report.first_open_net = net_id;
+                        },
+                        false -> {}
+                    };
+                    report.open_net_count = report.open_net_count +| 1u32;
+                    report.disconnected_pad_count = report.disconnected_pad_count +| disconnected;
+                    report.passed = false;
+                }
+            };
+        },
+        false -> {
+            match acc.total_pads == 1u32 {
+                true -> {
+                    report.routed_nets = report.routed_nets +| 1u32;
+                },
+                false -> {}
+            };
+        }
+    };
+
+    machine scan(
+        board: @|pcb|::Board,
+        uf: @UnionFind,
+        net_id: u32,
+        i: u64,
+        acc: @mutable NetScanAcc
+    )
+        terminates by board.pads.length -| i
+    {
+        let count: u64 = board.pad_count as u64;
+        let active: bool8 = i < count && i < board.pads.length;
+        match active && board.pads[i].net_id == net_id {
+            true -> {
+                acc.total_pads = acc.total_pads +| 1u32;
+                let r: u32 = uf_find(uf, PAD_OFFSET +| (i as u32));
+                let comp_size: u32 = count_pads_with_root(board, uf, net_id, r, 0, 0u32);
+                match comp_size > acc.best_component {
+                    true -> {
+                        acc.best_component = comp_size;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> scan(board, uf, net_id, i + 1, acc),
+            false -> {}
+        }
+    }
+}
+
+machine evaluate_all_nets(
+    board: @|pcb|::Board,
+    uf: @UnionFind,
+    list: @NetList,
+    report: @mutable ConnectivityReport,
+    i: u64
+)
+    terminates by list.ids.length -| i
+{
+    let count: u64 = list.count as u64;
+    let active: bool8 = i < count && i < list.ids.length;
+    match active {
+        true -> evaluate_net(board, uf, list.ids[i], report),
+        false -> {}
+    };
+    transition active {
+        true -> evaluate_all_nets(board, uf, list, report, i + 1),
+        false -> {}
+    }
+}
+
+// Verify full 2-layer copper net continuity and absence of cross-net shorts.
+public machine check_connectivity(
+    board: @|pcb|::Board
+) -> ConnectivityReport {
+    mutable report: ConnectivityReport = ConnectivityReport {
+        passed: !board.overflow,
+        total_nets: 0u32,
+        routed_nets: 0u32,
+        open_net_count: 0u32,
+        first_open_net: 0u32,
+        short_count: 0u32,
+        first_short_net_a: 0u32,
+        first_short_net_b: 0u32,
+        disconnected_pad_count: 0u32
+    };
+    mutable uf: UnionFind;
+    uf_init(@mutable uf, 0);
+
+    process_pad_pairs(board, @mutable uf, @mutable report, 0);
+    process_trace_pairs(board, @mutable uf, @mutable report, 0);
+    process_trace_vs_pads(board, @mutable uf, @mutable report, 0);
+    process_vias(board, @mutable uf, @mutable report, 0);
+    process_zones(board, @mutable uf, @mutable report, 0);
+
+    mutable nets: NetList;
+    collect_declared_nets(board, @mutable nets, 0);
+    collect_pad_nets(board, @mutable nets, 0);
+    evaluate_all_nets(board, @uf, @nets, @mutable report, 0);
+
+    report
+}

@@ -1,0 +1,871 @@
+// Unified fixed-capacity 3D triangle mesh representation, watertight solid
+// tessellators (Box, Extrusion with bosses, Cylinder), exact signed-volume
+// calculator, and O(T) half-edge closed 2-manifold verifier.
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use solid.omg;
+use sketch.omg;
+
+public const MAX_MESH_VERTS: u32 = 512;
+public const MAX_MESH_TRIS: u32 = 1024;
+
+const BOSS_SIDES: u64 = 12;
+const HASH_SIZE: u64 = 8192;
+const TAU: f64 = 6.28318530717958648;
+const VOL_DIVISOR: i64 = 6000000;
+const VOL_HALF: i64 = 3000000;
+const I32_MAX: i64 = 2147483647;
+const I32_MIN: i64 = -2147483648;
+
+public data Vec3Um [copy] {
+    x: i32;
+    y: i32;
+    z: i32;
+}
+
+public data Tri [copy] {
+    v0: u32;
+    v1: u32;
+    v2: u32;
+}
+
+public data TriMesh [copy] {
+    vcount: u32;
+    tcount: u32;
+    verts: [Vec3Um; 512];
+    tris: [Tri; 1024];
+    overflow: bool8;
+}
+
+public machine empty_mesh(
+) -> TriMesh {
+    TriMesh { .. }
+}
+
+machine reset_mesh(
+    out: @mutable TriMesh
+) {
+    out.vcount = 0u32;
+    out.tcount = 0u32;
+    out.overflow = false;
+}
+
+public machine push_vert(
+    out: @mutable TriMesh,
+    x: i32,
+    y: i32,
+    z: i32
+) -> u32 {
+    let cur: u32 = out.vcount;
+    let can: bool8 = !out.overflow && cur < MAX_MESH_VERTS;
+    match can {
+        true -> {
+            let idx: u64 = cur as u64;
+            out.verts[idx] = Vec3Um { x: x, y: y, z: z };
+            out.vcount = cur +| 1u32;
+        },
+        false -> {
+            out.overflow = true;
+        }
+    };
+    cur
+}
+
+public machine push_tri(
+    out: @mutable TriMesh,
+    v0: u32,
+    v1: u32,
+    v2: u32
+) -> bool8 {
+    let cur: u32 = out.tcount;
+    let can: bool8 = !out.overflow && cur < MAX_MESH_TRIS;
+    match can {
+        true -> {
+            let idx: u64 = cur as u64;
+            out.tris[idx] = Tri { v0: v0, v1: v1, v2: v2 };
+            out.tcount = cur +| 1u32;
+        },
+        false -> {
+            out.overflow = true;
+        }
+    };
+    can
+}
+
+machine clamp_i32_from_i64(
+    v: i64
+) -> i32 {
+    transition {
+        v > I32_MAX -> 2147483647,
+        v < I32_MIN -> -2147483648,
+        _ -> v as i32
+    }
+}
+
+machine round_i32(
+    val: f64
+) -> i32 {
+    let shifted: f64 = match val >= 0.0 {
+        true -> val + 0.5,
+        false -> val - 0.5
+    };
+    let n: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(shifted);
+    let clamped: i64 = n as - |numeric_policy|::Saturating;
+    clamp_i32_from_i64(clamped)
+}
+
+// 12-gon exact integer cosine * 1000 for angle index j in 0..11.
+machine cos12_milli(
+    j: u64
+) -> i64 {
+    transition j % 12u64 {
+        0u64 -> 1000i64,
+        1u64 -> 866i64,
+        2u64 -> 500i64,
+        3u64 -> 0i64,
+        4u64 -> -500i64,
+        5u64 -> -866i64,
+        6u64 -> -1000i64,
+        7u64 -> -866i64,
+        8u64 -> -500i64,
+        9u64 -> 0i64,
+        10u64 -> 500i64,
+        _ -> 866i64
+    }
+}
+
+// 12-gon exact integer sine * 1000 for angle index j in 0..11.
+machine sin12_milli(
+    j: u64
+) -> i64 {
+    transition j % 12u64 {
+        0u64 -> 0i64,
+        1u64 -> 500i64,
+        2u64 -> 866i64,
+        3u64 -> 1000i64,
+        4u64 -> 866i64,
+        5u64 -> 500i64,
+        6u64 -> 0i64,
+        7u64 -> -500i64,
+        8u64 -> -866i64,
+        9u64 -> -1000i64,
+        10u64 -> -866i64,
+        _ -> -500i64
+    }
+}
+
+// Append an outward-wound closed Box (8 verts, 12 tris) into `out`.
+public machine append_box(
+    b: |solid|::Box,
+    out: @mutable TriMesh
+) -> bool8 {
+    let ok: bool8 = |solid|::valid_box(b) && !out.overflow;
+    match ok {
+        true -> {
+            let x0: i32 = b.x;
+            let y0: i32 = b.y;
+            let z0: i32 = b.z;
+            let x1: i32 = b.x +| b.sx;
+            let y1: i32 = b.y +| b.sy;
+            let z1: i32 = b.z +| b.sz;
+            let v0: u32 = push_vert(out, x0, y0, z0);
+            let v1: u32 = push_vert(out, x1, y0, z0);
+            let v2: u32 = push_vert(out, x1, y1, z0);
+            let v3: u32 = push_vert(out, x0, y1, z0);
+            let v4: u32 = push_vert(out, x0, y0, z1);
+            let v5: u32 = push_vert(out, x1, y0, z1);
+            let v6: u32 = push_vert(out, x1, y1, z1);
+            let v7: u32 = push_vert(out, x0, y1, z1);
+            // -Z bottom
+            _ = push_tri(out, v0, v3, v2);
+            _ = push_tri(out, v0, v2, v1);
+            // +Z top
+            _ = push_tri(out, v4, v5, v6);
+            _ = push_tri(out, v4, v6, v7);
+            // -Y back
+            _ = push_tri(out, v0, v1, v5);
+            _ = push_tri(out, v0, v5, v4);
+            // +Y front
+            _ = push_tri(out, v3, v7, v6);
+            _ = push_tri(out, v3, v6, v2);
+            // -X left
+            _ = push_tri(out, v0, v4, v7);
+            _ = push_tri(out, v0, v7, v3);
+            // +X right
+            _ = push_tri(out, v1, v2, v6);
+            _ = push_tri(out, v1, v6, v5);
+        },
+        false -> {}
+    };
+    ok && !out.overflow
+}
+
+public machine mesh_box(
+    b: |solid|::Box,
+    out: @mutable TriMesh
+) -> bool8 {
+    reset_mesh(out);
+    append_box(b, out)
+}
+
+// Append a watertight outward-wound 12-sided Boss (hollow annular tube when
+// hole_r > 0, or solid cylinder when hole_r == 0) resting at z0..z1.
+machine append_boss(
+    boss: |sketch|::Boss,
+    z0: i32,
+    out: @mutable TriMesh
+) -> bool8 {
+    let z1: i32 = z0 +| boss.height;
+    let ok: bool8 = |sketch|::valid_boss(boss) && !out.overflow;
+    transition {
+        !ok -> false,
+        boss.hole_r == 0 -> append_solid_boss(boss, z0, z1, out),
+        _ -> append_hollow_boss(boss, z0, z1, out)
+    }
+
+    machine emit_ring12(
+        cx: i32,
+        cy: i32,
+        r: i32,
+        z: i32,
+        out: @mutable TriMesh,
+        j: u64
+    )
+        requires j <= BOSS_SIDES
+        terminates by BOSS_SIDES - j
+    {
+        match j < BOSS_SIDES {
+            true -> {
+                let dx: i32 = clamp_i32_from_i64(((r as i64) *| cos12_milli(j)) / 1000i64);
+                let dy: i32 = clamp_i32_from_i64(((r as i64) *| sin12_milli(j)) / 1000i64);
+                _ = push_vert(out, cx +| dx, cy +| dy, z);
+            },
+            false -> {}
+        };
+        transition j == BOSS_SIDES {
+            true -> {},
+            false -> emit_ring12(cx, cy, r, z, out, j + 1u64)
+        }
+    }
+
+    machine append_solid_boss(
+        boss: |sketch|::Boss,
+        z0: i32,
+        z1: i32,
+        out: @mutable TriMesh
+    ) -> bool8 {
+        let bc: u32 = push_vert(out, boss.cx, boss.cy, z0);
+        let tc: u32 = push_vert(out, boss.cx, boss.cy, z1);
+        let bot_base: u32 = out.vcount;
+        emit_ring12(boss.cx, boss.cy, boss.outer_r, z0, out, 0u64);
+        let top_base: u32 = out.vcount;
+        emit_ring12(boss.cx, boss.cy, boss.outer_r, z1, out, 0u64);
+        emit_solid_tris(bc, tc, bot_base, top_base, out, 0u64);
+        !out.overflow
+    }
+
+    machine emit_solid_tris(
+        bc: u32,
+        tc: u32,
+        bot_base: u32,
+        top_base: u32,
+        out: @mutable TriMesh,
+        j: u64
+    )
+        requires j <= BOSS_SIDES
+        terminates by BOSS_SIDES - j
+    {
+        match j < BOSS_SIDES {
+            true -> {
+                let k: u64 = (j + 1u64) % BOSS_SIDES;
+                let bj: u32 = bot_base +| (j as u32);
+                let bk: u32 = bot_base +| (k as u32);
+                let tj: u32 = top_base +| (j as u32);
+                let tk: u32 = top_base +| (k as u32);
+                _ = push_tri(out, bc, bk, bj);
+                _ = push_tri(out, tc, tj, tk);
+                _ = push_tri(out, bj, bk, tk);
+                _ = push_tri(out, bj, tk, tj);
+            },
+            false -> {}
+        };
+        transition j == BOSS_SIDES {
+            true -> {},
+            false -> emit_solid_tris(bc, tc, bot_base, top_base, out, j + 1u64)
+        }
+    }
+
+    machine append_hollow_boss(
+        boss: |sketch|::Boss,
+        z0: i32,
+        z1: i32,
+        out: @mutable TriMesh
+    ) -> bool8 {
+        let ob: u32 = out.vcount;
+        emit_ring12(boss.cx, boss.cy, boss.outer_r, z0, out, 0u64);
+        let ot: u32 = out.vcount;
+        emit_ring12(boss.cx, boss.cy, boss.outer_r, z1, out, 0u64);
+        let ib: u32 = out.vcount;
+        emit_ring12(boss.cx, boss.cy, boss.hole_r, z0, out, 0u64);
+        let it: u32 = out.vcount;
+        emit_ring12(boss.cx, boss.cy, boss.hole_r, z1, out, 0u64);
+        emit_hollow_tris(ob, ot, ib, it, out, 0u64);
+        !out.overflow
+    }
+
+    machine emit_hollow_tris(
+        ob: u32,
+        ot: u32,
+        ib: u32,
+        it: u32,
+        out: @mutable TriMesh,
+        j: u64
+    )
+        requires j <= BOSS_SIDES
+        terminates by BOSS_SIDES - j
+    {
+        match j < BOSS_SIDES {
+            true -> {
+                let k: u64 = (j + 1u64) % BOSS_SIDES;
+                let ju: u32 = j as u32;
+                let ku: u32 = k as u32;
+                let obj: u32 = ob +| ju;
+                let obk: u32 = ob +| ku;
+                let otj: u32 = ot +| ju;
+                let otk: u32 = ot +| ku;
+                let ibj: u32 = ib +| ju;
+                let ibk: u32 = ib +| ku;
+                let itj: u32 = it +| ju;
+                let itk: u32 = it +| ku;
+                // Outer wall (outward)
+                _ = push_tri(out, obj, obk, otk);
+                _ = push_tri(out, obj, otk, otj);
+                // Inner wall (inward toward hole axis)
+                _ = push_tri(out, ibj, itk, ibk);
+                _ = push_tri(out, ibj, itj, itk);
+                // Top annulus (+Z)
+                _ = push_tri(out, otj, otk, itk);
+                _ = push_tri(out, otj, itk, itj);
+                // Bottom annulus (-Z)
+                _ = push_tri(out, obj, ibk, obk);
+                _ = push_tri(out, obj, ibj, ibk);
+            },
+            false -> {}
+        };
+        transition j == BOSS_SIDES {
+            true -> {},
+            false -> emit_hollow_tris(ob, ot, ib, it, out, j + 1u64)
+        }
+    }
+}
+
+// Append a watertight, outward-wound Extrusion (ear-clipped top & bottom caps,
+// vertical side walls, and any attached screw bosses) into `out`.
+public machine append_extrusion(
+    ext: @|sketch|::Extrusion,
+    out: @mutable TriMesh
+) -> bool8 {
+    let valid: bool8 = |sketch|::valid_extrusion(ext) && !out.overflow;
+    mutable tri_buf: [u32; 96];
+    let n: u64 = ext.profile.count as u64;
+    let t_cnt: u32 = match valid {
+        true -> |sketch|::triangulate_profile(@ext.profile, @mutable tri_buf),
+        false -> 0u32
+    };
+    let ok: bool8 = valid && n >= 3u64 && n <= 32u64 && (t_cnt as u64) + 2u64 == n;
+    match ok {
+        true -> {
+            let z0: i32 = ext.z_base;
+            let z1: i32 = ext.z_base +| ext.height;
+            let bot_base: u32 = out.vcount;
+            emit_profile_ring(@ext.profile, n, z0, out, 0u64);
+            let top_base: u32 = out.vcount;
+            emit_profile_ring(@ext.profile, n, z1, out, 0u64);
+            emit_caps(@tri_buf, t_cnt as u64, bot_base, top_base, out, 0u64);
+            emit_sides(n, bot_base, top_base, out, 0u64);
+            let b_cnt: u64 = ext.boss_count as u64;
+            match b_cnt <= 8u64 {
+                true -> emit_bosses(ext, b_cnt, z1, out, 0u64),
+                false -> {
+                    out.overflow = true;
+                }
+            };
+        },
+        false -> {}
+    };
+    ok && !out.overflow
+
+    machine emit_profile_ring(
+        p: @|sketch|::Profile2D,
+        n: u64,
+        z: i32,
+        out: @mutable TriMesh,
+        i: u64
+    )
+        requires n <= 32u64
+        requires i <= n
+        terminates by n - i
+    {
+        match i < n {
+            true -> {
+                let pt: |sketch|::Point2D = p.points[i];
+                _ = push_vert(out, pt.x, pt.y, z);
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> emit_profile_ring(p, n, z, out, i + 1u64)
+        }
+    }
+
+    machine emit_caps(
+        tri_buf: @[u32; 96],
+        t_cnt: u64,
+        bot_base: u32,
+        top_base: u32,
+        out: @mutable TriMesh,
+        i: u64
+    )
+        requires t_cnt <= 30u64
+        requires i <= t_cnt
+        terminates by t_cnt - i
+    {
+        match i < t_cnt {
+            true -> {
+                let base: u64 = i * 3u64;
+                let a: u32 = tri_buf[base];
+                let b: u32 = tri_buf[base + 1u64];
+                let c: u32 = tri_buf[base + 2u64];
+                // Top cap (+Z, CCW)
+                _ = push_tri(out, top_base +| a, top_base +| b, top_base +| c);
+                // Bottom cap (-Z, CW from above)
+                _ = push_tri(out, bot_base +| a, bot_base +| c, bot_base +| b);
+            },
+            false -> {}
+        };
+        transition i == t_cnt {
+            true -> {},
+            false -> emit_caps(tri_buf, t_cnt, bot_base, top_base, out, i + 1u64)
+        }
+    }
+
+    machine emit_sides(
+        n: u64,
+        bot_base: u32,
+        top_base: u32,
+        out: @mutable TriMesh,
+        i: u64
+    )
+        requires n >= 3u64 && n <= 32u64
+        requires i <= n
+        terminates by n - i
+    {
+        match i < n {
+            true -> {
+                let j: u64 = match i + 1u64 == n {
+                    true -> 0u64,
+                    false -> i + 1u64
+                };
+                let bi: u32 = bot_base +| (i as u32);
+                let bj: u32 = bot_base +| (j as u32);
+                let ti: u32 = top_base +| (i as u32);
+                let tj: u32 = top_base +| (j as u32);
+                _ = push_tri(out, bi, bj, tj);
+                _ = push_tri(out, bi, tj, ti);
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> emit_sides(n, bot_base, top_base, out, i + 1u64)
+        }
+    }
+
+    machine emit_bosses(
+        ext: @|sketch|::Extrusion,
+        count: u64,
+        z1: i32,
+        out: @mutable TriMesh,
+        i: u64
+    )
+        requires count <= 8u64
+        requires i <= count
+        terminates by count - i
+    {
+        match i < count {
+            true -> {
+                _ = append_boss(ext.bosses[i], z1, out);
+            },
+            false -> {}
+        };
+        transition i == count {
+            true -> {},
+            false -> emit_bosses(ext, count, z1, out, i + 1u64)
+        }
+    }
+}
+
+public machine mesh_extrusion(
+    ext: @|sketch|::Extrusion,
+    out: @mutable TriMesh
+) -> bool8 {
+    reset_mesh(out);
+    append_extrusion(ext, out)
+}
+
+// Append an outward-wound closed Cylinder along AXIS_X, AXIS_Y, or AXIS_Z.
+public machine append_cylinder(
+    cyl: |solid|::Cylinder,
+    sides: u32,
+    out: @mutable TriMesh
+) -> bool8 {
+    let ok: bool8 = |solid|::valid_cylinder(cyl) && sides >= 3u32 && sides <= 128u32 && !out.overflow;
+    match ok {
+        true -> {
+            let s: u64 = sides as u64;
+            let bc: u32 = push_vert(out, cyl.cx, cyl.cy, cyl.cz);
+            let tc: u32 = match cyl.axis {
+                0u32 -> push_vert(out, cyl.cx +| cyl.height, cyl.cy, cyl.cz),
+                1u32 -> push_vert(out, cyl.cx, cyl.cy +| cyl.height, cyl.cz),
+                _ -> push_vert(out, cyl.cx, cyl.cy, cyl.cz +| cyl.height)
+            };
+            let bot_base: u32 = out.vcount;
+            emit_cyl_ring(cyl, s, 0, out, 0u64);
+            let top_base: u32 = out.vcount;
+            emit_cyl_ring(cyl, s, cyl.height, out, 0u64);
+            emit_cyl_tris(bc, tc, bot_base, top_base, s, out, 0u64);
+        },
+        false -> {}
+    };
+    ok && !out.overflow
+
+    machine emit_cyl_ring(
+        cyl: |solid|::Cylinder,
+        sides: u64,
+        axial: i32,
+        out: @mutable TriMesh,
+        j: u64
+    )
+        requires sides >= 3u64 && sides <= 128u64
+        requires j <= sides
+        terminates by sides - j
+    {
+        match j < sides {
+            true -> {
+                let jf: f64 = |floats|::F64::from_u64(j);
+                let sf: f64 = |floats|::F64::from_u64(sides);
+                let angle: f64 = (jf * TAU) / sf;
+                let rf: f64 = |floats|::F64::from_i32(cyl.radius);
+                let du: i32 = round_i32(rf * |math|::cos(angle));
+                let dv: i32 = round_i32(rf * |math|::sin(angle));
+                // Right-handed (u, v, w) frame per axis:
+                // AXIS_X: u=+Y, v=+Z, w=+X
+                // AXIS_Y: u=+Z, v=+X, w=+Y
+                // AXIS_Z: u=+X, v=+Y, w=+Z
+                match cyl.axis {
+                    0u32 -> {
+                        _ = push_vert(out, cyl.cx +| axial, cyl.cy +| du, cyl.cz +| dv);
+                    },
+                    1u32 -> {
+                        _ = push_vert(out, cyl.cx +| dv, cyl.cy +| axial, cyl.cz +| du);
+                    },
+                    _ -> {
+                        _ = push_vert(out, cyl.cx +| du, cyl.cy +| dv, cyl.cz +| axial);
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition j == sides {
+            true -> {},
+            false -> emit_cyl_ring(cyl, sides, axial, out, j + 1u64)
+        }
+    }
+
+    machine emit_cyl_tris(
+        bc: u32,
+        tc: u32,
+        bot_base: u32,
+        top_base: u32,
+        sides: u64,
+        out: @mutable TriMesh,
+        j: u64
+    )
+        requires sides >= 3u64 && sides <= 128u64
+        requires j <= sides
+        terminates by sides - j
+    {
+        match j < sides {
+            true -> {
+                let k: u64 = (j + 1u64) % sides;
+                let bj: u32 = bot_base +| (j as u32);
+                let bk: u32 = bot_base +| (k as u32);
+                let tj: u32 = top_base +| (j as u32);
+                let tk: u32 = top_base +| (k as u32);
+                _ = push_tri(out, bc, bk, bj);
+                _ = push_tri(out, tc, tj, tk);
+                _ = push_tri(out, bj, bk, tk);
+                _ = push_tri(out, bj, tk, tj);
+            },
+            false -> {}
+        };
+        transition j == sides {
+            true -> {},
+            false -> emit_cyl_tris(bc, tc, bot_base, top_base, sides, out, j + 1u64)
+        }
+    }
+}
+
+public machine mesh_cylinder(
+    cyl: |solid|::Cylinder,
+    sides: u32,
+    out: @mutable TriMesh
+) -> bool8 {
+    reset_mesh(out);
+    append_cylinder(cyl, sides, out)
+}
+
+// Signed enclosed volume in thousandths of a cubic millimetre (mm^3 * 1000).
+// Positive for outward-wound closed meshes; 0 for invalid/empty meshes.
+public machine mesh_volume_mm3_x1000(
+    m: @TriMesh
+) -> i64 {
+    let ok: bool8 = !m.overflow && m.vcount >= 4u32 && m.tcount >= 4u32 && m.vcount <= MAX_MESH_VERTS && m.tcount <= MAX_MESH_TRIS;
+    let orig: Vec3Um = m.verts[0];
+    transition !ok {
+        true -> 0i64,
+        false -> accum(m, orig, m.vcount as u64, m.tcount as u64, 0u64, 0i64, 0i64)
+    }
+
+    machine accum(
+        m: @TriMesh,
+        orig: Vec3Um,
+        vc: u64,
+        tc: u64,
+        i: u64,
+        sum_q: i64,
+        sum_r: i64
+    ) -> i64
+        requires vc <= 512u64 && tc <= 1024u64
+        requires i <= tc
+        terminates by tc - i
+    {
+        let next_pair: [i64; 2] = match i < tc {
+            true -> {
+                let t: Tri = m.tris[i];
+                let i0: u64 = t.v0 as u64;
+                let i1: u64 = t.v1 as u64;
+                let i2: u64 = t.v2 as u64;
+                match i0 < vc && i1 < vc && i2 < vc {
+                    true -> {
+                        let p0: Vec3Um = m.verts[i0];
+                        let p1: Vec3Um = m.verts[i1];
+                        let p2: Vec3Um = m.verts[i2];
+                        let ax: i64 = (p0.x as i64) -| (orig.x as i64);
+                        let ay: i64 = (p0.y as i64) -| (orig.y as i64);
+                        let az: i64 = (p0.z as i64) -| (orig.z as i64);
+                        let bx: i64 = (p1.x as i64) -| (orig.x as i64);
+                        let by: i64 = (p1.y as i64) -| (orig.y as i64);
+                        let bz: i64 = (p1.z as i64) -| (orig.z as i64);
+                        let cx: i64 = (p2.x as i64) -| (orig.x as i64);
+                        let cy: i64 = (p2.y as i64) -| (orig.y as i64);
+                        let cz: i64 = (p2.z as i64) -| (orig.z as i64);
+                        let kx: i64 = (by *| cz) -| (bz *| cy);
+                        let ky: i64 = (bz *| cx) -| (bx *| cz);
+                        let kz: i64 = (bx *| cy) -| (by *| cx);
+                        let det: i64 = (ax *| kx) +| (ay *| ky) +| (az *| kz);
+                        let nq: i64 = sum_q +| (det / VOL_DIVISOR);
+                        let nr: i64 = sum_r +| (det % VOL_DIVISOR);
+                        let carry: i64 = nr / VOL_DIVISOR;
+                        [nq +| carry, nr % VOL_DIVISOR]
+                    },
+                    false -> [sum_q, sum_r]
+                }
+            },
+            false -> [sum_q, sum_r]
+        };
+        let round_adj: i64 = match sum_r >= VOL_HALF {
+            true -> 1i64,
+            false ->
+                match sum_r <= (0i64 -| VOL_HALF) {
+                    true -> -1i64,
+                    false -> 0i64
+                }
+        };
+        transition i == tc {
+            true -> sum_q +| round_adj,
+            false -> accum(m, orig, vc, tc, i + 1u64, next_pair[0], next_pair[1])
+        }
+    }
+}
+
+// Verify that `m` is a strictly closed 2-manifold triangle mesh:
+// - Every triangle has 3 valid distinct vertex indices
+// - Every directed half-edge (a, b) appears at most once
+// - Every directed half-edge (a, b) has an exact opposite twin (b, a).
+public machine mesh_is_manifold_closed(
+    m: @TriMesh
+) -> bool8 {
+    let basic: bool8 = !m.overflow && m.vcount >= 4u32 && m.tcount >= 4u32 && m.vcount <= MAX_MESH_VERTS && m.tcount <= MAX_MESH_TRIS;
+    let res: bool8 = match basic {
+        false -> false,
+        true -> {
+            mutable keys: [u32; 8192];
+            let vc: u32 = m.vcount;
+            let tc: u64 = m.tcount as u64;
+            let pass1: bool8 = insert_all(m, vc, tc, @mutable keys, 0u64);
+            match pass1 {
+                true -> check_twins(m, tc, @keys, 0u64),
+                false -> false
+            }
+        }
+    };
+    res
+
+    machine edge_key(
+        a: u32,
+        b: u32
+    ) -> u32 {
+        ((a & 0xffffu32) *| 65536u32) | (b & 0xffffu32)
+    }
+
+    machine edge_slot(
+        a: u32,
+        b: u32
+    ) -> u64
+        ensures result < HASH_SIZE
+    {
+        (((a as u64) *| 2654435761u64) ^ ((b as u64) *| 40503u64)) % HASH_SIZE
+    }
+
+    machine insert_edge(
+        keys: @mutable [u32; 8192],
+        a: u32,
+        b: u32
+    ) -> bool8 {
+        let key: u32 = edge_key(a, b);
+        let start: u64 = edge_slot(a, b);
+        probe_insert(keys, key, start, 0u64)
+    }
+
+    machine probe_insert(
+        keys: @mutable [u32; 8192],
+        key: u32,
+        slot: u64,
+        steps: u64
+    ) -> bool8
+        requires slot < HASH_SIZE
+        requires steps <= HASH_SIZE
+        terminates by HASH_SIZE - steps
+    {
+        let full: bool8 = steps == HASH_SIZE;
+        let cur: u32 = match full {
+            true -> 0u32,
+            false -> keys[slot]
+        };
+        let empty: bool8 = !full && cur == 0u32;
+        let dup: bool8 = !full && cur == key;
+        match empty {
+            true -> {
+                keys[slot] = key;
+            },
+            false -> {}
+        };
+        let next_slot: u64 = (slot + 1u64) % HASH_SIZE;
+        transition {
+            empty -> true,
+            dup || full -> false,
+            _ -> probe_insert(keys, key, next_slot, steps + 1u64)
+        }
+    }
+
+    machine has_edge(
+        keys: @[u32; 8192],
+        a: u32,
+        b: u32
+    ) -> bool8 {
+        let key: u32 = edge_key(a, b);
+        let start: u64 = edge_slot(a, b);
+        probe_find(keys, key, start, 0u64)
+    }
+
+    machine probe_find(
+        keys: @[u32; 8192],
+        key: u32,
+        slot: u64,
+        steps: u64
+    ) -> bool8
+        requires slot < HASH_SIZE
+        requires steps <= HASH_SIZE
+        terminates by HASH_SIZE - steps
+    {
+        let full: bool8 = steps == HASH_SIZE;
+        let cur: u32 = match full {
+            true -> 0u32,
+            false -> keys[slot]
+        };
+        let found: bool8 = !full && cur == key;
+        let miss: bool8 = full || cur == 0u32;
+        let next_slot: u64 = (slot + 1u64) % HASH_SIZE;
+        transition {
+            found -> true,
+            miss -> false,
+            _ -> probe_find(keys, key, next_slot, steps + 1u64)
+        }
+    }
+
+    machine insert_all(
+        m: @TriMesh,
+        vc: u32,
+        tc: u64,
+        keys: @mutable [u32; 8192],
+        i: u64
+    ) -> bool8
+        requires tc <= 1024u64
+        requires i <= tc
+        terminates by tc - i
+    {
+        let ok: bool8 = match i < tc {
+            true -> {
+                let t: Tri = m.tris[i];
+                let idx_ok: bool8 = t.v0 < vc && t.v1 < vc && t.v2 < vc && t.v0 != t.v1 && t.v1 != t.v2 && t.v2 != t.v0;
+                match idx_ok {
+                    true -> insert_edge(keys, t.v0, t.v1) && insert_edge(keys, t.v1, t.v2) && insert_edge(keys, t.v2, t.v0),
+                    false -> false
+                }
+            },
+            false -> true
+        };
+        transition {
+            i == tc -> true,
+            !ok -> false,
+            _ -> insert_all(m, vc, tc, keys, i + 1u64)
+        }
+    }
+
+    machine check_twins(
+        m: @TriMesh,
+        tc: u64,
+        keys: @[u32; 8192],
+        i: u64
+    ) -> bool8
+        requires tc <= 1024u64
+        requires i <= tc
+        terminates by tc - i
+    {
+        let ok: bool8 = match i < tc {
+            true -> {
+                let t: Tri = m.tris[i];
+                has_edge(keys, t.v1, t.v0) && has_edge(keys, t.v2, t.v1) && has_edge(keys, t.v0, t.v2)
+            },
+            false -> true
+        };
+        transition {
+            i == tc -> true,
+            !ok -> false,
+            _ -> check_twins(m, tc, keys, i + 1u64)
+        }
+    }
+}

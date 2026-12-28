@@ -1,0 +1,1064 @@
+// Unified Wave 1C Triangle-Mesh PBR + Kinematics 3D Scene Builder for the
+// Fabrica Flashlight.
+//
+// Features:
+//   - Smooth revolved anodized brushed-metal barrel, cap & head bezel derived
+//     from |housing|::design(gap) (matching 3MF export)
+//   - Parent-child mat4 kinematics (|kin|::PartJoint -> |mp|::PartMatrix[64]):
+//       * PART_SWITCH (6) is parented to PART_PCB (5) so it rides automatically
+//         with PCB explode offsets while applying live click press travel (-Y)
+//       * PART_CELL_A (2) & PART_CELL_B (3) hide via PART_STATE_HIDDEN when
+//         absent and physically rotate 180 deg via rot_y_rad = PI when reversed
+//       * PART_LED (7) toggles real-time glow via PART_STATE_EMISSIVE
+//   - 3D Textured PCB (MAT_PCB_TEXTURED) baked live from |layouts|::flashlight_pcb()
+//     + live net_high_mask via |pcb_tex|::bake_pcb_texture (256x256 RGBA8)
+//   - Real-time directional cast shadows (HAS_SHADOWS) + 4x MSAA Retina support
+//   - Swept 3D helical coil spring (|loft|::append_coil_spring) & JEDEC SMD parts
+//
+// World coordinates: 1.0 world unit = 10 mm (1 cm = 10,000 um).
+// Axial flashlight axis runs along X (tail at -X, head/lamp at +X), Y up, Z front.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {geometry}/loft.omg;
+use {fabrica_pcb}/board.omg as pcb;
+use {fabrica_pcb}/packages.omg as pkg;
+use {fabrica_rendering}/math3d.omg as m3;
+use {fabrica_rendering}/mesh_packet.omg as mp;
+use {fabrica_rendering}/mesh_render.omg as mren;
+use {fabrica_rendering}/mesh_scene.omg as ms;
+use {fabrica_rendering}/pcb_texture.omg as pcb_tex;
+use {fabrica_rendering}/primitives.omg as prim;
+use {viewport}/camera.omg;
+use device_v2.omg as dev;
+use housing.omg;
+
+// Stable part IDs matching samples/flashlight/inventory.
+public const PART_HOUSING: u32 = 1u32;
+public const PART_CELL_A: u32 = 2u32;
+public const PART_CELL_B: u32 = 3u32;
+public const PART_CONTACTS: u32 = 4u32;
+public const PART_PCB: u32 = 5u32;
+public const PART_SWITCH: u32 = 6u32;
+public const PART_LED: u32 = 7u32;
+
+// Static mesh & 3D PCB texture capacities (zero heap allocation).
+public const MAX_VERTS: u64 = 8192u64;
+public const MAX_OPAQUE_IDX: u64 = 20480u64;
+public const MAX_XRAY_IDX: u64 = 12288u64;
+public const MAX_TRANS_IDX: u64 = 4096u64;
+public const MAX_GPU_IDX: u64 = 36864u64;
+public const PCB_TEX_W: u32 = 256u32;
+public const PCB_TEX_H: u32 = 256u32;
+public const PCB_TEX_BYTES: u64 = 262144u64;
+
+const PI_F64: f64 = 3.14159265358979323846;
+const TAU_F64: f64 = 6.28318530717958647692;
+
+// Exact axial anchor points in world cm (1 cm = 10,000 um).
+const X_BARREL_BASE: f64 = -7.0;
+const X_PCB_ORIGIN: f64 = 4.15;
+const PCB_Z_BACK: f64 = -0.16;
+const PCB_Z_FRONT: f64 = 0.0;
+
+// Exact AA battery cell dimensions (14.5 mm diameter x 50.5 mm length).
+const AA_RADIUS_UM: i32 = 7250;
+const AA_LENGTH_UM: i32 = 50500;
+const AA_NUB_LEN_UM: i32 = 1200;
+const AA_NUB_RADIUS_UM: i32 = 2600;
+const AA_LENGTH_CM: f64 = 5.05;
+
+// Physical surface colors.
+const COLOR_HOUSING: u32 = 0x3a4a5cu32;
+const COLOR_CAP: u32 = 0x435568u32;
+const COLOR_ACCENT_ORANGE: u32 = 0xf6771cu32;
+const COLOR_SWITCH_CAP: u32 = 0xff8a24u32;
+const COLOR_CELL_GOLD: u32 = 0xf4ae34u32;
+const COLOR_CELL_BAND: u32 = 0x1e2632u32;
+const COLOR_GOLD_ENIG: u32 = 0xd4af37u32;
+const COLOR_SILVER: u32 = 0xc5ccd4u32;
+const COLOR_SPRING_STEEL: u32 = 0xb8c2ccu32;
+const COLOR_PIN1_MARK: u32 = 0x9aa4b0u32;
+const COLOR_LENS_BASE: u32 = 0x9c9274u32;
+
+public data SceneOptions [copy] {
+    cutaway: bool8;
+    explode: f64;
+    xray: bool8;
+    selected_part_id: u32;
+}
+
+public data MeshBundle {
+    scene: |ms|::MeshScene;
+    uniforms: |mp|::MeshUniforms;
+    verts: [|mp|::MeshVertex; 8192];
+    opaque_idx: [u32; 20480];
+    xray_idx: [u32; 12288];
+    trans_idx: [u32; 4096];
+    gpu_indices: [u32; 36864];
+    pcb_tex: [u8; 262144];
+    mesh_gen: u32;
+    pcb_tex_gen: u32;
+    last_gap_um: i32;
+    last_net_mask: u64;
+    cell_a_mid_x: f64;
+    cell_b_mid_x: f64;
+}
+
+public machine default_options(
+) -> SceneOptions {
+    SceneOptions {
+        cutaway: true,
+        explode: 0.0,
+        xray: false,
+        selected_part_id: PART_PCB
+    }
+}
+
+machine f32_of(
+    v: f64
+) -> f32 {
+    |floats|::F32::from_f64(v)
+}
+
+machine um_to_cm(
+    um: i32
+) -> f64 {
+    |floats|::F64::from_i32(um) * 0.0001
+}
+
+machine cm_to_um(
+    cm: f64
+) -> i32 {
+    |loft|::cm_to_um(f32_of(cm))
+}
+
+machine pcb_x_um(
+    x_um: i32
+) -> i32 {
+    41500 +| x_um
+}
+
+machine pcb_y_um(
+    y_um: i32,
+    board_h_um: i32
+) -> i32 {
+    y_um -| (board_h_um / 2)
+}
+
+machine push_tri_bucket(
+    b: @mutable MeshBundle,
+    bucket: u32,
+    i0: u32,
+    i1: u32,
+    i2: u32
+) {
+    match bucket {
+        0u32 -> {
+            let c: u64 = b.scene.opaque_icount as u64;
+            match !b.scene.overflow && c <= b.opaque_idx.length - 3u64 {
+                true -> {
+                    b.opaque_idx[c] = i0;
+                    b.opaque_idx[c + 1u64] = i1;
+                    b.opaque_idx[c + 2u64] = i2;
+                    b.scene.opaque_icount = b.scene.opaque_icount +| 3u32;
+                },
+                false -> {
+                    b.scene.overflow = true;
+                }
+            };
+        },
+        1u32 -> {
+            let c: u64 = b.scene.xray_icount as u64;
+            match !b.scene.overflow && c <= b.xray_idx.length - 3u64 {
+                true -> {
+                    b.xray_idx[c] = i0;
+                    b.xray_idx[c + 1u64] = i1;
+                    b.xray_idx[c + 2u64] = i2;
+                    b.scene.xray_icount = b.scene.xray_icount +| 3u32;
+                },
+                false -> {
+                    b.scene.overflow = true;
+                }
+            };
+        },
+        _ -> {
+            let c: u64 = b.scene.trans_icount as u64;
+            match !b.scene.overflow && c <= b.trans_idx.length - 3u64 {
+                true -> {
+                    b.trans_idx[c] = i0;
+                    b.trans_idx[c + 1u64] = i1;
+                    b.trans_idx[c + 2u64] = i2;
+                    b.scene.trans_icount = b.scene.trans_icount +| 3u32;
+                },
+                false -> {
+                    b.scene.overflow = true;
+                }
+            };
+        }
+    };
+}
+
+// Revolved axisymmetric frustum/tube shell along AXIS_X with smooth radial
+// normals and annular front/back end caps. Supports both hollow tubes (r_in > 0)
+// and solid frustums (r_in == 0).
+machine append_x_frustum(
+    b: @mutable MeshBundle,
+    x0: f64,
+    x1: f64,
+    ri0: f64,
+    ro0: f64,
+    ri1: f64,
+    ro1: f64,
+    sides: u32,
+    part_id: u32,
+    rgb24: u32,
+    mat_flags: u32
+) -> bool8 {
+    let s: u64 = sides as u64;
+    let valid: bool8 = !b.scene.overflow && x1 > x0 && ro0 > ri0 && ro1 > ri1 && s >= 6u64 && s <= 64u64;
+    match valid {
+        true -> {
+            let color: u32 = |mp|::pack_rgb_hex(rgb24, 255u8);
+            let meta: u32 = |mp|::pack_meta(part_id, mat_flags, 0u32);
+            let bucket: u32 = |ms|::classify_bucket(mat_flags, 255u8);
+
+            // Outer wall slope normal.
+            let dx: f64 = x1 - x0;
+            let dro: f64 = ro0 - ro1;
+            let olen: f64 = |math|::sqrt_f64(dx * dx + dro * dro);
+            let onx: f64 = match olen > 0.000001 {
+                true -> dro / olen,
+                false -> 0.0
+            };
+            let onr: f64 = match olen > 0.000001 {
+                true -> dx / olen,
+                false -> 1.0
+            };
+
+            let o0_base: u32 = b.scene.vcount;
+            emit_ring(b, x0, ro0, onx, onr, color, meta, s, 0u64);
+            let o1_base: u32 = b.scene.vcount;
+            emit_ring(b, x1, ro1, onx, onr, color, meta, s, 0u64);
+            connect_rings(b, o0_base, o1_base, s, bucket, false, 0u64);
+
+            // Inner wall (if hollow).
+            match ri0 > 0.001 || ri1 > 0.001 {
+                true -> {
+                    let dri: f64 = ri1 - ri0;
+                    let ilen: f64 = |math|::sqrt_f64(dx * dx + dri * dri);
+                    let inx: f64 = match ilen > 0.000001 {
+                        true -> dri / ilen,
+                        false -> 0.0
+                    };
+                    let inr: f64 = match ilen > 0.000001 {
+                        true -> (0.0 - dx) / ilen,
+                        false -> -1.0
+                    };
+                    let i0_base: u32 = b.scene.vcount;
+                    emit_ring(b, x0, ri0, inx, inr, color, meta, s, 0u64);
+                    let i1_base: u32 = b.scene.vcount;
+                    emit_ring(b, x1, ri1, inx, inr, color, meta, s, 0u64);
+                    connect_rings(b, i0_base, i1_base, s, bucket, true, 0u64);
+                    // Annular caps at x0 (-X) and x1 (+X).
+                    let c0_in: u32 = b.scene.vcount;
+                    emit_ring(b, x0, ri0, -1.0, 0.0, color, meta, s, 0u64);
+                    let c0_out: u32 = b.scene.vcount;
+                    emit_ring(b, x0, ro0, -1.0, 0.0, color, meta, s, 0u64);
+                    connect_rings(b, c0_in, c0_out, s, bucket, false, 0u64);
+
+                    let c1_in: u32 = b.scene.vcount;
+                    emit_ring(b, x1, ri1, 1.0, 0.0, color, meta, s, 0u64);
+                    let c1_out: u32 = b.scene.vcount;
+                    emit_ring(b, x1, ro1, 1.0, 0.0, color, meta, s, 0u64);
+                    connect_rings(b, c1_in, c1_out, s, bucket, true, 0u64);
+                },
+                false -> {
+                    emit_disc(b, x0, ro0, -1.0, color, meta, s, bucket, false);
+                    emit_disc(b, x1, ro1, 1.0, color, meta, s, bucket, true);
+                }
+            };
+        },
+        false -> {}
+    };
+    valid && !b.scene.overflow
+
+    machine emit_ring(
+        b: @mutable MeshBundle,
+        x: f64,
+        rad: f64,
+        nx: f64,
+        nr: f64,
+        color: u32,
+        meta: u32,
+        s: u64,
+        j: u64
+    )
+        requires j <= s
+        terminates by s - j
+    {
+        match j < s {
+            true -> {
+                let ang: f64 = (|floats|::F64::from_u64(j) * TAU_F64) / |floats|::F64::from_u64(s);
+                let ca: f64 = |math|::cos(ang);
+                let sa: f64 = |math|::sin(ang);
+                let u: f64 = |floats|::F64::from_u64(j) / |floats|::F64::from_u64(s);
+                _ = |ms|::push_vertex(
+                    @mutable b.scene,
+                    @mutable b.verts[..],
+                    f32_of(x),
+                    f32_of(rad * ca),
+                    f32_of(rad * sa),
+                    f32_of(nx),
+                    f32_of(nr * ca),
+                    f32_of(nr * sa),
+                    f32_of(u),
+                    f32_of(0.5),
+                    color,
+                    meta
+                );
+            },
+            false -> {}
+        };
+        transition j == s {
+            true -> {},
+            false -> emit_ring(b, x, rad, nx, nr, color, meta, s, j + 1u64)
+        }
+    }
+
+    machine connect_rings(
+        b: @mutable MeshBundle,
+        r0: u32,
+        r1: u32,
+        s: u64,
+        bucket: u32,
+        flip: bool8,
+        j: u64
+    )
+        requires s <= 64u64 && j <= s
+        terminates by s - j
+    {
+        match j < s {
+            true -> {
+                let jn: u64 = match j + 1u64 == s {
+                    true -> 0u64,
+                    false -> j + 1u64
+                };
+                let a: u32 = r0 +| (j as u32);
+                let c: u32 = r0 +| (jn as u32);
+                let d: u32 = r1 +| (j as u32);
+                let e: u32 = r1 +| (jn as u32);
+                match flip {
+                    false -> {
+                        push_tri_bucket(b, bucket, a, e, d);
+                        push_tri_bucket(b, bucket, a, c, e);
+                    },
+                    true -> {
+                        push_tri_bucket(b, bucket, a, d, e);
+                        push_tri_bucket(b, bucket, a, e, c);
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition j == s {
+            true -> {},
+            false -> connect_rings(b, r0, r1, s, bucket, flip, j + 1u64)
+        }
+    }
+
+    machine emit_disc(
+        b: @mutable MeshBundle,
+        x: f64,
+        rad: f64,
+        nx: f64,
+        color: u32,
+        meta: u32,
+        s: u64,
+        bucket: u32,
+        pos_x: bool8
+    )
+        requires s <= 64u64
+    {
+        let center: u32 = |ms|::push_vertex(
+            @mutable b.scene,
+            @mutable b.verts[..],
+            f32_of(x),
+            0.0f32,
+            0.0f32,
+            f32_of(nx),
+            0.0f32,
+            0.0f32,
+            0.5f32,
+            0.5f32,
+            color,
+            meta
+        );
+        let ring_base: u32 = b.scene.vcount;
+        emit_ring(b, x, rad, nx, 0.0, color, meta, s, 0u64);
+        fan(b, center, ring_base, s, bucket, pos_x, 0u64);
+
+        machine fan(
+            b: @mutable MeshBundle,
+            center: u32,
+            base: u32,
+            s: u64,
+            bucket: u32,
+            pos_x: bool8,
+            j: u64
+        )
+            requires s <= 64u64 && j <= s
+            terminates by s - j
+        {
+            match j < s {
+                true -> {
+                    let jn: u64 = match j + 1u64 == s {
+                        true -> 0u64,
+                        false -> j + 1u64
+                    };
+                    let v0: u32 = base +| (j as u32);
+                    let v1: u32 = base +| (jn as u32);
+                    match pos_x {
+                        true -> push_tri_bucket(b, bucket, center, v0, v1),
+                        false -> push_tri_bucket(b, bucket, center, v1, v0)
+                    };
+                },
+                false -> {}
+            };
+            transition j == s {
+                true -> {},
+                false -> fan(b, center, base, s, bucket, pos_x, j + 1u64)
+            }
+        }
+    }
+}
+
+machine append_x_tube(
+    b: @mutable MeshBundle,
+    x0: f64,
+    x1: f64,
+    r_in: f64,
+    r_out: f64,
+    sides: u32,
+    part_id: u32,
+    rgb24: u32,
+    mat_flags: u32
+) -> bool8 {
+    append_x_frustum(b, x0, x1, r_in, r_out, r_in, r_out, sides, part_id, rgb24, mat_flags)
+}
+
+// Add a 3D textured PCB surface quad on +Z or -Z with MAT_PCB_TEXTURED.
+machine append_pcb_textured_quad(
+    b: @mutable MeshBundle,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    z: f64,
+    top_face: bool8,
+    part_id: u32
+) -> bool8 {
+    let col: u32 = |mp|::pack_rgba(255u8, 255u8, 255u8, 255u8);
+    let meta: u32 = |mp|::pack_meta(part_id, |prim|::MAT_PCB_TEXTURED, 0u32);
+    let nz: f32 = match top_face {
+        true -> 1.0f32,
+        false -> -1.0f32
+    };
+    let i0: u32 = |ms|::push_vertex(@mutable b.scene, @mutable b.verts[..], f32_of(x0), f32_of(y0), f32_of(z), 0.0f32, 0.0f32, nz, 0.0f32, 1.0f32, col, meta);
+    let i1: u32 = |ms|::push_vertex(@mutable b.scene, @mutable b.verts[..], f32_of(x1), f32_of(y0), f32_of(z), 0.0f32, 0.0f32, nz, 1.0f32, 1.0f32, col, meta);
+    let i2: u32 = |ms|::push_vertex(@mutable b.scene, @mutable b.verts[..], f32_of(x1), f32_of(y1), f32_of(z), 0.0f32, 0.0f32, nz, 1.0f32, 0.0f32, col, meta);
+    let i3: u32 = |ms|::push_vertex(@mutable b.scene, @mutable b.verts[..], f32_of(x0), f32_of(y1), f32_of(z), 0.0f32, 0.0f32, nz, 0.0f32, 0.0f32, col, meta);
+    match top_face {
+        true -> {
+            push_tri_bucket(b, 0u32, i0, i1, i2);
+            push_tri_bucket(b, 0u32, i0, i2, i3);
+        },
+        false -> {
+            push_tri_bucket(b, 0u32, i0, i2, i1);
+            push_tri_bucket(b, 0u32, i0, i3, i2);
+        }
+    };
+    !b.scene.overflow
+}
+
+machine append_beveled_um(
+    b: @mutable MeshBundle,
+    cx_um: i32,
+    cy_um: i32,
+    cz_um: i32,
+    sx_um: i32,
+    sy_um: i32,
+    sz_um: i32,
+    bevel_um: i32,
+    part_id: u32,
+    rgb24: u32,
+    mat_flags: u32
+) -> bool8 {
+    |ms|::add_beveled_box(
+        @mutable b.scene,
+        @mutable b.verts[..],
+        @mutable b.opaque_idx[..],
+        @mutable b.xray_idx[..],
+        @mutable b.trans_idx[..],
+        cx_um,
+        cy_um,
+        cz_um,
+        sx_um,
+        sy_um,
+        sz_um,
+        bevel_um,
+        part_id,
+        rgb24,
+        255u8,
+        mat_flags,
+        0u32
+    )
+}
+
+machine append_cyl_um(
+    b: @mutable MeshBundle,
+    cx_um: i32,
+    cy_um: i32,
+    cz_um: i32,
+    rad_um: i32,
+    h_um: i32,
+    axis: u32,
+    sides: u32,
+    part_id: u32,
+    rgb24: u32,
+    mat_flags: u32
+) -> bool8 {
+    mutable lv: [|loft|::LoftVertex; 256];
+    mutable li: [u32; 512];
+    mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+    |loft|::append_cylinder_mesh(cx_um, cy_um, cz_um, rad_um, h_um, axis, sides, true, true, @mutable lv[..], @mutable li[..], @mutable cur) && |ms|::append_loft_mesh(
+        @mutable b.scene,
+        @mutable b.verts[..],
+        @mutable b.opaque_idx[..],
+        @mutable b.xray_idx[..],
+        @mutable b.trans_idx[..],
+        @lv[..],
+        cur.vcount,
+        @li[..],
+        cur.icount,
+        part_id,
+        rgb24,
+        255u8,
+        mat_flags,
+        0u32
+    )
+}
+
+machine append_aa_cell_mesh(
+    b: @mutable MeshBundle,
+    x_start_um: i32,
+    part_id: u32
+) -> bool8 {
+    let body_len: i32 = AA_LENGTH_UM -| AA_NUB_LEN_UM;
+    let ok0: bool8 = append_cyl_um(b, x_start_um, 0, 0, AA_RADIUS_UM, body_len, |prim|::AXIS_X, 20u32, part_id, COLOR_CELL_GOLD, |prim|::MAT_ABS_PLASTIC);
+    let ok1: bool8 = append_cyl_um(
+        b,
+        x_start_um +| body_len -| 11500,
+        0,
+        0,
+        AA_RADIUS_UM +| 80,
+        11500,
+        |prim|::AXIS_X,
+        20u32,
+        part_id,
+        COLOR_CELL_BAND,
+        |prim|::MAT_ABS_PLASTIC
+    );
+    let ok2: bool8 = append_cyl_um(b, x_start_um, 0, 0, AA_RADIUS_UM +| 60, 1400, |prim|::AXIS_X, 20u32, part_id, COLOR_SILVER, |prim|::MAT_BRUSHED_METAL);
+    let ok3: bool8 = append_cyl_um(
+        b,
+        x_start_um +| body_len,
+        0,
+        0,
+        AA_NUB_RADIUS_UM,
+        AA_NUB_LEN_UM,
+        |prim|::AXIS_X,
+        16u32,
+        part_id,
+        COLOR_SILVER,
+        |prim|::MAT_BRUSHED_METAL
+    );
+    ok0 && ok1 && ok2 && ok3
+}
+
+machine append_pcb_footprints_mesh(
+    b: @mutable MeshBundle,
+    board: @|pcb|::Board,
+    i: u64
+) -> bool8
+    terminates by board.footprints.length -| i
+{
+    let count: u64 = board.footprint_count as u64;
+    let active: bool8 = i < count && i < board.footprints.length;
+    let ok: bool8 = match active {
+        false -> true,
+        true -> {
+            let fp: |pcb|::Footprint = board.footprints[i];
+            let spec: |pkg|::PackageSpec = |pkg|::package_for_footprint(@fp);
+            let cx: i32 = pcb_x_um(fp.x_um);
+            let cy: i32 = pcb_y_um(fp.y_um, board.outline.height_um);
+            let bw: i32 = spec.body_w_um;
+            let bh: i32 = spec.body_h_um;
+            let bz: i32 = spec.body_z_um;
+            let z_surf: i32 = 180;
+            let cz: i32 = z_surf +| spec.standoff_z_um +| (bz / 2);
+
+            let body_mat: u32 = match {
+                spec.is_emissive -> |prim|::MAT_GLASS,
+                spec.is_gold_enig -> |prim|::MAT_GOLD_ENIG,
+                spec.has_metal_shield -> |prim|::MAT_BRUSHED_METAL,
+                fp.kind == |pcb|::IC_SOIC || fp.kind == |pcb|::IC_QFP || fp.kind == |pcb|::RESISTOR_SMD -> |prim|::MAT_EPOXY_IC,
+                _ -> |prim|::MAT_ABS_PLASTIC
+            };
+            let ok_body: bool8 = append_beveled_um(b, cx, cy, cz, bw, bh, bz, 120, fp.part_id, spec.body_color, body_mat);
+            let ok_dot: bool8 = match spec.has_pin1_dot && !spec.is_emissive {
+                true ->
+                    append_cyl_um(
+                        b,
+                        cx -| (bw *| 3) / 10,
+                        cy -| (bh *| 3) / 10,
+                        z_surf +| spec.standoff_z_um +| bz,
+                        320,
+                        120,
+                        |prim|::AXIS_Z,
+                        10u32,
+                        fp.part_id,
+                        COLOR_PIN1_MARK,
+                        |prim|::MAT_MATTE
+                    ),
+                false -> true
+            };
+            let ok_sw: bool8 = match fp.kind == |pcb|::TACTILE_SWITCH {
+                false -> true,
+                true -> {
+                    let top_z: i32 = z_surf +| spec.standoff_z_um +| bz;
+                    let ok_sh: bool8 = append_beveled_um(b, cx, cy, top_z +| 500, 3400, 3400, 1000, 150, PART_SWITCH, COLOR_SILVER, |prim|::MAT_BRUSHED_METAL);
+                    let ok_pl: bool8 = append_cyl_um(
+                        b,
+                        cx,
+                        cy,
+                        top_z +| 1000,
+                        1300,
+                        1400,
+                        |prim|::AXIS_Z,
+                        14u32,
+                        PART_SWITCH,
+                        COLOR_SWITCH_CAP,
+                        |prim|::MAT_ABS_PLASTIC
+                    );
+                    // Side-push vibrant orange actuator protruding out +Y through head housing.
+                    let ok_ext: bool8 = append_cyl_um(
+                        b,
+                        cx,
+                        6400,
+                        0,
+                        2800,
+                        8600,
+                        |prim|::AXIS_Y,
+                        16u32,
+                        PART_SWITCH,
+                        COLOR_ACCENT_ORANGE,
+                        |prim|::MAT_ABS_PLASTIC
+                    );
+                    ok_sh && ok_pl && ok_ext
+                }
+            };
+            ok_body && ok_dot && ok_sw
+        }
+    };
+    transition {
+        !active -> true,
+        ok -> append_pcb_footprints_mesh(b, board, i + 1u64),
+        _ -> false
+    }
+}
+
+machine pack_gpu_indices(
+    b: @mutable MeshBundle
+) {
+    let raw_oc: u64 = b.scene.opaque_icount as u64;
+    let raw_xc: u64 = b.scene.xray_icount as u64;
+    let raw_tc: u64 = b.scene.trans_icount as u64;
+    let oc: u64 = match raw_oc <= b.opaque_idx.length {
+        true -> raw_oc,
+        false -> b.opaque_idx.length
+    };
+    let xc: u64 = match raw_xc <= b.xray_idx.length {
+        true -> raw_xc,
+        false -> b.xray_idx.length
+    };
+    let tc: u64 = match raw_tc <= b.trans_idx.length {
+        true -> raw_tc,
+        false -> b.trans_idx.length
+    };
+    copy_idx(@b.opaque_idx[..], oc, @mutable b.gpu_indices[..], 0u64, 0u64);
+    copy_idx(@b.xray_idx[..], xc, @mutable b.gpu_indices[..], oc, 0u64);
+    copy_idx(@b.trans_idx[..], tc, @mutable b.gpu_indices[..], oc +| xc, 0u64);
+
+    machine copy_idx(
+        src: @[u32],
+        count: u64,
+        dst: @mutable [u32],
+        dst_off: u64,
+        i: u64
+    )
+        requires count <= src.length && i <= count
+        terminates by count - i
+    {
+        match i < count {
+            true -> {
+                let d: u64 = dst_off +| i;
+                match d < dst.length {
+                    true -> {
+                        dst[d] = src[i];
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == count {
+            true -> {},
+            false -> copy_idx(src, count, dst, dst_off, i + 1u64)
+        }
+    }
+}
+
+// Build complete static triangle-mesh geometry for the flashlight into `b`.
+public machine build_mesh(
+    b: @mutable MeshBundle,
+    housing: @|housing|::Housing,
+    board: @|pcb|::Board
+) -> bool8 {
+    |ms|::init_scene(@mutable b.scene);
+    |ms|::set_background(@mutable b.scene, 0x161f2bu32, 0x0b1018u32);
+    |ms|::set_shadows_enabled(@mutable b.scene, true);
+    |ms|::set_has_pcb_texture(@mutable b.scene, true);
+
+    let shell_mat: u32 = |prim|::MAT_BRUSHED_METAL | |prim|::MAT_CUTAWAY | |prim|::MAT_XRAY;
+    let accent_mat: u32 = |prim|::MAT_ABS_PLASTIC | |prim|::MAT_CUTAWAY | |prim|::MAT_XRAY;
+
+    // 1. Machined anodized barrel & mating cap from |housing|::design(gap).
+    let barrel_h: f64 = um_to_cm(housing.barrel.height);
+    let barrel_seat: f64 = um_to_cm(housing.barrel.seat);
+    let barrel_hole: f64 = um_to_cm(housing.barrel.hole);
+    let barrel_bore: f64 = um_to_cm(housing.barrel.bore);
+    let r_base: f64 = um_to_cm(housing.barrel.base_radius);
+    let r_rim: f64 = um_to_cm(housing.barrel.rim_radius);
+    let t0: f64 = um_to_cm(housing.barrel.taper_start);
+    let t1: f64 = um_to_cm(housing.barrel.taper_end);
+    let barrel_rim_x: f64 = X_BARREL_BASE + barrel_h;
+
+    let ok_b0: bool8 = append_x_tube(b, X_BARREL_BASE, X_BARREL_BASE + barrel_seat, barrel_hole, r_base, 28u32, PART_HOUSING, COLOR_HOUSING, shell_mat);
+    let ok_b1: bool8 = append_x_tube(b, X_BARREL_BASE + barrel_seat, X_BARREL_BASE + t0, barrel_bore, r_base, 28u32, PART_HOUSING, COLOR_HOUSING, shell_mat);
+    let ok_b2: bool8 = append_x_frustum(
+        b,
+        X_BARREL_BASE + t0,
+        X_BARREL_BASE + t1,
+        barrel_bore,
+        r_base,
+        barrel_bore,
+        r_rim,
+        28u32,
+        PART_HOUSING,
+        COLOR_HOUSING,
+        shell_mat
+    );
+    let ok_b3: bool8 = append_x_tube(b, X_BARREL_BASE + t1, barrel_rim_x, barrel_bore, r_rim, 28u32, PART_HOUSING, COLOR_HOUSING, shell_mat);
+
+    let cap_h: f64 = um_to_cm(housing.cap.height);
+    let cap_seat: f64 = um_to_cm(housing.cap.seat);
+    let cap_sleeve: f64 = cap_h - cap_seat;
+    let ok_c0: bool8 = append_x_tube(
+        b,
+        barrel_rim_x - cap_sleeve,
+        barrel_rim_x,
+        um_to_cm(housing.cap.bore),
+        um_to_cm(housing.cap.rim_radius),
+        28u32,
+        PART_HOUSING,
+        COLOR_CAP,
+        shell_mat
+    );
+    let ok_c1: bool8 = append_x_tube(
+        b,
+        barrel_rim_x,
+        barrel_rim_x + cap_seat,
+        um_to_cm(housing.cap.hole),
+        um_to_cm(housing.cap.base_radius),
+        28u32,
+        PART_HOUSING,
+        COLOR_CAP,
+        shell_mat
+    );
+
+    // 2. Forward head housing, flared reflector bezel & orange ABS collar.
+    let pcb_w: f64 = um_to_cm(board.outline.width_um);
+    let pcb_h: f64 = um_to_cm(board.outline.height_um);
+    let head_x0: f64 = X_PCB_ORIGIN - 0.12;
+    let head_x1: f64 = X_PCB_ORIGIN + pcb_w + 0.15;
+    let head_x2: f64 = head_x1 + 0.90;
+    let head_x3: f64 = head_x2 + 0.28;
+    let ok_h0: bool8 = append_x_tube(b, head_x0, head_x1, 1.04, 1.28, 28u32, PART_HOUSING, COLOR_HOUSING, shell_mat);
+    let ok_h1: bool8 = append_x_frustum(b, head_x1, head_x2, 1.04, 1.28, 1.38, 1.62, 28u32, PART_HOUSING, COLOR_HOUSING, shell_mat);
+    let ok_h2: bool8 = append_x_tube(b, head_x2, head_x3, 1.38, 1.62, 28u32, PART_HOUSING, COLOR_ACCENT_ORANGE, accent_mat);
+
+    // 3. Tail contact plate, real 3D swept helical coil spring & inter-cell ENIG contacts.
+    let spring_x_um: i32 = cm_to_um(X_BARREL_BASE + barrel_seat);
+    let ok_p0: bool8 = append_cyl_um(b, spring_x_um, 0, 0, 6200, 600, |prim|::AXIS_X, 18u32, PART_CONTACTS, COLOR_SILVER, |prim|::MAT_BRUSHED_METAL);
+    mutable sp_v: [|loft|::LoftVertex; 512];
+    mutable sp_i: [u32; 2048];
+    mutable sp_c: |loft|::MeshCursor = |loft|::empty_cursor();
+    let ok_sp_gen: bool8 = |loft|::append_coil_spring(
+        spring_x_um +| 600,
+        0,
+        0,
+        3600,
+        320,
+        2200,
+        45u32,
+        |prim|::AXIS_X,
+        8u32,
+        6u32,
+        @mutable sp_v[..],
+        @mutable sp_i[..],
+        @mutable sp_c
+    );
+    let ok_sp: bool8 = ok_sp_gen && |ms|::append_loft_mesh(
+        @mutable b.scene,
+        @mutable b.verts[..],
+        @mutable b.opaque_idx[..],
+        @mutable b.xray_idx[..],
+        @mutable b.trans_idx[..],
+        @sp_v[..],
+        sp_c.vcount,
+        @sp_i[..],
+        sp_c.icount,
+        PART_CONTACTS,
+        COLOR_SPRING_STEEL,
+        255u8,
+        |prim|::MAT_BRUSHED_METAL,
+        0u32
+    );
+
+    let rear_x_um: i32 = spring_x_um +| 3000;
+    let mid_x_um: i32 = rear_x_um +| AA_LENGTH_UM;
+    let front_x_um: i32 = mid_x_um +| 1000;
+    let term_x_um: i32 = front_x_um +| AA_LENGTH_UM;
+    b.cell_a_mid_x = um_to_cm(rear_x_um) + AA_LENGTH_CM * 0.5;
+    b.cell_b_mid_x = um_to_cm(front_x_um) + AA_LENGTH_CM * 0.5;
+
+    let ok_p1: bool8 = append_cyl_um(b, mid_x_um, 0, 0, 4800, 800, |prim|::AXIS_X, 16u32, PART_CONTACTS, COLOR_GOLD_ENIG, |prim|::MAT_GOLD_ENIG);
+    let ok_p2: bool8 = append_cyl_um(b, term_x_um, 0, 0, 5600, 1000, |prim|::AXIS_X, 16u32, PART_CONTACTS, COLOR_GOLD_ENIG, |prim|::MAT_GOLD_ENIG);
+
+    // 4. 2x AA cells (PART_CELL_A, PART_CELL_B).
+    let ok_ca: bool8 = append_aa_cell_mesh(b, rear_x_um, PART_CELL_A);
+    let ok_cb: bool8 = append_aa_cell_mesh(b, front_x_um, PART_CELL_B);
+
+    // 5. Real 24 mm x 16 mm x 1.6 mm 2-layer PCB with 3D MAT_PCB_TEXTURED surface + JEDEC parts.
+    let pcb_cx_um: i32 = pcb_x_um(board.outline.width_um / 2);
+    let ok_pcb_box: bool8 = append_beveled_um(
+        b,
+        pcb_cx_um,
+        0,
+        -800,
+        board.outline.width_um,
+        board.outline.height_um,
+        board.outline.thickness_um,
+        120,
+        PART_PCB,
+        board.outline.solder_mask_color,
+        |prim|::MAT_PCB_MASK
+    );
+    let ok_tex_top: bool8 = append_pcb_textured_quad(b, X_PCB_ORIGIN, 0.0 - pcb_h * 0.5, X_PCB_ORIGIN + pcb_w, pcb_h * 0.5, PCB_Z_FRONT + 0.004, true, PART_PCB);
+    let ok_tex_bot: bool8 = append_pcb_textured_quad(b, X_PCB_ORIGIN, 0.0 - pcb_h * 0.5, X_PCB_ORIGIN + pcb_w, pcb_h * 0.5, PCB_Z_BACK - 0.004, false, PART_PCB);
+    let ok_fps: bool8 = append_pcb_footprints_mesh(b, board, 0u64);
+
+    // 6. Parabolic brushed-metal reflector & optical LED emitter/lens (PART_LED).
+    let ok_refl: bool8 = append_x_frustum(
+        b,
+        head_x1 + 0.05,
+        head_x2,
+        0.38,
+        0.96,
+        1.28,
+        1.37,
+        24u32,
+        PART_LED,
+        COLOR_SILVER,
+        |prim|::MAT_BRUSHED_METAL | |prim|::MAT_CUTAWAY
+    );
+    let ok_emit: bool8 = append_x_tube(b, head_x1, head_x1 + 0.24, 0.0, 0.38, 18u32, PART_LED, COLOR_LENS_BASE, |prim|::MAT_ABS_PLASTIC);
+    let ok_lens: bool8 = append_x_tube(b, head_x2 - 0.04, head_x2 + 0.14, 0.0, 1.36, 24u32, PART_LED, COLOR_LENS_BASE, |prim|::MAT_ABS_PLASTIC);
+
+    // 7. Configure parent-child kinematic explode & parent graph!
+    //    PART_SWITCH (6) is parented to PART_PCB (5) so it inherits PCB explode automatically.
+    |ms|::set_part_explode(@mutable b.scene, PART_HOUSING, -1.2, 0.0, 0.0);
+    |ms|::set_part_explode(@mutable b.scene, PART_CONTACTS, -0.6, 0.0, 0.0);
+    |ms|::set_part_explode(@mutable b.scene, PART_CELL_A, -0.9, 0.0, 0.0);
+    |ms|::set_part_explode(@mutable b.scene, PART_CELL_B, 0.2, 0.0, 0.0);
+    |ms|::set_part_explode(@mutable b.scene, PART_PCB, 1.8, 0.0, 0.0);
+    |ms|::set_part_parent(@mutable b.scene, PART_SWITCH, PART_PCB as u8);
+    |ms|::set_part_explode(@mutable b.scene, PART_LED, 3.4, 0.0, 0.0);
+
+    pack_gpu_indices(b);
+    b.mesh_gen = b.mesh_gen +% 1u32;
+    ok_b0 && ok_b1 && ok_b2 && ok_b3 && ok_c0 && ok_c1 && ok_h0 && ok_h1 && ok_h2 && ok_p0 && ok_sp && ok_p1 && ok_p2 && ok_ca && ok_cb && ok_pcb_box
+        && ok_tex_top && ok_tex_bot && ok_fps && ok_refl && ok_emit && ok_lens && !b.scene.overflow
+}
+
+// Synchronize live device state (cells, switch press, LED glow, net-activated
+// 3D PCB texture, cutaway, explode, x-ray, selection) into `b`.
+public machine sync_state(
+    b: @mutable MeshBundle,
+    device: @|dev|::Flashlight,
+    board: @|pcb|::Board,
+    opts: SceneOptions
+) -> bool8 {
+    let need_mesh: bool8 = b.mesh_gen == 0u32 || b.last_gap_um != device.housing_gap_um;
+    let mesh_ok: bool8 = match need_mesh {
+        true -> {
+            let built: bool8 = build_mesh(b, @device.housing, board);
+            b.last_gap_um = device.housing_gap_um;
+            built
+        },
+        false -> true
+    };
+
+    let cur: |dev|::HistoryStep = |dev|::active_step(device);
+    let net_mask: u64 = |dev|::step_net_high_mask(@cur);
+    let need_tex: bool8 = b.pcb_tex_gen == 0u32 || b.last_net_mask != net_mask;
+    let tex_ok: bool8 = match need_tex {
+        true -> {
+            let baked: bool8 = |pcb_tex|::bake_pcb_texture(board, true, net_mask, @mutable b.pcb_tex[..], PCB_TEX_W, PCB_TEX_H);
+            b.last_net_mask = net_mask;
+            b.pcb_tex_gen = b.pcb_tex_gen +% 1u32;
+            baked
+        },
+        false -> true
+    };
+
+    |ms|::set_cutaway(@mutable b.scene, opts.cutaway, |prim|::AXIS_Z, 0.0, true);
+    |ms|::set_xray(@mutable b.scene, opts.xray, 0.24);
+    |ms|::set_selection(@mutable b.scene, opts.selected_part_id, 0u32);
+    |ms|::set_shadows_enabled(@mutable b.scene, true);
+    |ms|::set_has_pcb_texture(@mutable b.scene, true);
+
+    // Cell A kinematics: hidden if absent, rotated 180 deg around pivot_x if reversed.
+    let ca_flags: u32 = match cur.rear == |dev|::CELL_ABSENT {
+        true -> |mp|::PART_STATE_HIDDEN,
+        false -> 0u32
+    };
+    let ca_rot_y: f64 = match cur.rear == |dev|::CELL_REVERSED {
+        true -> PI_F64,
+        false -> 0.0
+    };
+    |ms|::set_part_pose(@mutable b.scene, PART_CELL_A, 0.0, 0.0, 0.0, b.cell_a_mid_x, 0.0, 0.0, 0.0, ca_rot_y, 0.0, ca_flags);
+
+    // Cell B kinematics: hidden if absent, rotated 180 deg around pivot_x if reversed.
+    let cb_flags: u32 = match cur.front == |dev|::CELL_ABSENT {
+        true -> |mp|::PART_STATE_HIDDEN,
+        false -> 0u32
+    };
+    let cb_rot_y: f64 = match cur.front == |dev|::CELL_REVERSED {
+        true -> PI_F64,
+        false -> 0.0
+    };
+    |ms|::set_part_pose(@mutable b.scene, PART_CELL_B, 0.0, 0.0, 0.0, b.cell_b_mid_x, 0.0, 0.0, 0.0, cb_rot_y, 0.0, cb_flags);
+
+    // Switch kinematics (child of PART_PCB): presses inward along -Y when closed.
+    let sw_ty: f64 = match cur.closed {
+        true -> -0.10,
+        false -> 0.0
+    };
+    |ms|::set_part_joint(@mutable b.scene, PART_SWITCH, PART_PCB as u8, 0.0, sw_ty, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u32);
+
+    // LED kinematics: dynamic glow via PART_STATE_EMISSIVE when led_brightness > 0.
+    let led_flags: u32 = match cur.led_brightness > 0u32 {
+        true -> |mp|::PART_STATE_EMISSIVE,
+        false -> 0u32
+    };
+    |ms|::set_part_flags(@mutable b.scene, PART_LED, led_flags);
+
+    // Resolve complete parent-child mat4 hierarchy into b.scene.part_mats[0..64].
+    |ms|::set_explode(@mutable b.scene, opts.explode);
+    mesh_ok && tex_ok
+}
+
+// Compute live world-space bounding box of `part_id` (0 = full scene) after
+// parent-child PartMatrix kinematics. Hidden parts return an invalid/empty box.
+public machine part_bounds(
+    b: @MeshBundle,
+    part_id: u32
+) -> |m3|::Bounds {
+    let vc: u64 = b.scene.vcount as u64;
+    let lim: u64 = match vc <= b.verts.length {
+        true -> vc,
+        false -> b.verts.length
+    };
+    scan(b, part_id, lim, 0u64, |m3|::bounds_empty())
+
+    machine scan(
+        b: @MeshBundle,
+        target: u32,
+        lim: u64,
+        i: u64,
+        acc: |m3|::Bounds
+    ) -> |m3|::Bounds
+        requires lim <= b.verts.length && i <= lim
+        terminates by lim - i
+    {
+        let next: |m3|::Bounds = match i < lim {
+            true -> {
+                let v: |mp|::MeshVertex = b.verts[i];
+                let pid: u32 = |mp|::meta_part_id(v.meta);
+                let match_p: bool8 = target == 0u32 || pid == target;
+                match match_p {
+                    false -> acc,
+                    true -> {
+                        let xf: |mren|::XformVert = |mren|::transform_vertex(@b.scene, @v);
+                        match (xf.state_flags & |mp|::PART_STATE_HIDDEN) != 0u32 {
+                            true -> acc,
+                            false -> |m3|::bounds_include(acc, xf.p.x, xf.p.y, xf.p.z, xf.p.x, xf.p.y, xf.p.z)
+                        }
+                    }
+                }
+            },
+            false -> acc
+        };
+        transition i == lim {
+            true -> acc,
+            false -> scan(b, target, lim, i + 1u64, next)
+        }
+    }
+}
+
+public machine default_camera(
+    b: @MeshBundle,
+    width: u32,
+    height: u32
+) -> |camera|::Pose {
+    |m3|::default_pose(b.scene.bounds, width, height, -0.22, -0.18)
+}
+
+public machine focus_part(
+    b: @MeshBundle,
+    pose: |camera|::Pose,
+    part_id: u32,
+    width: u32,
+    height: u32
+) -> |camera|::Pose {
+    let pb: |m3|::Bounds = match part_id == 0u32 {
+        true -> b.scene.bounds,
+        false -> part_bounds(b, part_id)
+    };
+    let target: |m3|::Bounds = match |m3|::bounds_valid(pb) {
+        true -> pb,
+        false -> b.scene.bounds
+    };
+    |m3|::focus_bounds(pose, target, width, height, false)
+}

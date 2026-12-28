@@ -1,0 +1,316 @@
+// Pure-Omega RS-274X Gerber and Excellon NC Drill self-verifier.
+// Parses emitted Gerber and Excellon byte streams with zero heap allocation
+// to audit syntax, format directives, Gerber X2 FileFunction tags, apertures,
+// draws (D01), flashes (D03), copper pour regions (G36/G37), and EOF markers.
+use {omega}/language/core/collections/slice.omg;
+
+public const GERBER_OK: u32 = 0u32;
+public const GERBER_ERR_EMPTY: u32 = 1u32;
+public const GERBER_ERR_NO_FORMAT: u32 = 2u32;
+public const GERBER_ERR_NO_UNITS: u32 = 3u32;
+public const GERBER_ERR_NO_EOF: u32 = 4u32;
+public const GERBER_ERR_UNCLOSED_REGION: u32 = 5u32;
+public const GERBER_ERR_EMPTY_CONTENT: u32 = 6u32;
+public const GERBER_ERR_UNBALANCED_PARAM: u32 = 7u32;
+
+public const DRILL_OK: u32 = 0u32;
+public const DRILL_ERR_EMPTY: u32 = 1u32;
+public const DRILL_ERR_NO_HEADER: u32 = 2u32;
+public const DRILL_ERR_NO_METRIC: u32 = 3u32;
+public const DRILL_ERR_NO_EOF: u32 = 4u32;
+public const DRILL_ERR_NO_TOOLS: u32 = 5u32;
+
+public data GerberAudit [copy] {
+    valid: bool8;
+    has_format: bool8;
+    has_units_mm: bool8;
+    has_file_function: bool8;
+    has_eof: bool8;
+    aperture_count: u32;
+    draw_count: u32;
+    flash_count: u32;
+    region_count: u32;
+    error_code: u32;
+}
+
+public data DrillAudit [copy] {
+    valid: bool8;
+    has_header: bool8;
+    has_metric: bool8;
+    has_eof: bool8;
+    tool_count: u32;
+    hit_count: u32;
+    error_code: u32;
+}
+
+machine starts_with(
+    line: @[u8],
+    prefix: @[u8]
+) -> bool8 {
+    transition line.length >= prefix.length {
+        true -> |slice|::bytes_equal(@line[..prefix.length], prefix),
+        false -> false
+    }
+}
+
+machine ends_with(
+    line: @[u8],
+    suffix: @[u8]
+) -> bool8 {
+    transition line.length >= suffix.length {
+        true -> |slice|::bytes_equal(@line[(line.length - suffix.length)..], suffix),
+        false -> false
+    }
+}
+
+machine contains_sub(
+    haystack: @[u8],
+    needle: @[u8]
+) -> bool8 {
+    transition {
+        needle.length == 0 -> true,
+        needle.length > haystack.length -> false,
+        _ -> scan(haystack, needle, 0)
+    }
+
+    machine scan(
+        h: @[u8],
+        n: @[u8],
+        i: u64
+    ) -> bool8
+        requires n.length <= h.length
+        terminates by h.length -| i
+    {
+        let limit: u64 = h.length - n.length;
+        let hit: bool8 = match i <= limit {
+            true -> |slice|::bytes_equal(@h[i..(i + n.length)], n),
+            false -> false
+        };
+        transition {
+            hit -> true,
+            i >= limit -> false,
+            _ -> scan(h, n, i + 1)
+        }
+    }
+}
+
+machine find_newline(
+    bytes: @[u8],
+    pos: u64
+) -> u64
+    terminates by bytes.length -| pos
+{
+    let at_end: bool8 = pos >= bytes.length;
+    let is_nl: bool8 = !at_end && bytes[pos] == 10u8;
+    transition {
+        at_end || is_nl -> pos,
+        _ -> find_newline(bytes, pos + 1)
+    }
+}
+
+machine count_char(
+    bytes: @[u8],
+    ch: u8,
+    i: u64,
+    acc: u32
+) -> u32
+    terminates by bytes.length -| i
+{
+    let active: bool8 = i < bytes.length;
+    let next_acc: u32 = match active && bytes[i] == ch {
+        true -> acc +| 1u32,
+        false -> acc
+    };
+    transition active {
+        true -> count_char(bytes, ch, i + 1, next_acc),
+        false -> next_acc
+    }
+}
+
+data GerberScanState [copy] {
+    in_region: bool8;
+    region_error: bool8;
+}
+
+// Verify an RS-274X Gerber byte buffer for syntactic validity and geometric content.
+public machine verify_gerber(
+    bytes: @[u8]
+) -> GerberAudit {
+    mutable audit: GerberAudit;
+    mutable st: GerberScanState;
+    let pct_count: u32 = count_char(bytes, 37u8, 0, 0u32);
+    let pct_balanced: bool8 = (pct_count % 2u32) == 0u32;
+
+    scan_lines(bytes, 0, @mutable audit, @mutable st);
+
+    let has_content: bool8 = audit.draw_count > 0u32 || audit.flash_count > 0u32 || audit.region_count > 0u32;
+    let err: u32 = match {
+        bytes.length == 0 -> GERBER_ERR_EMPTY,
+        !pct_balanced -> GERBER_ERR_UNBALANCED_PARAM,
+        !audit.has_format -> GERBER_ERR_NO_FORMAT,
+        !audit.has_units_mm -> GERBER_ERR_NO_UNITS,
+        st.in_region || st.region_error -> GERBER_ERR_UNCLOSED_REGION,
+        !audit.has_eof -> GERBER_ERR_NO_EOF,
+        !has_content -> GERBER_ERR_EMPTY_CONTENT,
+        _ -> GERBER_OK
+    };
+    audit.error_code = err;
+    audit.valid = err == GERBER_OK;
+    audit
+
+    machine scan_lines(
+        buf: @[u8],
+        pos: u64,
+        audit: @mutable GerberAudit,
+        st: @mutable GerberScanState
+    )
+        terminates by buf.length -| pos
+    {
+        let active: bool8 = pos < buf.length;
+        let nl_raw: u64 = match active {
+            true -> find_newline(buf, pos),
+            false -> buf.length
+        };
+        let nl: u64 = match nl_raw >= pos && nl_raw <= buf.length {
+            true -> nl_raw,
+            false -> buf.length
+        };
+        let line_end: u64 = match nl > pos && nl <= buf.length && buf[nl - 1] == 13u8 {
+            true -> nl - 1,
+            false -> nl
+        };
+        match active && pos < line_end && line_end <= buf.length {
+            true -> {
+                let line: @[u8] = @buf[pos..line_end];
+                match {
+                    starts_with(line, "%FSLAX") && ends_with(line, "*%") -> {
+                        audit.has_format = true;
+                    },
+                    |slice|::bytes_equal(line, "%MOMM*%") -> {
+                        audit.has_units_mm = true;
+                    },
+                    starts_with(line, "%TF.FileFunction,") && ends_with(line, "*%") -> {
+                        audit.has_file_function = true;
+                    },
+                    starts_with(line, "%ADD") && ends_with(line, "*%") -> {
+                        audit.aperture_count = audit.aperture_count +| 1u32;
+                    },
+                    |slice|::bytes_equal(line, "G36*") -> {
+                        match st.in_region {
+                            true -> {
+                                st.region_error = true;
+                            },
+                            false -> {
+                                st.in_region = true;
+                            }
+                        };
+                    },
+                    |slice|::bytes_equal(line, "G37*") -> {
+                        match st.in_region {
+                            true -> {
+                                st.in_region = false;
+                                audit.region_count = audit.region_count +| 1u32;
+                            },
+                            false -> {
+                                st.region_error = true;
+                            }
+                        };
+                    },
+                    |slice|::bytes_equal(line, "M02*") -> {
+                        audit.has_eof = true;
+                    },
+                    ends_with(line, "D01*") -> {
+                        audit.draw_count = audit.draw_count +| 1u32;
+                    },
+                    ends_with(line, "D03*") -> {
+                        audit.flash_count = audit.flash_count +| 1u32;
+                    },
+                    _ -> {}
+                };
+            },
+            false -> {}
+        };
+        let next_pos: u64 = match nl < buf.length {
+            true -> nl + 1,
+            false -> buf.length
+        };
+        transition active {
+            true -> scan_lines(buf, next_pos, audit, st),
+            false -> {}
+        }
+    }
+}
+
+// Verify an Excellon NC drill (.drl) byte buffer for valid header, tools, hits, and EOF.
+public machine verify_drill(
+    bytes: @[u8]
+) -> DrillAudit {
+    mutable audit: DrillAudit;
+    scan_lines(bytes, 0, @mutable audit);
+
+    let err: u32 = match {
+        bytes.length == 0 -> DRILL_ERR_EMPTY,
+        !audit.has_header -> DRILL_ERR_NO_HEADER,
+        !audit.has_metric -> DRILL_ERR_NO_METRIC,
+        !audit.has_eof -> DRILL_ERR_NO_EOF,
+        audit.tool_count == 0u32 -> DRILL_ERR_NO_TOOLS,
+        _ -> DRILL_OK
+    };
+    audit.error_code = err;
+    audit.valid = err == DRILL_OK;
+    audit
+
+    machine scan_lines(
+        buf: @[u8],
+        pos: u64,
+        audit: @mutable DrillAudit
+    )
+        terminates by buf.length -| pos
+    {
+        let active: bool8 = pos < buf.length;
+        let nl_raw: u64 = match active {
+            true -> find_newline(buf, pos),
+            false -> buf.length
+        };
+        let nl: u64 = match nl_raw >= pos && nl_raw <= buf.length {
+            true -> nl_raw,
+            false -> buf.length
+        };
+        let line_end: u64 = match nl > pos && nl <= buf.length && buf[nl - 1] == 13u8 {
+            true -> nl - 1,
+            false -> nl
+        };
+        match active && pos < line_end && line_end <= buf.length {
+            true -> {
+                let line: @[u8] = @buf[pos..line_end];
+                match {
+                    |slice|::bytes_equal(line, "M48") -> {
+                        audit.has_header = true;
+                    },
+                    starts_with(line, "METRIC") -> {
+                        audit.has_metric = true;
+                    },
+                    |slice|::bytes_equal(line, "M30") -> {
+                        audit.has_eof = true;
+                    },
+                    line[0] == 84u8 && contains_sub(line, "C") -> {
+                        audit.tool_count = audit.tool_count +| 1u32;
+                    },
+                    line[0] == 88u8 && contains_sub(line, "Y") -> {
+                        audit.hit_count = audit.hit_count +| 1u32;
+                    },
+                    _ -> {}
+                };
+            },
+            false -> {}
+        };
+        let next_pos: u64 = match nl < buf.length {
+            true -> nl + 1,
+            false -> buf.length
+        };
+        transition active {
+            true -> scan_lines(buf, next_pos, audit),
+            false -> {}
+        }
+    }
+}

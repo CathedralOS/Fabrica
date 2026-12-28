@@ -1,0 +1,397 @@
+use {omega}/language/core/collections/slice.omg;
+use {viewport}/camera.omg;
+use {fabrica_rendering}/math3d.omg as m3;
+use {fabrica_rendering}/primitives.omg as prim;
+use {fabrica_rendering}/scene.omg as sc;
+use {fabrica_pcb}/board.omg as pcb;
+use {fabrica_pcb}/drc.omg;
+use {fabrica_pcb}/layouts.omg;
+use {geometry}/solid.omg;
+use {geometry}/fit.omg;
+use {electrical}/network.omg as net;
+use {fabrica_inspection}/catalog.omg;
+use png.omg;
+use json.omg;
+use report.omg as rep;
+use snapshot.omg as snap;
+
+public trait HeadlessTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+
+machine byte_at(
+    buf: @[u8],
+    idx: u64
+) -> u8 {
+    transition idx < buf.length {
+        true -> buf[idx],
+        false -> 0u8
+    }
+}
+
+machine read_be32(
+    buf: @[u8],
+    off: u64
+) -> u32 {
+    let b0: u32 = byte_at(buf, off) as u32;
+    let b1: u32 = byte_at(buf, off +| 1u64) as u32;
+    let b2: u32 = byte_at(buf, off +| 2u64) as u32;
+    let b3: u32 = byte_at(buf, off +| 3u64) as u32;
+    (b0 <<% 24u32) | (b1 <<% 16u32) | (b2 <<% 8u32) | b3
+}
+
+machine read_le16(
+    buf: @[u8],
+    off: u64
+) -> u32 {
+    let b0: u32 = byte_at(buf, off) as u32;
+    let b1: u32 = byte_at(buf, off +| 1u64) as u32;
+    b0 | (b1 <<% 8u32)
+}
+
+machine prefix_equal(
+    a: @[u8],
+    len_a: u64,
+    b: @[u8],
+    len_b: u64
+) -> bool8 {
+    let valid: bool8 = len_a == len_b && len_a <= a.length && len_b <= b.length;
+    transition valid {
+        true -> |slice|::bytes_equal(@a[..len_a], @b[..len_b]),
+        false -> false
+    }
+}
+
+machine contains_prefix(
+    buf: @[u8],
+    used: u64,
+    needle: @[u8]
+) -> bool8 {
+    let ok: bool8 = used <= buf.length && needle.length <= used;
+    transition ok {
+        false -> false,
+        true -> scan(@buf[..used], needle, 0u64, used -| needle.length +| 1u64)
+    }
+
+    machine scan(
+        haystack: @[u8],
+        needle: @[u8],
+        i: u64,
+        limit: u64
+    ) -> bool8
+        terminates by limit -| i
+    {
+        let end: u64 = i +| needle.length;
+        let matched: bool8 = i < limit && end <= haystack.length && i <= end && |slice|::bytes_equal(@haystack[i..end], needle);
+        transition {
+            matched -> true,
+            i >= limit -> false,
+            _ -> scan(haystack, needle, i + 1u64, limit)
+        }
+    }
+}
+
+machine verify_png_envelope(
+    buf: @[u8],
+    len: u64,
+    expected_w: u32,
+    expected_h: u32
+) -> bool8 {
+    let min_ok: bool8 = len >= 63u64 && len <= buf.length;
+    let res: bool8 = match min_ok {
+        false -> false,
+        true -> {
+            let slice_buf: @[u8] = @buf[..len];
+            let sig_ok: bool8 = byte_at(slice_buf, 0u64) == 137u8 && byte_at(slice_buf, 1u64) == 80u8 && byte_at(slice_buf, 2u64) == 78u8 && byte_at(
+                slice_buf,
+                3u64
+            ) == 71u8 && byte_at(slice_buf, 4u64) == 13u8 && byte_at(slice_buf, 5u64) == 10u8 && byte_at(slice_buf, 6u64) == 26u8 && byte_at(slice_buf, 7u64) == 10u8;
+            // IHDR at offset 8..33
+            let ihdr_len_ok: bool8 = read_be32(slice_buf, 8u64) == 13u32;
+            let ihdr_type_ok: bool8 = byte_at(slice_buf, 12u64) == 73u8 && byte_at(slice_buf, 13u64) == 72u8 && byte_at(slice_buf, 14u64) == 68u8
+                && byte_at(slice_buf, 15u64) == 82u8;
+            let ihdr_dims_ok: bool8 = read_be32(slice_buf, 16u64) == expected_w && read_be32(slice_buf, 20u64) == expected_h;
+            let ihdr_fmt_ok: bool8 = byte_at(slice_buf, 24u64) == 8u8 && byte_at(slice_buf, 25u64) == 6u8 && byte_at(slice_buf, 26u64) == 0u8
+                && byte_at(slice_buf, 27u64) == 0u8 && byte_at(slice_buf, 28u64) == 0u8;
+            let ihdr_crc_ok: bool8 = read_be32(slice_buf, 29u64) == |png|::crc32_range(slice_buf, 12u64, 29u64);
+
+            // IDAT starts at offset 33
+            let idat_len: u64 = read_be32(slice_buf, 33u64) as u64;
+            let idat_type_ok: bool8 = byte_at(slice_buf, 37u64) == 73u8 && byte_at(slice_buf, 38u64) == 68u8 && byte_at(slice_buf, 39u64) == 65u8
+                && byte_at(slice_buf, 40u64) == 84u8;
+            let idat_end: u64 = 41u64 +| idat_len;
+            let iend_off: u64 = idat_end +| 4u64;
+            let size_ok: bool8 = idat_len >= 11u64 && iend_off +| 12u64 == slice_buf.length;
+            let zlib_ok: bool8 = size_ok && byte_at(slice_buf, 41u64) == 0x78u8 && byte_at(slice_buf, 42u64) == 0x01u8;
+            let idat_crc_ok: bool8 = size_ok && read_be32(slice_buf, idat_end) == |png|::crc32_range(slice_buf, 37u64, idat_end);
+
+            // IEND chunk (length 0, type "IEND", CRC 0xAE426082)
+            let iend_ok: bool8 = size_ok && read_be32(slice_buf, iend_off) == 0u32 && byte_at(slice_buf, iend_off +| 4u64) == 73u8 && byte_at(
+                slice_buf,
+                iend_off +| 5u64
+            ) == 69u8 && byte_at(slice_buf, iend_off +| 6u64) == 78u8 && byte_at(slice_buf, iend_off +| 7u64) == 68u8 && read_be32(slice_buf, iend_off +| 8u64) == 0xae426082u32;
+
+            sig_ok && ihdr_len_ok && ihdr_type_ok && ihdr_dims_ok && ihdr_fmt_ok && ihdr_crc_ok && idat_type_ok && zlib_ok && idat_crc_ok && iend_ok
+        }
+    };
+    res
+}
+
+public machine test_png_encode_rgba_and_bgra()
+    satisfies HeadlessTests::run
+    crashes? Trap
+{
+    // Zero dimensions rejected.
+    check(|png|::required_bytes(0u32, 4u32) == 0u64);
+    check(|png|::required_bytes(4u32, 0u32) == 0u64);
+
+    // 4x3 RGBA image: raw = 3 * (1 + 16) = 51 bytes, 1 DEFLATE block -> zlen = 2 + 5 + 51 + 4 = 62, total = 57 + 62 = 119.
+    let req: u64 = |png|::required_bytes(4u32, 3u32);
+    check(req == 119u64);
+
+    mutable rgba: [u8; 48];
+    mutable bgra: [u8; 48];
+    fill_pattern(@mutable rgba[..], @mutable bgra[..], 0u64);
+
+    mutable out_rgba: [u8; 128];
+    mutable out_bgra: [u8; 128];
+
+    // Undersized output buffer rejected cleanly.
+    check(|png|::encode_rgba(@rgba[..], 4u32, 3u32, @mutable out_rgba[..118]) == 0u64);
+
+    let n_rgba: u64 = |png|::encode_rgba(@rgba[..], 4u32, 3u32, @mutable out_rgba[..]);
+    let n_bgra: u64 = |png|::encode_bgra(@bgra[..], 4u32, 3u32, @mutable out_bgra[..]);
+    check(n_rgba == 119u64);
+    check(n_bgra == 119u64);
+    check(prefix_equal(@out_rgba[..], n_rgba, @out_bgra[..], n_bgra));
+    check(verify_png_envelope(@out_rgba[..], n_rgba, 4u32, 3u32));
+
+    // Verify stored DEFLATE block header (offset 43..48) and Adler-32 checksum (offset 99..103).
+    check(out_rgba[43] == 1u8);
+    check(read_le16(@out_rgba[..], 44u64) == 51u32);
+    check(read_le16(@out_rgba[..], 46u64) == (51u32 ^ 0xffffu32));
+    // Raw filtered stream sits contiguously at out_rgba[48..99] for a single-block image.
+    check(out_rgba[48] == 0u8 && out_rgba[65] == 0u8 && out_rgba[82] == 0u8);
+    check(read_be32(@out_rgba[..], 99u64) == |png|::adler32_checksum(@out_rgba[48u64..99u64]));
+
+    machine fill_pattern(
+        rgba: @mutable [u8],
+        bgra: @mutable [u8],
+        i: u64
+    )
+        terminates by 12u64 -| i
+    {
+        let active: bool8 = i < 12u64;
+        let off: u64 = i *| 4u64;
+        let o1: u64 = off +| 1u64;
+        let o2: u64 = off +| 2u64;
+        let o3: u64 = off +| 3u64;
+        let in_range: bool8 = active && off < rgba.length && o1 < rgba.length && o2 < rgba.length && o3 < rgba.length && off < bgra.length && o1 < bgra.length
+            && o2 < bgra.length && o3 < bgra.length;
+        match in_range {
+            true -> {
+                let r: u8 = ((i *| 19u64 +| 10u64) & 255u64) as u8;
+                let g: u8 = ((i *| 37u64 +| 40u64) & 255u64) as u8;
+                let b: u8 = ((i *| 53u64 +| 90u64) & 255u64) as u8;
+                let a: u8 = 255u8;
+                rgba[off] = r;
+                rgba[o1] = g;
+                rgba[o2] = b;
+                rgba[o3] = a;
+                bgra[off] = b;
+                bgra[o1] = g;
+                bgra[o2] = r;
+                bgra[o3] = a;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> fill_pattern(rgba, bgra, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+public machine test_png_multi_deflate_block()
+    satisfies HeadlessTests::run
+    crashes? Trap
+{
+    // 160x110 RGBA8: filtered row = 641 bytes, raw = 70,510 bytes -> 2 DEFLATE blocks (65535 + 4975).
+    let w: u32 = 160u32;
+    let h: u32 = 110u32;
+    let req: u64 = |png|::required_bytes(w, h);
+    check(req == 57u64 +| 2u64 +| 70510u64 +| 10u64 +| 4u64);
+
+    mutable rgba: [u8; 70400];
+    rgba[0] = 255u8;
+    rgba[1] = 128u8;
+    rgba[2] = 64u8;
+    rgba[3] = 255u8;
+    rgba[70396] = 10u8;
+    rgba[70397] = 20u8;
+    rgba[70398] = 30u8;
+    rgba[70399] = 255u8;
+
+    mutable png_buf: [u8; 70600];
+    let n: u64 = |png|::encode_rgba(@rgba[..], w, h, @mutable png_buf[..]);
+    check(n == req);
+    check(verify_png_envelope(@png_buf[..], n, w, h));
+
+    // Block 1 at offset 43: BFINAL=0, LEN=65535, NLEN=0.
+    check(png_buf[43] == 0u8);
+    check(read_le16(@png_buf[..], 44u64) == 65535u32);
+    check(read_le16(@png_buf[..], 46u64) == 0u32);
+
+    // Block 2 at offset 43 + 5 + 65535 = 65583: BFINAL=1, LEN=4975, NLEN=4975^0xffff.
+    let b2: u64 = 65583u64;
+    check(png_buf[b2] == 1u8);
+    check(read_le16(@png_buf[..], b2 +| 1u64) == 4975u32);
+    check(read_le16(@png_buf[..], b2 +| 3u64) == (4975u32 ^ 0xffffu32));
+}
+
+public machine test_json_writer_and_escaping()
+    satisfies HeadlessTests::run
+    crashes? Trap
+{
+    mutable buf: [u8; 512];
+    mutable w: |json|::Writer = |json|::new_writer();
+
+    mutable ctrl: [u8; 9];
+    ctrl[0] = 65u8; // 'A'
+    ctrl[1] = 34u8; // '"'
+    ctrl[2] = 92u8; // '\'
+    ctrl[3] = 10u8; // '\n'
+    ctrl[4] = 13u8; // '\r'
+    ctrl[5] = 9u8; // '\t'
+    ctrl[6] = 8u8; // '\b'
+    ctrl[7] = 12u8; // '\f'
+    ctrl[8] = 1u8; // '\u0001'
+
+    |json|::open_object(@mutable buf[..], @mutable w);
+    |json|::kv_str(@mutable buf[..], @mutable w, "esc", @ctrl[..]);
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::kv_int(@mutable buf[..], @mutable w, "min", -9223372036854775807 -| 1);
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::kv_int(@mutable buf[..], @mutable w, "neg", -42);
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::kv_uint(@mutable buf[..], @mutable w, "zero", 0u64);
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::kv_bool(@mutable buf[..], @mutable w, "ok", true);
+    |json|::comma(@mutable buf[..], @mutable w);
+    |json|::key(@mutable buf[..], @mutable w, "empty");
+    |json|::null_val(@mutable buf[..], @mutable w);
+    |json|::close_object(@mutable buf[..], @mutable w);
+
+    check(!w.failed);
+    let expected: @[u8] = "{\"esc\":\"A\\\"\\\\\\n\\r\\t\\b\\f\\u0001\",\"min\":-9223372036854775808,\"neg\":-42,\"zero\":0,\"ok\":true,\"empty\":null}";
+    check(prefix_equal(@buf[..], w.used, expected, expected.length));
+
+    // Overflow marks failed without panicking.
+    mutable tiny: [u8; 4];
+    mutable wt: |json|::Writer = |json|::new_writer();
+    |json|::kv_str(@mutable tiny[..], @mutable wt, "long_key", "value");
+    check(wt.failed && wt.used == 4u64);
+}
+
+public machine test_report_pcb_fit_power_catalog()
+    satisfies HeadlessTests::run
+    crashes? Trap
+{
+    mutable buf: [u8; 4096];
+
+    // 1. PCB + DRC JSON report
+    let board: |pcb|::Board = |layouts|::flashlight_pcb();
+    let drc_rep: |drc|::DrcReport = |drc|::check_board(@board);
+    mutable wp: |json|::Writer = |json|::new_writer();
+    |rep|::emit_pcb_json(@board, drc_rep, @mutable buf[..], @mutable wp);
+    check(!wp.failed && wp.used > 100u64);
+    check(contains_prefix(@buf[..], wp.used, "\"width_um\":24000"));
+    check(contains_prefix(@buf[..], wp.used, "\"drc_passed\":true"));
+    check(contains_prefix(@buf[..], wp.used, "\"violation_count\":0"));
+    check(contains_prefix(@buf[..], wp.used, "\"ref_des\":\"U1\""));
+    check(contains_prefix(@buf[..], wp.used, "\"kind\":\"IC_SOIC\""));
+    check(contains_prefix(@buf[..], wp.used, "\"layer\":\"top\""));
+
+    // 2. Fit JSON report
+    let shell: |solid|::Shell = |solid|::Shell {
+        sx: 60000,
+        sy: 40000,
+        sz: 20000,
+        wall: 2400,
+        floor: 2400,
+        cutout_count: 0u32,
+        ..
+    };
+    mutable parts: |fit|::PartList;
+    parts = |fit|::add_part(parts, |solid|::Bounds { min_x: 5000, min_y: 5000, min_z: 4000, max_x: 25000, max_y: 25000, max_z: 10000 });
+    let fit_rep: |fit|::FitReport = |fit|::check_shell_assembly(shell, @parts, |fit|::default_rules());
+    mutable wf: |json|::Writer = |json|::new_writer();
+    |rep|::emit_fit_json(fit_rep, @mutable buf[..], @mutable wf);
+    check(!wf.failed && wf.used > 50u64);
+    check(contains_prefix(@buf[..], wf.used, "\"fits\":true"));
+    check(contains_prefix(@buf[..], wf.used, "\"wall_ok\":true"));
+    check(contains_prefix(@buf[..], wf.used, "\"effective_wall_um\":2160"));
+    check(contains_prefix(@buf[..], wf.used, "\"min_cavity_xy_um\":"));
+
+    // 3. Power JSON report
+    let cell: |net|::BatteryCell = |net|::aa_cell(|net|::SEATED);
+    let rail: |net|::PowerRail = |net|::solve_flashlight(cell, cell, true, true, |net|::flashlight_defaults());
+    mutable wr: |json|::Writer = |json|::new_writer();
+    |rep|::emit_power_json(rail, @mutable buf[..], @mutable wr);
+    check(!wr.failed && wr.used > 50u64);
+    check(contains_prefix(@buf[..], wr.used, "\"valid\":true"));
+    check(contains_prefix(@buf[..], wr.used, "\"power_good\":true"));
+    check(contains_prefix(@buf[..], wr.used, "\"brownout\":false"));
+
+    // 4. Catalog JSON report
+    let comps: [|catalog|::Component; 2] = [
+        |catalog|::component("dev", "", "device", "Flashlight"),
+        |catalog|::component("dev.pcb", "dev", "pcb", "Mainboard")
+    ];
+    let props: [|catalog|::Property; 2] = [
+        |catalog|::property("dev.pcb", "vcc", "power", "Rail Voltage", 1u64, 16u64),
+        |catalog|::property("dev.pcb", "led", "power", "LED State", 2u64, 8u64)
+    ];
+    let vals: [|catalog|::Text; 1] = [|catalog|::text("2997 mV")];
+    mutable wc: |json|::Writer = |json|::new_writer();
+    |rep|::emit_catalog_json(@comps[..], @props[..], @vals[..], @mutable buf[..], @mutable wc);
+    check(!wc.failed && wc.used > 80u64);
+    check(contains_prefix(@buf[..], wc.used, "\"id\":\"dev.pcb\""));
+    check(contains_prefix(@buf[..], wc.used, "\"value\":\"2997 mV\""));
+    check(contains_prefix(@buf[..], wc.used, "\"value\":null"));
+}
+
+public machine test_snapshot_render_scene_png()
+    satisfies HeadlessTests::run
+    crashes? Trap
+{
+    mutable scene: |sc|::Scene;
+    |sc|::init(@mutable scene);
+    check(|sc|::add_box(@mutable scene, -2.0, -1.2, -0.5, 2.0, 1.2, 0.5, 1u32, 0x364656u32, |prim|::MAT_MATTE, 0.0, 0.0, 0.0));
+    check(|sc|::add_pcb_primitives(@mutable scene, -1.6, -0.9, 0.52, 1.6, 0.9, 0.72, 2u32, |sc|::COLOR_PCB_GREEN, 1u32, 2u32, 0.0, 0.0, 0.0));
+
+    let w: u32 = 32u32;
+    let h: u32 = 24u32;
+    let pose: |camera|::Pose = |m3|::default_pose(|sc|::scene_bounds(@scene), w, h, 0.45, 0.35);
+    let empty_fb: [u16; 1] = [0u16];
+
+    mutable rgba_scratch: [u8; 3072];
+    mutable png_out: [u8; 4096];
+    let png_len: u64 = |snap|::render_scene_png(@scene, pose, @empty_fb[..0], 0u32, 0u32, w, h, @mutable rgba_scratch[..], @mutable png_out[..]);
+    check(png_len == |png|::required_bytes(w, h));
+    check(verify_png_envelope(@png_out[..], png_len, w, h));
+}

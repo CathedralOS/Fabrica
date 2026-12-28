@@ -1,0 +1,433 @@
+// Native Metal GPU renderer for fabrica_rendering::GpuFramePacket.
+// Records a fullscreen-triangle analytic raytracing draw into a caller's open
+// CathedralOS/Gpu Pass (composable with Gui/gpu in the exact same pass), or
+// renders offscreen directly to a BGRA8 pixel buffer via readback.
+use {omega}/language/core/memory/unsafe.omg;
+use {omega}/language/core/float/float.omg;
+use {gpu}/gpu.omg;
+use {gpu}/resources.omg;
+use {gpu}/recording.omg;
+use {gpu}/submission.omg;
+use {gpu}/contracts/commands.omg;
+use {fabrica_rendering}/backend.omg;
+use metal_shader.omg;
+
+public const PACKET_WORDS: u64 = 6176u64;
+public const MAX_SCREEN_WORDS: u64 = 19200u64;
+
+public data MetalRenderer {
+    pipeline: |gpu|::Pipeline;
+    packet_buf: |gpu|::Buffer;
+    screen_buf: |gpu|::Buffer;
+    ui_tex: |gpu|::Texture;
+    dummy_tex: |gpu|::Texture;
+    offscreen_tex: |gpu|::Texture;
+    packet_words: [u32; 6176];
+    screen_words: [u32; 19200];
+    ui_width: u32;
+    ui_height: u32;
+    offscreen_width: u32;
+    offscreen_height: u32;
+    screen_buf_ready: bool8;
+    opened: bool8;
+}
+
+machine pack_header_words(
+    hdr: @|backend|::GpuHeader,
+    out: @mutable [u32]
+) {
+    match out.length >= 32u64 {
+        true -> {
+            out[0] = hdr.magic;
+            out[1] = hdr.version;
+            out[2] = hdr.prim_count;
+            out[3] = hdr.flags;
+            out[4] = hdr.vx;
+            out[5] = hdr.vy;
+            out[6] = hdr.vw;
+            out[7] = hdr.vh;
+            out[8] = hdr.cut_axis;
+            out[9] = hdr.selected_part_id;
+            out[10] = hdr.bg_top;
+            out[11] = hdr.bg_bottom;
+            out[12] = hdr.screen_w;
+            out[13] = hdr.screen_h;
+            out[14] = hdr.screen_backlight;
+            out[15] = hdr.reserved0;
+            out[16] = |float|::to_bits(hdr.eye_x);
+            out[17] = |float|::to_bits(hdr.eye_y);
+            out[18] = |float|::to_bits(hdr.eye_z);
+            out[19] = |float|::to_bits(hdr.focal);
+            out[20] = |float|::to_bits(hdr.right_x);
+            out[21] = |float|::to_bits(hdr.right_y);
+            out[22] = |float|::to_bits(hdr.right_z);
+            out[23] = |float|::to_bits(hdr.cut_plane);
+            out[24] = |float|::to_bits(hdr.up_x);
+            out[25] = |float|::to_bits(hdr.up_y);
+            out[26] = |float|::to_bits(hdr.up_z);
+            out[27] = |float|::to_bits(hdr.explode_amount);
+            out[28] = |float|::to_bits(hdr.back_x);
+            out[29] = |float|::to_bits(hdr.back_y);
+            out[30] = |float|::to_bits(hdr.back_z);
+            out[31] = |float|::to_bits(hdr.xray_alpha);
+        },
+        false -> {}
+    };
+}
+
+machine pack_prim_words(
+    p: @|backend|::GpuPrimitive,
+    base: u64,
+    out: @mutable [u32]
+) {
+    match out.length >= 24u64 && base <= out.length - 24u64 {
+        true -> {
+            out[base] = p.kind;
+            out[base + 1u64] = p.part_id;
+            out[base + 2u64] = p.color;
+            out[base + 3u64] = p.material;
+            out[base + 4u64] = p.axis;
+            out[base + 5u64] = p.pad0;
+            out[base + 6u64] = p.pad1;
+            out[base + 7u64] = p.pad2;
+            out[base + 8u64] = |float|::to_bits(p.x0);
+            out[base + 9u64] = |float|::to_bits(p.y0);
+            out[base + 10u64] = |float|::to_bits(p.z0);
+            out[base + 11u64] = |float|::to_bits(p.x1);
+            out[base + 12u64] = |float|::to_bits(p.y1);
+            out[base + 13u64] = |float|::to_bits(p.z1);
+            out[base + 14u64] = |float|::to_bits(p.p0);
+            out[base + 15u64] = |float|::to_bits(p.p1);
+            out[base + 16u64] = |float|::to_bits(p.p2);
+            out[base + 17u64] = |float|::to_bits(p.p3);
+            out[base + 18u64] = |float|::to_bits(p.p4);
+            out[base + 19u64] = |float|::to_bits(p.pad3);
+            out[base + 20u64] = |float|::to_bits(p.ex);
+            out[base + 21u64] = |float|::to_bits(p.ey);
+            out[base + 22u64] = |float|::to_bits(p.ez);
+            out[base + 23u64] = |float|::to_bits(p.pad4);
+        },
+        false -> {}
+    };
+}
+
+machine pack_prims_loop(
+    packet: @|backend|::GpuFramePacket,
+    count: u64,
+    idx: u64,
+    out: @mutable [u32]
+)
+    terminates by count -| idx
+{
+    let active: bool8 = idx < count && idx < packet.primitives.length;
+    match active {
+        true -> {
+            let p: |backend|::GpuPrimitive = packet.primitives[idx];
+            pack_prim_words(@p, 32u64 +| idx *| 24u64, out);
+        },
+        false -> {}
+    };
+    transition active {
+        true -> pack_prims_loop(packet, count, idx + 1u64, out),
+        false -> {}
+    }
+}
+
+machine pack_packet_words(
+    packet: @|backend|::GpuFramePacket,
+    out: @mutable [u32]
+) {
+    pack_header_words(@packet.header, out);
+    let raw_count: u64 = packet.header.prim_count as u64;
+    let count: u64 = match raw_count < 256u64 {
+        true -> raw_count,
+        false -> 256u64
+    };
+    pack_prims_loop(packet, count, 0u64, out);
+}
+
+machine pack_screen_loop(
+    screen_u16: @[u16],
+    out: @mutable [u32],
+    widx: u64,
+    word_count: u64
+)
+    terminates by word_count -| widx
+{
+    let active: bool8 = widx < word_count && widx < out.length;
+    match active {
+        true -> {
+            let p0_idx: u64 = widx *| 2u64;
+            let p1_idx: u64 = p0_idx +| 1u64;
+            let lo: u32 = match p0_idx < screen_u16.length {
+                true -> screen_u16[p0_idx] as u32,
+                false -> 0u32
+            };
+            let hi: u32 = match p1_idx < screen_u16.length {
+                true -> screen_u16[p1_idx] as u32,
+                false -> 0u32
+            };
+            out[widx] = lo | (hi <<% 16u32);
+        },
+        false -> {}
+    };
+    transition active {
+        true -> pack_screen_loop(screen_u16, out, widx + 1u64, word_count),
+        false -> {}
+    }
+}
+
+public machine open(
+    r: @mutable MetalRenderer,
+    device: @|gpu|::Device
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let dummy_rgba: [u8; 4] = [0u8, 0u8, 0u8, 0u8];
+    let dummy_words: [u32; 1] = [0u32];
+    let ok: bool8 = !r.opened && |metal_shader|::compile(device, @mutable r.pipeline) && |resources|::sampled_texture(
+        device,
+        @mutable r.dummy_tex,
+        1u32,
+        1u32,
+        @dummy_rgba[..]
+    ) && |resources|::create_buffer(device, @mutable r.screen_buf, @dummy_words[..]);
+    match ok {
+        true -> {
+            r.ui_width = 0u32;
+            r.ui_height = 0u32;
+            r.offscreen_width = 0u32;
+            r.offscreen_height = 0u32;
+            r.screen_buf_ready = true;
+            r.opened = true;
+        },
+        false -> {
+            close(r);
+        }
+    };
+    ok
+}
+
+public machine close(
+    r: @mutable MetalRenderer
+)
+    reaches |unsafe|::ForeignCodeExecution
+{
+    |resources|::destroy_pipeline(@mutable r.pipeline);
+    |resources|::destroy_buffer(@mutable r.packet_buf);
+    |resources|::destroy_buffer(@mutable r.screen_buf);
+    _ = |resources|::destroy_texture(@mutable r.ui_tex);
+    _ = |resources|::destroy_texture(@mutable r.dummy_tex);
+    _ = |resources|::destroy_texture(@mutable r.offscreen_tex);
+    r.ui_width = 0u32;
+    r.ui_height = 0u32;
+    r.offscreen_width = 0u32;
+    r.offscreen_height = 0u32;
+    r.screen_buf_ready = false;
+    r.opened = false;
+}
+
+machine upload_screen_buffer(
+    r: @mutable MetalRenderer,
+    device: @|gpu|::Device,
+    screen_u16: @[u16],
+    out_word_count: @mutable u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok: bool8 = match screen_u16.length > 0u64 {
+        true -> {
+            let max_pixels: u64 = MAX_SCREEN_WORDS *| 2u64;
+            let pix_count: u64 = match screen_u16.length < max_pixels {
+                true -> screen_u16.length,
+                false -> max_pixels
+            };
+            let word_count: u64 = (pix_count +| 1u64) / 2u64;
+            pack_screen_loop(screen_u16, @mutable r.screen_words[..], 0u64, word_count);
+            |resources|::destroy_buffer(@mutable r.screen_buf);
+            let created: bool8 = |resources|::create_buffer(device, @mutable r.screen_buf, @r.screen_words[..word_count]);
+            r.screen_buf_ready = created;
+            match created {
+                true -> {
+                    $out_word_count = word_count as u32;
+                },
+                false -> {
+                    $out_word_count = 0u32;
+                }
+            };
+            created
+        },
+        false -> {
+            $out_word_count = 0u32;
+            let zero_word: [u32; 1] = [0u32];
+            match !r.screen_buf_ready {
+                true -> {
+                    let created: bool8 = |resources|::create_buffer(device, @mutable r.screen_buf, @zero_word[..]);
+                    r.screen_buf_ready = created;
+                    created
+                },
+                false -> true
+            }
+        }
+    };
+    ok
+}
+
+machine upload_ui_overlay(
+    r: @mutable MetalRenderer,
+    device: @|gpu|::Device,
+    ui_rgba: @[u8],
+    width: u32,
+    height: u32,
+    out_has_ui: @mutable bool8
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let expected: u64 = (width as u64) *| (height as u64) *| 4u64;
+    let ok: bool8 = match {
+        ui_rgba.length == 0u64 -> {
+            $out_has_ui = false;
+            true
+        },
+        ui_rgba.length != expected -> {
+            $out_has_ui = false;
+            false
+        },
+        r.ui_width == width && r.ui_height == height && r.ui_width > 0u32 -> {
+            let updated: bool8 = |resources|::update_texture(@mutable r.ui_tex, ui_rgba);
+            $out_has_ui = updated;
+            updated
+        },
+        _ -> {
+            let released: bool8 = |resources|::destroy_texture(@mutable r.ui_tex);
+            let created: bool8 = released && |resources|::sampled_texture(device, @mutable r.ui_tex, width, height, ui_rgba);
+            match created {
+                true -> {
+                    r.ui_width = width;
+                    r.ui_height = height;
+                },
+                false -> {
+                    r.ui_width = 0u32;
+                    r.ui_height = 0u32;
+                }
+            };
+            $out_has_ui = created;
+            created
+        }
+    };
+    ok
+}
+
+public machine record(
+    r: @mutable MetalRenderer,
+    device: @|gpu|::Device,
+    pass: @mutable |recording|::Pass,
+    packet: @|backend|::GpuFramePacket,
+    screen_u16: @[u16],
+    ui_rgba: @[u8],
+    width: u32,
+    height: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    mutable screen_word_count: u32 = 0u32;
+    mutable has_ui: bool8 = false;
+    let valid_args: bool8 = r.opened && width > 0u32 && height > 0u32;
+    let uploaded: bool8 = match valid_args {
+        true -> {
+            pack_packet_words(packet, @mutable r.packet_words[..]);
+            |resources|::destroy_buffer(@mutable r.packet_buf);
+            let pkt_ok: bool8 = |resources|::create_buffer(device, @mutable r.packet_buf, @r.packet_words[..]);
+            let scr_ok: bool8 = pkt_ok && upload_screen_buffer(r, device, screen_u16, @mutable screen_word_count);
+            scr_ok && upload_ui_overlay(r, device, ui_rgba, width, height, @mutable has_ui)
+        },
+        false -> false
+    };
+    let ok: bool8 = match uploaded {
+        true -> {
+            let ui_flag: u32 = match has_ui {
+                true -> 1u32,
+                false -> 0u32
+            };
+            let pass_cfg: [u32; 4] = [screen_word_count, ui_flag, width, height];
+            let tex_cmd: |commands|::Command = match has_ui {
+                true -> |commands|::Command::Texture { slot: 0u32, texture: @r.ui_tex },
+                false -> |commands|::Command::Texture { slot: 0u32, texture: @r.dummy_tex }
+            };
+            let batch: [|commands|::Command; 6] = [
+                |commands|::Command::Pipeline { pipeline: @r.pipeline },
+                |commands|::Command::FragmentBuffer { slot: 0u32, buffer: @r.packet_buf, offset: 0u64 },
+                |commands|::Command::FragmentBuffer { slot: 1u32, buffer: @r.screen_buf, offset: 0u64 },
+                |commands|::Command::FragmentWords { slot: 2u32, words: @pass_cfg[..] },
+                tex_cmd,
+                |commands|::Command::Draw { first: 0u32, count: 3u32, instances: 1u32 }
+            ];
+            |recording|::batch(pass, @batch[..])
+        },
+        false -> false
+    };
+    ok
+}
+
+machine ensure_offscreen_target(
+    r: @mutable MetalRenderer,
+    device: @|gpu|::Device,
+    width: u32,
+    height: u32
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let ok: bool8 = match r.offscreen_width == width && r.offscreen_height == height && r.offscreen_width > 0u32 {
+        true -> true,
+        false -> {
+            let released: bool8 = |resources|::destroy_texture(@mutable r.offscreen_tex);
+            let created: bool8 = released && |resources|::create_texture(device, @mutable r.offscreen_tex, width, height, true);
+            match created {
+                true -> {
+                    r.offscreen_width = width;
+                    r.offscreen_height = height;
+                },
+                false -> {
+                    r.offscreen_width = 0u32;
+                    r.offscreen_height = 0u32;
+                }
+            };
+            created
+        }
+    };
+    ok
+}
+
+public machine render_offscreen(
+    r: @mutable MetalRenderer,
+    device: @|gpu|::Device,
+    packet: @|backend|::GpuFramePacket,
+    screen_u16: @[u16],
+    ui_rgba: @[u8],
+    width: u32,
+    height: u32,
+    out_bgra: @mutable [u8]
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let expected: u64 = (width as u64) *| (height as u64) *| 4u64;
+    let ready: bool8 = r.opened && width > 0u32 && height > 0u32 && out_bgra.length == expected && ensure_offscreen_target(r, device, width, height);
+    let ok: bool8 = match ready {
+        true -> {
+            mutable pass: |recording|::Pass;
+            let began: bool8 = |submission|::begin(device, @mutable pass, @mutable r.offscreen_tex, true);
+            let drawn: bool8 = began && record(r, device, @mutable pass, packet, screen_u16, ui_rgba, width, height);
+            let completed: bool8 = match {
+                drawn -> |submission|::complete(@mutable pass, @mutable r.offscreen_tex),
+                began -> {
+                    _ = |submission|::cancel(@mutable pass, @mutable r.offscreen_tex);
+                    false
+                },
+                _ -> false
+            };
+            completed && |resources|::readback(@r.offscreen_tex, out_bgra)
+        },
+        false -> false
+    };
+    ok
+}

@@ -1,0 +1,742 @@
+// Unified physical flashlight device model combining:
+// - Integer-unit electrical network solver (|net|::solve_flashlight)
+// - Generated digital controller (controller.omg from controller.fab)
+// - Bounded 256-step replay history ring buffer with rewind/seek & causal LED explanation
+// - Live 2-layer PCB net activation bitmask matching |layouts|::flashlight_pcb()
+// - Parametric housing gap (0..600 um in 50 um steps) evaluated via |housing|::design
+use {electrical}/network.omg as net;
+use {omega}/language/core/collections/slice.omg;
+use controller.omg;
+use housing.omg;
+
+// Firmware presets matching samples/flashlight/view.omg.
+public const PROG_BLINK: u8 = 33u8;
+public const PROG_STEADY: u8 = 1u8;
+public const PROG_FAST: u8 = 255u8;
+public const PROG_PULSE: u8 = 9u8;
+
+// Controller & causal action codes matching device.omg / replay.omg.
+public const ACT_HOLD: u32 = 0u32;
+public const ACT_SET: u32 = 1u32;
+public const ACT_CLEAR: u32 = 2u32;
+public const ACT_TOGGLE: u32 = 3u32;
+public const ACT_RESET: u32 = 4u32;
+public const ACT_INITIAL: u32 = 5u32;
+public const ACT_NONE: u32 = 7u32;
+public const NO_SLOT: u32 = 4u32;
+
+// Cell seating states matching electrical/network.omg.
+public const CELL_ABSENT: u32 = |net|::ABSENT;
+public const CELL_SEATED: u32 = |net|::SEATED;
+public const CELL_REVERSED: u32 = |net|::REVERSED;
+
+// Interactive parametric housing gap bounds (micrometres).
+public const GAP_DEFAULT_UM: i32 = 400;
+public const GAP_MIN_UM: i32 = 0;
+public const GAP_MAX_UM: i32 = 600;
+public const GAP_STEP_UM: i32 = 50;
+
+// Bounded replay ring buffer capacity.
+public const HISTORY_CAPACITY: u64 = 256u64;
+
+// Net IDs and live bitmask bits matching source/pcb/layouts.omg::flashlight_pcb().
+public const NET_VBAT: u32 = 1u32;
+public const NET_VCC: u32 = 2u32;
+public const NET_GND: u32 = 3u32;
+public const NET_LED_PIN: u32 = 4u32;
+public const NET_LED_ANODE: u32 = 5u32;
+public const NET_RST_N: u32 = 6u32;
+
+public const NET_BIT_VBAT: u64 = 2u64;
+public const NET_BIT_VCC: u64 = 4u64;
+public const NET_BIT_GND: u64 = 8u64;
+public const NET_BIT_LED_PIN: u64 = 16u64;
+public const NET_BIT_LED_ANODE: u64 = 32u64;
+public const NET_BIT_RST_N: u64 = 64u64;
+
+public data HistoryStep [copy] {
+    tick: u64;
+    rear: u32;
+    front: u32;
+    closed: bool8;
+    image: u8;
+    observation: u32;
+    action: u32;
+    slot: u32;
+    before_pin: u32;
+    pin: u32;
+    supply_mv: u32;
+    rail_mv: u32;
+    load_ua: u32;
+    led_ua: u32;
+    led_brightness: u32;
+    power_good: bool8;
+    absent: bool8;
+    reversed: bool8;
+    switch_open: bool8;
+    brownout: bool8;
+}
+
+public data LedExplanation [copy] {
+    valid: bool8;
+    led_on: bool8;
+    tick: u64;
+    action: u32;
+    slot: u32;
+    before_pin: u32;
+    pin: u32;
+    has_prior: bool8;
+    prior_tick: u64;
+    prior_action: u32;
+    prior_slot: u32;
+    prior_pin: u32;
+    power_good: bool8;
+    absent: bool8;
+    reversed: bool8;
+    switch_open: bool8;
+    brownout: bool8;
+    rear: u32;
+    front: u32;
+    rail_mv: u32;
+    led_ua: u32;
+    led_brightness: u32;
+}
+
+public data Flashlight {
+    startup_image: u8;
+    image: u8;
+    rear: u32;
+    front: u32;
+    closed: bool8;
+    config: |net|::FlashlightConfig;
+    housing_gap_um: i32;
+    housing: |housing|::Housing;
+    retained_obs: u32;
+    live_rail: |net|::PowerRail;
+    history: [HistoryStep; 256];
+    total_steps: u64;
+    stored_count: u64;
+    cursor_tick: u64;
+}
+
+machine flag(
+    active: bool8,
+    mask: u32
+) -> u32 {
+    transition active {
+        true -> mask,
+        false -> 0u32
+    }
+}
+
+public machine net_mask_bit(
+    net_id: u32
+) -> u64 {
+    transition net_id < 64u32 {
+        true -> 1u64 <<% (net_id as u64),
+        false -> 0u64
+    }
+}
+
+public machine step_net_high_mask(
+    step: @HistoryStep
+) -> u64 {
+    let vbat_high: bool8 = step.rear == CELL_SEATED && step.front == CELL_SEATED;
+    let vcc_high: bool8 = step.power_good;
+    let led_pin_high: bool8 = step.power_good && step.pin == 1u32;
+    let led_anode_high: bool8 = step.led_ua > 0u32;
+    let rst_n_high: bool8 = step.power_good;
+    mutable mask: u64 = 0u64;
+    match vbat_high {
+        true -> {
+            mask = mask | NET_BIT_VBAT;
+        },
+        false -> {}
+    };
+    match vcc_high {
+        true -> {
+            mask = mask | NET_BIT_VCC;
+        },
+        false -> {}
+    };
+    match led_pin_high {
+        true -> {
+            mask = mask | NET_BIT_LED_PIN;
+        },
+        false -> {}
+    };
+    match led_anode_high {
+        true -> {
+            mask = mask | NET_BIT_LED_ANODE;
+        },
+        false -> {}
+    };
+    match rst_n_high {
+        true -> {
+            mask = mask | NET_BIT_RST_N;
+        },
+        false -> {}
+    };
+    mask
+}
+
+public machine oldest_tick(
+    dev: @Flashlight
+) -> u64 {
+    transition dev.stored_count == 0u64 {
+        true -> 0u64,
+        false -> (dev.total_steps -| dev.stored_count) +| 1u64
+    }
+}
+
+public machine latest_tick(
+    dev: @Flashlight
+) -> u64 {
+    dev.total_steps
+}
+
+public machine is_rewound(
+    dev: @Flashlight
+) -> bool8 {
+    dev.total_steps > 0u64 && dev.cursor_tick < dev.total_steps
+}
+
+machine history_at(
+    dev: @Flashlight,
+    tick: u64
+) -> HistoryStep {
+    let lo: u64 = oldest_tick(dev);
+    let hi: u64 = dev.total_steps;
+    let ok: bool8 = dev.stored_count > 0u64 && tick >= lo && tick <= hi;
+    let idx: u64 = match ok {
+        true -> (tick -| 1u64) % HISTORY_CAPACITY,
+        false -> 0u64
+    };
+    transition ok && idx < dev.history.length {
+        true -> dev.history[idx],
+        false -> HistoryStep { .. }
+    }
+}
+
+public machine active_step(
+    dev: @Flashlight
+) -> HistoryStep {
+    history_at(dev, dev.cursor_tick)
+}
+
+public machine net_high_mask(
+    dev: @Flashlight
+) -> u64 {
+    let cur: HistoryStep = active_step(dev);
+    step_net_high_mask(@cur)
+}
+
+public machine init(
+    dev: @mutable Flashlight,
+    image: u8
+) {
+    dev.startup_image = image;
+    dev.image = image;
+    dev.rear = CELL_SEATED;
+    dev.front = CELL_SEATED;
+    dev.closed = true;
+    dev.config = |net|::flashlight_defaults();
+    dev.housing_gap_um = GAP_DEFAULT_UM;
+    dev.housing = |housing|::design(GAP_DEFAULT_UM);
+    dev.retained_obs = 0u32;
+    dev.live_rail = |net|::PowerRail { .. };
+    dev.total_steps = 0u64;
+    dev.stored_count = 0u64;
+    dev.cursor_tick = 0u64;
+    _ = step(dev);
+}
+
+public machine init_default(
+    dev: @mutable Flashlight
+) {
+    init(dev, PROG_BLINK);
+}
+
+// Execute one controller clock edge coupled to the real electrical network,
+// record the step into the bounded ring buffer, and snap cursor to latest.
+public machine step(
+    dev: @mutable Flashlight
+) -> HistoryStep {
+    let rear_cell: |net|::BatteryCell = |net|::aa_cell(dev.rear);
+    let front_cell: |net|::BatteryCell = |net|::aa_cell(dev.front);
+    let idle_rail: |net|::PowerRail = |net|::solve_flashlight(rear_cell, front_cell, dev.closed, false, dev.config);
+
+    let prev_pc: u32 = dev.retained_obs & 3u32;
+    let prev_pin: u32 = (dev.retained_obs >> 2u32) & 1u32;
+
+    mutable state: |controller|::State;
+    _ = |controller|::initialize("", @mutable state);
+    state.values[2] = prev_pc as u64;
+    state.values[3] = prev_pin as u64;
+    let power_level: u64 = match idle_rail.power_good {
+        true -> 1u64,
+        false -> 0u64
+    };
+    _ = |controller|::drive(@mutable state, 0u64, power_level);
+    _ = |controller|::drive(@mutable state, 1u64, dev.image as u64);
+    _ = |controller|::step("", @mutable state);
+
+    let pc: u32 = (state.values[2] & 3u64) as u32;
+    let pin_high: bool8 = state.values[3] == 1u64;
+    let final_rail: |net|::PowerRail = |net|::solve_flashlight(rear_cell, front_cell, dev.closed, idle_rail.power_good && pin_high, dev.config);
+    let powered: bool8 = final_rail.power_good;
+    let led_on: bool8 = powered && final_rail.led_ua > 0u32;
+    let reset: bool8 = !powered;
+    let pin_out: u32 = match powered && pin_high {
+        true -> 1u32,
+        false -> 0u32
+    };
+    let pc_out: u32 = match powered {
+        true -> pc,
+        false -> 0u32
+    };
+    let obs: u32 = pc_out | flag(pin_out == 1u32, 4u32) | flag(led_on, 8u32) | flag(powered, 16u32) | flag(final_rail.absent, 32u32) | flag(
+        final_rail.reversed,
+        64u32
+    ) | flag(reset, 128u32);
+    let action: u32 = match powered {
+        true -> (state.before[13] & 3u64) as u32,
+        false -> ACT_RESET
+    };
+    let slot: u32 = match powered {
+        true -> prev_pc,
+        false -> NO_SLOT
+    };
+
+    let next_tick: u64 = dev.total_steps +| 1u64;
+    let entry: HistoryStep = HistoryStep {
+        tick: next_tick,
+        rear: dev.rear,
+        front: dev.front,
+        closed: dev.closed,
+        image: dev.image,
+        observation: obs,
+        action: action,
+        slot: slot,
+        before_pin: prev_pin,
+        pin: pin_out,
+        supply_mv: final_rail.supply_mv,
+        rail_mv: final_rail.rail_mv,
+        load_ua: final_rail.load_ua,
+        led_ua: final_rail.led_ua,
+        led_brightness: final_rail.led_brightness,
+        power_good: final_rail.power_good,
+        absent: final_rail.absent,
+        reversed: final_rail.reversed,
+        switch_open: final_rail.switch_open,
+        brownout: final_rail.brownout
+    };
+
+    let ring_idx: u64 = (next_tick -| 1u64) % HISTORY_CAPACITY;
+    match ring_idx < dev.history.length {
+        true -> {
+            dev.history[ring_idx] = entry;
+        },
+        false -> {}
+    };
+    dev.total_steps = next_tick;
+    dev.stored_count = match next_tick < HISTORY_CAPACITY {
+        true -> next_tick,
+        false -> HISTORY_CAPACITY
+    };
+    dev.cursor_tick = next_tick;
+    dev.retained_obs = obs & 7u32;
+    dev.live_rail = final_rail;
+    entry
+}
+
+public machine set_switch(
+    dev: @mutable Flashlight,
+    closed: bool8
+) -> HistoryStep {
+    dev.closed = closed;
+    step(dev)
+}
+
+public machine toggle_switch(
+    dev: @mutable Flashlight
+) -> HistoryStep {
+    dev.closed = !dev.closed;
+    step(dev)
+}
+
+public machine set_cells(
+    dev: @mutable Flashlight,
+    rear: u32,
+    front: u32
+) -> HistoryStep {
+    match rear <= CELL_REVERSED {
+        true -> {
+            dev.rear = rear;
+        },
+        false -> {}
+    };
+    match front <= CELL_REVERSED {
+        true -> {
+            dev.front = front;
+        },
+        false -> {}
+    };
+    step(dev)
+}
+
+public machine cycle_rear(
+    dev: @mutable Flashlight
+) -> HistoryStep {
+    dev.rear = (dev.rear +% 1u32) % 3u32;
+    step(dev)
+}
+
+public machine cycle_front(
+    dev: @mutable Flashlight
+) -> HistoryStep {
+    dev.front = (dev.front +% 1u32) % 3u32;
+    step(dev)
+}
+
+public machine set_program(
+    dev: @mutable Flashlight,
+    image: u8
+) -> HistoryStep {
+    dev.image = image;
+    dev.retained_obs = 0u32;
+    step(dev)
+}
+
+public machine cycle_program(
+    dev: @mutable Flashlight
+) -> HistoryStep {
+    let known: bool8 = dev.startup_image == PROG_STEADY || dev.startup_image == PROG_FAST || dev.startup_image == PROG_PULSE;
+    let next_img: u8 = match {
+        dev.image == PROG_BLINK -> PROG_STEADY,
+        dev.image == PROG_STEADY -> PROG_FAST,
+        dev.image == PROG_FAST -> PROG_PULSE,
+        dev.image == PROG_PULSE && !known -> dev.startup_image,
+        _ -> PROG_BLINK
+    };
+    set_program(dev, next_img)
+}
+
+// Update parametric housing gap (0..600 um in 50 um steps) and re-evaluate fit.
+// Returns true iff the gap is valid and passes mechanical fit checks.
+public machine set_housing_gap(
+    dev: @mutable Flashlight,
+    gap_um: i32
+) -> bool8 {
+    let candidate: |housing|::Housing = |housing|::design(gap_um);
+    let fits: bool8 = match candidate.valid {
+        true -> {
+            dev.housing_gap_um = gap_um;
+            dev.housing = candidate;
+            candidate.fits
+        },
+        false -> false
+    };
+    fits
+}
+
+public machine adjust_housing_gap(
+    dev: @mutable Flashlight,
+    delta_um: i32
+) -> bool8 {
+    let raw: i32 = dev.housing_gap_um +| delta_um;
+    let clamped: i32 = match {
+        raw < GAP_MIN_UM -> GAP_MIN_UM,
+        raw > GAP_MAX_UM -> GAP_MAX_UM,
+        _ -> (raw / GAP_STEP_UM) *| GAP_STEP_UM
+    };
+    set_housing_gap(dev, clamped)
+}
+
+// Replay cursor navigation across the 256-step history ring buffer.
+public machine rewind(
+    dev: @mutable Flashlight
+) -> bool8 {
+    let lo: u64 = oldest_tick(dev);
+    let can: bool8 = dev.stored_count > 0u64 && dev.cursor_tick > lo;
+    match can {
+        true -> {
+            dev.cursor_tick = dev.cursor_tick -| 1u64;
+        },
+        false -> {}
+    };
+    can
+}
+
+public machine forward(
+    dev: @mutable Flashlight
+) -> bool8 {
+    let can: bool8 = dev.stored_count > 0u64 && dev.cursor_tick < dev.total_steps;
+    match can {
+        true -> {
+            dev.cursor_tick = dev.cursor_tick +| 1u64;
+        },
+        false -> {}
+    };
+    can
+}
+
+public machine jump_latest(
+    dev: @mutable Flashlight
+) {
+    dev.cursor_tick = dev.total_steps;
+}
+
+public machine seek(
+    dev: @mutable Flashlight,
+    tick: u64
+) -> bool8 {
+    let lo: u64 = oldest_tick(dev);
+    let ok: bool8 = dev.stored_count > 0u64 && tick >= lo && tick <= dev.total_steps;
+    match ok {
+        true -> {
+            dev.cursor_tick = tick;
+        },
+        false -> {}
+    };
+    ok
+}
+
+// Walk backwards through stored history to find the most recent non-Hold write
+// that supplied the incoming pin value for a Hold or Toggle step.
+machine find_prior_writer(
+    dev: @Flashlight,
+    search_tick: u64,
+    lo_tick: u64
+) -> HistoryStep
+    terminates by search_tick -| lo_tick
+{
+    let in_range: bool8 = search_tick >= lo_tick && search_tick > 0u64;
+    let cand: HistoryStep = match in_range {
+        true -> history_at(dev, search_tick),
+        false -> HistoryStep { .. }
+    };
+    let found: bool8 = in_range && cand.action != ACT_HOLD;
+    transition {
+        !in_range -> HistoryStep { .. },
+        found -> cand,
+        search_tick == lo_tick -> HistoryStep { .. },
+        _ -> find_prior_writer(dev, search_tick -| 1u64, lo_tick)
+    }
+}
+
+public machine explain_led(
+    dev: @Flashlight
+) -> LedExplanation {
+    let cur: HistoryStep = active_step(dev);
+    let valid: bool8 = dev.stored_count > 0u64 && cur.tick > 0u64;
+    let lo: u64 = oldest_tick(dev);
+    let needs_prior: bool8 = valid && (cur.action == ACT_HOLD || cur.action == ACT_TOGGLE);
+    let prior_step: HistoryStep = match needs_prior && cur.tick > lo {
+        true -> find_prior_writer(dev, cur.tick -| 1u64, lo),
+        false -> HistoryStep { .. }
+    };
+    let found_prior: bool8 = needs_prior && prior_step.tick > 0u64;
+    let prior_action: u32 = match {
+        !needs_prior -> ACT_NONE,
+        found_prior -> prior_step.action,
+        _ -> ACT_INITIAL
+    };
+    let prior_slot: u32 = match found_prior {
+        true -> prior_step.slot,
+        false -> NO_SLOT
+    };
+    let prior_pin: u32 = match found_prior {
+        true -> prior_step.pin,
+        false -> cur.before_pin
+    };
+    LedExplanation {
+        valid: valid,
+        led_on: cur.led_ua > 0u32 && cur.power_good,
+        tick: cur.tick,
+        action: cur.action,
+        slot: cur.slot,
+        before_pin: cur.before_pin,
+        pin: cur.pin,
+        has_prior: needs_prior,
+        prior_tick: prior_step.tick,
+        prior_action: prior_action,
+        prior_slot: prior_slot,
+        prior_pin: prior_pin,
+        power_good: cur.power_good,
+        absent: cur.absent,
+        reversed: cur.reversed,
+        switch_open: cur.switch_open,
+        brownout: cur.brownout,
+        rear: cur.rear,
+        front: cur.front,
+        rail_mv: cur.rail_mv,
+        led_ua: cur.led_ua,
+        led_brightness: cur.led_brightness
+    }
+}
+
+data TextBuf<'b> {
+    out: @'b mutable [u8];
+    used: u64;
+}
+
+machine put_text(
+    w: @mutable TextBuf,
+    s: @[u8]
+) {
+    let avail: u64 = w.out.length -| w.used;
+    let n: u64 = match s.length < avail {
+        true -> s.length,
+        false -> avail
+    };
+    _ = |slice|::copy_range::<u8>(s, w.out, 0u64, w.used, n);
+    w.used = w.used +| n;
+}
+
+machine put_u64(
+    w: @mutable TextBuf,
+    value: u64
+) {
+    mutable digits: [u8; 20];
+    let first: u64 = fill(@mutable digits[..], 20u64, value);
+    match first < digits.length {
+        true -> put_text(w, @digits[first..]),
+        false -> {}
+    };
+
+    machine fill(
+        buf: @mutable [u8],
+        end: u64,
+        n: u64
+    ) -> u64
+        terminates by end
+    {
+        let ok: bool8 = end > 0u64 && end <= buf.length;
+        match ok {
+            true -> {
+                buf[end - 1u64] = (48u64 + (n % 10u64)) as u8;
+            },
+            false -> {}
+        };
+        transition {
+            !ok -> buf.length,
+            n < 10u64 -> end - 1u64,
+            _ -> fill(buf, end - 1u64, n / 10u64)
+        }
+    }
+}
+
+public machine action_name(
+    action: u32
+) -> @[u8] {
+    transition {
+        action == ACT_HOLD -> "Hold",
+        action == ACT_SET -> "Set",
+        action == ACT_CLEAR -> "Clear",
+        action == ACT_TOGGLE -> "Toggle",
+        action == ACT_RESET -> "Reset",
+        action == ACT_INITIAL -> "Initial",
+        _ -> "None"
+    }
+}
+
+public machine program_name(
+    image: u8
+) -> @[u8] {
+    transition {
+        image == PROG_BLINK -> "Blink",
+        image == PROG_STEADY -> "Steady",
+        image == PROG_FAST -> "Fast blink",
+        image == PROG_PULSE -> "Short pulse",
+        _ -> "Custom"
+    }
+}
+
+// Render a concise human-readable causal explanation into caller-supplied buffer.
+public machine format_explanation(
+    exp: @LedExplanation,
+    out: @mutable [u8]
+) -> u64 {
+    mutable w: TextBuf = TextBuf { out: out, used: 0u64 };
+    match !exp.valid {
+        true -> put_text(@mutable w, "No steps recorded."),
+        false -> {
+            match exp.led_on {
+                true -> put_text(@mutable w, "LED on ("),
+                false -> put_text(@mutable w, "LED off (")
+            };
+            put_u64(@mutable w, exp.led_ua as u64);
+            put_text(@mutable w, " uA @ ");
+            put_u64(@mutable w, exp.rail_mv as u64);
+            put_text(@mutable w, " mV). Step ");
+            put_u64(@mutable w, exp.tick);
+            put_text(@mutable w, ": ");
+            match exp.action == ACT_RESET {
+                true -> {
+                    put_text(@mutable w, "Reset");
+                    match exp.switch_open {
+                        true -> put_text(@mutable w, " [Switch open]"),
+                        false -> {}
+                    };
+                    match exp.rear == CELL_ABSENT {
+                        true -> put_text(@mutable w, " [Rear cell removed]"),
+                        false -> {}
+                    };
+                    match exp.rear == CELL_REVERSED {
+                        true -> put_text(@mutable w, " [Rear cell reversed]"),
+                        false -> {}
+                    };
+                    match exp.front == CELL_ABSENT {
+                        true -> put_text(@mutable w, " [Front cell removed]"),
+                        false -> {}
+                    };
+                    match exp.front == CELL_REVERSED {
+                        true -> put_text(@mutable w, " [Front cell reversed]"),
+                        false -> {}
+                    };
+                    match exp.brownout {
+                        true -> put_text(@mutable w, " [Brownout]"),
+                        false -> {}
+                    };
+                },
+                false -> {
+                    put_text(@mutable w, "Slot ");
+                    put_u64(@mutable w, exp.slot as u64);
+                    put_text(@mutable w, " ");
+                    put_text(@mutable w, action_name(exp.action));
+                }
+            };
+            match exp.pin == 1u32 {
+                true -> put_text(@mutable w, " -> Pin high"),
+                false -> put_text(@mutable w, " -> Pin low")
+            };
+            match exp.has_prior {
+                true -> {
+                    put_text(@mutable w, " (from ");
+                    match exp.prior_tick > 0u64 {
+                        true -> {
+                            put_text(@mutable w, "Step ");
+                            put_u64(@mutable w, exp.prior_tick);
+                            put_text(@mutable w, " ");
+                            match exp.prior_action == ACT_RESET {
+                                true -> put_text(@mutable w, "Reset"),
+                                false -> {
+                                    put_text(@mutable w, "Slot ");
+                                    put_u64(@mutable w, exp.prior_slot as u64);
+                                    put_text(@mutable w, " ");
+                                    put_text(@mutable w, action_name(exp.prior_action));
+                                }
+                            };
+                        },
+                        false -> put_text(@mutable w, "Initial state")
+                    };
+                    put_text(@mutable w, ")");
+                },
+                false -> {}
+            };
+            put_text(@mutable w, ".");
+        }
+    };
+    w.used
+}

@@ -1,0 +1,596 @@
+// Pure-Omega verifier for the flashlight 3MF archive and Gerber/Excellon bundle.
+// Replaces tests/flashlight_print.py with zero Python / external dependencies.
+//
+// Usage:
+//   verify_print <flashlight.3mf> <gerber_dir> [gap_um]
+//
+// Verifies:
+//   1. Parametric housing fit (|housing|::design(gap_um)) passes all clearance & wall checks.
+//   2. 3MF ZIP32 archive integrity: local headers, EOCD, Central Directory,
+//      stored CRC-32 checksums via {fabrica_manufacturing}/crc32.omg, unique entry names.
+//   3. 3MF OPC relationships (_rels/.rels), [Content_Types].xml, and 3D/3dmodel.model:
+//      unit="millimeter", 2 objects (Barrel, Cap), 2 build placements, exact 96-sided
+//      vertex count (1344 = 768 + 576) and triangle count (2688 = 1536 + 1152).
+//   4. Gerber X2 (top, bottom, outline) and Excellon drill files via
+//      {fabrica_pcb}/gerber_verify.omg, plus 11-entry JLCPCB ZIP integrity.
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc_exit;
+use {system}/arguments/arguments.omg as argv;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg as err;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as fs_paths;
+use {fabrica_manufacturing}/crc32.omg;
+use {fabrica_pcb}/gerber_verify.omg as gv;
+use housing.omg;
+
+const EXPECTED_3MF_VERTS: u32 = 1344u32; // 96 * (8 + 6)
+const EXPECTED_3MF_TRIS: u32 = 2688u32; // 2 * 1344
+const EXPECTED_GERBER_ZIP_ENTRIES: u64 = 11u64;
+
+data FileLoad [copy] {
+    ok: bool8;
+    len: u64;
+}
+
+data ThreeMfStats [copy] {
+    ok: bool8;
+    saw_rels: bool8;
+    saw_types: bool8;
+    saw_model: bool8;
+    rels_ok: bool8;
+    types_ok: bool8;
+    model_ok: bool8;
+    entries: u32;
+    err_code: u32;
+}
+
+machine read_le16(
+    data: @[u8],
+    pos: u64
+) -> u16 {
+    transition data.length >= 2u64 && pos <= data.length - 2u64 {
+        true -> load(data, pos),
+        false -> 0u16
+    }
+
+    machine load(
+        d: @[u8],
+        p: u64
+    ) -> u16
+        requires d.length >= 2u64 && p <= d.length - 2u64
+    {
+        (d[p] as u16) | ((d[p + 1u64] as u16) << 8u16)
+    }
+}
+
+machine read_le32(
+    data: @[u8],
+    pos: u64
+) -> u32 {
+    transition data.length >= 4u64 && pos <= data.length - 4u64 {
+        true -> load(data, pos),
+        false -> 0u32
+    }
+
+    machine load(
+        d: @[u8],
+        p: u64
+    ) -> u32
+        requires d.length >= 4u64 && p <= d.length - 4u64
+    {
+        (d[p] as u32) | ((d[p + 1u64] as u32) << 8u32) | ((d[p + 2u64] as u32) << 16u32) | ((d[p + 3u64] as u32) << 24u32)
+    }
+}
+
+machine byte_at(
+    data: @[u8],
+    pos: u64
+) -> u8 {
+    transition pos < data.length {
+        true -> data[pos],
+        false -> 0u8
+    }
+}
+
+machine contains_sub(
+    haystack: @[u8],
+    needle: @[u8]
+) -> bool8 {
+    transition {
+        needle.length == 0u64 -> true,
+        needle.length > haystack.length -> false,
+        _ -> scan(haystack, needle, 0u64)
+    }
+
+    machine scan(
+        h: @[u8],
+        n: @[u8],
+        i: u64
+    ) -> bool8
+        requires n.length <= h.length
+        terminates by h.length -| i
+    {
+        let limit: u64 = h.length - n.length;
+        let hit: bool8 = match i <= limit {
+            true -> |slice|::bytes_equal(@h[i..(i + n.length)], n),
+            false -> false
+        };
+        transition {
+            hit -> true,
+            i >= limit -> false,
+            _ -> scan(h, n, i + 1u64)
+        }
+    }
+}
+
+machine count_sub(
+    haystack: @[u8],
+    needle: @[u8]
+) -> u32 {
+    transition {
+        needle.length == 0u64 || needle.length > haystack.length -> 0u32,
+        _ -> scan(haystack, needle, 0u64, 0u32)
+    }
+
+    machine scan(
+        h: @[u8],
+        n: @[u8],
+        i: u64,
+        acc: u32
+    ) -> u32
+        requires n.length > 0u64 && n.length <= h.length && i <= h.length
+        terminates by h.length - i
+    {
+        let limit: u64 = h.length - n.length;
+        let active: bool8 = i <= limit;
+        let hit: bool8 = active && |slice|::bytes_equal(@h[i..(i + n.length)], n);
+        let next_acc: u32 = match hit {
+            true -> acc +| 1u32,
+            false -> acc
+        };
+        transition active {
+            false -> acc,
+            true -> scan(h, n, i + 1u64, next_acc)
+        }
+    }
+}
+
+machine read_file_bounded(
+    path: @[u8],
+    dst: @mutable [u8]
+) -> FileLoad
+    blocks?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let ok_path: bool8 = path.length > 0u64 && |byte_obs|::no_nul(path);
+    let res: FileLoad = match ok_path {
+        false -> FileLoad { ok: false, len: 0u64 },
+        true ->
+            match blocks? |fs|::Filesystem::read_all(path as + |fs_paths|::Path, dst, dst.length) {
+                |fs|::IoResult::Ok { count } if count > 0u64 && count <= dst.length -> FileLoad { ok: true, len: count },
+                _ -> FileLoad { ok: false, len: 0u64 }
+            }
+    };
+    res
+}
+
+machine join_path(
+    dir: @[u8],
+    name: @[u8],
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+{
+    let has_slash: bool8 = dir.length > 0u64 && dir[dir.length - 1u64] == 47u8;
+    let sep: u64 = match has_slash {
+        true -> 0u64,
+        false -> 1u64
+    };
+    let fits: bool8 = dir.length <= out.length && sep <= out.length - dir.length && name.length <= (out.length - dir.length) - sep;
+    let written: u64 = match fits {
+        false -> 0u64,
+        true -> {
+            _ = |slice|::copy_range::<u8>(dir, out, 0u64, 0u64, dir.length);
+            let p1: u64 = match !has_slash && dir.length < out.length {
+                true -> {
+                    out[dir.length] = 47u8;
+                    dir.length + 1u64
+                },
+                false -> dir.length
+            };
+            match p1 <= out.length && name.length <= out.length - p1 {
+                true -> {
+                    _ = |slice|::copy_range::<u8>(name, out, 0u64, p1, name.length);
+                    p1 + name.length
+                },
+                false -> 0u64
+            }
+        }
+    };
+    written
+}
+
+machine parse_gap(
+    text: @[u8]
+) -> i32 {
+    let ok: bool8 = text.length > 0u64 && text.length <= 6u64;
+    transition ok {
+        false -> -1,
+        true -> scan(text, 0u64, 0)
+    }
+
+    machine scan(
+        s: @[u8],
+        i: u64,
+        acc: i32
+    ) -> i32
+        requires i <= s.length
+        terminates by s.length - i
+    {
+        let done: bool8 = i == s.length;
+        let ch: u8 = match !done {
+            true -> s[i],
+            false -> 48u8
+        };
+        let is_digit: bool8 = ch >= 48u8 && ch <= 57u8;
+        transition {
+            done -> acc,
+            !is_digit -> -1,
+            _ -> scan(s, i + 1u64, acc *| 10 +| ((ch -| 48u8) as i32))
+        }
+    }
+}
+
+// === ZIP32 + 3MF OPC / Model Verifier ===
+
+machine find_eocd(
+    data: @[u8],
+    pos: u64,
+    min_pos: u64
+) -> u64
+    requires data.length >= 22u64 && pos <= data.length - 22u64 && min_pos <= pos
+    terminates by pos - min_pos
+{
+    let is_sig: bool8 = data[pos] == 0x50u8 && data[pos + 1u64] == 0x4Bu8 && data[pos + 2u64] == 0x05u8 && data[pos + 3u64] == 0x06u8;
+    let comment_len: u64 = read_le16(data, pos + 20u64) as u64;
+    let trailing: u64 = data.length - (pos + 22u64);
+    transition {
+        is_sig && comment_len == trailing -> pos,
+        pos == min_pos -> data.length,
+        _ -> find_eocd(data, pos - 1u64, min_pos)
+    }
+}
+
+machine verify_3mf_model_xml(
+    xml: @[u8]
+) -> bool8 {
+    let has_unit: bool8 = contains_sub(xml, "unit=\"millimeter\"");
+    let has_barrel: bool8 = contains_sub(xml, "name=\"Barrel\"");
+    let has_cap: bool8 = contains_sub(xml, "name=\"Cap\"");
+    let has_close: bool8 = contains_sub(xml, "</model>");
+    let obj_count: u32 = count_sub(xml, "<object ");
+    let item_count: u32 = count_sub(xml, "<item ");
+    let vert_count: u32 = count_sub(xml, "<vertex ");
+    let tri_count: u32 = count_sub(xml, "<triangle ");
+    has_unit && has_barrel && has_cap && has_close && obj_count == 2u32 && item_count == 2u32 && vert_count == EXPECTED_3MF_VERTS && tri_count == EXPECTED_3MF_TRIS
+}
+
+machine verify_zip_archive(
+    data: @[u8],
+    check_3mf: bool8,
+    expected_entries: u64
+) -> ThreeMfStats {
+    mutable st: ThreeMfStats;
+    let min_ok: bool8 = data.length >= 22u64 && data[0] == 0x50u8 && data[1] == 0x4Bu8 && data[2] == 0x03u8 && data[3] == 0x04u8;
+    match !min_ok {
+        true -> {
+            st.err_code = 1u32;
+        },
+        false -> {
+            let min_pos: u64 = match data.length > 65557u64 {
+                true -> data.length - 65557u64,
+                false -> 0u64
+            };
+            let eocd_pos: u64 = find_eocd(data, data.length - 22u64, min_pos);
+            match eocd_pos >= data.length {
+                true -> {
+                    st.err_code = 2u32;
+                },
+                false -> {
+                    let entries_disk: u64 = read_le16(data, eocd_pos +| 8u64) as u64;
+                    let entries_total: u64 = read_le16(data, eocd_pos +| 10u64) as u64;
+                    let cd_size: u64 = read_le32(data, eocd_pos +| 12u64) as u64;
+                    let cd_offset: u64 = read_le32(data, eocd_pos +| 16u64) as u64;
+                    let cd_end: u64 = cd_offset +| cd_size;
+                    let cnt_ok: bool8 = entries_disk == entries_total && entries_total > 0u64 && (expected_entries == 0u64 || entries_total == expected_entries);
+                    let bnd_ok: bool8 = cd_offset <= eocd_pos && cd_size <= eocd_pos - cd_offset && cd_offset <= cd_end && cd_end <= eocd_pos
+                        && cd_end <= data.length;
+                    match !cnt_ok || !bnd_ok {
+                        true -> {
+                            st.err_code = 3u32;
+                        },
+                        false -> {
+                            st.entries = entries_total as u32;
+                            st.ok = walk_cd(data, cd_offset, cd_end, cd_offset, entries_total, check_3mf, @mutable st);
+                            match st.ok && check_3mf {
+                                true -> {
+                                    st.ok = st.saw_rels && st.saw_types && st.saw_model && st.rels_ok && st.types_ok && st.model_ok;
+                                    match !st.ok {
+                                        true -> {
+                                            st.err_code = 9u32;
+                                        },
+                                        false -> {}
+                                    };
+                                },
+                                false -> {}
+                            };
+                        }
+                    };
+                }
+            };
+        }
+    };
+    st
+
+    machine walk_cd(
+        data: @[u8],
+        pos: u64,
+        cd_end: u64,
+        cd_start: u64,
+        rem: u64,
+        check_3mf: bool8,
+        st: @mutable ThreeMfStats
+    ) -> bool8
+        requires pos <= cd_end && cd_end <= data.length && cd_start <= cd_end
+        terminates by rem
+    {
+        transition {
+            rem == 0u64 -> pos == cd_end,
+            cd_end - pos < 46u64 -> false,
+            _ -> step_entry(data, pos, cd_end, cd_start, rem, check_3mf, st)
+        }
+    }
+
+    machine step_entry(
+        data: @[u8],
+        pos: u64,
+        cd_end: u64,
+        cd_start: u64,
+        rem: u64,
+        check_3mf: bool8,
+        st: @mutable ThreeMfStats
+    ) -> bool8
+        requires pos <= cd_end && cd_end - pos >= 46u64 && cd_end <= data.length && cd_start <= cd_end && rem > 0u64
+        terminates by rem
+    {
+        let sig_ok: bool8 = byte_at(data, pos) == 0x50u8 && byte_at(data, pos +| 1u64) == 0x4Bu8 && byte_at(data, pos +| 2u64) == 0x01u8 && byte_at(
+            data,
+            pos +| 3u64
+        ) == 0x02u8;
+        let method: u16 = read_le16(data, pos +| 10u64);
+        let expected_crc: u32 = read_le32(data, pos +| 16u64);
+        let comp_size: u64 = read_le32(data, pos +| 20u64) as u64;
+        let uncomp_size: u64 = read_le32(data, pos +| 24u64) as u64;
+        let name_len: u64 = read_le16(data, pos +| 28u64) as u64;
+        let extra_len: u64 = read_le16(data, pos +| 30u64) as u64;
+        let comment_len: u64 = read_le16(data, pos +| 32u64) as u64;
+        let local_off: u64 = read_le32(data, pos +| 42u64) as u64;
+        let name_start: u64 = pos +| 46u64;
+        let name_end: u64 = name_start +| name_len;
+        let var_len: u64 = name_len +| extra_len +| comment_len;
+        let next_pos: u64 = name_start +| var_len;
+        let hdr_ok: bool8 = sig_ok && name_len > 0u64 && var_len <= (cd_end - pos) - 46u64 && name_start <= name_end && name_end <= cd_end && next_pos <= cd_end;
+
+        let entry_ok: bool8 = match !hdr_ok {
+            true -> false,
+            false -> inspect_local(data, @data[name_start..name_end], local_off, cd_start, method, expected_crc, comp_size, uncomp_size, check_3mf, st)
+        };
+        transition entry_ok {
+            false -> false,
+            true -> walk_cd(data, next_pos, cd_end, cd_start, rem - 1u64, check_3mf, st)
+        }
+    }
+
+    machine inspect_local(
+        data: @[u8],
+        name: @[u8],
+        local_off: u64,
+        cd_start: u64,
+        method: u16,
+        expected_crc: u32,
+        comp_size: u64,
+        uncomp_size: u64,
+        check_3mf: bool8,
+        st: @mutable ThreeMfStats
+    ) -> bool8
+        requires cd_start <= data.length
+    {
+        let lhdr_ok: bool8 = local_off <= cd_start && cd_start - local_off >= 30u64 && byte_at(data, local_off) == 0x50u8 && byte_at(data, local_off +| 1u64) == 0x4Bu8
+            && byte_at(data, local_off +| 2u64) == 0x03u8 && byte_at(data, local_off +| 3u64) == 0x04u8;
+        let l_name: u64 = read_le16(data, local_off +| 26u64) as u64;
+        let l_extra: u64 = read_le16(data, local_off +| 28u64) as u64;
+        let data_off: u64 = (local_off +| 30u64) +| l_name +| l_extra;
+        let data_end: u64 = data_off +| comp_size;
+        let span_ok: bool8 = lhdr_ok && data_off <= cd_start && comp_size <= cd_start - data_off && data_off <= data_end && data_end <= cd_start
+            && data_end <= data.length;
+        let payload_ok: bool8 = match !span_ok {
+            true -> false,
+            false -> {
+                let payload: @[u8] = @data[data_off..data_end];
+                let crc_ok: bool8 = match method == 0u16 {
+                    true -> comp_size == uncomp_size && |crc32|::checksum(payload) == expected_crc,
+                    false -> true
+                };
+                match crc_ok && check_3mf {
+                    true -> {
+                        match {
+                            |slice|::bytes_equal(name, "_rels/.rels") -> {
+                                let dup: bool8 = st.saw_rels;
+                                st.saw_rels = true;
+                                st.rels_ok = !dup && contains_sub(payload, "http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel") && contains_sub(
+                                    payload,
+                                    "3D/3dmodel.model"
+                                );
+                            },
+                            |slice|::bytes_equal(name, "[Content_Types].xml") -> {
+                                let dup: bool8 = st.saw_types;
+                                st.saw_types = true;
+                                st.types_ok = !dup && contains_sub(payload, "application/vnd.openxmlformats-package.relationships+xml") && contains_sub(
+                                    payload,
+                                    "application/vnd.ms-package.3dmanufacturing-3dmodel+xml"
+                                );
+                            },
+                            |slice|::bytes_equal(name, "3D/3dmodel.model") -> {
+                                let dup: bool8 = st.saw_model;
+                                st.saw_model = true;
+                                st.model_ok = !dup && verify_3mf_model_xml(payload);
+                            },
+                            _ -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                crc_ok
+            }
+        };
+        payload_ok
+    }
+}
+
+machine verify_gerber_file(
+    dir: @[u8],
+    name: @[u8],
+    require_draws: bool8,
+    buf: @mutable [u8]
+) -> bool8
+    blocks?
+    reaches |proc_auth|::StandardError + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    mutable pbuf: [u8; 2048];
+    let plen: u64 = join_path(dir, name, @mutable pbuf[..]);
+    let rd: FileLoad = blocks? read_file_bounded(@pbuf[..plen], buf);
+    let ok: bool8 = match rd.ok && rd.len <= buf.length {
+        false -> false,
+        true -> {
+            let a: |gv|::GerberAudit = |gv|::verify_gerber(@buf[..rd.len]);
+            a.valid && a.has_format && a.has_units_mm && a.has_file_function && a.has_eof && (!require_draws || a.draw_count > 0u32)
+        }
+    };
+    match !ok {
+        true -> {
+            |err|::ErrorConsole::write("verify_print: Gerber check failed for ");
+            |err|::ErrorConsole::write_line(name);
+        },
+        false -> {}
+    };
+    ok
+}
+
+machine verify_drill_file(
+    dir: @[u8],
+    name: @[u8],
+    buf: @mutable [u8]
+) -> bool8
+    blocks?
+    reaches |proc_auth|::StandardError + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    mutable pbuf: [u8; 2048];
+    let plen: u64 = join_path(dir, name, @mutable pbuf[..]);
+    let rd: FileLoad = blocks? read_file_bounded(@pbuf[..plen], buf);
+    let ok: bool8 = match rd.ok && rd.len <= buf.length {
+        false -> false,
+        true -> {
+            let a: |gv|::DrillAudit = |gv|::verify_drill(@buf[..rd.len]);
+            a.valid && a.has_header && a.has_metric && a.has_eof && a.tool_count > 0u32 && a.hit_count > 0u32
+        }
+    };
+    match !ok {
+        true -> {
+            |err|::ErrorConsole::write("verify_print: Excellon drill check failed for ");
+            |err|::ErrorConsole::write_line(name);
+        },
+        false -> {}
+    };
+    ok
+}
+
+machine read_arg(
+    idx: u64,
+    buf: @mutable [u8]
+) -> u64
+    ensures result <= buf.length
+    reaches |proc_auth|::ProcessArguments
+{
+    let rd: |argv|::ArgumentRead = |argv|::ProcessArgumentReader::read_argument(idx, buf);
+    transition rd {
+        |argv|::ArgumentRead::Ok { length } if length <= buf.length -> length,
+        _ -> 0u64
+    }
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |proc_exit|::ProcessExit + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    mutable path_3mf: [u8; 1024];
+    mutable path_gerber: [u8; 1024];
+    mutable gap_buf: [u8; 32];
+    let len_3mf: u64 = read_arg(1u64, @mutable path_3mf[..]);
+    let len_gerber: u64 = read_arg(2u64, @mutable path_gerber[..]);
+    let len_gap: u64 = read_arg(3u64, @mutable gap_buf[..]);
+
+    let gap_um: i32 = match len_gap > 0u64 {
+        true -> parse_gap(@gap_buf[..len_gap]),
+        false -> 400
+    };
+
+    let status: i32 = match len_3mf == 0u64 || len_gerber == 0u64 {
+        true -> {
+            |err|::ErrorConsole::write_line("usage: verify_print <flashlight.3mf> <gerber_dir> [gap_um]");
+            2i32
+        },
+        false -> {
+            let model: |housing|::Housing = |housing|::design(gap_um);
+            let fit_ok: bool8 = gap_um >= 350 && gap_um <= 600 && (gap_um % 50) == 0 && model.valid && model.fits;
+
+            mutable buf: [u8; 524288];
+            let rd_3mf: FileLoad = blocks? read_file_bounded(@path_3mf[..len_3mf], @mutable buf[..]);
+            let st_3mf: ThreeMfStats = match rd_3mf.ok && rd_3mf.len <= buf.length {
+                true -> verify_zip_archive(@buf[..rd_3mf.len], true, 3u64),
+                false -> ThreeMfStats { .. }
+            };
+
+            let gdir: @[u8] = @path_gerber[..len_gerber];
+            let g_top: bool8 = blocks? verify_gerber_file(gdir, "flashlight_top.gbr", true, @mutable buf[..]);
+            let g_bot: bool8 = blocks? verify_gerber_file(gdir, "flashlight_bottom.gbr", false, @mutable buf[..]);
+            let g_out: bool8 = blocks? verify_gerber_file(gdir, "flashlight_outline.gbr", true, @mutable buf[..]);
+            let g_drl: bool8 = blocks? verify_drill_file(gdir, "flashlight.drl", @mutable buf[..]);
+
+            mutable zip_path: [u8; 2048];
+            let zplen: u64 = join_path(gdir, "flashlight_gerbers.zip", @mutable zip_path[..]);
+            let rd_zip: FileLoad = blocks? read_file_bounded(@zip_path[..zplen], @mutable buf[..]);
+            let st_zip: ThreeMfStats = match rd_zip.ok && rd_zip.len <= buf.length {
+                true -> verify_zip_archive(@buf[..rd_zip.len], false, EXPECTED_GERBER_ZIP_ENTRIES),
+                false -> ThreeMfStats { .. }
+            };
+
+            let all_ok: bool8 = fit_ok && st_3mf.ok && g_top && g_bot && g_out && g_drl && st_zip.ok;
+            match all_ok {
+                true -> {
+                    |console|::Console::write_line("Passed pure-Omega flashlight 3MF (ZIP32/CRC-32/1344v/2688t), fit, Gerber X2, Excellon, and 11-file JLCPCB ZIP checks.");
+                    0i32
+                },
+                false -> {
+                    |err|::ErrorConsole::write_line("verify_print: flashlight 3MF / Gerber verification failed");
+                    1i32
+                }
+            }
+        }
+    };
+    |proc_exit|::ProcessExit::exit_process(status);
+}

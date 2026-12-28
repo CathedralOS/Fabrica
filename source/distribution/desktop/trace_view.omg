@@ -1,0 +1,607 @@
+// Digital timing waveform analyzer and multi-column register/causal table views
+// powered by Illumination + Scribe.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use {gui}/ui.omg;
+use {gui_software}/painter.omg;
+use {illumination}/draw.omg;
+use {illumination}/path.omg;
+use {illumination}/stroke.omg;
+use chrome.omg;
+
+const COL_GRID: u32 = 0x222936ffu32;
+const COL_WAVE_BIT: u32 = 0x34c77bffu32;
+const COL_WAVE_BIT_FILL: u32 = 0x34c77b24u32;
+const COL_WAVE_BUS: u32 = 0x4cc9f0ffu32;
+const COL_WAVE_BUS_FILL: u32 = 0x1a3044a8u32;
+const COL_CURSOR: u32 = 0xf5a63bccu32;
+
+public data SignalTrace [copy] {
+    name: [u8; 24];
+    used: u32;
+    width: u32;
+    samples: [u32; 64];
+    sample_count: u32;
+}
+
+public data RegisterEntry [copy] {
+    name: [u8; 16];
+    name_used: u32;
+    value: [u8; 24];
+    value_used: u32;
+    highlight: bool8;
+}
+
+public machine signal_trace(
+    name: @[u8],
+    width: u32
+) -> SignalTrace {
+    mutable t: SignalTrace = SignalTrace { width: width, .. };
+    let n: u64 = match name.length <= t.name.length {
+        true -> name.length,
+        false -> t.name.length
+    };
+    _ = |slice|::copy_range::<u8>(name, @mutable t.name[..], 0, 0, n);
+    t.used = n as u32;
+    t
+}
+
+public machine push_sample(
+    trace: @mutable SignalTrace,
+    sample: u32
+) {
+    match (trace.sample_count as u64) < trace.samples.length {
+        true -> {
+            let idx: u64 = trace.sample_count as u64;
+            trace.samples[idx] = sample;
+            trace.sample_count = trace.sample_count +| 1u32;
+        },
+        false -> {
+            shift_left(@mutable trace.samples[..], 0u64);
+            trace.samples[63] = sample;
+        }
+    };
+
+    machine shift_left(
+        s: @mutable [u32],
+        i: u64
+    )
+        terminates by s.length -| i
+    {
+        let next_i: u64 = i +| 1u64;
+        let active: bool8 = i < s.length && next_i < s.length;
+        match active {
+            true -> {
+                s[i] = s[next_i];
+            },
+            false -> {}
+        };
+        transition active {
+            true -> shift_left(s, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+public machine register_entry(
+    name: @[u8],
+    value: @[u8],
+    highlight: bool8
+) -> RegisterEntry {
+    mutable e: RegisterEntry = RegisterEntry { highlight: highlight, .. };
+    let nl: u64 = match name.length <= e.name.length {
+        true -> name.length,
+        false -> e.name.length
+    };
+    let vl: u64 = match value.length <= e.value.length {
+        true -> value.length,
+        false -> e.value.length
+    };
+    _ = |slice|::copy_range::<u8>(name, @mutable e.name[..], 0, 0, nl);
+    _ = |slice|::copy_range::<u8>(value, @mutable e.value[..], 0, 0, vl);
+    e.name_used = nl as u32;
+    e.value_used = vl as u32;
+    e
+}
+
+machine hex_char(
+    nibble: u32
+) -> u8 {
+    let n: u32 = nibble & 15u32;
+    transition n < 10u32 {
+        true -> (48u32 +% n) as u8,
+        false -> (55u32 +% n) as u8
+    }
+}
+
+public machine register_hex32(
+    name: @[u8],
+    value: u32,
+    highlight: bool8
+) -> RegisterEntry {
+    let buf: [u8; 10] = [
+        48u8,
+        120u8,
+        hex_char(value >> 28u32),
+        hex_char(value >> 24u32),
+        hex_char(value >> 20u32),
+        hex_char(value >> 16u32),
+        hex_char(value >> 12u32),
+        hex_char(value >> 8u32),
+        hex_char(value >> 4u32),
+        hex_char(value)
+    ];
+    register_entry(name, @buf[..], highlight)
+}
+
+machine stroke_segment(
+    p: @mutable |painter|::Painter,
+    s: |draw|::Surface,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius_sub: i32,
+    rgba: u32
+) -> bool8
+    terminates?
+{
+    let seg: [|path|::Edge; 1] = [|path|::Edge { x0: x0 *% 64, y0: y0 *% 64, x1: x1 *% 64, y1: y1 *% 64 }];
+    mutable edges: [|path|::Edge; 128];
+    mutable work: [i32; 3072];
+    let n: u64 = |stroke|::round(@seg[..], radius_sub, @mutable edges[..]);
+    let ok: bool8 = match n <= edges.length {
+        true -> |draw|::fill(p.pixels, s, @edges[..n], false, rgba, @mutable work[..]),
+        false -> false
+    };
+    ok
+}
+
+machine sample_x(
+    grid_x: i32,
+    grid_w: i32,
+    count: u64,
+    idx: u64
+) -> i32 {
+    let denom: i64 = match count > 0u64 && count <= 1000000u64 {
+        true -> count as i64,
+        false -> 1
+    };
+    let idx_i: i64 = |cv|::narrow_u64_to_i64_saturating(idx);
+    let offset: i64 = (idx_i *| (grid_w as i64)) / denom;
+    grid_x +% |cv|::narrow_i64_to_i32_saturating(offset)
+}
+
+machine paint_grid_lines(
+    p: @mutable |painter|::Painter,
+    s: |draw|::Surface,
+    grid_x: i32,
+    grid_w: i32,
+    top_y: i32,
+    height: i32,
+    count: u64,
+    i: u64
+) -> bool8
+    terminates?
+{
+    let active: bool8 = count > 0u64 && i <= count;
+    let ok: bool8 = match active {
+        false -> true,
+        true -> {
+            let x: i32 = sample_x(grid_x, grid_w, count, i);
+            |draw|::rect(p.pixels, s, x, top_y, 1, height, 0, COL_GRID)
+        }
+    };
+    transition active && ok && i < count {
+        true -> paint_grid_lines(p, s, grid_x, grid_w, top_y, height, count, i +| 4u64),
+        false -> ok
+    }
+}
+
+machine paint_bit_samples(
+    p: @mutable |painter|::Painter,
+    s: |draw|::Surface,
+    trace: @SignalTrace,
+    grid_x: i32,
+    grid_w: i32,
+    y_hi: i32,
+    y_lo: i32,
+    count: u64,
+    i: u64
+) -> bool8
+    terminates?
+{
+    let active: bool8 = i < count && i < trace.samples.length;
+    let ok: bool8 = match active {
+        false -> true,
+        true -> {
+            let x0: i32 = sample_x(grid_x, grid_w, count, i);
+            let x1: i32 = sample_x(grid_x, grid_w, count, i +| 1u64);
+            let high: bool8 = (trace.samples[i] & 1u32) != 0u32;
+            let y: i32 = match high {
+                true -> y_hi,
+                false -> y_lo
+            };
+            let fill_ok: bool8 = match high && x1 > x0 {
+                true -> |draw|::rect(p.pixels, s, x0, y_hi, x1 -% x0, y_lo -% y_hi, 0, COL_WAVE_BIT_FILL),
+                false -> true
+            };
+            let prev_edge_ok: bool8 = match i > 0u64 {
+                true -> {
+                    let prev_hi: bool8 = (trace.samples[i -| 1u64] & 1u32) != 0u32;
+                    match prev_hi != high {
+                        true -> stroke_segment(p, s, x0, y_lo, x0, y_hi, 64, COL_WAVE_BIT),
+                        false -> true
+                    }
+                },
+                false -> true
+            };
+            fill_ok && prev_edge_ok && stroke_segment(p, s, x0, y, x1, y, 64, COL_WAVE_BIT)
+        }
+    };
+    transition active && ok {
+        true -> paint_bit_samples(p, s, trace, grid_x, grid_w, y_hi, y_lo, count, i +| 1u64),
+        false -> ok
+    }
+}
+
+machine find_run_end(
+    trace: @SignalTrace,
+    count: u64,
+    val: u32,
+    i: u64
+) -> u64
+    terminates by count -| i
+{
+    let same: bool8 = i < count && i < trace.samples.length && trace.samples[i] == val;
+    transition same {
+        true -> find_run_end(trace, count, val, i + 1u64),
+        false -> i
+    }
+}
+
+machine format_bus_hex(
+    val: u32,
+    width: u32,
+    out: @mutable [u8]
+) -> u64 {
+    let nibbles: u64 = match {
+        width <= 4u32 -> 1u64,
+        width <= 8u32 -> 2u64,
+        width <= 16u32 -> 4u64,
+        _ -> 8u64
+    };
+    let written: u64 = match out.length >= 2u64 && out.length >= nibbles +| 2u64 {
+        false -> 0u64,
+        true -> {
+            out[0] = 48u8;
+            out[1] = 120u8;
+            write_nibbles(val, nibbles, 0u64, out);
+            nibbles +| 2u64
+        }
+    };
+    written
+
+    machine write_nibbles(
+        v: u32,
+        total: u64,
+        i: u64,
+        dst: @mutable [u8]
+    )
+        terminates by total -| i
+    {
+        let active: bool8 = i < total && (i +| 2u64) < dst.length;
+        match active {
+            true -> {
+                let shift: u32 = |cv|::narrow_u64_to_u32_saturating((total -| 1u64 -| i) *| 4u64) & 31u32;
+                dst[i +| 2u64] = hex_char(v >> shift);
+            },
+            false -> {}
+        };
+        transition active {
+            true -> write_nibbles(v, total, i + 1u64, dst),
+            false -> {}
+        }
+    }
+}
+
+machine paint_bus_runs(
+    p: @mutable |painter|::Painter,
+    s: |draw|::Surface,
+    trace: @SignalTrace,
+    grid_x: i32,
+    grid_w: i32,
+    y_hi: i32,
+    y_lo: i32,
+    count: u64,
+    i: u64
+) -> bool8
+    terminates?
+{
+    let active: bool8 = i < count && i < trace.samples.length;
+    let run_end: u64 = match active {
+        true -> find_run_end(trace, count, trace.samples[i], i +| 1u64),
+        false -> count
+    };
+    let ok: bool8 = match active {
+        false -> true,
+        true -> {
+            let x0: i32 = sample_x(grid_x, grid_w, count, i);
+            let x1: i32 = sample_x(grid_x, grid_w, count, run_end);
+            let span_w: i32 = x1 -% x0;
+            let bevel: i32 = match span_w > 8 {
+                true -> 3,
+                false -> 0
+            };
+            let fill_ok: bool8 = match span_w > 2 {
+                true -> |draw|::rect(p.pixels, s, x0 +% bevel, y_hi, span_w -% bevel *% 2, y_lo -% y_hi, 0, COL_WAVE_BUS_FILL),
+                false -> true
+            };
+            let top_ok: bool8 = fill_ok && stroke_segment(p, s, x0 +% bevel, y_hi, x1 -% bevel, y_hi, 48, COL_WAVE_BUS);
+            let bot_ok: bool8 = top_ok && stroke_segment(p, s, x0 +% bevel, y_lo, x1 -% bevel, y_lo, 48, COL_WAVE_BUS);
+            let xover_ok: bool8 = match bot_ok && i > 0u64 && bevel > 0 {
+                true ->
+                    stroke_segment(p, s, x0 -% bevel, y_hi, x0 +% bevel, y_lo, 48, COL_WAVE_BUS) && stroke_segment(
+                        p,
+                        s,
+                        x0 -% bevel,
+                        y_lo,
+                        x0 +% bevel,
+                        y_hi,
+                        48,
+                        COL_WAVE_BUS
+                    ),
+                false -> bot_ok
+            };
+            mutable hex_buf: [u8; 12];
+            let hlen: u64 = format_bus_hex(trace.samples[i], trace.width, @mutable hex_buf[..]);
+            let lbl_r: |ui|::Rect = |ui|::rect(x0 +% bevel +% 2, y_hi, span_w -% bevel *% 2 -% 4, y_lo -% y_hi);
+            xover_ok && match hlen > 0u64 && hlen <= hex_buf.length && lbl_r.w >= 26 {
+                true -> |painter|::centered(p, s, lbl_r, @hex_buf[..hlen], 11u64, |chrome|::COL_TEXT),
+                false -> true
+            }
+        }
+    };
+    transition active && ok && run_end > i {
+        true -> paint_bus_runs(p, s, trace, grid_x, grid_w, y_hi, y_lo, count, run_end),
+        false -> ok
+    }
+}
+
+machine max_sample_count(
+    traces: @[SignalTrace],
+    i: u64,
+    best: u64
+) -> u64
+    terminates by traces.length -| i
+{
+    let active: bool8 = i < traces.length;
+    let next: u64 = match active {
+        true -> {
+            let c: u64 = traces[i].sample_count as u64;
+            match c > best {
+                true -> c,
+                false -> best
+            }
+        },
+        false -> best
+    };
+    transition active {
+        true -> max_sample_count(traces, i + 1u64, next),
+        false -> best
+    }
+}
+
+machine paint_lanes(
+    p: @mutable |painter|::Painter,
+    s: |draw|::Surface,
+    traces: @[SignalTrace],
+    area: |ui|::Rect,
+    label_w: i32,
+    top_y: i32,
+    lane_h: i32,
+    max_samples: u64,
+    i: u64
+) -> bool8
+    terminates?
+{
+    let active: bool8 = i < traces.length;
+    let ok: bool8 = match active {
+        false -> true,
+        true -> {
+            let y: i32 = top_y +% |cv|::narrow_u64_to_i32_saturating(i) *% lane_h;
+            let row_bg: u32 = match (i % 2u64) == 0u64 {
+                true -> |chrome|::COL_PANEL,
+                false -> |chrome|::COL_BG
+            };
+            let bg_ok: bool8 = |draw|::rect(p.pixels, s, area.x, y, area.w, lane_h, 0, row_bg) && |draw|::rect(
+                p.pixels,
+                s,
+                area.x,
+                y +% lane_h -% 1,
+                area.w,
+                1,
+                0,
+                COL_GRID
+            );
+            let len: u64 = match (traces[i].used as u64) <= traces[i].name.length {
+                true -> traces[i].used as u64,
+                false -> traces[i].name.length
+            };
+            let lbl_ok: bool8 = bg_ok && |chrome|::draw_text(p, s, @traces[i].name[..len], area.x +% 12, y +% lane_h / 2 +% 4, 12u64, |chrome|::COL_TEXT);
+            let grid_x: i32 = area.x +% label_w;
+            let grid_w: i32 = area.w -% label_w -% 14;
+            let y_hi: i32 = y +% 6;
+            let y_lo: i32 = y +% lane_h -% 7;
+            let cnt: u64 = match (traces[i].sample_count as u64) <= 64u64 {
+                true -> traces[i].sample_count as u64,
+                false -> 64u64
+            };
+            let eff_cnt: u64 = match max_samples > 0u64 {
+                true -> max_samples,
+                false -> cnt
+            };
+            lbl_ok && match grid_w > 16 && cnt > 0u64 {
+                false -> true,
+                true ->
+                    match traces[i].width <= 1u32 {
+                        true -> paint_bit_samples(p, s, @traces[i], grid_x, grid_w, y_hi, y_lo, eff_cnt, 0u64),
+                        false -> paint_bus_runs(p, s, @traces[i], grid_x, grid_w, y_hi, y_lo, eff_cnt, 0u64)
+                    }
+            }
+        }
+    };
+    transition active && ok {
+        true -> paint_lanes(p, s, traces, area, label_w, top_y, lane_h, max_samples, i +| 1u64),
+        false -> ok
+    }
+}
+
+public machine paint_waveforms(
+    p: @mutable |painter|::Painter,
+    surf: |draw|::Surface,
+    area: |ui|::Rect,
+    traces: @[SignalTrace],
+    cursor_index: u32
+) -> bool8
+    terminates?
+{
+    let s: |draw|::Surface = |painter|::clip(surf, area);
+    let bg_ok: bool8 = |painter|::fill(p, s, area, 0, |chrome|::COL_BG) && |painter|::fill(
+        p,
+        s,
+        |ui|::rect(area.x, area.y, area.w, 30),
+        0,
+        |chrome|::COL_PANEL_ALT
+    ) && |draw|::rect(p.pixels, s, area.x, area.y +% 29, area.w, 1, 0, |chrome|::COL_BORDER) && |painter|::text(
+        p,
+        s,
+        "TIMING WAVEFORMS",
+        area.x +% 12,
+        area.y +% 20,
+        12u64,
+        |chrome|::COL_MUTED
+    );
+
+    let top_y: i32 = area.y +% 30;
+    let body_h: i32 = area.h -% 30;
+    let label_w: i32 = 112;
+    let grid_x: i32 = area.x +% label_w;
+    let grid_w: i32 = area.w -% label_w -% 14;
+    let tcount: i32 = |cv|::narrow_u64_to_i32_saturating(traces.length);
+    let raw_lane: i32 = match tcount > 0 {
+        true -> body_h / tcount,
+        false -> 32
+    };
+    let lane_h: i32 = match {
+        raw_lane > 44 -> 44,
+        raw_lane < 24 -> 24,
+        _ -> raw_lane
+    };
+    let max_samples: u64 = max_sample_count(traces, 0u64, 0u64);
+    let lanes_ok: bool8 = bg_ok && paint_lanes(p, s, traces, area, label_w, top_y, lane_h, max_samples, 0u64);
+    let div_ok: bool8 = lanes_ok && |draw|::rect(p.pixels, s, grid_x -% 1, top_y, 1, body_h, 0, |chrome|::COL_BORDER);
+    let grid_ok: bool8 = div_ok && match grid_w > 16 && max_samples > 0u64 {
+        true -> paint_grid_lines(p, s, grid_x, grid_w, top_y, body_h, max_samples, 0u64),
+        false -> true
+    };
+    let cur_ok: bool8 = match grid_ok && max_samples > 0u64 && (cursor_index as u64) < max_samples {
+        true -> {
+            let cx: i32 = sample_x(grid_x, grid_w, max_samples, cursor_index as u64);
+            |draw|::rect(p.pixels, s, cx, top_y, 2, body_h, 0, COL_CURSOR)
+        },
+        false -> grid_ok
+    };
+    cur_ok
+}
+
+machine paint_register_cells(
+    p: @mutable |painter|::Painter,
+    s: |draw|::Surface,
+    area: |ui|::Rect,
+    entries: @[RegisterEntry],
+    cols: i32,
+    col_w: i32,
+    row_h: i32,
+    top_y: i32,
+    i: u64
+) -> bool8
+    requires cols >= 1
+    terminates?
+{
+    let active: bool8 = i < entries.length;
+    let ok: bool8 = match active {
+        false -> true,
+        true -> {
+            let c: i32 = (|cv|::narrow_u64_to_i32_saturating(i)) % cols;
+            let r: i32 = (|cv|::narrow_u64_to_i32_saturating(i)) / cols;
+            let x: i32 = area.x +% 10 +% c *% (col_w +% 6);
+            let y: i32 = top_y +% r *% (row_h +% 4);
+            let cell: |ui|::Rect = |ui|::rect(x, y, col_w, row_h);
+            let e: RegisterEntry = entries[i];
+            let bg: u32 = match e.highlight {
+                true -> |chrome|::COL_BTN_ACTIVE,
+                false -> |chrome|::COL_PANEL
+            };
+            let border: u32 = match e.highlight {
+                true -> |chrome|::COL_ACCENT,
+                false -> |chrome|::COL_BORDER
+            };
+            let vcol: u32 = match e.highlight {
+                true -> |chrome|::COL_ACCENT,
+                false -> |chrome|::COL_TEXT
+            };
+            let nl: u64 = match (e.name_used as u64) <= e.name.length {
+                true -> e.name_used as u64,
+                false -> e.name.length
+            };
+            let vl: u64 = match (e.value_used as u64) <= e.value.length {
+                true -> e.value_used as u64,
+                false -> e.value.length
+            };
+            let base: i32 = y +% (row_h / 2) +% 4;
+            |chrome|::bordered_rect(p, s, cell, 4, bg, border) && |chrome|::draw_text(p, s, @e.name[..nl], x +% 8, base, 12u64, |chrome|::COL_MUTED)
+                && |chrome|::text_right(p, s, @e.value[..vl], |ui|::right(cell) -% 8, base, 12u64, vcol)
+        }
+    };
+    transition active && ok {
+        true -> paint_register_cells(p, s, area, entries, cols, col_w, row_h, top_y, i +| 1u64),
+        false -> ok
+    }
+}
+
+public machine paint_registers(
+    p: @mutable |painter|::Painter,
+    surf: |draw|::Surface,
+    area: |ui|::Rect,
+    title: @[u8],
+    entries: @[RegisterEntry],
+    columns: u32
+) -> bool8
+    terminates?
+{
+    let s: |draw|::Surface = |painter|::clip(surf, area);
+    let cols: i32 = match {
+        columns < 1u32 -> 1,
+        columns > 4u32 -> 4,
+        _ -> columns as i32
+    };
+    let bg_ok: bool8 = |painter|::fill(p, s, area, 0, |chrome|::COL_BG) && |painter|::fill(
+        p,
+        s,
+        |ui|::rect(area.x, area.y, area.w, 30),
+        0,
+        |chrome|::COL_PANEL_ALT
+    ) && |draw|::rect(p.pixels, s, area.x, area.y +% 29, area.w, 1, 0, |chrome|::COL_BORDER) && |painter|::text(
+        p,
+        s,
+        title,
+        area.x +% 12,
+        area.y +% 20,
+        12u64,
+        |chrome|::COL_MUTED
+    );
+    let col_w: i32 = (area.w -% 20 -% (cols -% 1) *% 6) / cols;
+    let row_h: i32 = 24;
+    bg_ok && col_w > 32 && paint_register_cells(p, s, area, entries, cols, col_w, row_h, area.y +% 38, 0u64)
+}

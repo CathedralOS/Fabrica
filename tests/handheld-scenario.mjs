@@ -68,7 +68,7 @@ try {
   for (const target of ['browser', 'verify']) {
     const recipe = readFileSync(join(root, target, 'build.omg'), 'utf8')
       .replace('use button.omg;', 'use rejected.omg;')
-      .replace('|button|::InvertPicture', '|rejected|::ReleaseFirst');
+      .replaceAll('|button|::InvertPicture', '|rejected|::ReleaseFirst');
     assert.match(recipe, /ReleaseFirst/);
     writeFileSync(build, recipe);
     copyFileSync('samples/handheld/scenario/rejected.omg', join(temp, 'rejected.omg'));
