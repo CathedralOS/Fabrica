@@ -1,0 +1,925 @@
+// Shared core types, coordinate conversions, low-level vertex/triangle/ring
+// emitters, annular window bridging, and lofted shell sweep for the `loft`
+// CAD geometry module family (`loft.omg`, `loft_primitives.omg`, `loft_cutouts.omg`).
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg;
+
+public const MAX_RING_POINTS: u32 = 64u32;
+public const MAX_CUTOUTS: u64 = 8u64;
+public const UM_PER_CM_F64: f64 = 10000.0;
+public const TAU: f64 = 6.28318530717958648;
+public const HALF_PI: f64 = 1.57079632679489662;
+
+const I32_MAX: i64 = 2147483647;
+const I32_MIN: i64 = -2147483648;
+
+// 32-byte CAD surface vertex in centimetres (world space) with unit normal & UV.
+public data LoftVertex [copy] {
+    px: f32;
+    py: f32;
+    pz: f32;
+    nx: f32;
+    ny: f32;
+    nz: f32;
+    u: f32;
+    v: f32;
+}
+
+public data MeshCursor [copy] {
+    vcount: u32;
+    icount: u32;
+    overflow: bool8;
+}
+
+// Ordered CCW 2D contour ring in micrometres at elevation `z_um`.
+public data Ring2D [copy] {
+    z_um: i32;
+    count: u32;
+    x_um: [i32; 64];
+    y_um: [i32; 64];
+}
+
+// Rectangular aperture or blind pocket on a multi-cutout plate/shell face.
+// For `append_multi_cutout_plate`: `depth_um <= 0` or `depth_um >= thickness`
+// produces a full through-cutout; `0 < depth_um < thickness` produces a recessed
+// blind pocket from the top (+Z) face.
+public data CutoutRect [copy] {
+    x0_um: i32;
+    y0_um: i32;
+    x1_um: i32;
+    y1_um: i32;
+    depth_um: i32;
+}
+
+public data Vec3F [copy] {
+    x: f64;
+    y: f64;
+    z: f64;
+}
+
+data RectProj [copy] {
+    x: f64;
+    y: f64;
+    side: u32;
+}
+
+data AnnularCtx [copy] {
+    x0: f64;
+    y0: f64;
+    x1: f64;
+    y1: f64;
+    z_face: f64;
+    z_deep: f64;
+    is_top: bool8;
+    emit_recess: bool8;
+}
+
+public machine empty_cursor(
+) -> MeshCursor {
+    MeshCursor { .. }
+}
+
+public machine f32_of(
+    v: f64
+) -> f32 {
+    |floats|::F32::from_f64(v)
+}
+
+public machine f64_of(
+    v: f32
+) -> f64 {
+    |floats|::F64::from_f32(v)
+}
+
+machine clamp_i32_from_i64(
+    v: i64
+) -> i32 {
+    transition {
+        v > I32_MAX -> 2147483647,
+        v < I32_MIN -> -2147483648,
+        _ -> v as i32
+    }
+}
+
+public machine round_i32(
+    val: f64
+) -> i32 {
+    let shifted: f64 = match val >= 0.0 {
+        true -> val + 0.5,
+        false -> val - 0.5
+    };
+    let n: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(shifted);
+    let clamped: i64 = n as - |numeric_policy|::Saturating;
+    clamp_i32_from_i64(clamped)
+}
+
+// Exact single-source-of-truth coordinate conversion (1 cm = 10,000 um).
+public machine um_to_cm(
+    um: i32
+) -> f32 {
+    f32_of(|floats|::F64::from_i32(um) / UM_PER_CM_F64)
+}
+
+public machine um_to_cm_f64(
+    um: i32
+) -> f64 {
+    |floats|::F64::from_i32(um) / UM_PER_CM_F64
+}
+
+public machine cm_to_um(
+    cm: f32
+) -> i32 {
+    round_i32(f64_of(cm) * UM_PER_CM_F64)
+}
+
+public machine abs_f64(
+    v: f64
+) -> f64 {
+    transition v < 0.0 {
+        true -> 0.0 - v,
+        false -> v
+    }
+}
+
+public machine clamp_range(
+    val: f64,
+    lo: f64,
+    hi: f64
+) -> f64 {
+    transition {
+        val < lo -> lo,
+        val > hi -> hi,
+        _ -> val
+    }
+}
+
+public machine clamp_i32(
+    val: i32,
+    lo: i32,
+    hi: i32
+) -> i32 {
+    transition {
+        val < lo -> lo,
+        val > hi -> hi,
+        _ -> val
+    }
+}
+
+public machine v3(
+    x: f64,
+    y: f64,
+    z: f64
+) -> Vec3F {
+    Vec3F { x: x, y: y, z: z }
+}
+
+public machine v3_sub(
+    a: Vec3F,
+    b: Vec3F
+) -> Vec3F {
+    Vec3F { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+public machine v3_cross(
+    a: Vec3F,
+    b: Vec3F
+) -> Vec3F {
+    Vec3F {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+public machine v3_dot(
+    a: Vec3F,
+    b: Vec3F
+) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+public machine v3_norm(
+    a: Vec3F
+) -> Vec3F {
+    let lsq: f64 = v3_dot(a, a);
+    let res: Vec3F = match lsq > 0.0000000000000001 {
+        true -> {
+            let inv: f64 = 1.0 / |math|::sqrt_f64(lsq);
+            Vec3F { x: a.x * inv, y: a.y * inv, z: a.z * inv }
+        },
+        false -> Vec3F { x: 0.0, y: 0.0, z: 1.0 }
+    };
+    res
+}
+
+// Map local cylinder/helix frame (u, v, w) into world coordinates for axis X/Y/Z.
+public machine axis_frame(
+    axis: u32,
+    u: f64,
+    v: f64,
+    w: f64
+) -> Vec3F {
+    transition axis {
+        0u32 -> Vec3F { x: w, y: u, z: v },
+        1u32 -> Vec3F { x: v, y: w, z: u },
+        _ -> Vec3F { x: u, y: v, z: w }
+    }
+}
+
+public machine push_loft_vertex(
+    verts: @mutable [LoftVertex],
+    cursor: @mutable MeshCursor,
+    px: f64,
+    py: f64,
+    pz: f64,
+    nx: f64,
+    ny: f64,
+    nz: f64,
+    u: f64,
+    v: f64
+) -> u32 {
+    let cur: u32 = cursor.vcount;
+    let idx: u64 = cur as u64;
+    let ok: bool8 = !cursor.overflow && idx < verts.length;
+    match ok {
+        true -> {
+            verts[idx] = LoftVertex {
+                px: f32_of(px),
+                py: f32_of(py),
+                pz: f32_of(pz),
+                nx: f32_of(nx),
+                ny: f32_of(ny),
+                nz: f32_of(nz),
+                u: f32_of(u),
+                v: f32_of(v)
+            };
+            cursor.vcount = cur +| 1u32;
+        },
+        false -> {
+            cursor.overflow = true;
+        }
+    };
+    cur
+}
+
+public machine push_loft_tri(
+    indices: @mutable [u32],
+    cursor: @mutable MeshCursor,
+    v0: u32,
+    v1: u32,
+    v2: u32
+) -> bool8 {
+    let cur: u32 = cursor.icount;
+    let b0: u64 = cur as u64;
+    let b1: u64 = b0 +| 1u64;
+    let b2: u64 = b0 +| 2u64;
+    let ok: bool8 = !cursor.overflow && b0 < indices.length && b1 < indices.length && b2 < indices.length;
+    match ok {
+        true -> {
+            indices[b0] = v0;
+            indices[b1] = v1;
+            indices[b2] = v2;
+            cursor.icount = cur +| 3u32;
+        },
+        false -> {
+            cursor.overflow = true;
+        }
+    };
+    ok
+}
+
+public machine push_flat_quad(
+    verts: @mutable [LoftVertex],
+    indices: @mutable [u32],
+    cursor: @mutable MeshCursor,
+    p0: Vec3F,
+    p1: Vec3F,
+    p2: Vec3F,
+    p3: Vec3F,
+    n: Vec3F
+) {
+    let i0: u32 = push_loft_vertex(verts, cursor, p0.x, p0.y, p0.z, n.x, n.y, n.z, 0.0, 0.0);
+    let i1: u32 = push_loft_vertex(verts, cursor, p1.x, p1.y, p1.z, n.x, n.y, n.z, 1.0, 0.0);
+    let i2: u32 = push_loft_vertex(verts, cursor, p2.x, p2.y, p2.z, n.x, n.y, n.z, 1.0, 1.0);
+    let i3: u32 = push_loft_vertex(verts, cursor, p3.x, p3.y, p3.z, n.x, n.y, n.z, 0.0, 1.0);
+    _ = push_loft_tri(indices, cursor, i0, i1, i2);
+    _ = push_loft_tri(indices, cursor, i0, i2, i3);
+}
+
+public machine push_flat_tri(
+    verts: @mutable [LoftVertex],
+    indices: @mutable [u32],
+    cursor: @mutable MeshCursor,
+    p0: Vec3F,
+    p1: Vec3F,
+    p2: Vec3F,
+    n: Vec3F
+) {
+    let i0: u32 = push_loft_vertex(verts, cursor, p0.x, p0.y, p0.z, n.x, n.y, n.z, 0.0, 0.0);
+    let i1: u32 = push_loft_vertex(verts, cursor, p1.x, p1.y, p1.z, n.x, n.y, n.z, 1.0, 0.0);
+    let i2: u32 = push_loft_vertex(verts, cursor, p2.x, p2.y, p2.z, n.x, n.y, n.z, 0.5, 1.0);
+    _ = push_loft_tri(indices, cursor, i0, i1, i2);
+}
+
+// Shared ring-quad strip emitter: connects two parallel vertex rings of size `n`.
+public machine emit_ring_quads(
+    row0: u32,
+    row1: u32,
+    n: u64,
+    indices: @mutable [u32],
+    cursor: @mutable MeshCursor,
+    i: u64
+)
+    requires n >= 3u64 && n <= 64u64 && i <= n
+    terminates by n - i
+{
+    match i < n {
+        true -> {
+            let j: u64 = match i + 1u64 == n {
+                true -> 0u64,
+                false -> i + 1u64
+            };
+            let a: u32 = row0 +| (i as u32);
+            let b: u32 = row0 +| (j as u32);
+            let c: u32 = row1 +| (j as u32);
+            let d: u32 = row1 +| (i as u32);
+            _ = push_loft_tri(indices, cursor, a, b, c);
+            _ = push_loft_tri(indices, cursor, a, c, d);
+        },
+        false -> {}
+    };
+    transition i == n {
+        true -> {},
+        false -> emit_ring_quads(row0, row1, n, indices, cursor, i + 1u64)
+    }
+}
+
+// Shared triangle-fan emitter around center `c_idx` and ring `r_base[0..n)`.
+public machine emit_ring_fan(
+    c_idx: u32,
+    r_base: u32,
+    n: u64,
+    ccw: bool8,
+    indices: @mutable [u32],
+    cursor: @mutable MeshCursor,
+    i: u64
+)
+    requires n >= 3u64 && n <= 64u64 && i <= n
+    terminates by n - i
+{
+    match i < n {
+        true -> {
+            let j: u64 = match i + 1u64 == n {
+                true -> 0u64,
+                false -> i + 1u64
+            };
+            let vi: u32 = r_base +| (i as u32);
+            let vj: u32 = r_base +| (j as u32);
+            match ccw {
+                true -> {
+                    _ = push_loft_tri(indices, cursor, c_idx, vi, vj);
+                },
+                false -> {
+                    _ = push_loft_tri(indices, cursor, c_idx, vj, vi);
+                }
+            };
+        },
+        false -> {}
+    };
+    transition i == n {
+        true -> {},
+        false -> emit_ring_fan(c_idx, r_base, n, ccw, indices, cursor, i + 1u64)
+    }
+}
+
+// Shared circular vertex ring along AXIS_X/Y/Z with configurable radial/axial normal.
+public machine emit_axis_circle_ring(
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    rad: f64,
+    w: f64,
+    nr_scale: f64,
+    nw_scale: f64,
+    v_coord: f64,
+    planar_uv: bool8,
+    axis: u32,
+    s: u64,
+    verts: @mutable [LoftVertex],
+    cursor: @mutable MeshCursor,
+    j: u64
+)
+    requires s >= 3u64 && s <= 64u64 && j <= s
+    terminates by s - j
+{
+    match j < s {
+        true -> {
+            let ang: f64 = (|floats|::F64::from_u64(j) * TAU) / |floats|::F64::from_u64(s);
+            let ca: f64 = |math|::cos(ang);
+            let sa: f64 = |math|::sin(ang);
+            let p: Vec3F = axis_frame(axis, rad * ca, rad * sa, w);
+            let n: Vec3F = axis_frame(axis, ca * nr_scale, sa * nr_scale, nw_scale);
+            let uc: f64 = match planar_uv {
+                true -> 0.5 + 0.5 * ca,
+                false -> |floats|::F64::from_u64(j) / |floats|::F64::from_u64(s)
+            };
+            let vc: f64 = match planar_uv {
+                true -> 0.5 + 0.5 * sa,
+                false -> v_coord
+            };
+            _ = push_loft_vertex(verts, cursor, ox + p.x, oy + p.y, oz + p.z, n.x, n.y, n.z, uc, vc);
+        },
+        false -> {}
+    };
+    transition j == s {
+        true -> {},
+        false -> emit_axis_circle_ring(ox, oy, oz, rad, w, nr_scale, nw_scale, v_coord, planar_uv, axis, s, verts, cursor, j + 1u64)
+    }
+}
+
+// Shared flat disk cap along AXIS_X/Y/Z.
+public machine emit_axis_cap(
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    rad: f64,
+    w: f64,
+    axis: u32,
+    s: u64,
+    is_top: bool8,
+    verts: @mutable [LoftVertex],
+    indices: @mutable [u32],
+    cursor: @mutable MeshCursor
+)
+    requires s >= 3u64 && s <= 64u64
+{
+    let sign: f64 = match is_top {
+        true -> 1.0,
+        false -> -1.0
+    };
+    let n: Vec3F = axis_frame(axis, 0.0, 0.0, sign);
+    let cp: Vec3F = axis_frame(axis, 0.0, 0.0, w);
+    let c_idx: u32 = push_loft_vertex(verts, cursor, ox + cp.x, oy + cp.y, oz + cp.z, n.x, n.y, n.z, 0.5, 0.5);
+    let r_base: u32 = cursor.vcount;
+    emit_axis_circle_ring(ox, oy, oz, rad, w, 0.0, sign, 0.5, true, axis, s, verts, cursor, 0u64);
+    emit_ring_fan(c_idx, r_base, s, is_top, indices, cursor, 0u64);
+}
+
+// --- Annular Window Bridging & Lofted Shell Sweep ---
+
+machine project_to_rect(
+    px: f64,
+    py: f64,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64
+) -> RectProj {
+    let rcx: f64 = (x0 + x1) * 0.5;
+    let rcy: f64 = (y0 + y1) * 0.5;
+    let rhx: f64 = (x1 - x0) * 0.5;
+    let rhy: f64 = (y1 - y0) * 0.5;
+    let dx: f64 = px - rcx;
+    let dy: f64 = py - rcy;
+    let adx: f64 = abs_f64(dx);
+    let ady: f64 = abs_f64(dy);
+    let res: RectProj = match adx * rhy >= ady * rhx {
+        true -> {
+            let safe_adx: f64 = match adx > 0.000001 {
+                true -> adx,
+                false -> 1.0
+            };
+            let qy: f64 = clamp_range(rcy + dy * (rhx / safe_adx), y0, y1);
+            match dx >= 0.0 {
+                true -> RectProj { x: x1, y: qy, side: 0u32 },
+                false -> RectProj { x: x0, y: qy, side: 2u32 }
+            }
+        },
+        false -> {
+            let safe_ady: f64 = match ady > 0.000001 {
+                true -> ady,
+                false -> 1.0
+            };
+            let qx: f64 = clamp_range(rcx + dx * (rhy / safe_ady), x0, x1);
+            match dy >= 0.0 {
+                true -> RectProj { x: qx, y: y1, side: 1u32 },
+                false -> RectProj { x: qx, y: y0, side: 3u32 }
+            }
+        }
+    };
+    res
+}
+
+machine rect_corner(
+    side: u32,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    z: f64
+) -> Vec3F {
+    transition side {
+        0u32 -> v3(x1, y1, z),
+        1u32 -> v3(x0, y1, z),
+        2u32 -> v3(x0, y0, z),
+        _ -> v3(x1, y0, z)
+    }
+}
+
+machine push_oriented_face_tri(
+    p0: Vec3F,
+    p1: Vec3F,
+    p2: Vec3F,
+    is_top: bool8,
+    verts: @mutable [LoftVertex],
+    indices: @mutable [u32],
+    cursor: @mutable MeshCursor
+) {
+    match is_top {
+        true -> push_flat_tri(verts, indices, cursor, p0, p1, p2, v3(0.0, 0.0, 1.0)),
+        false -> push_flat_tri(verts, indices, cursor, p0, p2, p1, v3(0.0, 0.0, -1.0))
+    };
+}
+
+machine emit_recess_wall_seg(
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    z_face: f64,
+    z_deep: f64,
+    is_top: bool8,
+    verts: @mutable [LoftVertex],
+    indices: @mutable [u32],
+    cursor: @mutable MeshCursor
+) {
+    let ex: f64 = bx - ax;
+    let ey: f64 = by -ay;
+    let elen: f64 = |math|::sqrt_f64(ex * ex + ey * ey);
+    let dz: f64 = abs_f64(z_deep - z_face);
+    match elen > 0.00001 && dz > 0.00001 {
+        true -> {
+            let n_in: Vec3F = v3((0.0 - ey) / elen, ex / elen, 0.0);
+            let a0: Vec3F = v3(ax, ay, z_face);
+            let b0: Vec3F = v3(bx, by, z_face);
+            let b1: Vec3F = v3(bx, by, z_deep);
+            let a1: Vec3F = v3(ax, ay, z_deep);
+            match is_top {
+                true -> push_flat_quad(verts, indices, cursor, a0, b0, b1, a1, n_in),
+                false -> push_flat_quad(verts, indices, cursor, a0, a1, b1, b0, n_in)
+            };
+        },
+        false -> {}
+    };
+}
+
+// Emit an annular flat face connecting outer CCW `ring` to an exact rectangular
+// aperture [x0..x1, y0..y1], plus optional vertical recess bezel walls to `z_deep`.
+public machine emit_annular_rect_face(
+    ring: @Ring2D,
+    n: u64,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    z_face: f64,
+    z_deep: f64,
+    is_top: bool8,
+    emit_recess: bool8,
+    verts: @mutable [LoftVertex],
+    indices: @mutable [u32],
+    cursor: @mutable MeshCursor
+)
+    requires n >= 3u64 && n <= 64u64
+{
+    let ctx: AnnularCtx = AnnularCtx {
+        x0: x0,
+        y0: y0,
+        x1: x1,
+        y1: y1,
+        z_face: z_face,
+        z_deep: z_deep,
+        is_top: is_top,
+        emit_recess: emit_recess
+    };
+    step_seg(ring, n, ctx, verts, indices, cursor, 0u64);
+
+    machine walk_corners(
+        pi: Vec3F,
+        pj: Vec3F,
+        prev_q: Vec3F,
+        qjv: Vec3F,
+        start_side: u32,
+        step_k: u32,
+        steps: u32,
+        ctx: AnnularCtx,
+        verts: @mutable [LoftVertex],
+        indices: @mutable [u32],
+        cursor: @mutable MeshCursor
+    )
+        requires steps <= 3u32 && step_k <= steps
+        terminates by steps - step_k
+    {
+        let done: bool8 = step_k == steps;
+        let ck: Vec3F = match done {
+            true -> prev_q,
+            false -> rect_corner((start_side +| step_k) % 4u32, ctx.x0, ctx.y0, ctx.x1, ctx.y1, ctx.z_face)
+        };
+        match done {
+            true -> {
+                push_oriented_face_tri(pi, pj, prev_q, ctx.is_top, verts, indices, cursor);
+                push_oriented_face_tri(pj, qjv, prev_q, ctx.is_top, verts, indices, cursor);
+                match ctx.emit_recess {
+                    true -> emit_recess_wall_seg(prev_q.x, prev_q.y, qjv.x, qjv.y, ctx.z_face, ctx.z_deep, ctx.is_top, verts, indices, cursor),
+                    false -> {}
+                };
+            },
+            false -> {
+                push_oriented_face_tri(pi, ck, prev_q, ctx.is_top, verts, indices, cursor);
+                match ctx.emit_recess {
+                    true -> emit_recess_wall_seg(prev_q.x, prev_q.y, ck.x, ck.y, ctx.z_face, ctx.z_deep, ctx.is_top, verts, indices, cursor),
+                    false -> {}
+                };
+            }
+        };
+        transition done {
+            true -> {},
+            false -> walk_corners(pi, pj, ck, qjv, start_side, step_k + 1u32, steps, ctx, verts, indices, cursor)
+        }
+    }
+
+    machine step_seg(
+        ring: @Ring2D,
+        n: u64,
+        ctx: AnnularCtx,
+        verts: @mutable [LoftVertex],
+        indices: @mutable [u32],
+        cursor: @mutable MeshCursor,
+        i: u64
+    )
+        requires n >= 3u64 && n <= 64u64 && i <= n
+        terminates by n - i
+    {
+        match i < n {
+            true -> {
+                let j: u64 = match i + 1u64 == n {
+                    true -> 0u64,
+                    false -> i + 1u64
+                };
+                let pi: Vec3F = v3(um_to_cm_f64(ring.x_um[i]), um_to_cm_f64(ring.y_um[i]), ctx.z_face);
+                let pj: Vec3F = v3(um_to_cm_f64(ring.x_um[j]), um_to_cm_f64(ring.y_um[j]), ctx.z_face);
+                let qi: RectProj = project_to_rect(pi.x, pi.y, ctx.x0, ctx.y0, ctx.x1, ctx.y1);
+                let qj: RectProj = project_to_rect(pj.x, pj.y, ctx.x0, ctx.y0, ctx.x1, ctx.y1);
+                let qiv: Vec3F = v3(qi.x, qi.y, ctx.z_face);
+                let qjv: Vec3F = v3(qj.x, qj.y, ctx.z_face);
+                let steps: u32 = (qj.side +| 4u32 -| qi.side) % 4u32;
+                match steps == 0u32 {
+                    true -> {
+                        push_oriented_face_tri(pi, pj, qjv, ctx.is_top, verts, indices, cursor);
+                        push_oriented_face_tri(pi, qjv, qiv, ctx.is_top, verts, indices, cursor);
+                        match ctx.emit_recess {
+                            true -> emit_recess_wall_seg(qi.x, qi.y, qj.x, qj.y, ctx.z_face, ctx.z_deep, ctx.is_top, verts, indices, cursor),
+                            false -> {}
+                        };
+                    },
+                    false -> walk_corners(pi, pj, qiv, qjv, qi.side, 0u32, steps, ctx, verts, indices, cursor)
+                };
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> step_seg(ring, n, ctx, verts, indices, cursor, i + 1u64)
+        }
+    }
+}
+
+// Append a watertight lofted shell through an ordered stack of CCW 2D rings
+// (`rings.length >= 2`, all rings sharing the same `count` in 3..64) with smooth
+// outward normals and optional flat top/bottom caps.
+public machine append_lofted_shell(
+    rings: @[Ring2D],
+    cap_bottom: bool8,
+    cap_top: bool8,
+    verts: @mutable [LoftVertex],
+    indices: @mutable [u32],
+    cursor: @mutable MeshCursor
+) -> bool8 {
+    let rcnt: u64 = rings.length;
+    let n: u64 = match rcnt > 0u64 {
+        true -> rings[0].count as u64,
+        false -> 0u64
+    };
+    let valid: bool8 = !cursor.overflow && rcnt >= 2u64 && rcnt <= 1024u64 && n >= 3u64 && n <= 64u64 && rings_match(rings, n, 0u64);
+    match valid {
+        true -> {
+            let side_base: u32 = cursor.vcount;
+            emit_rings(rings, rcnt, n, verts, cursor, 0u64);
+            emit_strips(rcnt, n, side_base, indices, cursor, 0u64);
+            match cap_bottom {
+                true -> emit_cap(@rings[0], n, false, verts, indices, cursor),
+                false -> {}
+            };
+            match cap_top {
+                true -> emit_cap(@rings[rcnt - 1u64], n, true, verts, indices, cursor),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    valid && !cursor.overflow
+
+    machine rings_match(
+        rings: @[Ring2D],
+        n: u64,
+        r: u64
+    ) -> bool8
+        requires r <= rings.length
+        terminates by rings.length - r
+    {
+        transition {
+            r == rings.length -> true,
+            (rings[r].count as u64) != n -> false,
+            _ -> rings_match(rings, n, r + 1u64)
+        }
+    }
+
+    machine ring_pt(
+        ring: @Ring2D,
+        i: u64
+    ) -> Vec3F
+        requires i < 64u64
+    {
+        Vec3F {
+            x: um_to_cm_f64(ring.x_um[i]),
+            y: um_to_cm_f64(ring.y_um[i]),
+            z: um_to_cm_f64(ring.z_um)
+        }
+    }
+
+    machine emit_rings(
+        rings: @[Ring2D],
+        rcnt: u64,
+        n: u64,
+        verts: @mutable [LoftVertex],
+        cursor: @mutable MeshCursor,
+        r: u64
+    )
+        requires rcnt == rings.length && rcnt >= 2u64 && n >= 3u64 && n <= 64u64 && r <= rcnt
+        terminates by rcnt - r
+    {
+        match r < rcnt {
+            true -> emit_ring_verts(rings, rcnt, n, r, verts, cursor, 0u64),
+            false -> {}
+        };
+        transition r == rcnt {
+            true -> {},
+            false -> emit_rings(rings, rcnt, n, verts, cursor, r + 1u64)
+        }
+    }
+
+    machine emit_ring_verts(
+        rings: @[Ring2D],
+        rcnt: u64,
+        n: u64,
+        r: u64,
+        verts: @mutable [LoftVertex],
+        cursor: @mutable MeshCursor,
+        i: u64
+    )
+        requires rcnt == rings.length && r < rcnt && rcnt >= 2u64 && n >= 3u64 && n <= 64u64 && i <= n
+        terminates by n - i
+    {
+        match i < n {
+            true -> {
+                let prev_i: u64 = match i == 0u64 {
+                    true -> n - 1u64,
+                    false -> i - 1u64
+                };
+                let next_i: u64 = match i + 1u64 == n {
+                    true -> 0u64,
+                    false -> i + 1u64
+                };
+                let prev_r: u64 = match r == 0u64 {
+                    true -> 0u64,
+                    false -> r - 1u64
+                };
+                let next_r: u64 = match r + 1u64 >= rcnt {
+                    true -> rcnt - 1u64,
+                    false -> r + 1u64
+                };
+                let p: Vec3F = ring_pt(@rings[r], i);
+                let t_ring: Vec3F = v3_sub(ring_pt(@rings[r], next_i), ring_pt(@rings[r], prev_i));
+                let t_spine: Vec3F = v3_sub(ring_pt(@rings[next_r], i), ring_pt(@rings[prev_r], i));
+                let nrm: Vec3F = v3_norm(v3_cross(t_ring, t_spine));
+                let u: f64 = |floats|::F64::from_u64(i) / |floats|::F64::from_u64(n);
+                let v: f64 = |floats|::F64::from_u64(r) / |floats|::F64::from_u64(rcnt - 1u64);
+                _ = push_loft_vertex(verts, cursor, p.x, p.y, p.z, nrm.x, nrm.y, nrm.z, u, v);
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> emit_ring_verts(rings, rcnt, n, r, verts, cursor, i + 1u64)
+        }
+    }
+
+    machine emit_strips(
+        rcnt: u64,
+        n: u64,
+        base: u32,
+        indices: @mutable [u32],
+        cursor: @mutable MeshCursor,
+        r: u64
+    )
+        requires rcnt >= 2u64 && rcnt <= 1024u64 && n >= 3u64 && n <= 64u64 && r <= rcnt - 1u64
+        terminates by rcnt - r
+    {
+        match r + 1u64 < rcnt {
+            true -> {
+                let row0: u32 = base +| ((r * n) as u32);
+                let row1: u32 = base +| (((r + 1u64) * n) as u32);
+                emit_ring_quads(row0, row1, n, indices, cursor, 0u64);
+            },
+            false -> {}
+        };
+        transition r + 1u64 >= rcnt {
+            true -> {},
+            false -> emit_strips(rcnt, n, base, indices, cursor, r + 1u64)
+        }
+    }
+
+    machine emit_cap(
+        ring: @Ring2D,
+        n: u64,
+        is_top: bool8,
+        verts: @mutable [LoftVertex],
+        indices: @mutable [u32],
+        cursor: @mutable MeshCursor
+    )
+        requires n >= 3u64 && n <= 64u64
+    {
+        let csum: Vec3F = sum_ring(ring, n, 0u64, v3(0.0, 0.0, 0.0));
+        let inv_n: f64 = 1.0 / |floats|::F64::from_u64(n);
+        let zc: f64 = um_to_cm_f64(ring.z_um);
+        let nz: f64 = match is_top {
+            true -> 1.0,
+            false -> -1.0
+        };
+        let c_idx: u32 = push_loft_vertex(verts, cursor, csum.x * inv_n, csum.y * inv_n, zc, 0.0, 0.0, nz, 0.5, 0.5);
+        let r_base: u32 = cursor.vcount;
+        emit_cap_ring(ring, n, zc, nz, verts, cursor, 0u64);
+        emit_ring_fan(c_idx, r_base, n, is_top, indices, cursor, 0u64);
+    }
+
+    machine sum_ring(
+        ring: @Ring2D,
+        n: u64,
+        i: u64,
+        acc: Vec3F
+    ) -> Vec3F
+        requires n <= 64u64 && i <= n
+        terminates by n - i
+    {
+        let next: Vec3F = match i < n {
+            true -> Vec3F {
+                    x: acc.x + um_to_cm_f64(ring.x_um[i]),
+                    y: acc.y + um_to_cm_f64(ring.y_um[i]),
+                    z: acc.z
+                },
+            false -> acc
+        };
+        transition i == n {
+            true -> acc,
+            false -> sum_ring(ring, n, i + 1u64, next)
+        }
+    }
+
+    machine emit_cap_ring(
+        ring: @Ring2D,
+        n: u64,
+        zc: f64,
+        nz: f64,
+        verts: @mutable [LoftVertex],
+        cursor: @mutable MeshCursor,
+        i: u64
+    )
+        requires n <= 64u64 && i <= n
+        terminates by n - i
+    {
+        match i < n {
+            true -> {
+                let px: f64 = um_to_cm_f64(ring.x_um[i]);
+                let py: f64 = um_to_cm_f64(ring.y_um[i]);
+                let u: f64 = |floats|::F64::from_u64(i) / |floats|::F64::from_u64(n);
+                _ = push_loft_vertex(verts, cursor, px, py, zc, 0.0, 0.0, nz, u, 0.0);
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> emit_cap_ring(ring, n, zc, nz, verts, cursor, i + 1u64)
+        }
+    }
+}
