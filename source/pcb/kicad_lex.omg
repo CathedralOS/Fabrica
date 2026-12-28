@@ -1,0 +1,439 @@
+// Low-level KiCad 8 (.kicad_pcb) S-expression lexer, token matching, decimal
+// mm-to-um number parsing, balanced list skipping, and shared parser state.
+// Zero heap allocation, zero floating point.
+use {omega}/language/core/collections/slice.omg;
+
+public const KICAD_OK: u32 = 0u32;
+public const KICAD_ERR_SYNTAX: u32 = 1u32;
+public const KICAD_ERR_OVERFLOW: u32 = 2u32;
+public const KICAD_ERR_INVALID_NUMBER: u32 = 3u32;
+public const KICAD_ERR_NO_OUTLINE: u32 = 4u32;
+
+public data KicadParseReport [copy] {
+    ok: bool8;
+    nets_parsed: u32;
+    footprints_parsed: u32;
+    pads_parsed: u32;
+    traces_parsed: u32;
+    vias_parsed: u32;
+    error_code: u32;
+}
+
+public data TokSpan [copy] {
+    start: u64;
+    end: u64;
+    next_pos: u64;
+    ok: bool8;
+}
+
+public data NumResult [copy] {
+    value: i32;
+    ok: bool8;
+}
+
+public data U32Result [copy] {
+    value: u32;
+    ok: bool8;
+}
+
+public data SkipResult [copy] {
+    pos: u64;
+    ok: bool8;
+}
+
+public data EdgeSeg [copy] {
+    x0: i32;
+    y0: i32;
+    x1: i32;
+    y1: i32;
+}
+
+public data OutlineAcc [copy] {
+    has_edge: bool8;
+    min_x: i32;
+    min_y: i32;
+    max_x: i32;
+    max_y: i32;
+    segs: [EdgeSeg; 32];
+    seg_count: u32;
+}
+
+public data GrBoxAcc [copy] {
+    has_start: bool8;
+    has_end: bool8;
+    is_edge_cuts: bool8;
+    x0: i32;
+    y0: i32;
+    x1: i32;
+    y1: i32;
+}
+
+public data ParseState {
+    pos: u64;
+    error_code: u32;
+    outline: OutlineAcc;
+    report: KicadParseReport;
+    next_fp_id: u32;
+}
+
+public machine is_ws(
+    b: u8
+) -> bool8 {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+public machine skip_ws(
+    src: @[u8],
+    pos: u64
+) -> u64
+    terminates by src.length -| pos
+{
+    let more: bool8 = pos < src.length && is_ws(src[pos]);
+    transition more {
+        true -> skip_ws(src, pos + 1),
+        false -> pos
+    }
+}
+
+public machine read_atom(
+    src: @[u8],
+    start_pos: u64
+) -> TokSpan {
+    let p: u64 = skip_ws(src, start_pos);
+    let result: TokSpan = match p >= src.length {
+        true -> TokSpan { start: p, end: p, next_pos: p, ok: false },
+        false -> {
+            let b: u8 = src[p];
+            match {
+                b == 40u8 || b == 41u8 -> TokSpan { start: p, end: p, next_pos: p, ok: false },
+                b == 34u8 -> scan_quoted(src, p + 1, p + 1, false),
+                _ -> scan_bare(src, p, p)
+            }
+        }
+    };
+    result
+
+    machine scan_quoted(
+        src: @[u8],
+        start: u64,
+        cur: u64,
+        escaped: bool8
+    ) -> TokSpan
+        terminates by src.length -| cur
+    {
+        let at_eof: bool8 = cur >= src.length;
+        let done: bool8 = !at_eof && !escaped && src[cur] == 34u8;
+        let next_esc: bool8 = !at_eof && !escaped && src[cur] == 92u8;
+        transition {
+            at_eof -> TokSpan { start: start, end: cur, next_pos: cur, ok: false },
+            done -> TokSpan { start: start, end: cur, next_pos: cur + 1, ok: true },
+            _ -> scan_quoted(src, start, cur + 1, next_esc)
+        }
+    }
+
+    machine scan_bare(
+        src: @[u8],
+        start: u64,
+        cur: u64
+    ) -> TokSpan
+        terminates by src.length -| cur
+    {
+        let more: bool8 = cur < src.length && !is_ws(src[cur]) && src[cur] != 40u8 && src[cur] != 41u8 && src[cur] != 34u8;
+        transition more {
+            true -> scan_bare(src, start, cur + 1),
+            false -> TokSpan { start: start, end: cur, next_pos: cur, ok: cur > start }
+        }
+    }
+}
+
+public machine span_eq(
+    src: @[u8],
+    sp: TokSpan,
+    lit: @[u8]
+) -> bool8 {
+    sp.ok && sp.start <= sp.end && sp.end <= src.length && |slice|::bytes_equal(@src[sp.start..sp.end], lit)
+}
+
+public machine span_contains(
+    src: @[u8],
+    sp: TokSpan,
+    needle: @[u8]
+) -> bool8 {
+    let ok: bool8 = sp.ok && sp.start <= sp.end && sp.end <= src.length;
+    let hit: bool8 = match ok {
+        true -> {
+            let hay: @[u8] = @src[sp.start..sp.end];
+            match needle.length <= hay.length {
+                true -> scan(hay, needle, 0),
+                false -> false
+            }
+        },
+        false -> false
+    };
+    hit
+
+    machine scan(
+        hay: @[u8],
+        needle: @[u8],
+        i: u64
+    ) -> bool8
+        requires needle.length <= hay.length
+        terminates by hay.length -| i
+    {
+        let limit: u64 = hay.length - needle.length;
+        let matched: bool8 = match i <= limit {
+            true -> |slice|::bytes_equal(@hay[i..(i + needle.length)], needle),
+            false -> false
+        };
+        transition {
+            matched -> true,
+            i >= limit -> false,
+            _ -> scan(hay, needle, i + 1)
+        }
+    }
+}
+
+// Skip from just after an opening '(' to just after its matching ')'.
+public machine skip_rest_of_list(
+    src: @[u8],
+    pos: u64
+) -> SkipResult {
+    scan(src, pos, 1u32, false, false)
+
+    machine scan(
+        src: @[u8],
+        cur: u64,
+        depth: u32,
+        in_str: bool8,
+        escaped: bool8
+    ) -> SkipResult
+        terminates by src.length -| cur
+    {
+        let at_eof: bool8 = cur >= src.length;
+        let b: u8 = match at_eof {
+            true -> 0u8,
+            false -> src[cur]
+        };
+        let next_in_str: bool8 = match {
+            in_str && escaped -> true,
+            in_str && b == 34u8 -> false,
+            in_str -> true,
+            b == 34u8 -> true,
+            _ -> false
+        };
+        let next_esc: bool8 = in_str && !escaped && b == 92u8;
+        let next_depth: u32 = match {
+            in_str -> depth,
+            b == 40u8 -> depth +| 1u32,
+            b == 41u8 -> depth -| 1u32,
+            _ -> depth
+        };
+        let finished: bool8 = !at_eof && !in_str && b == 41u8 && depth == 1u32;
+        transition {
+            finished -> SkipResult { pos: cur + 1, ok: true },
+            at_eof -> SkipResult { pos: cur, ok: false },
+            _ -> scan(src, cur + 1, next_depth, next_in_str, next_esc)
+        }
+    }
+}
+
+// Skip one complete S-expression (either an atom or a balanced '(...)' list).
+public machine skip_sexp(
+    src: @[u8],
+    start_pos: u64
+) -> SkipResult {
+    let p: u64 = skip_ws(src, start_pos);
+    let res: SkipResult = match {
+        p >= src.length -> SkipResult { pos: p, ok: false },
+        src[p] == 40u8 -> skip_rest_of_list(src, p + 1),
+        src[p] == 41u8 -> SkipResult { pos: p, ok: false },
+        _ -> {
+            let tok: TokSpan = read_atom(src, p);
+            SkipResult { pos: tok.next_pos, ok: tok.ok }
+        }
+    };
+    res
+}
+
+// Parse decimal millimetres (e.g. "-3.25", "12.5", "100") to integer micrometres.
+public machine parse_mm_to_um(
+    src: @[u8],
+    sp: TokSpan
+) -> NumResult {
+    let valid_span: bool8 = sp.ok && sp.start < sp.end && sp.end <= src.length;
+    let out: NumResult = match valid_span {
+        false -> NumResult { value: 0, ok: false },
+        true -> {
+            let b0: u8 = src[sp.start];
+            let neg: bool8 = b0 == 45u8;
+            let has_sign: bool8 = neg || b0 == 43u8;
+            let idx0: u64 = match has_sign {
+                true -> sp.start + 1,
+                false -> sp.start
+            };
+            parse_digits(src, idx0, sp.end, neg, 0, 0, 0u32, false, false, false)
+        }
+    };
+    out
+
+    machine parse_digits(
+        src: @[u8],
+        cur: u64,
+        end: u64,
+        neg: bool8,
+        whole: i64,
+        frac: i64,
+        frac_digits: u32,
+        seen_dot: bool8,
+        seen_digit: bool8,
+        round_up: bool8
+    ) -> NumResult
+        terminates by end -| cur
+    {
+        let at_end: bool8 = cur >= end || cur >= src.length;
+        let b: u8 = match at_end {
+            true -> 0u8,
+            false -> src[cur]
+        };
+        let is_dot: bool8 = !at_end && b == 46u8;
+        let is_dig: bool8 = !at_end && b >= 48u8 && b <= 57u8;
+        let bad_char: bool8 = !at_end && !is_dig && !(is_dot && !seen_dot);
+        let d: i64 = match is_dig {
+            true -> (b - 48u8) as i64,
+            false -> 0
+        };
+        let next_whole: i64 = match is_dig && !seen_dot {
+            true -> whole *| 10 +| d,
+            false -> whole
+        };
+        let next_frac: i64 = match is_dig && seen_dot && frac_digits < 3u32 {
+            true -> frac *| 10 +| d,
+            false -> frac
+        };
+        let next_fdig: u32 = match is_dig && seen_dot && frac_digits < 4u32 {
+            true -> frac_digits +| 1u32,
+            false -> frac_digits
+        };
+        let next_round: bool8 = match is_dig && seen_dot && frac_digits == 3u32 {
+            true -> d >= 5,
+            false -> round_up
+        };
+        let scaled_frac: i64 = match {
+            frac_digits == 0u32 -> 0,
+            frac_digits == 1u32 -> frac *| 100,
+            frac_digits == 2u32 -> frac *| 10,
+            _ -> frac
+        };
+        let mag: i64 = whole *| 1000 +| scaled_frac +| (
+            match round_up {
+                true -> 1,
+                false -> 0
+            }
+        );
+        let signed: i64 = match neg {
+            true -> 0 -| mag,
+            false -> mag
+        };
+        let in_range: bool8 = signed >= -1000000000 && signed <= 1000000000;
+        let val_i32: i32 = match in_range {
+            true -> signed as i32,
+            false -> 0
+        };
+        transition {
+            bad_char -> NumResult { value: 0, ok: false },
+            at_end -> NumResult { value: val_i32, ok: seen_digit && in_range },
+            _ -> parse_digits(src, cur + 1, end, neg, next_whole, next_frac, next_fdig, seen_dot || is_dot, seen_digit || is_dig, next_round)
+        }
+    }
+}
+
+public machine parse_u32(
+    src: @[u8],
+    sp: TokSpan
+) -> U32Result {
+    let valid_span: bool8 = sp.ok && sp.start < sp.end && sp.end <= src.length;
+    transition valid_span {
+        false -> U32Result { value: 0u32, ok: false },
+        true -> scan(src, sp.start, sp.end, 0u64)
+    }
+
+    machine scan(
+        src: @[u8],
+        cur: u64,
+        end: u64,
+        acc: u64
+    ) -> U32Result
+        terminates by end -| cur
+    {
+        let at_end: bool8 = cur >= end || cur >= src.length;
+        let b: u8 = match at_end {
+            true -> 0u8,
+            false -> src[cur]
+        };
+        let is_dig: bool8 = !at_end && b >= 48u8 && b <= 57u8;
+        let in_range: bool8 = acc <= 4294967295u64;
+        let val_u32: u32 = match in_range {
+            true -> acc as u32,
+            false -> 0u32
+        };
+        transition {
+            at_end -> U32Result { value: val_u32, ok: in_range },
+            !is_dig -> U32Result { value: 0u32, ok: false },
+            _ -> scan(src, cur + 1, end, acc *| 10u64 +| ((b - 48u8) as u64))
+        }
+    }
+}
+
+public machine fail_state(
+    st: @mutable ParseState,
+    code: u32
+) {
+    match st.error_code == KICAD_OK {
+        true -> {
+            st.error_code = code;
+        },
+        false -> {}
+    };
+}
+
+public machine outline_include(
+    acc: @mutable OutlineAcc,
+    x: i32,
+    y: i32
+) {
+    match !acc.has_edge {
+        true -> {
+            acc.has_edge = true;
+            acc.min_x = x;
+            acc.max_x = x;
+            acc.min_y = y;
+            acc.max_y = y;
+        },
+        false -> {
+            match x < acc.min_x {
+                true -> {
+                    acc.min_x = x;
+                },
+                false -> {}
+            };
+            match x > acc.max_x {
+                true -> {
+                    acc.max_x = x;
+                },
+                false -> {}
+            };
+            match y < acc.min_y {
+                true -> {
+                    acc.min_y = y;
+                },
+                false -> {}
+            };
+            match y > acc.max_y {
+                true -> {
+                    acc.max_y = y;
+                },
+                false -> {}
+            };
+        }
+    };
+}

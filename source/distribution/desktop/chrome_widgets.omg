@@ -1,0 +1,1043 @@
+// Interactive studio widgets for the pure-Omega CathedralOS Workbench Chrome:
+// collapsible outliner tree, scrollable details inspector, tabs/action buttons,
+// interactive studio sliders, and 3D viewport camera preset pills.
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use {gui}/ui.omg;
+use {gui}/scroll.omg;
+use {gui_software}/painter.omg;
+use {illumination}/draw.omg;
+use {fabrica_inspection}/catalog.omg;
+use chrome_core.omg as core;
+
+// =========================================================================
+// Collapsible Outliner Tree & Details Scrolling Helpers
+// =========================================================================
+
+machine find_part(
+    parts: @[|catalog|::Component],
+    id: @|catalog|::Text,
+    i: u64
+) -> u64
+    terminates by parts.length -| i
+{
+    let found: bool8 = i < parts.length && |catalog|::equal(@parts[i].id, id);
+    transition {
+        i >= parts.length -> parts.length,
+        found -> i,
+        _ -> find_part(parts, id, i + 1u64)
+    }
+}
+
+public machine part_depth(
+    parts: @[|catalog|::Component],
+    i: u64,
+    level: u64
+) -> u64
+    terminates by i
+{
+    let parent: u64 = match i < parts.length {
+        true -> find_part(@parts[..i], @parts[i].parent, 0u64),
+        false -> i
+    };
+    transition parent < i {
+        true -> part_depth(parts, parent, level +| 1u64),
+        false -> level
+    }
+}
+
+public machine part_has_children(
+    parts: @[|catalog|::Component],
+    idx: u64
+) -> bool8
+    terminates?
+{
+    scan(parts, idx, 0u64)
+
+    machine scan(
+        parts: @[|catalog|::Component],
+        idx: u64,
+        j: u64
+    ) -> bool8
+        terminates by parts.length -| j
+    {
+        let active: bool8 = idx < parts.length && j < parts.length;
+        let is_child: bool8 = active && j != idx && |catalog|::equal(@parts[j].parent, @parts[idx].id);
+        transition {
+            !active -> false,
+            is_child -> true,
+            _ -> scan(parts, idx, j + 1u64)
+        }
+    }
+}
+
+machine part_ancestor_collapsed(
+    parts: @[|catalog|::Component],
+    collapsed: @[bool8],
+    i: u64
+) -> bool8
+    terminates by i
+{
+    let parent: u64 = match i < parts.length {
+        true -> find_part(@parts[..i], @parts[i].parent, 0u64),
+        false -> i
+    };
+    let parent_closed: bool8 = parent < i && parent < collapsed.length && collapsed[parent];
+    transition {
+        parent_closed -> true,
+        parent < i -> part_ancestor_collapsed(parts, collapsed, parent),
+        _ -> false
+    }
+}
+
+public machine collect_visible_outliner(
+    parts: @[|catalog|::Component],
+    collapsed: @[bool8],
+    out_indices: @mutable [u64]
+) -> u64
+    terminates?
+{
+    step(parts, collapsed, out_indices, 0u64, 0u64)
+
+    machine step(
+        parts: @[|catalog|::Component],
+        collapsed: @[bool8],
+        out: @mutable [u64],
+        i: u64,
+        count: u64
+    ) -> u64
+        terminates by parts.length -| i
+    {
+        let active: bool8 = i < parts.length && count < out.length;
+        let visible: bool8 = active && !part_ancestor_collapsed(parts, collapsed, i);
+        match visible {
+            true -> {
+                out[count] = i;
+            },
+            false -> {}
+        };
+        let next_count: u64 = match visible {
+            true -> count +| 1u64,
+            false -> count
+        };
+        transition active {
+            true -> step(parts, collapsed, out, i + 1u64, next_count),
+            false -> count
+        }
+    }
+}
+
+public machine outliner_chevron_rect(
+    body: |ui|::Rect,
+    row_y: i32,
+    depth: i32
+) -> |ui|::Rect {
+    let x: i32 = body.x +% 6 +% depth *% 14;
+    |ui|::rect(x, row_y +% 3, 18, |core|::OUTLINER_ROW_H -% 6)
+}
+
+public machine count_owner_properties(
+    owner: @|catalog|::Text,
+    properties: @[|catalog|::Property],
+    i: u64,
+    acc: u64
+) -> u64
+    terminates by properties.length -| i
+{
+    let active: bool8 = i < properties.length;
+    let next: u64 = match active && |catalog|::equal(owner, @properties[i].owner) {
+        true -> acc +| 1u64,
+        false -> acc
+    };
+    transition active {
+        true -> count_owner_properties(owner, properties, i + 1u64, next),
+        false -> acc
+    }
+}
+
+public machine scroll_details(
+    wb: @mutable |core|::WorkbenchUi,
+    lay: @|core|::WorkbenchLayout,
+    detail_action_count: u64,
+    content_h: i32,
+    wheel_y: i32
+) -> i32 {
+    let act_limit: u64 = match detail_action_count <= wb.detail_actions.length {
+        true -> detail_action_count,
+        false -> wb.detail_actions.length
+    };
+    let stop_y: i32 = |core|::detail_actions_top(lay.details_body, act_limit);
+    let view_h: i32 = stop_y -% (lay.details_body.y +% 32);
+    let safe_h: i32 = match view_h > 0 {
+        true -> view_h,
+        false -> 0
+    };
+    let safe_content: u64 = match content_h > 0 {
+        true -> content_h as u64,
+        false -> 0u64
+    };
+    _ = |scroll|::rows(@mutable wb.details_scroll, safe_content, 1, safe_h, wheel_y);
+    |cv|::narrow_u64_to_i32_saturating(wb.details_scroll.offset)
+}
+
+// =========================================================================
+// Header Tabs, Bottom Bar Buttons, Outliner & Details Painters
+// =========================================================================
+
+machine tab_label(
+    index: u64
+) -> @[u8] {
+    transition index {
+        0u64 -> "3D",
+        1u64 -> "PCB",
+        2u64 -> "Fit",
+        _ -> "Logic"
+    }
+}
+
+public machine paint_tabs(
+    p: @mutable |painter|::Painter,
+    s: |draw|::Surface,
+    wb: @|core|::WorkbenchUi,
+    lay: @|core|::WorkbenchLayout,
+    active_view: u32,
+    i: u64
+) -> bool8
+    terminates?
+{
+    let active: bool8 = i < 4u64;
+    let ok: bool8 = match active {
+        false -> true,
+        true -> {
+            let r: |ui|::Rect = lay.tabs[i];
+            let resp: |ui|::Response = |ui|::response(@wb.ui, @wb.tabs[i]);
+            let selected: bool8 = active_view == (i as u32);
+            let bg: u32 = match {
+                selected -> |core|::COL_BTN_ACTIVE,
+                resp.pressed -> |core|::COL_BTN_PRESS,
+                resp.hovered -> |core|::COL_BTN_HOVER,
+                _ -> |core|::COL_BTN
+            };
+            let border: u32 = match {
+                selected -> |core|::COL_ACCENT,
+                resp.hovered || resp.focused -> |core|::COL_MUTED,
+                _ -> |core|::COL_BORDER
+            };
+            let fg: u32 = match selected {
+                true -> |core|::COL_ACCENT,
+                false -> |core|::COL_TEXT
+            };
+            |core|::bordered_rect(p, s, r, 5, bg, border) && |painter|::centered(p, s, r, tab_label(i), 13u64, fg)
+        }
+    };
+    transition active && ok {
+        true -> paint_tabs(p, s, wb, lay, active_view, i +| 1u64),
+        false -> ok
+    }
+}
+
+public machine paint_action_buttons(
+    p: @mutable |painter|::Painter,
+    s: |draw|::Surface,
+    wb: @|core|::WorkbenchUi,
+    lay: @|core|::WorkbenchLayout,
+    actions: @[|core|::ToolbarButton],
+    i: u64
+) -> bool8
+    terminates?
+{
+    let limit: u64 = match actions.length <= wb.actions.length {
+        true -> actions.length,
+        false -> wb.actions.length
+    };
+    let active: bool8 = i < limit;
+    let ok: bool8 = match active {
+        false -> true,
+        true -> {
+            let btn: |core|::ToolbarButton = actions[i];
+            let r: |ui|::Rect = |core|::action_rect(lay.bottom_bar, limit, i);
+            let resp: |ui|::Response = |ui|::response(@wb.ui, @wb.actions[i]);
+            let bg: u32 = match {
+                !btn.enabled -> |core|::COL_PANEL_ALT,
+                resp.pressed -> |core|::COL_BTN_PRESS,
+                btn.active -> |core|::COL_BTN_ACTIVE,
+                resp.hovered -> |core|::COL_BTN_HOVER,
+                _ -> |core|::COL_BTN
+            };
+            let border: u32 = match {
+                !btn.enabled -> |core|::COL_BORDER,
+                btn.active -> |core|::COL_ACCENT,
+                resp.hovered || resp.focused -> |core|::COL_MUTED,
+                _ -> |core|::COL_BORDER
+            };
+            let fg: u32 = match {
+                !btn.enabled -> |core|::COL_DIM,
+                btn.active -> |core|::COL_ACCENT,
+                _ -> |core|::COL_TEXT
+            };
+            let len: u64 = match (btn.used as u64) <= btn.label.length {
+                true -> btn.used as u64,
+                false -> btn.label.length
+            };
+            |core|::bordered_rect(p, s, r, 5, bg, border) && |painter|::centered(p, s, r, @btn.label[..len], 13u64, fg)
+        }
+    };
+    transition active && ok {
+        true -> paint_action_buttons(p, s, wb, lay, actions, i +| 1u64),
+        false -> ok
+    }
+}
+
+machine paint_depth_guides(
+    p: @mutable |painter|::Painter,
+    s: |draw|::Surface,
+    row_rect: |ui|::Rect,
+    depth: i32,
+    d: i32
+) -> bool8
+    terminates?
+{
+    let active: bool8 = d < depth;
+    let ok: bool8 = match active {
+        false -> true,
+        true -> {
+            let gx: i32 = row_rect.x +% 14 +% d *% 14;
+            |draw|::rect(p.pixels, s, gx, row_rect.y, 1, row_rect.h, 0, |core|::COL_BORDER)
+        }
+    };
+    transition active && ok {
+        true -> paint_depth_guides(p, s, row_rect, depth, d +% 1),
+        false -> ok
+    }
+}
+
+machine outliner_dot_color(
+    is_sel: bool8,
+    is_parent: bool8,
+    depth: i32
+) -> u32 {
+    transition {
+        is_sel -> |core|::COL_ACCENT,
+        is_parent -> |core|::COL_CYAN,
+        depth == 1 -> |core|::COL_PASS,
+        _ -> |core|::COL_MUTED
+    }
+}
+
+public machine paint_outliner_rows(
+    p: @mutable |painter|::Painter,
+    s: |draw|::Surface,
+    wb: @|core|::WorkbenchUi,
+    lay: @|core|::WorkbenchLayout,
+    parts: @[|catalog|::Component],
+    vis: @[u64],
+    vis_count: u64,
+    selected_part: u64,
+    rows: |ui|::Rows,
+    i: u64
+) -> bool8
+    terminates?
+{
+    let active: bool8 = i < rows.end && i < vis_count && i < vis.length && i < wb.outliner_rows.length;
+    let ok: bool8 = match active {
+        false -> true,
+        true -> {
+            let part_idx: u64 = vis[i];
+            match part_idx < parts.length {
+                false -> true,
+                true -> {
+                    let rel: i32 = |cv|::narrow_u64_to_i32_saturating(i -| rows.first);
+                    let y: i32 = lay.outliner_body.y +% rows.y +% rel *% |core|::OUTLINER_ROW_H;
+                    let row_rect: |ui|::Rect = |ui|::rect(lay.outliner_body.x, y, lay.outliner_body.w, |core|::OUTLINER_ROW_H);
+                    let resp: |ui|::Response = |ui|::response(@wb.ui, @wb.outliner_rows[i]);
+                    let is_sel: bool8 = part_idx == selected_part;
+                    let bg_ok: bool8 = match {
+                        is_sel ->
+                            |painter|::fill(p, s, row_rect, 0, |core|::COL_BTN_ACTIVE) && |painter|::fill(
+                                p,
+                                s,
+                                |ui|::rect(row_rect.x, row_rect.y, 3, row_rect.h),
+                                0,
+                                |core|::COL_ACCENT
+                            ),
+                        resp.hovered -> |painter|::fill(p, s, row_rect, 0, |core|::COL_PANEL_ALT),
+                        _ -> true
+                    };
+                    let depth: i32 = |cv|::narrow_u64_to_i32_saturating(part_depth(parts, part_idx, 0u64));
+                    let guides_ok: bool8 = bg_ok && paint_depth_guides(p, s, row_rect, depth, 0);
+                    let is_parent: bool8 = part_has_children(parts, part_idx);
+                    let collapsed: bool8 = |core|::is_outliner_collapsed(wb, part_idx);
+                    let chev_r: |ui|::Rect = outliner_chevron_rect(lay.outliner_body, y, depth);
+                    let chev_ok: bool8 = guides_ok && match is_parent {
+                        false -> true,
+                        true -> {
+                            let ch: @[u8] = match collapsed {
+                                true -> ">",
+                                false -> "v"
+                            };
+                            let chev_col: u32 = match is_sel {
+                                true -> |core|::COL_ACCENT,
+                                false -> |core|::COL_MUTED
+                            };
+                            |painter|::centered(p, s, chev_r, ch, 11u64, chev_col)
+                        }
+                    };
+                    let indent: i32 = 24 +% depth *% 14;
+                    let dot_col: u32 = outliner_dot_color(is_sel, is_parent, depth);
+                    let fg: u32 = match is_sel {
+                        true -> |core|::COL_ACCENT,
+                        false -> |core|::COL_TEXT
+                    };
+                    let dot_r: |ui|::Rect = |ui|::rect(row_rect.x +% indent, row_rect.y +% 10, 6, 6);
+                    let used: u64 = match parts[part_idx].label.used <= parts[part_idx].label.bytes.length {
+                        true -> parts[part_idx].label.used,
+                        false -> parts[part_idx].label.bytes.length
+                    };
+                    chev_ok && |painter|::fill(p, s, dot_r, 3, dot_col) && |core|::draw_text(
+                        p,
+                        s,
+                        @parts[part_idx].label.bytes[..used],
+                        row_rect.x +% indent +% 12,
+                        row_rect.y +% 18,
+                        13u64,
+                        fg
+                    )
+                }
+            }
+        }
+    };
+    transition active && ok {
+        true -> paint_outliner_rows(p, s, wb, lay, parts, vis, vis_count, selected_part, rows, i +| 1u64),
+        false -> ok
+    }
+}
+
+public machine paint_scrollbar(
+    p: @mutable |painter|::Painter,
+    s: |draw|::Surface,
+    area: |ui|::Rect,
+    total_h: i32,
+    offset_u64: u64
+) -> bool8
+    terminates?
+{
+    let ok: bool8 = match total_h > 0 && total_h > area.h && area.h > 12 {
+        false -> true,
+        true -> {
+            let track_x: i32 = |ui|::right(area) -% |core|::SCROLLBAR_W -% 2;
+            let track_y: i32 = area.y +% 2;
+            let track_h: i32 = area.h -% 4;
+            let track_ok: bool8 = |draw|::rect(p.pixels, s, track_x, track_y, |core|::SCROLLBAR_W, track_h, 3, 0x151a22ffu32);
+            let thumb_h_raw: i32 = (track_h *% area.h) / total_h;
+            let thumb_h: i32 = match {
+                thumb_h_raw < 18 -> 18,
+                thumb_h_raw > track_h -> track_h,
+                _ -> thumb_h_raw
+            };
+            let max_off: i32 = total_h -% area.h;
+            let off_raw: i32 = |cv|::narrow_u64_to_i32_saturating(offset_u64);
+            let off: i32 = match {
+                off_raw < 0 -> 0,
+                off_raw > max_off -> max_off,
+                _ -> off_raw
+            };
+            let travel: i32 = track_h -% thumb_h;
+            let ty: i32 = track_y +% (off *% travel) / max_off;
+            track_ok && |draw|::rect(p.pixels, s, track_x +% 1, ty, |core|::SCROLLBAR_W -% 2, thumb_h, 2, |core|::COL_MUTED)
+        }
+    };
+    ok
+}
+
+public machine paint_properties(
+    p: @mutable |painter|::Painter,
+    s: |draw|::Surface,
+    body: |ui|::Rect,
+    owner: @|catalog|::Text,
+    properties: @[|catalog|::Property],
+    values: @[|catalog|::Text],
+    y: i32,
+    min_y: i32,
+    stop_y: i32,
+    right_pad: i32,
+    i: u64
+) -> bool8
+    terminates?
+{
+    let active: bool8 = i < properties.length && i < values.length && y < stop_y;
+    let matches_owner: bool8 = active && |catalog|::equal(owner, @properties[i].owner);
+    let visible: bool8 = matches_owner && (y +% |core|::PROP_ROW_H > min_y);
+    let ok: bool8 = match visible {
+        false -> true,
+        true -> {
+            let klen: u64 = match properties[i].label.used <= properties[i].label.bytes.length {
+                true -> properties[i].label.used,
+                false -> properties[i].label.bytes.length
+            };
+            let vlen: u64 = match values[i].used <= values[i].bytes.length {
+                true -> values[i].used,
+                false -> values[i].bytes.length
+            };
+            let base: i32 = y +% 16;
+            let rule_ok: bool8 = |draw|::rect(p.pixels, s, body.x +% 12, y +% 22, body.w -% 12 -% right_pad, 1, 0, 0x222936ffu32);
+            rule_ok && |core|::draw_text(p, s, @properties[i].label.bytes[..klen], body.x +% 14, base, 12u64, |core|::COL_MUTED) && |core|::text_right(
+                p,
+                s,
+                @values[i].bytes[..vlen],
+                |ui|::right(body) -% right_pad,
+                base,
+                12u64,
+                |core|::COL_TEXT
+            )
+        }
+    };
+    let next_y: i32 = match matches_owner {
+        true -> y +% |core|::PROP_ROW_H,
+        false -> y
+    };
+    transition active && ok {
+        true -> paint_properties(p, s, body, owner, properties, values, next_y, min_y, stop_y, right_pad, i +| 1u64),
+        false -> ok
+    }
+}
+
+public machine paint_detail_actions(
+    p: @mutable |painter|::Painter,
+    s: |draw|::Surface,
+    wb: @|core|::WorkbenchUi,
+    lay: @|core|::WorkbenchLayout,
+    detail_actions: @[|core|::DetailAction],
+    i: u64
+) -> bool8
+    terminates?
+{
+    let limit: u64 = match detail_actions.length <= wb.detail_actions.length {
+        true -> detail_actions.length,
+        false -> wb.detail_actions.length
+    };
+    let active: bool8 = i < limit;
+    let ok: bool8 = match active {
+        false -> true,
+        true -> {
+            let act: |core|::DetailAction = detail_actions[i];
+            let r: |ui|::Rect = |core|::detail_action_rect(lay.details_body, limit, i);
+            let resp: |ui|::Response = |ui|::response(@wb.ui, @wb.detail_actions[i]);
+            let bg: u32 = match {
+                resp.pressed -> |core|::COL_BTN_PRESS,
+                act.active -> |core|::COL_BTN_ACTIVE,
+                resp.hovered -> |core|::COL_BTN_HOVER,
+                _ -> |core|::COL_BTN
+            };
+            let border: u32 = match {
+                act.active -> |core|::COL_ACCENT,
+                resp.hovered || resp.focused -> |core|::COL_MUTED,
+                _ -> |core|::COL_BORDER
+            };
+            let fg: u32 = match act.active {
+                true -> |core|::COL_ACCENT,
+                false -> |core|::COL_TEXT
+            };
+            let len: u64 = match (act.used as u64) <= act.label.length {
+                true -> act.used as u64,
+                false -> act.label.length
+            };
+            |core|::bordered_rect(p, s, r, 4, bg, border) && |painter|::centered(p, s, r, @act.label[..len], 12u64, fg)
+        }
+    };
+    transition active && ok {
+        true -> paint_detail_actions(p, s, wb, lay, detail_actions, i +| 1u64),
+        false -> ok
+    }
+}
+
+// =========================================================================
+// Interactive Studio Sliders (Explode, Hinge, Cutaway, etc.)
+// =========================================================================
+
+public machine slider_rect(
+    area: |ui|::Rect,
+    index: u64
+) -> |ui|::Rect {
+    let idx: i32 = |cv|::narrow_u64_to_i32_saturating(index);
+    |ui|::rect(area.x +% 10, area.y +% 6 +% idx *% |core|::SLIDER_ROW_H, area.w -% 20, |core|::SLIDER_ROW_H -% 4)
+}
+
+public machine slider_track_rect(
+    row: |ui|::Rect
+) -> |ui|::Rect {
+    |ui|::rect(row.x +% 2, row.y +% 20, row.w -% 4, 8)
+}
+
+machine slider_value_from_x(
+    sl: @|core|::SliderSpec,
+    track: |ui|::Rect,
+    x: i32
+) -> i32 {
+    let span_px: i64 = match track.w > 1 {
+        true -> track.w as i64,
+        false -> 1i64
+    };
+    let rel: i64 = (x -% track.x) as i64;
+    let clamped_px: i64 = match {
+        rel < 0i64 -> 0i64,
+        rel > span_px -> span_px,
+        _ -> rel
+    };
+    let range: i64 = (sl.max_milli as i64) -| (sl.min_milli as i64);
+    let raw: i64 = (sl.min_milli as i64) +| (clamped_px *| range) / span_px;
+    let lo: i64 = sl.min_milli as i64;
+    let hi: i64 = sl.max_milli as i64;
+    let out: i64 = match {
+        raw < lo -> lo,
+        raw > hi -> hi,
+        _ -> raw
+    };
+    |cv|::narrow_i64_to_i32_saturating(out)
+}
+
+machine slider_thumb_x(
+    sl: @|core|::SliderSpec,
+    track: |ui|::Rect
+) -> i32 {
+    let range: i64 = (sl.max_milli as i64) -| (sl.min_milli as i64);
+    let off: i64 = (sl.value_milli as i64) -| (sl.min_milli as i64);
+    let span: i64 = match track.w > 0 {
+        true -> track.w as i64,
+        false -> 0i64
+    };
+    let dx: i64 = match range > 0i64 {
+        true -> (off *| span) / range,
+        false -> 0i64
+    };
+    let clamped: i64 = match {
+        dx < 0i64 -> 0i64,
+        dx > span -> span,
+        _ -> dx
+    };
+    track.x +% |cv|::narrow_i64_to_i32_saturating(clamped)
+}
+
+machine find_hit_slider(
+    area: |ui|::Rect,
+    count: u64,
+    x: i32,
+    y: i32,
+    i: u64
+) -> u64
+    terminates by count -| i
+{
+    let active: bool8 = i < count;
+    let hit: bool8 = active && |ui|::contains (slider_rect(area, i), x, y);
+    transition {
+        !active -> count,
+        hit -> i,
+        _ -> find_hit_slider(area, count, x, y, i + 1u64)
+    }
+}
+
+public machine handle_sliders(
+    wb: @mutable |core|::WorkbenchUi,
+    area: |ui|::Rect,
+    input: |core|::WorkbenchInput,
+    sliders: @mutable [|core|::SliderSpec]
+) -> |core|::WorkbenchEvent
+    terminates?
+{
+    let just_pressed: bool8 = input.down && !wb.slider_prev_down;
+    wb.slider_prev_down = input.down;
+
+    let active_idx: i32 = match {
+        !input.down -> {
+            wb.slider_drag_active = false;
+            wb.slider_drag_index = -1;
+            -1
+        },
+        wb.slider_drag_active && wb.slider_drag_index >= 0 && (wb.slider_drag_index as u64) < sliders.length -> wb.slider_drag_index,
+        just_pressed -> {
+            let hit: u64 = find_hit_slider(area, sliders.length, input.x, input.y, 0u64);
+            match hit < sliders.length {
+                true -> {
+                    wb.slider_drag_active = true;
+                    wb.slider_drag_index = |cv|::narrow_u64_to_i32_saturating(hit);
+                    wb.slider_drag_index
+                },
+                false -> {
+                    wb.slider_drag_active = false;
+                    wb.slider_drag_index = -1;
+                    -1
+                }
+            }
+        },
+        _ -> {
+            wb.slider_drag_active = false;
+            wb.slider_drag_index = -1;
+            -1
+        }
+    };
+
+    let ev: |core|::WorkbenchEvent = match active_idx >= 0 && (active_idx as u64) < sliders.length {
+        false -> |core|::WorkbenchEvent { kind: |core|::EVENT_NONE, .. },
+        true -> {
+            let idx: u64 = active_idx as u64;
+            let row: |ui|::Rect = slider_rect(area, idx);
+            let track: |ui|::Rect = slider_track_rect(row);
+            let new_val: i32 = slider_value_from_x(@sliders[idx], track, input.x);
+            sliders[idx].value_milli = new_val;
+            |core|::WorkbenchEvent {
+                kind: |core|::EVENT_SLIDER,
+                index: sliders[idx].command_id,
+                slider_value_milli: new_val,
+                ..
+            }
+        }
+    };
+    ev
+}
+
+machine append_slider_u32(
+    buf: @mutable [u8],
+    pos: u64,
+    value: u32
+) -> u64 {
+    mutable digits: [u8; 10];
+    let count: u64 = extract(value, @mutable digits[..], 0u64);
+    write_rev(@digits[..], count, buf, pos)
+
+    machine extract(
+        v: u32,
+        d: @mutable [u8],
+        n: u64
+    ) -> u64
+        terminates by d.length -| n
+    {
+        let active: bool8 = n < d.length && (n == 0u64 || v > 0u32);
+        match active {
+            true -> {
+                d[n] = (48u32 +% (v % 10u32)) as u8;
+            },
+            false -> {}
+        };
+        let next_n: u64 = match active {
+            true -> n +| 1u64,
+            false -> n
+        };
+        transition active && (v / 10u32) > 0u32 {
+            true -> extract(v / 10u32, d, n + 1u64),
+            false -> next_n
+        }
+    }
+
+    machine write_rev(
+        d: @[u8],
+        rem: u64,
+        out: @mutable [u8],
+        at: u64
+    ) -> u64
+        terminates by rem
+    {
+        let active: bool8 = rem > 0u64 && rem <= d.length && at < out.length;
+        match active {
+            true -> {
+                out[at] = d[rem -| 1u64];
+            },
+            false -> {}
+        };
+        transition active {
+            true -> write_rev(d, rem -| 1u64, out, at +| 1u64),
+            false -> at
+        }
+    }
+}
+
+machine format_slider_readout(
+    sl: @|core|::SliderSpec,
+    buf: @mutable [u8]
+) -> u64 {
+    let is_pct_milli: bool8 = sl.unit_used == 1u32 && sl.unit[0] == 37u8 && sl.max_milli == 1000;
+    let display_val: i32 = match is_pct_milli {
+        true -> sl.value_milli / 10,
+        false -> sl.value_milli / 1000
+    };
+    let neg: bool8 = display_val < 0;
+    let abs_v: u32 = match neg {
+        true -> (0 -| display_val) as u32,
+        false -> display_val as u32
+    };
+    let p0: u64 = match neg && buf.length > 0u64 {
+        true -> {
+            buf[0] = 45u8;
+            1u64
+        },
+        false -> 0u64
+    };
+    let p1: u64 = append_slider_u32(buf, p0, abs_v);
+    let ulen: u64 = match (sl.unit_used as u64) <= sl.unit.length {
+        true -> sl.unit_used as u64,
+        false -> sl.unit.length
+    };
+    let needs_space: bool8 = ulen > 1u64 && p1 < buf.length;
+    let p2: u64 = match needs_space {
+        true -> {
+            buf[p1] = 32u8;
+            p1 +| 1u64
+        },
+        false -> p1
+    };
+    copy_unit(@sl.unit[..], ulen, buf, p2, 0u64)
+
+    machine copy_unit(
+        src: @[u8],
+        n: u64,
+        out: @mutable [u8],
+        at: u64,
+        i: u64
+    ) -> u64
+        terminates by n -| i
+    {
+        let active: bool8 = i < n && i < src.length && at < out.length;
+        match active {
+            true -> {
+                out[at] = src[i];
+            },
+            false -> {}
+        };
+        transition active {
+            true -> copy_unit(src, n, out, at +| 1u64, i + 1u64),
+            false -> at
+        }
+    }
+}
+
+public machine paint_sliders(
+    p: @mutable |painter|::Painter,
+    surf: |draw|::Surface,
+    wb: @|core|::WorkbenchUi,
+    area: |ui|::Rect,
+    sliders: @[|core|::SliderSpec]
+) -> bool8
+    terminates?
+{
+    let s: |draw|::Surface = |painter|::clip(surf, area);
+    step(p, s, wb, area, sliders, 0u64)
+
+    machine step(
+        p: @mutable |painter|::Painter,
+        s: |draw|::Surface,
+        wb: @|core|::WorkbenchUi,
+        area: |ui|::Rect,
+        sliders: @[|core|::SliderSpec],
+        i: u64
+    ) -> bool8
+        terminates?
+    {
+        let active: bool8 = i < sliders.length;
+        let ok: bool8 = match active {
+            false -> true,
+            true -> {
+                let sl: |core|::SliderSpec = sliders[i];
+                let row: |ui|::Rect = slider_rect(area, i);
+                let track: |ui|::Rect = slider_track_rect(row);
+                let dragging: bool8 = wb.slider_drag_active && wb.slider_drag_index == |cv|::narrow_u64_to_i32_saturating(i);
+                let llen: u64 = match (sl.used as u64) <= sl.label.length {
+                    true -> sl.used as u64,
+                    false -> sl.label.length
+                };
+                mutable val_buf: [u8; 24];
+                let vlen: u64 = format_slider_readout(@sl, @mutable val_buf[..]);
+                let safe_vlen: u64 = match vlen <= val_buf.length {
+                    true -> vlen,
+                    false -> val_buf.length
+                };
+                let lbl_col: u32 = match dragging {
+                    true -> |core|::COL_ACCENT,
+                    false -> |core|::COL_MUTED
+                };
+                let val_col: u32 = match dragging {
+                    true -> |core|::COL_ACCENT,
+                    false -> |core|::COL_TEXT
+                };
+                let text_ok: bool8 = |core|::draw_text(p, s, @sl.label[..llen], row.x +% 2, row.y +% 12, 11u64, lbl_col) && |core|::text_right(
+                    p,
+                    s,
+                    @val_buf[..safe_vlen],
+                    |ui|::right(row) -% 2,
+                    row.y +% 12,
+                    11u64,
+                    val_col
+                );
+                let track_ok: bool8 = text_ok && |core|::bordered_rect(p, s, track, 4, |core|::COL_PANEL_ALT, |core|::COL_BORDER);
+                let tx: i32 = slider_thumb_x(@sl, track);
+                let bipolar: bool8 = sl.min_milli < 0 && sl.max_milli > 0;
+                let zero_x: i32 = match bipolar {
+                    true -> {
+                        let zsl: |core|::SliderSpec = |core|::SliderSpec {
+                            value_milli: 0,
+                            min_milli: sl.min_milli,
+                            max_milli: sl.max_milli,
+                            ..
+                        };
+                        slider_thumb_x(@zsl, track)
+                    },
+                    false -> track.x +% 1
+                };
+                let fx0: i32 = match tx >= zero_x {
+                    true -> zero_x,
+                    false -> tx
+                };
+                let fx1: i32 = match tx >= zero_x {
+                    true -> tx,
+                    false -> zero_x
+                };
+                let fw: i32 = match fx1 > fx0 {
+                    true -> fx1 -% fx0,
+                    false -> 0
+                };
+                let fill_ok: bool8 = track_ok && match fw > 0 {
+                    true -> |draw|::rect(p.pixels, s, fx0, track.y +% 1, fw, track.h -% 2, 3, |core|::COL_ACCENT),
+                    false -> true
+                };
+                let thumb_r: |ui|::Rect = |ui|::rect(tx -% 6, track.y -% 3, 12, 14);
+                let thumb_fill: u32 = match dragging {
+                    true -> 0xffffffffu32,
+                    false -> |core|::COL_TEXT
+                };
+                let thumb_bd: u32 = match dragging {
+                    true -> |core|::COL_ACCENT,
+                    false -> |core|::COL_BORDER
+                };
+                fill_ok && |core|::bordered_rect(p, s, thumb_r, 6, thumb_fill, thumb_bd)
+            }
+        };
+        transition active && ok {
+            true -> step(p, s, wb, area, sliders, i +| 1u64),
+            false -> ok
+        }
+    }
+}
+
+public machine draw_and_handle_sliders(
+    p: @mutable |painter|::Painter,
+    surf: |draw|::Surface,
+    wb: @mutable |core|::WorkbenchUi,
+    area: |ui|::Rect,
+    input: |core|::WorkbenchInput,
+    sliders: @mutable [|core|::SliderSpec]
+) -> |core|::WorkbenchEvent
+    terminates?
+{
+    let ev: |core|::WorkbenchEvent = handle_sliders(wb, area, input, sliders);
+    _ = paint_sliders(p, surf, wb, area, @sliders[..]);
+    ev
+}
+
+// =========================================================================
+// Camera Preset Strip (Top-left 3D Viewport Pill Dock)
+// =========================================================================
+
+machine cam_preset_label(
+    preset: u32
+) -> @[u8] {
+    transition preset {
+        0u32 -> "Iso",
+        1u32 -> "Front",
+        2u32 -> "Back",
+        3u32 -> "Top",
+        4u32 -> "Bot",
+        _ -> "PCB"
+    }
+}
+
+public machine camera_preset_rect(
+    viewport: |ui|::Rect,
+    preset: u32
+) -> |ui|::Rect {
+    let gap: i32 = 4;
+    let h: i32 = 22;
+    let y: i32 = viewport.y +% 12;
+    let x0: i32 = viewport.x +% 14;
+    transition preset {
+        0u32 -> |ui|::rect(x0, y, 36, h),
+        1u32 -> |ui|::rect(x0 +% 36 +% gap, y, 46, h),
+        2u32 -> |ui|::rect(x0 +% 82 +% gap *% 2, y, 44, h),
+        3u32 -> |ui|::rect(x0 +% 126 +% gap *% 3, y, 38, h),
+        4u32 -> |ui|::rect(x0 +% 164 +% gap *% 4, y, 38, h),
+        5u32 -> |ui|::rect(x0 +% 202 +% gap *% 5, y, 40, h),
+        _ -> |ui|::rect(0, 0, 0, 0)
+    }
+}
+
+public machine hit_camera_preset(
+    viewport: |ui|::Rect,
+    x: i32,
+    y: i32
+) -> i32 {
+    scan(viewport, x, y, 0u32)
+
+    machine scan(
+        vp: |ui|::Rect,
+        x: i32,
+        y: i32,
+        i: u32
+    ) -> i32
+        terminates by |core|::CAM_PRESET_COUNT -| i
+    {
+        let active: bool8 = i < |core|::CAM_PRESET_COUNT;
+        let hit: bool8 = active && |ui|::contains (camera_preset_rect(vp, i), x, y);
+        transition {
+            !active -> -1,
+            hit -> i as i32,
+            _ -> scan(vp, x, y, i + 1u32)
+        }
+    }
+}
+
+public machine draw_camera_presets(
+    p: @mutable |painter|::Painter,
+    surf: |draw|::Surface,
+    viewport: |ui|::Rect,
+    active_preset: i32
+) -> bool8
+    terminates?
+{
+    let s: |draw|::Surface = |painter|::clip(surf, viewport);
+    let first_r: |ui|::Rect = camera_preset_rect(viewport, |core|::CAM_PRESET_ISO);
+    let last_r: |ui|::Rect = camera_preset_rect(viewport, |core|::CAM_PRESET_PCB);
+    let dock_r: |ui|::Rect = |ui|::rect(first_r.x -% 4, first_r.y -% 4, |ui|::right(last_r) -% first_r.x +% 8, first_r.h +% 8);
+    let dock_ok: bool8 = |core|::bordered_rect(p, s, dock_r, 6, 0x161b24e6u32, |core|::COL_BORDER);
+    dock_ok && paint_loop(p, s, viewport, active_preset, 0u32)
+
+    machine paint_loop(
+        p: @mutable |painter|::Painter,
+        s: |draw|::Surface,
+        vp: |ui|::Rect,
+        active_preset: i32,
+        i: u32
+    ) -> bool8
+        terminates?
+    {
+        let active: bool8 = i < |core|::CAM_PRESET_COUNT;
+        let ok: bool8 = match active {
+            false -> true,
+            true -> {
+                let r: |ui|::Rect = camera_preset_rect(vp, i);
+                let sel: bool8 = active_preset == (i as i32);
+                let bg: u32 = match sel {
+                    true -> |core|::COL_BTN_ACTIVE,
+                    false -> |core|::COL_BTN
+                };
+                let bd: u32 = match sel {
+                    true -> |core|::COL_ACCENT,
+                    false -> |core|::COL_BORDER
+                };
+                let fg: u32 = match sel {
+                    true -> |core|::COL_ACCENT,
+                    false -> |core|::COL_TEXT
+                };
+                |core|::pill(p, s, r, cam_preset_label(i), 11u64, bg, bd, fg)
+            }
+        };
+        transition active && ok {
+            true -> paint_loop(p, s, vp, active_preset, i +| 1u32),
+            false -> ok
+        }
+    }
+}
