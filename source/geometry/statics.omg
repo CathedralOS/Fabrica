@@ -1,0 +1,405 @@
+// Pure-Omega 3D Center-of-Mass, Anti-Tipping Stability & Hinge Torque Solver.
+//
+// Models mechanical stability of heavy standing assemblies (such as an 88-key
+// digital piano + cantilevered tilting panoramic display on a counterweighted
+// steel H-frame stand) against UL-1678 / IEC-62368 anti-tipping criteria.
+//
+// Coordinate convention:
+//   X : width across assembly (left = -X, right = +X), in millimetres (f32)
+//   Y : vertical height up from floor (0 = floor, +Y = up), in millimetres (f32)
+//   Z : depth (+Z = front / player side, -Z = rear / wall side), in millimetres (f32)
+//   Mass : integer grams (i32)
+//
+// Tilt convention (`TiltPivot`):
+//   Positive `incline_rad` tilts the top of `tilt_group == 1` bodies backwards
+//   toward -Z (a right-handed rotation by `-incline_rad` about the +X pivot axis):
+//     dy = y - py,  dz = z - pz
+//     y' = py + dy * cos(a) + dz * sin(a)
+//     z' = pz - dy * sin(a) + dz * cos(a)
+//   A point above the pivot (dy > 0, dz = 0) moves to z' = pz - dy * sin(a) < pz
+//   (rearward toward -Z) when incline_rad > 0, preserving exact Euclidean length.
+//
+// Hinge torque sign convention (`hinge_torque_mnm`):
+//   Signed gravitational torque in milli-Newton-meters (mN*m) exerted by all
+//   `tilt_group == 1` bodies about the pivot axis in the +incline_rad (rearward)
+//   direction:
+//     tau_incline = sum_i (m_i * g * (pivot.z - z'_i))
+//   Positive values pull the assembly further backward (+incline_rad); negative
+//   values pull it forward (nose-heavy).
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg;
+
+const G_MPS2: f64 = 9.80665;
+const UL_TIP_MIN_SF: f64 = 2.0;
+const SF_CAP: f64 = 999.0;
+const I32_MAX: i64 = 2147483647;
+const I32_MIN: i64 = -2147483648;
+
+public data MassBody [copy] {
+    mass_g: i32;
+    x_mm: f32;
+    y_mm: f32;
+    z_mm: f32;
+    tilt_group: u8;
+}
+
+public data TiltPivot [copy] {
+    x_mm: f32;
+    y_mm: f32;
+    z_mm: f32;
+    incline_rad: f32;
+}
+
+public data SupportBounds [copy] {
+    min_x_mm: f32;
+    max_x_mm: f32;
+    min_z_mm: f32;
+    max_z_mm: f32;
+}
+
+public data StabilityReport [copy] {
+    total_mass_g: i32;
+    cog_x_mm: f32;
+    cog_y_mm: f32;
+    cog_z_mm: f32;
+    margin_front_mm: f32;
+    margin_back_mm: f32;
+    margin_left_mm: f32;
+    margin_right_mm: f32;
+    tip_sf_front: f32;
+    tip_sf_back: f32;
+    hinge_torque_mnm: i32;
+    cog_inside_support: bool8;
+    ul_tip_pass: bool8;
+}
+
+data BodyAccum [copy] {
+    mass_g: i64;
+    mx_gmm: f64;
+    my_gmm: f64;
+    mz_gmm: f64;
+    hinge_torque_mnm: f64;
+}
+
+data SweepAccum [copy] {
+    report: StabilityReport;
+    worst_sf: f64;
+    initialized: bool8;
+}
+
+machine f32_of(
+    v: f64
+) -> f32 {
+    |floats|::F32::from_f64(v)
+}
+
+machine f64_of(
+    v: f32
+) -> f64 {
+    |floats|::F64::from_f32(v)
+}
+
+machine clamp_i32_from_i64(
+    v: i64
+) -> i32 {
+    transition {
+        v > I32_MAX -> 2147483647,
+        v < I32_MIN -> -2147483648,
+        _ -> v as i32
+    }
+}
+
+machine round_i32(
+    val: f64
+) -> i32 {
+    let shifted: f64 = match val >= 0.0 {
+        true -> val + 0.5,
+        false -> val - 0.5
+    };
+    let n: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(shifted);
+    let clamped: i64 = n as - |numeric_policy|::Saturating;
+    clamp_i32_from_i64(clamped)
+}
+
+machine abs_i64(
+    v: i64
+) -> i64 {
+    transition v < 0i64 {
+        true -> 0i64 -| v,
+        false -> v
+    }
+}
+
+machine min_f64(
+    a: f64,
+    b: f64
+) -> f64 {
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine min_f32(
+    a: f32,
+    b: f32
+) -> f32 {
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine compute_tip_sf(
+    weight_n: f64,
+    margin_mm: f64,
+    overturn_nm: f64
+) -> f64 {
+    let res: f64 = match {
+        margin_mm <= 0.0 -> 0.0,
+        overturn_nm <= 0.000001 -> SF_CAP,
+        _ -> {
+            let restoring_nm: f64 = weight_n * (margin_mm / 1000.0);
+            restoring_nm / overturn_nm
+        }
+    };
+    res
+}
+
+// Evaluate 3D center-of-mass, support margins, front/rear anti-tipping safety
+// factors, and tilt-hinge gravitational torque at a single `pivot.incline_rad`.
+public machine analyze_stability(
+    bodies: @[MassBody],
+    pivot: TiltPivot,
+    support: SupportBounds,
+    tip_force_n: f32,
+    tip_height_mm: f32
+) -> StabilityReport {
+    let ang: f64 = f64_of(pivot.incline_rad);
+    let ca: f64 = |math|::cos(ang);
+    let sa: f64 = |math|::sin(ang);
+    let py: f64 = f64_of(pivot.y_mm);
+    let pz: f64 = f64_of(pivot.z_mm);
+
+    let acc: BodyAccum = sum_bodies(bodies, py, pz, ca, sa, 0u64, BodyAccum { .. });
+
+    let valid_support: bool8 = support.min_x_mm < support.max_x_mm && support.min_z_mm < support.max_z_mm;
+    let res: StabilityReport = match acc.mass_g <= 0i64 {
+        true -> StabilityReport { .. },
+        false -> {
+            let total_mass_f: f64 = |floats|::F64::from_i64(acc.mass_g);
+            let cog_x: f64 = acc.mx_gmm / total_mass_f;
+            let cog_y: f64 = acc.my_gmm / total_mass_f;
+            let cog_z: f64 = acc.mz_gmm / total_mass_f;
+
+            let min_x: f64 = f64_of(support.min_x_mm);
+            let max_x: f64 = f64_of(support.max_x_mm);
+            let min_z: f64 = f64_of(support.min_z_mm);
+            let max_z: f64 = f64_of(support.max_z_mm);
+
+            let margin_front: f64 = max_z - cog_z;
+            let margin_back: f64 = cog_z - min_z;
+            let margin_left: f64 = cog_x - min_x;
+            let margin_right: f64 = max_x - cog_x;
+
+            let inside: bool8 = valid_support && margin_front >= 0.0 && margin_back >= 0.0 && margin_left >= 0.0 && margin_right >= 0.0;
+
+            let weight_n: f64 = (total_mass_f / 1000.0) * G_MPS2;
+            let tf_n: f64 = f64_of(tip_force_n);
+            let th_m: f64 = f64_of(tip_height_mm) / 1000.0;
+            let overturn_nm: f64 = match tf_n > 0.0 && th_m > 0.0 {
+                true -> tf_n * th_m,
+                false -> 0.0
+            };
+
+            let sf_front: f64 = compute_tip_sf(weight_n, margin_front, overturn_nm);
+            let sf_back: f64 = compute_tip_sf(weight_n, margin_back, overturn_nm);
+            let ul_pass: bool8 = inside && sf_front >= UL_TIP_MIN_SF && sf_back >= UL_TIP_MIN_SF;
+
+            StabilityReport {
+                total_mass_g: clamp_i32_from_i64(acc.mass_g),
+                cog_x_mm: f32_of(cog_x),
+                cog_y_mm: f32_of(cog_y),
+                cog_z_mm: f32_of(cog_z),
+                margin_front_mm: f32_of(margin_front),
+                margin_back_mm: f32_of(margin_back),
+                margin_left_mm: f32_of(margin_left),
+                margin_right_mm: f32_of(margin_right),
+                tip_sf_front: f32_of(sf_front),
+                tip_sf_back: f32_of(sf_back),
+                hinge_torque_mnm: round_i32(acc.hinge_torque_mnm),
+                cog_inside_support: inside,
+                ul_tip_pass: ul_pass
+            }
+        }
+    };
+    res
+
+    machine sum_bodies(
+        bodies: @[MassBody],
+        py: f64,
+        pz: f64,
+        ca: f64,
+        sa: f64,
+        i: u64,
+        acc: BodyAccum
+    ) -> BodyAccum
+        requires i <= bodies.length
+        terminates by bodies.length - i
+    {
+        let next: BodyAccum = match i < bodies.length {
+            true -> {
+                let b: MassBody = bodies[i];
+                match b.mass_g > 0 {
+                    true -> {
+                        let m_i64: i64 = b.mass_g as i64;
+                        let m_f: f64 = |floats|::F64::from_i32(b.mass_g);
+                        let bx: f64 = f64_of(b.x_mm);
+                        let by: f64 = f64_of(b.y_mm);
+                        let bz: f64 = f64_of(b.z_mm);
+                        let is_tilting: bool8 = b.tilt_group == 1u8;
+                        let dy: f64 = by -py;
+                        let dz: f64 = bz - pz;
+                        let wy: f64 = match is_tilting {
+                            true -> py + dy * ca + dz * sa,
+                            false -> by
+                        };
+                        let wz: f64 = match is_tilting {
+                            true -> pz - dy * sa + dz * ca,
+                            false -> bz
+                        };
+                        // Gravitational torque in mN*m along +incline_rad:
+                        //   m_kg * g * (pz_m - wz_m) * 1000 = m_g * g * (pz_mm - wz_mm) / 1000
+                        let dtau_mnm: f64 = match is_tilting {
+                            true -> (m_f * G_MPS2 * (pz - wz)) / 1000.0,
+                            false -> 0.0
+                        };
+                        BodyAccum {
+                            mass_g: acc.mass_g +| m_i64,
+                            mx_gmm: acc.mx_gmm + m_f * bx,
+                            my_gmm: acc.my_gmm + m_f * wy,
+                            mz_gmm: acc.mz_gmm + m_f * wz,
+                            hinge_torque_mnm: acc.hinge_torque_mnm + dtau_mnm
+                        }
+                    },
+                    false -> acc
+                }
+            },
+            false -> acc
+        };
+        transition i == bodies.length {
+            true -> acc,
+            false -> sum_bodies(bodies, py, pz, ca, sa, i + 1u64, next)
+        }
+    }
+}
+
+// Sweep tilt incline across `steps + 1` evenly spaced angles in
+// `[0, max_incline_rad]`, returning the worst-case safety factors & support
+// margins, peak-magnitude hinge torque, and CoG at the tightest stability point.
+public machine sweep_tilt_stability(
+    bodies: @[MassBody],
+    pivot: TiltPivot,
+    max_incline_rad: f32,
+    steps: u32,
+    support: SupportBounds,
+    tip_force_n: f32,
+    tip_height_mm: f32
+) -> StabilityReport {
+    let total_samples: u64 = (steps as u64) +| 1u64;
+    let max_a: f64 = f64_of(max_incline_rad);
+    let sweep_res: SweepAccum = run_sweep(bodies, pivot, max_a, steps as u64, total_samples, support, tip_force_n, tip_height_mm, 0u64, SweepAccum { .. });
+    sweep_res.report
+
+    machine merge_step(
+        acc: SweepAccum,
+        cur: StabilityReport
+    ) -> SweepAccum {
+        let cur_sf: f64 = min_f64(f64_of(cur.tip_sf_front), f64_of(cur.tip_sf_back));
+        let res: SweepAccum = match !acc.initialized {
+            true -> SweepAccum { report: cur, worst_sf: cur_sf, initialized: true },
+            false -> {
+                let prev: StabilityReport = acc.report;
+                let tighter: bool8 = cur_sf < acc.worst_sf;
+                let cog_x: f32 = match tighter {
+                    true -> cur.cog_x_mm,
+                    false -> prev.cog_x_mm
+                };
+                let cog_y: f32 = match tighter {
+                    true -> cur.cog_y_mm,
+                    false -> prev.cog_y_mm
+                };
+                let cog_z: f32 = match tighter {
+                    true -> cur.cog_z_mm,
+                    false -> prev.cog_z_mm
+                };
+                let next_worst_sf: f64 = match tighter {
+                    true -> cur_sf,
+                    false -> acc.worst_sf
+                };
+                let cur_abs_t: i64 = abs_i64(cur.hinge_torque_mnm as i64);
+                let prev_abs_t: i64 = abs_i64(prev.hinge_torque_mnm as i64);
+                let peak_torque: i32 = match cur_abs_t > prev_abs_t {
+                    true -> cur.hinge_torque_mnm,
+                    false -> prev.hinge_torque_mnm
+                };
+                let merged: StabilityReport = StabilityReport {
+                    total_mass_g: prev.total_mass_g,
+                    cog_x_mm: cog_x,
+                    cog_y_mm: cog_y,
+                    cog_z_mm: cog_z,
+                    margin_front_mm: min_f32(prev.margin_front_mm, cur.margin_front_mm),
+                    margin_back_mm: min_f32(prev.margin_back_mm, cur.margin_back_mm),
+                    margin_left_mm: min_f32(prev.margin_left_mm, cur.margin_left_mm),
+                    margin_right_mm: min_f32(prev.margin_right_mm, cur.margin_right_mm),
+                    tip_sf_front: min_f32(prev.tip_sf_front, cur.tip_sf_front),
+                    tip_sf_back: min_f32(prev.tip_sf_back, cur.tip_sf_back),
+                    hinge_torque_mnm: peak_torque,
+                    cog_inside_support: prev.cog_inside_support && cur.cog_inside_support,
+                    ul_tip_pass: prev.ul_tip_pass && cur.ul_tip_pass
+                };
+                SweepAccum { report: merged, worst_sf: next_worst_sf, initialized: true }
+            }
+        };
+        res
+    }
+
+    machine run_sweep(
+        bodies: @[MassBody],
+        pivot: TiltPivot,
+        max_a: f64,
+        steps_u64: u64,
+        total_samples: u64,
+        support: SupportBounds,
+        tip_force_n: f32,
+        tip_height_mm: f32,
+        k: u64,
+        acc: SweepAccum
+    ) -> SweepAccum
+        requires k <= total_samples
+        terminates by total_samples - k
+    {
+        let next: SweepAccum = match k < total_samples {
+            true -> {
+                let frac: f64 = match steps_u64 == 0u64 {
+                    true -> 0.0,
+                    false -> |floats|::F64::from_u64(k) / |floats|::F64::from_u64(steps_u64)
+                };
+                let p_k: TiltPivot = TiltPivot {
+                    x_mm: pivot.x_mm,
+                    y_mm: pivot.y_mm,
+                    z_mm: pivot.z_mm,
+                    incline_rad: f32_of(max_a * frac)
+                };
+                let rep_k: StabilityReport = analyze_stability(bodies, p_k, support, tip_force_n, tip_height_mm);
+                merge_step(acc, rep_k)
+            },
+            false -> acc
+        };
+        transition k == total_samples {
+            true -> acc,
+            false -> run_sweep(bodies, pivot, max_a, steps_u64, total_samples, support, tip_force_n, tip_height_mm, k + 1u64, next)
+        }
+    }
+}

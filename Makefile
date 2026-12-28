@@ -246,6 +246,31 @@ test-flashlight: flashlight-preview flashlight-catalog flashlight-print flashlig
 	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir $(FLASHLIGHT_OUT)/verify_print $(FLASHLIGHT)/verify_print_build.omg
 	$(FLASHLIGHT_OUT)/verify_print/omega-program build/flashlight.3mf $(FLASHLIGHT_OUT)/gerber 400
 
+CONCERT_PIANO = samples/concert_piano
+CONCERT_PIANO_OUT = build/concert_piano
+
+.PHONY: concert-piano-desktop concert-piano-wasm concert-piano-html concert-piano-export test-concert-piano
+
+concert-piano-desktop:
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir $(CONCERT_PIANO_OUT)/desktop $(CONCERT_PIANO)/desktop_build.omg
+	rm -f build/concert-piano-desktop && cp $(CONCERT_PIANO_OUT)/desktop/omega-program build/concert-piano-desktop
+
+concert-piano-wasm:
+	"$(OMEGA)" build --target wasm32_freestanding --build-dir $(CONCERT_PIANO_OUT)/wasm $(CONCERT_PIANO)/wasm_build.omg
+
+concert-piano-html: concert-piano-wasm
+	base64 < $(CONCERT_PIANO_OUT)/wasm/concert_piano_workbench.wasm > $(CONCERT_PIANO_OUT)/concert_piano_workbench.base64
+	sed '/^<script id="module"/r $(CONCERT_PIANO_OUT)/concert_piano_workbench.base64' source/distribution/desktop/wasm.html.in > build/concert-piano.html
+
+concert-piano-export:
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir $(CONCERT_PIANO_OUT)/export $(CONCERT_PIANO)/export_build.omg
+	$(CONCERT_PIANO_OUT)/export/omega-program build/concert_piano_mfg
+
+test-concert-piano: concert-piano-export
+	"$(OMEGA)" build --compare-tests --target $(HOST_TARGET) --build-dir $(CONCERT_PIANO_OUT)/model_test $(CONCERT_PIANO)/build.omg
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir $(CONCERT_PIANO_OUT)/view_check $(CONCERT_PIANO)/view_check_build.omg
+	$(CONCERT_PIANO_OUT)/view_check/omega-program
+
 .PHONY: test-gpu fabrica-headless test-headless
 
 test-gpu:

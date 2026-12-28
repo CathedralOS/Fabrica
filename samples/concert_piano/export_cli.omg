@@ -1,0 +1,243 @@
+// Pure-Omega Send-to-Fab Manufacturing CLI for the 88-Key Concert Digital Piano
+// + Exact-Width Tilting Panoramic OLED TV Assembly.
+//
+// Validates UL-1678 anti-tipping sweep, all 3 PCBs (DRC + connectivity), and
+// both cross-board interconnects, then writes all 9 production artifacts into
+// the output directory passed as CLI argument 1:
+//   1. piano_dsp_main_4L_gerbers.zip   (13 files, 4-layer)
+//   2. keyscan_optical_2L_gerbers.zip  (11 files, 2-layer)
+//   3. tv_panorama_4L_gerbers.zip      (13 files, 4-layer)
+//   4. piano_dsp_main.kicad_pcb
+//   5. keyscan_optical.kicad_pcb
+//   6. tv_panorama.kicad_pcb
+//   7. cnc_trunnion_yoke.stl
+//   8. cnc_trunnion_yoke.obj
+//   9. concert_key_octave_plate.3mf    (12-key C4..B4 multi-part build plate)
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/arguments/arguments.omg as argv;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg as err;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {geometry}/statics.omg;
+use {fabrica_manufacturing}/fab_pack.omg;
+use {fabrica_manufacturing}/stl.omg;
+use {fabrica_pcb}/board.omg as pcb;
+use {fabrica_pcb}/kicad.omg;
+use piano_model.omg as pm;
+use piano_mesh.omg as pmesh;
+
+machine write_u64(
+    n: u64
+)
+    reaches |process|::StandardOutput
+{
+    mutable buf: [u8; 20];
+    let start: u64 = fmt(@mutable buf[..], 20u64, n);
+    match start < 20u64 {
+        true -> |console|::Console::write(@buf[start..]),
+        false -> {}
+    };
+
+    machine fmt(
+        out: @mutable [u8],
+        end: u64,
+        v: u64
+    ) -> u64
+        terminates by end
+    {
+        let ok: bool8 = end > 0u64 && end <= out.length;
+        match ok {
+            true -> {
+                out[end - 1u64] = (48u64 + v % 10u64) as u8;
+            },
+            false -> {}
+        };
+        transition {
+            !ok -> out.length,
+            v < 10u64 -> end - 1u64,
+            _ -> fmt(out, end - 1u64, v / 10u64)
+        }
+    }
+}
+
+machine join_path(
+    dir: @[u8],
+    name: @[u8],
+    out: @mutable [u8]
+) -> u64 {
+    let need_slash: bool8 = dir.length > 0u64 && dir[dir.length - 1u64] != 47u8;
+    let extra: u64 = match need_slash {
+        true -> 1u64,
+        false -> 0u64
+    };
+    let total: u64 = dir.length +| extra +| name.length;
+    let ok: bool8 = dir.length > 0u64 && total <= out.length && dir.length <= out.length;
+    match ok {
+        true -> {
+            _ = |slice|::copy_range::<u8>(dir, out, 0u64, 0u64, dir.length);
+            match need_slash && dir.length < out.length {
+                true -> {
+                    out[dir.length] = 47u8;
+                },
+                false -> {}
+            };
+            _ = |slice|::copy_range::<u8>(name, out, 0u64, dir.length +| extra, name.length);
+        },
+        false -> {}
+    };
+    transition ok {
+        true -> total,
+        false -> 0u64
+    }
+}
+
+machine save_file(
+    dir: @[u8],
+    name: @[u8],
+    data: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable path: [u8; 4096];
+    let plen: u64 = join_path(dir, name, @mutable path[..]);
+    let safe_plen: u64 = match plen <= path.length {
+        true -> plen,
+        false -> 0u64
+    };
+    let target: @[u8] = @path[..safe_plen];
+    let ok: bool8 = match target.length > 0u64 && |bytes|::no_nul(target) {
+        false -> false,
+        true ->
+            match blocks? |fs|::Filesystem::write_all(target as + |paths|::Path, data) {
+                |fs|::UnitResult::Ok -> true,
+                _ -> false
+            }
+    };
+    ok
+}
+
+machine run_export(
+    dir: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let dir_ok: bool8 = dir.length > 0u64 && |bytes|::no_nul(dir);
+    let mk_ok: bool8 = match dir_ok {
+        false -> false,
+        true ->
+            match blocks? |fs|::Filesystem::create_dir_all(dir as + |paths|::Path) {
+                |fs|::UnitResult::Ok -> true,
+                _ -> false
+            }
+    };
+
+    let stab: |statics|::StabilityReport = |pm|::sweep_piano_stability();
+    let dsp: |pcb|::Board = |pm|::dsp_board();
+    let ks: |pcb|::Board = |pm|::keyscan_board();
+    let tv: |pcb|::Board = |pm|::tv_board();
+    let audit: |pm|::ConcertBoardsAudit = |pm|::audit_concert_boards(@dsp, @ks, @tv);
+
+    let code: i32 = match {
+        !mk_ok -> {
+            |err|::ErrorConsole::write_line("concert-piano-export: failed to create output directory");
+            1i32
+        },
+        !stab.ul_tip_pass -> {
+            |err|::ErrorConsole::write_line("concert-piano-export: UL-1678 stability check failed");
+            2i32
+        },
+        !audit.all_pass -> {
+            |err|::ErrorConsole::write_line("concert-piano-export: PCB DRC/connectivity/interconnect check failed");
+            3i32
+        },
+        _ -> {
+            mutable out_buf: [u8; 524288];
+
+            let n_dg: u64 = |fab_pack|::write_gerber_zip(@dsp, @mutable out_buf[..]);
+            let w_dg: bool8 = n_dg > 22u64 && n_dg <= out_buf.length && blocks? save_file(dir, "piano_dsp_main_4L_gerbers.zip", @out_buf[..n_dg]);
+
+            let n_kg: u64 = |fab_pack|::write_gerber_zip(@ks, @mutable out_buf[..]);
+            let w_kg: bool8 = n_kg > 22u64 && n_kg <= out_buf.length && blocks? save_file(dir, "keyscan_optical_2L_gerbers.zip", @out_buf[..n_kg]);
+
+            let n_tg: u64 = |fab_pack|::write_gerber_zip(@tv, @mutable out_buf[..]);
+            let w_tg: bool8 = n_tg > 22u64 && n_tg <= out_buf.length && blocks? save_file(dir, "tv_panorama_4L_gerbers.zip", @out_buf[..n_tg]);
+
+            let n_dk: u64 = |kicad|::emit_kicad_pcb(@dsp, @mutable out_buf[..]);
+            let w_dk: bool8 = n_dk > 1000u64 && n_dk <= out_buf.length && blocks? save_file(dir, "piano_dsp_main.kicad_pcb", @out_buf[..n_dk]);
+
+            let n_kk: u64 = |kicad|::emit_kicad_pcb(@ks, @mutable out_buf[..]);
+            let w_kk: bool8 = n_kk > 1000u64 && n_kk <= out_buf.length && blocks? save_file(dir, "keyscan_optical.kicad_pcb", @out_buf[..n_kk]);
+
+            let n_tk: u64 = |kicad|::emit_kicad_pcb(@tv, @mutable out_buf[..]);
+            let w_tk: bool8 = n_tk > 1000u64 && n_tk <= out_buf.length && blocks? save_file(dir, "tv_panorama.kicad_pcb", @out_buf[..n_tk]);
+
+            let n_stl: u64 = |pmesh|::export_trunnion_stl(@mutable out_buf[..]);
+            let w_stl: bool8 = n_stl > 84u64 && n_stl <= out_buf.length && |stl|::verify_binary_stl(@out_buf[..n_stl]) && blocks? save_file(
+                dir,
+                "cnc_trunnion_yoke.stl",
+                @out_buf[..n_stl]
+            );
+
+            let n_obj: u64 = |pmesh|::export_trunnion_obj(@mutable out_buf[..]);
+            let w_obj: bool8 = n_obj > 100u64 && n_obj <= out_buf.length && blocks? save_file(dir, "cnc_trunnion_yoke.obj", @out_buf[..n_obj]);
+
+            let n_3mf: u64 = |pmesh|::export_key_octave_plate_3mf(@mutable out_buf[..]);
+            let w_3mf: bool8 = n_3mf > 100u64 && n_3mf <= out_buf.length && out_buf[0] == 0x50u8 && out_buf[1] == 0x4bu8 && blocks? save_file(
+                dir,
+                "concert_key_octave_plate.3mf",
+                @out_buf[..n_3mf]
+            );
+
+            let all_ok: bool8 = w_dg && w_kg && w_tg && w_dk && w_kk && w_tk && w_stl && w_obj && w_3mf;
+            match all_ok {
+                true -> {
+                    |console|::Console::write("Exported 9 Concert Piano + Panoramic TV manufacturing files (DSP ZIP: ");
+                    write_u64(n_dg);
+                    |console|::Console::write(" B, Keyscan ZIP: ");
+                    write_u64(n_kg);
+                    |console|::Console::write(" B, TV ZIP: ");
+                    write_u64(n_tg);
+                    |console|::Console::write(" B, Trunnion STL: ");
+                    write_u64(n_stl);
+                    |console|::Console::write(" B, Trunnion OBJ: ");
+                    write_u64(n_obj);
+                    |console|::Console::write(" B, Octave Plate 3MF: ");
+                    write_u64(n_3mf);
+                    |console|::Console::write_line(" B)");
+                    0i32
+                },
+                false -> {
+                    |err|::ErrorConsole::write_line("concert-piano-export: failed writing one or more manufacturing files");
+                    4i32
+                }
+            }
+        }
+    };
+    code
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable dir: [u8; 4096];
+    let arg: |argv|::ArgumentRead = |argv|::ProcessArgumentReader::read_argument(1u64, @mutable dir[..]);
+    let code: i32 = match arg {
+        |argv|::ArgumentRead::Ok { length } if length > 0u64 && length <= dir.length -> blocks? run_export(@dir[..length]),
+        _ -> {
+            |err|::ErrorConsole::write_line("usage: concert-piano-export OUTPUT_DIR");
+            2i32
+        }
+    };
+    |exit|::ProcessExit::exit_process(code);
+}

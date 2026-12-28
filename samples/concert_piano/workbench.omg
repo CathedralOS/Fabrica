@@ -1,0 +1,2266 @@
+// Unified Pure-Omega Studio Workbench for the CathedralOS/Fabrica
+// 88-Key Concert Digital Piano + Exact-Width Tilting Panoramic OLED TV.
+//
+// Shared zero-OS-dependency core across native macOS Metal desktop, offline
+// WebGPU/WebGL2/CPU Wasm HTML bundle, and headless view verification:
+//   - 4 Tabs: 3D | PCB (3-board 4L/2L viewer + cross-probe) | Statics (UL-1678 CoG) | Power (6-rail)
+//   - Top-left Camera Presets (Iso / Front / Back / Top / Bot / PCB)
+//   - Floating Studio Sliders: TV Tilt (0..22 deg), Explode (0..100%), Cutaway (-100..100%)
+//   - Direct 3D key picking on all 88 keys (part_id 1..88) + QWERTY C4..C5 piano play + Space sustain + M TV mode
+//   - In-memory 13-file 4-layer JLCPCB Gerber ZIP export (`piano_dsp_gerbers.zip`)
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use {gui}/ui.omg;
+use {gui_software}/painter.omg;
+use {illumination}/draw.omg;
+use {viewport}/camera.omg;
+use {geometry}/statics.omg;
+use {electrical}/power_tree.omg as pt;
+use {fabrica_inspection}/catalog.omg;
+use {fabrica_inspector}/chrome.omg;
+use {fabrica_inspector}/pcb_view.omg;
+use {fabrica_inspector}/studio_host.omg as sh;
+use {fabrica_manufacturing}/fab_pack.omg;
+use {fabrica_pcb}/board.omg as pcb;
+use {fabrica_pcb}/drc.omg;
+use {fabrica_rendering}/mesh_packet.omg as mp;
+use {fabrica_rendering}/mesh_render.omg as mren;
+use {fabrica_rendering}/mesh_scene.omg as ms;
+use {fabrica_rendering}/primitives.omg as prim;
+use piano_model.omg as pm;
+use panoramic_display.omg as disp;
+use piano_mesh.omg as pmesh;
+
+public const LEFT: u32 = 1u32;
+public const RIGHT: u32 = 2u32;
+public const MIDDLE: u32 = 3u32;
+
+public const DEFAULT_WIDTH: u32 = 1120u32;
+public const DEFAULT_HEIGHT: u32 = 700u32;
+
+public const VIEW_3D: u32 = |chrome|::VIEW_3D;
+public const VIEW_PCB: u32 = |chrome|::VIEW_PCB;
+public const VIEW_STATICS: u32 = |chrome|::VIEW_FIT;
+public const VIEW_POWER: u32 = |chrome|::VIEW_LOGIC;
+
+public const GPU_CPU: u32 = 0u32;
+public const GPU_WEBGPU: u32 = 1u32;
+public const GPU_METAL: u32 = 2u32;
+public const GPU_WEBGL2: u32 = 3u32;
+
+public const BOARD_DSP: u32 = 0u32;
+public const BOARD_KEYSCAN: u32 = 1u32;
+public const BOARD_TV: u32 = 2u32;
+
+const SLIDER_CMD_TILT: u32 = 2001u32;
+
+// Detail action command IDs.
+const CMD_PLAY_CHORD: u32 = 1u32;
+const CMD_TOGGLE_DEMO: u32 = 2u32;
+const CMD_CYCLE_TV_MODE: u32 = 3u32;
+const CMD_TILT_UPRIGHT: u32 = 4u32;
+const CMD_TILT_18: u32 = 5u32;
+const CMD_TOGGLE_SUSTAIN: u32 = 6u32;
+const CMD_TOGGLE_SOM: u32 = 7u32;
+const CMD_OPEN_PCB_DSP: u32 = 8u32;
+const CMD_OPEN_PCB_KS: u32 = 9u32;
+const CMD_OPEN_PCB_TV: u32 = 10u32;
+const CMD_EXPORT_GERBER: u32 = 11u32;
+
+// Property selectors.
+const SEL_SPAN_MATCH: u64 = 1u64;
+const SEL_MASS: u64 = 2u64;
+const SEL_TILT_DEG: u64 = 3u64;
+const SEL_COG_Z: u64 = 4u64;
+const SEL_SF_FRONT: u64 = 5u64;
+const SEL_SF_BACK: u64 = 6u64;
+const SEL_CLUTCH_TORQUE: u64 = 7u64;
+const SEL_UL_PASS: u64 = 8u64;
+const SEL_BOARDS_AUDIT: u64 = 9u64;
+const SEL_PWR_INPUT: u64 = 10u64;
+const SEL_MAX_TJ: u64 = 11u64;
+const SEL_LAST_KEY: u64 = 12u64;
+const SEL_VOICES: u64 = 13u64;
+const SEL_TV_MODE: u64 = 14u64;
+const SEL_SOM_STATE: u64 = 15u64;
+const SEL_SUSTAIN: u64 = 16u64;
+const SEL_DSP_DRC: u64 = 17u64;
+const SEL_KS_DRC: u64 = 18u64;
+const SEL_TV_DRC: u64 = 19u64;
+const SEL_LINKS: u64 = 20u64;
+const SEL_ACTIVE_PCB: u64 = 21u64;
+
+public data Drag [copy] {
+    button: u32;
+    moved: bool8;
+    camera: bool8;
+    x: f64;
+    y: f64;
+}
+
+public data SessionBuffers {
+    mesh_pool: |pmesh|::MeshPool;
+    dsp_board: |pcb|::Board;
+    keyscan_board: |pcb|::Board;
+    tv_board: |pcb|::Board;
+    screen_bgr555: [u16; 65280];
+    depth_buf: [f32; 1440000];
+    export_buf: [u8; 262144];
+}
+
+public data Session {
+    studio: |sh|::StudioState;
+    tilt_mdeg: i32;
+    synth: |disp|::ConcertSynth;
+    mesh_scene: |ms|::MeshScene;
+    mesh_uniforms: |mp|::MeshUniforms;
+    gpu_uniforms_words: [u32; 80];
+    gpu_parts_words: [u32; 2560];
+    active_pcb: u32;
+    boards_audit: |pm|::ConcertBoardsAudit;
+    drc_dsp: |drc|::DrcReport;
+    drc_ks: |drc|::DrcReport;
+    drc_tv: |drc|::DrcReport;
+    stab: |statics|::StabilityReport;
+    stab_sweep: |statics|::StabilityReport;
+    pwr: |pt|::PowerTreeReport;
+    parts: [|catalog|::Component; 16];
+    properties: [|catalog|::Property; 40];
+    selected_part: u64;
+    ui: |chrome|::WorkbenchUi;
+    font: |chrome|::FontState;
+    scratch: |chrome|::Scratch;
+    width: u32;
+    height: u32;
+    pointer_x: i32;
+    pointer_y: i32;
+    pointer_down: bool8;
+    was_over_chrome: bool8;
+    drag: Drag;
+    export_len: u64;
+    export_name: [u8; 32];
+    export_name_len: u64;
+    gpu_mode: u32;
+    gpu_active: bool8;
+    mesh_generation: u32;
+    pcb_tex_gen: u32;
+    dirty: bool8;
+    ui_dirty: bool8;
+}
+
+// --- Numeric and text formatting helpers ---
+
+machine f32_of(
+    v: f64
+) -> f32 {
+    |floats|::F32::from_f64(v)
+}
+
+machine f64_of(
+    v: f32
+) -> f64 {
+    |floats|::F64::from_f32(v)
+}
+
+machine coord_i32(
+    v: f64
+) -> i32 {
+    let sat: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(v);
+    let n: i64 = sat as - |numeric_policy|::Saturating;
+    |cv|::narrow_i64_to_i32_saturating(n)
+}
+
+machine clamp_i32(
+    v: i32,
+    lo: i32,
+    hi: i32
+) -> i32 {
+    transition {
+        v < lo -> lo,
+        v > hi -> hi,
+        _ -> v
+    }
+}
+
+machine append_str(
+    buf: @mutable [u8],
+    pos: u64,
+    text: @[u8]
+) -> u64 {
+    let avail: u64 = buf.length -| pos;
+    let n: u64 = match text.length <= avail {
+        true -> text.length,
+        false -> avail
+    };
+    _ = |slice|::copy_range::<u8>(text, buf, 0u64, pos, n);
+    pos +| n
+}
+
+machine append_u64(
+    buf: @mutable [u8],
+    pos: u64,
+    value: u64
+) -> u64 {
+    mutable digits: [u8; 20];
+    let first: u64 = fill(@mutable digits[..], 20u64, value);
+    transition first < digits.length {
+        true -> append_str(buf, pos, @digits[first..]),
+        false -> pos
+    }
+
+    machine fill(
+        d: @mutable [u8],
+        end: u64,
+        n: u64
+    ) -> u64
+        terminates by end
+    {
+        let ok: bool8 = end > 0u64 && end <= d.length;
+        match ok {
+            true -> {
+                d[end - 1u64] = (48u64 + (n % 10u64)) as u8;
+            },
+            false -> {}
+        };
+        transition {
+            !ok -> d.length,
+            n < 10u64 -> end - 1u64,
+            _ -> fill(d, end - 1u64, n / 10u64)
+        }
+    }
+}
+
+machine append_i32(
+    buf: @mutable [u8],
+    pos: u64,
+    value: i32
+) -> u64 {
+    let p0: u64 = match value < 0 {
+        true -> append_str(buf, pos, "-"),
+        false -> pos
+    };
+    let mag: u64 = match value < 0 {
+        true -> (0i64 -| (value as i64)) as u64,
+        false -> value as u64
+    };
+    append_u64(buf, p0, mag)
+}
+
+machine append_tenths(
+    buf: @mutable [u8],
+    pos: u64,
+    tenths: i32
+) -> u64 {
+    let p0: u64 = match tenths < 0 {
+        true -> append_str(buf, pos, "-"),
+        false -> pos
+    };
+    let mag: u64 = match tenths < 0 {
+        true -> (0i64 -| (tenths as i64)) as u64,
+        false -> tenths as u64
+    };
+    let p1: u64 = append_u64(buf, p0, mag / 10u64);
+    let p2: u64 = append_str(buf, p1, ".");
+    append_u64(buf, p2, mag % 10u64)
+}
+
+machine append_hundredths(
+    buf: @mutable [u8],
+    pos: u64,
+    hundredths: i32
+) -> u64 {
+    let p0: u64 = match hundredths < 0 {
+        true -> append_str(buf, pos, "-"),
+        false -> pos
+    };
+    let mag: u64 = match hundredths < 0 {
+        true -> (0i64 -| (hundredths as i64)) as u64,
+        false -> hundredths as u64
+    };
+    let frac: u64 = mag % 100u64;
+    let p1: u64 = append_u64(buf, p0, mag / 100u64);
+    let p2: u64 = append_str(buf, p1, ".");
+    let p3: u64 = match frac < 10u64 {
+        true -> append_str(buf, p2, "0"),
+        false -> p2
+    };
+    append_u64(buf, p3, frac)
+}
+
+machine safe_str(
+    buf: @[u8],
+    len: u64
+) -> @[u8] {
+    let safe: u64 = match len <= buf.length {
+        true -> len,
+        false -> buf.length
+    };
+    @buf[..safe]
+}
+
+machine make_text(
+    buf: @[u8],
+    len: u64
+) -> |catalog|::Text {
+    |catalog|::text(safe_str(buf, len))
+}
+
+machine append_note_name(
+    buf: @mutable [u8],
+    pos: u64,
+    key_idx: i32
+) -> u64 {
+    let res: u64 = match key_idx >= 0 && key_idx < 88 {
+        false -> append_str(buf, pos, "None"),
+        true -> {
+            let midi: u32 = (key_idx as u32) +| 21u32;
+            let pc: u32 = midi % 12u32;
+            let oct: u32 = (midi / 12u32) -| 1u32;
+            let nm: @[u8] = match pc {
+                0u32 -> "C",
+                1u32 -> "C#",
+                2u32 -> "D",
+                3u32 -> "D#",
+                4u32 -> "E",
+                5u32 -> "F",
+                6u32 -> "F#",
+                7u32 -> "G",
+                8u32 -> "G#",
+                9u32 -> "A",
+                10u32 -> "A#",
+                _ -> "B"
+            };
+            let p1: u64 = append_str(buf, pos, nm);
+            let p2: u64 = append_u64(buf, p1, oct as u64);
+            let p3: u64 = append_str(buf, p2, " (#");
+            let p4: u64 = append_u64(buf, p3, ((key_idx as u64) +| 1u64));
+            append_str(buf, p4, ")")
+        }
+    };
+    res
+}
+
+// --- Outliner & Property Catalog ---
+
+machine init_outliner(
+    parts: @mutable [|catalog|::Component; 16],
+    props: @mutable [|catalog|::Property; 40]
+) {
+    parts[0] = |catalog|::component("piano", "", "Assembly", "Concert Piano & TV");
+    parts[1] = |catalog|::component("keybed", "piano", "Mechanism", "88-Key Keybed");
+    parts[2] = |catalog|::component("key_c4", "keybed", "Key", "Middle C4 (Key 40)");
+    parts[3] = |catalog|::component("cabinet", "keybed", "Enclosure", "Walnut Cabinet");
+    parts[4] = |catalog|::component("tv", "piano", "Display", "Panoramic TV (Tilt)");
+    parts[5] = |catalog|::component("oled", "tv", "Panel", "50.1\" OLED (1227mm)");
+    parts[6] = |catalog|::component("trunnions", "tv", "Hardware", "CNC Trunnion Yokes");
+    parts[7] = |catalog|::component("tv_spine", "tv", "Frame", "VESA 400x200 Spine");
+    parts[8] = |catalog|::component("stand", "piano", "Structure", "Heavy Steel Stand");
+    parts[9] = |catalog|::component("ballast", "stand", "Ballast", "Cast-Iron Ballast");
+    parts[10] = |catalog|::component("pcbs", "piano", "Electronics", "Audio & TV PCBs");
+    parts[11] = |catalog|::component("dsp_pcb", "pcbs", "PCB", "PIANO-DSP-MAIN 4L");
+    parts[12] = |catalog|::component("keyscan", "pcbs", "PCB", "4x Keyscan 2L Strips");
+    parts[13] = |catalog|::component("tv_pcb", "pcbs", "PCB", "TV-PANORAMA 4L PCB");
+    parts[14] = |catalog|::component("speakers", "pcbs", "Audio", "Bi-Amp Studio Drivers");
+    parts[15] = |catalog|::component("pedals", "piano", "Pedals", "Concert Pedals");
+
+    // Root properties ("piano").
+    props[0] = |catalog|::property("piano", "span", "CAD", "Width Match", SEL_SPAN_MATCH, 16u64);
+    props[1] = |catalog|::property("piano", "mass", "Statics", "Total Mass", SEL_MASS, 16u64);
+    props[2] = |catalog|::property("piano", "tilt", "Kinematics", "TV Tilt", SEL_TILT_DEG, 16u64);
+    props[3] = |catalog|::property("piano", "ul", "Statics", "UL-1678", SEL_UL_PASS, 8u64);
+    props[4] = |catalog|::property("piano", "sf_f", "Statics", "Front SF", SEL_SF_FRONT, 16u64);
+    props[5] = |catalog|::property("piano", "sf_b", "Statics", "Back SF", SEL_SF_BACK, 16u64);
+    props[6] = |catalog|::property("piano", "pwr", "Power", "24V Input", SEL_PWR_INPUT, 16u64);
+    props[7] = |catalog|::property("piano", "drc", "PCB", "3-Board DRC", SEL_BOARDS_AUDIT, 8u64);
+
+    // Keybed & Cabinet.
+    props[8] = |catalog|::property("keybed", "span", "DIN 8996", "88-Key Span", SEL_SPAN_MATCH, 16u64);
+    props[9] = |catalog|::property("keybed", "last", "Play", "Last Key", SEL_LAST_KEY, 16u64);
+    props[10] = |catalog|::property("keybed", "voices", "DSP", "Voices", SEL_VOICES, 16u64);
+    props[11] = |catalog|::property("keybed", "sustain", "Pedal", "Damper", SEL_SUSTAIN, 8u64);
+    props[12] = |catalog|::property("key_c4", "last", "Play", "Active Key", SEL_LAST_KEY, 16u64);
+    props[13] = |catalog|::property("key_c4", "voices", "DSP", "Voices", SEL_VOICES, 16u64);
+    props[14] = |catalog|::property("cabinet", "span", "Cabinet", "Width Match", SEL_SPAN_MATCH, 16u64);
+    props[15] = |catalog|::property("cabinet", "mass", "Statics", "Total Mass", SEL_MASS, 16u64);
+
+    // Tilting Panoramic TV & Trunnions.
+    props[16] = |catalog|::property("tv", "tilt", "Kinematics", "Tilt Angle", SEL_TILT_DEG, 16u64);
+    props[17] = |catalog|::property("tv", "mode", "Display", "OLED Mode", SEL_TV_MODE, 16u64);
+    props[18] = |catalog|::property("tv", "span", "Display", "Active Width", SEL_SPAN_MATCH, 16u64);
+    props[19] = |catalog|::property("tv", "torque", "Statics", "Clutch Torque", SEL_CLUTCH_TORQUE, 16u64);
+    props[20] = |catalog|::property("oled", "mode", "Display", "OLED Mode", SEL_TV_MODE, 16u64);
+    props[21] = |catalog|::property("oled", "som", "SoM", "CathedralOS", SEL_SOM_STATE, 16u64);
+    props[22] = |catalog|::property("trunnions", "tilt", "Kinematics", "Tilt Angle", SEL_TILT_DEG, 16u64);
+    props[23] = |catalog|::property("trunnions", "torque", "Statics", "Clutch Torque", SEL_CLUTCH_TORQUE, 16u64);
+    props[24] = |catalog|::property("tv_spine", "ul", "Statics", "UL-1678", SEL_UL_PASS, 8u64);
+
+    // Heavy Steel Stand & Cast-Iron Ballast.
+    props[25] = |catalog|::property("stand", "ul", "Statics", "UL-1678", SEL_UL_PASS, 8u64);
+    props[26] = |catalog|::property("stand", "cog", "Statics", "CoG Depth", SEL_COG_Z, 16u64);
+    props[27] = |catalog|::property("stand", "sf_f", "Statics", "Front SF", SEL_SF_FRONT, 16u64);
+    props[28] = |catalog|::property("stand", "sf_b", "Statics", "Back SF", SEL_SF_BACK, 16u64);
+    props[29] = |catalog|::property("ballast", "mass", "Statics", "Total Mass", SEL_MASS, 16u64);
+    props[30] = |catalog|::property("ballast", "cog", "Statics", "CoG Depth", SEL_COG_Z, 16u64);
+
+    // PCBs & Electronics.
+    props[31] = |catalog|::property("pcbs", "audit", "PCB", "All 3 Boards", SEL_BOARDS_AUDIT, 8u64);
+    props[32] = |catalog|::property("pcbs", "links", "Harness", "Cross-Links", SEL_LINKS, 16u64);
+    props[33] = |catalog|::property("pcbs", "active", "Viewer", "Active Board", SEL_ACTIVE_PCB, 16u64);
+    props[34] = |catalog|::property("dsp_pcb", "drc", "4-Layer", "DSP DRC", SEL_DSP_DRC, 8u64);
+    props[35] = |catalog|::property("keyscan", "drc", "2-Layer", "Keyscan DRC", SEL_KS_DRC, 8u64);
+    props[36] = |catalog|::property("tv_pcb", "drc", "4-Layer", "TV DRC", SEL_TV_DRC, 8u64);
+    props[37] = |catalog|::property("speakers", "pwr", "Power", "24V Input", SEL_PWR_INPUT, 16u64);
+    props[38] = |catalog|::property("speakers", "tj", "Thermal", "Peak Tj", SEL_MAX_TJ, 16u64);
+    props[39] = |catalog|::property("pedals", "sustain", "Pedals", "Damper", SEL_SUSTAIN, 8u64);
+}
+
+machine outliner_idx_to_part_id(
+    idx: u64
+) -> u32 {
+    transition idx {
+        1u64 -> |pmesh|::PART_KEY_C4,
+        2u64 -> |pmesh|::PART_KEY_C4,
+        3u64 -> |pmesh|::PART_CABINET_WOOD,
+        4u64 -> |pmesh|::PART_TV_FRAME,
+        5u64 -> |pmesh|::PART_TV_SCREEN,
+        6u64 -> |pmesh|::PART_TRUNNIONS,
+        7u64 -> |pmesh|::PART_TV_SPINE,
+        8u64 -> |pmesh|::PART_STAND_FRAME,
+        9u64 -> |pmesh|::PART_STAND_FRAME,
+        10u64 -> |pmesh|::PART_PIANO_DSP_PCB,
+        11u64 -> |pmesh|::PART_PIANO_DSP_PCB,
+        12u64 -> |pmesh|::PART_KEYSCAN_BANKS,
+        13u64 -> |pmesh|::PART_TV_PCB,
+        14u64 -> |pmesh|::PART_SPEAKERS,
+        15u64 -> |pmesh|::PART_PEDAL_DAMPER,
+        _ -> 0u32
+    }
+}
+
+machine part_id_to_outliner_idx(
+    part_id: u32
+) -> u64 {
+    transition {
+        part_id >= |pmesh|::PART_KEY_FIRST && part_id <= |pmesh|::PART_KEY_LAST -> 1u64,
+        part_id == |pmesh|::PART_CABINET_WOOD || part_id == |pmesh|::PART_CABINET_TRIM || part_id == |pmesh|::PART_FELT_STRIP || part_id == |pmesh|::PART_SPEAKER_GRILLES || part_id == |pmesh|::PART_VOLUME_KNOB ->
+            3u64,
+        part_id == |pmesh|::PART_TV_FRAME || part_id == |pmesh|::PART_TV_GLASS -> 4u64,
+        part_id == |pmesh|::PART_TV_SCREEN -> 5u64,
+        part_id == |pmesh|::PART_TRUNNIONS -> 6u64,
+        part_id == |pmesh|::PART_TV_SPINE -> 7u64,
+        part_id == |pmesh|::PART_STAND_FRAME -> 8u64,
+        part_id == |pmesh|::PART_PIANO_DSP_PCB || part_id == |pmesh|::PART_REAR_IO -> 11u64,
+        part_id == |pmesh|::PART_KEYSCAN_BANKS -> 12u64,
+        part_id == |pmesh|::PART_TV_PCB -> 13u64,
+        part_id == |pmesh|::PART_SPEAKERS -> 14u64,
+        part_id >= |pmesh|::PART_PEDAL_LYRE && part_id <= |pmesh|::PART_PEDAL_DAMPER -> 15u64,
+        _ -> 0u64
+    }
+}
+
+public machine tilt_deg_f64(
+    s: @Session
+) -> f64 {
+    |floats|::F64::from_i32(clamp_i32(s.tilt_mdeg, 0, 22000)) * 0.001
+}
+
+// --- Camera & Uniform Synchronization ---
+
+public machine default_piano_camera_state(
+) -> |sh|::StudioState {
+    mutable st: |sh|::StudioState = |sh|::default_studio_state(f32_of(395.0));
+    st.yaw_mdeg = 22000;
+    st.pitch_mdeg = -13000;
+    st.target_x = f32_of(0.0);
+    st.target_y = f32_of(69.0);
+    st.target_z = f32_of(-12.0);
+    st.display_profile = |mp|::DISPLAY_OLED;
+    st
+}
+
+machine apply_piano_camera_preset(
+    s: @mutable Session,
+    preset: u32
+) {
+    |sh|::apply_camera_preset(@mutable s.studio, preset);
+    match preset {
+        0u32 -> {
+            s.studio.yaw_mdeg = 22000;
+            s.studio.pitch_mdeg = -13000;
+            s.studio.dist_mm = f32_of(395.0);
+            s.studio.target_x = f32_of(0.0);
+            s.studio.target_y = f32_of(69.0);
+            s.studio.target_z = f32_of(-12.0);
+        },
+        1u32 -> {
+            s.studio.yaw_mdeg = 0;
+            s.studio.pitch_mdeg = -4000;
+            s.studio.dist_mm = f32_of(375.0);
+            s.studio.target_x = f32_of(0.0);
+            s.studio.target_y = f32_of(69.0);
+            s.studio.target_z = f32_of(-10.0);
+        },
+        2u32 -> {
+            s.studio.yaw_mdeg = 180000;
+            s.studio.pitch_mdeg = -10000;
+            s.studio.dist_mm = f32_of(385.0);
+            s.studio.target_x = f32_of(0.0);
+            s.studio.target_y = f32_of(69.0);
+            s.studio.target_z = f32_of(-15.0);
+        },
+        3u32 -> {
+            s.studio.yaw_mdeg = 0;
+            s.studio.pitch_mdeg = -82000;
+            s.studio.dist_mm = f32_of(295.0);
+            s.studio.target_x = f32_of(0.0);
+            s.studio.target_y = f32_of(65.0);
+            s.studio.target_z = f32_of(-8.0);
+        },
+        4u32 -> {
+            s.studio.yaw_mdeg = 25000;
+            s.studio.pitch_mdeg = 22000;
+            s.studio.dist_mm = f32_of(275.0);
+            s.studio.target_x = f32_of(0.0);
+            s.studio.target_y = f32_of(50.0);
+            s.studio.target_z = f32_of(-12.0);
+        },
+        5u32 -> {
+            // Close-up angled inspection of the 3D textured PIANO-DSP-MAIN PCB!
+            s.studio.yaw_mdeg = 14000;
+            s.studio.pitch_mdeg = -48000;
+            s.studio.dist_mm = f32_of(68.0);
+            s.studio.target_x = f32_of(0.0);
+            s.studio.target_y = f32_of(75.0);
+            s.studio.target_z = f32_of(-12.2);
+            s.studio.xray = true;
+        },
+        _ -> {}
+    };
+    s.dirty = true;
+    s.ui_dirty = true;
+}
+
+machine current_layout(
+    s: @Session
+) -> |chrome|::WorkbenchLayout
+    terminates?
+{
+    let w: i32 = |cv|::narrow_u64_to_i32_saturating(s.width as u64);
+    let h: i32 = |cv|::narrow_u64_to_i32_saturating(s.height as u64);
+    |chrome|::layout(w, h)
+}
+
+machine floating_slider_area(
+    vp: |ui|::Rect
+) -> |ui|::Rect {
+    let w: i32 = 224;
+    let h: i32 = 122;
+    |ui|::rect(vp.x +% 14, |ui|::bottom(vp) -% h -% 14, w, h)
+}
+
+machine build_piano_sliders(
+    s: @Session,
+    out: @mutable [|chrome|::SliderSpec; 3]
+) {
+    out[0] = |chrome|::slider_spec("TV Tilt", s.tilt_mdeg, 0, 22000, "deg", SLIDER_CMD_TILT);
+    out[1] = |chrome|::slider_spec("Explode", s.studio.explode_milli, 0, 1000, "%", |sh|::SLIDER_CMD_EXPLODE);
+    out[2] = |chrome|::slider_spec("Cutaway", s.studio.cut_plane_milli, -1000, 1000, "%", |sh|::SLIDER_CMD_CUTAWAY);
+}
+
+machine sync_physics_and_scene(
+    s: @mutable Session,
+    bufs: @mutable SessionBuffers
+) {
+    let td: f64 = tilt_deg_f64(s);
+    s.stab = |pm|::analyze_piano_stability(td);
+    s.pwr = |pm|::solve_piano_power(s.synth.brightness_pct, s.synth.active_voices, s.synth.som_enabled);
+
+    let ef: f64 = f64_of(|sh|::explode_factor_f32(@s.studio));
+    |pmesh|::update_piano_kinematics(@mutable s.mesh_scene, @s.synth, td, ef);
+
+    let cut_on: bool8 = s.studio.cut_axis != |sh|::CUT_AXIS_OFF;
+    let cut_plane_dm: f64 = (|floats|::F64::from_i32(clamp_i32(s.studio.cut_plane_milli, -1000, 1000)) / 1000.0) * 6.6;
+    |ms|::set_cutaway(@mutable s.mesh_scene, cut_on, |prim|::AXIS_Z, cut_plane_dm, true);
+    |ms|::set_xray(@mutable s.mesh_scene, s.studio.xray, 0.30);
+    |ms|::set_selection(@mutable s.mesh_scene, s.studio.selected_part as u32, s.studio.hover_part as u32);
+
+    let td_i32: i32 = coord_i32(td + 0.5);
+    |disp|::render_display(@s.synth, @s.stab, @s.pwr, td_i32, @mutable bufs.screen_bgr555[..]);
+}
+
+machine sync_gpu_packets(
+    s: @mutable Session,
+    lay: @|chrome|::WorkbenchLayout
+) {
+    let pose: |camera|::Pose = |sh|::studio_camera_pose(@s.studio);
+    let vx: u32 = match lay.viewport.x > 0 {
+        true -> lay.viewport.x as u32,
+        false -> 0u32
+    };
+    let vy: u32 = match lay.viewport.y > 0 {
+        true -> lay.viewport.y as u32,
+        false -> 0u32
+    };
+    let vw: u32 = match lay.viewport.w > 0 {
+        true -> lay.viewport.w as u32,
+        false -> 1u32
+    };
+    let vh: u32 = match lay.viewport.h > 0 {
+        true -> lay.viewport.h as u32,
+        false -> 1u32
+    };
+    _ = |pmesh|::pack_piano_uniforms(@s.mesh_scene, pose, s.width, s.height, vx, vy, vw, vh, true, @mutable s.mesh_uniforms);
+    _ = |mp|::pack_uniforms_words(@s.mesh_uniforms, @mutable s.gpu_uniforms_words[..]);
+    _ = |mp|::pack_part_matrices_words(@s.mesh_scene.part_mats[..], @mutable s.gpu_parts_words[..]);
+}
+
+// --- Boot & Lifecycle ---
+
+public machine boot(
+    s: @mutable Session,
+    bufs: @mutable SessionBuffers,
+    width: u32,
+    height: u32
+)
+    terminates?
+{
+    s.width = match width > 0u32 {
+        true -> width,
+        false -> DEFAULT_WIDTH
+    };
+    s.height = match height > 0u32 {
+        true -> height,
+        false -> DEFAULT_HEIGHT
+    };
+    s.studio = default_piano_camera_state();
+    s.tilt_mdeg = 12000; // Default 12 deg studio ergonomic lean-back!
+    s.active_pcb = BOARD_DSP;
+    s.selected_part = 0u64;
+    s.ui = |chrome|::init_workbench_ui();
+    _ = |chrome|::init_fallback_font(@mutable s.font);
+    init_outliner(@mutable s.parts, @mutable s.properties);
+
+    // Build all 3 genuine send-to-JLCPCB concert boards and run full DRC + interconnect audit.
+    bufs.dsp_board = |pm|::dsp_board();
+    bufs.keyscan_board = |pm|::keyscan_board();
+    bufs.tv_board = |pm|::tv_board();
+    s.drc_dsp = |drc|::check_board(@bufs.dsp_board);
+    s.drc_ks = |drc|::check_board(@bufs.keyscan_board);
+    s.drc_tv = |drc|::check_board(@bufs.tv_board);
+    s.boards_audit = |pm|::audit_concert_boards(@bufs.dsp_board, @bufs.keyscan_board, @bufs.tv_board);
+    s.stab_sweep = |pm|::sweep_piano_stability();
+
+    // Initialize live concert synth & build the watertight 3D mesh + 512x256 3D PCB texture.
+    |disp|::init_synth(@mutable s.synth);
+    _ = |pmesh|::build_concert_piano_mesh(@mutable s.mesh_scene, @mutable bufs.mesh_pool, @bufs.dsp_board);
+    s.mesh_generation = 1u32;
+    s.pcb_tex_gen = 1u32;
+
+    s.export_len = 0u64;
+    s.export_name_len = 0u64;
+    s.gpu_mode = GPU_CPU;
+    s.gpu_active = false;
+    s.dirty = true;
+    s.ui_dirty = true;
+
+    sync_physics_and_scene(s, bufs);
+    let lay: |chrome|::WorkbenchLayout = current_layout(s);
+    sync_gpu_packets(s, @lay);
+}
+
+public machine set_gpu_mode(
+    s: @mutable Session,
+    mode: u32
+) {
+    s.gpu_mode = mode;
+    s.gpu_active = mode != GPU_CPU;
+    s.dirty = true;
+    s.ui_dirty = true;
+}
+
+public machine clear_export(
+    s: @mutable Session
+) {
+    s.export_len = 0u64;
+    s.export_name_len = 0u64;
+}
+
+public machine trigger_export_gerber_pack(
+    s: @mutable Session,
+    bufs: @mutable SessionBuffers
+) -> bool8 {
+    let n: u64 = |fab_pack|::write_gerber_zip(@bufs.dsp_board, @mutable bufs.export_buf[..]);
+    let ok: bool8 = n > 22u64 && n <= bufs.export_buf.length && bufs.export_buf[0] == 0x50u8 && bufs.export_buf[1] == 0x4bu8;
+    match ok {
+        true -> {
+            s.export_len = n;
+            let nm: @[u8] = "piano_dsp_gerbers.zip";
+            _ = |slice|::copy_range::<u8>(nm, @mutable s.export_name[..], 0u64, 0u64, nm.length);
+            s.export_name_len = nm.length;
+        },
+        false -> clear_export(s)
+    };
+    ok
+}
+
+// Re-bake the 3D PCB surface texture from the selected board when switching active PCB preview.
+machine rebake_active_pcb_texture(
+    s: @mutable Session,
+    bufs: @mutable SessionBuffers
+) {
+    let ok: bool8 = match s.active_pcb {
+        1u32 -> |pmesh|::bake_dsp_pcb_texture(@bufs.keyscan_board, 0x1eu64, @mutable bufs.mesh_pool.pcb_tex[..]),
+        2u32 -> |pmesh|::bake_dsp_pcb_texture(@bufs.tv_board, 0xc6u64, @mutable bufs.mesh_pool.pcb_tex[..]),
+        _ -> |pmesh|::bake_dsp_pcb_texture(@bufs.dsp_board, 0x0eu64, @mutable bufs.mesh_pool.pcb_tex[..])
+    };
+    match ok {
+        true -> {
+            s.pcb_tex_gen = s.pcb_tex_gen +% 1u32;
+        },
+        false -> {}
+    };
+}
+
+// --- Live Property Formatting & Toolbar / Detail Action Builders ---
+
+machine format_property_value(
+    s: @Session,
+    selector: u64
+) -> |catalog|::Text {
+    mutable buf: [u8; 48];
+    let res: |catalog|::Text = match {
+        selector == SEL_SPAN_MATCH -> |catalog|::text("1227.2 mm (1:1)"),
+        selector == SEL_MASS -> {
+            let p1: u64 = append_tenths(@mutable buf[..], 0u64, s.stab.total_mass_g / 100);
+            let p2: u64 = append_str(@mutable buf[..], p1, " kg");
+            make_text(@buf[..], p2)
+        },
+        selector == SEL_TILT_DEG -> {
+            let p1: u64 = append_tenths(@mutable buf[..], 0u64, s.tilt_mdeg / 100);
+            let p2: u64 = append_str(@mutable buf[..], p1, " deg");
+            make_text(@buf[..], p2)
+        },
+        selector == SEL_COG_Z -> {
+            let p1: u64 = append_tenths(@mutable buf[..], 0u64, coord_i32(f64_of(s.stab.cog_z_mm) * 10.0));
+            let p2: u64 = append_str(@mutable buf[..], p1, " mm");
+            make_text(@buf[..], p2)
+        },
+        selector == SEL_SF_FRONT -> {
+            let p1: u64 = append_hundredths(@mutable buf[..], 0u64, coord_i32(f64_of(s.stab.tip_sf_front) * 100.0));
+            let p2: u64 = append_str(@mutable buf[..], p1, "x");
+            make_text(@buf[..], p2)
+        },
+        selector == SEL_SF_BACK -> {
+            let p1: u64 = append_hundredths(@mutable buf[..], 0u64, coord_i32(f64_of(s.stab.tip_sf_back) * 100.0));
+            let p2: u64 = append_str(@mutable buf[..], p1, "x");
+            make_text(@buf[..], p2)
+        },
+        selector == SEL_CLUTCH_TORQUE -> {
+            let p1: u64 = append_hundredths(@mutable buf[..], 0u64, s.stab.hinge_torque_mnm / 10);
+            let p2: u64 = append_str(@mutable buf[..], p1, " N*m");
+            make_text(@buf[..], p2)
+        },
+        selector == SEL_UL_PASS ->
+            match s.stab_sweep.ul_tip_pass {
+                true -> |catalog|::text("PASS (0..22 deg)"),
+                false -> |catalog|::text("FAIL")
+            },
+        selector == SEL_BOARDS_AUDIT ->
+            match s.boards_audit.all_pass {
+                true -> |catalog|::text("PASS (0 DRC)"),
+                false -> |catalog|::text("FAIL")
+            },
+        selector == SEL_PWR_INPUT -> {
+            let p1: u64 = append_tenths(@mutable buf[..], 0u64, s.pwr.total_input_mw / 100);
+            let p2: u64 = append_str(@mutable buf[..], p1, " W");
+            make_text(@buf[..], p2)
+        },
+        selector == SEL_MAX_TJ -> {
+            let p1: u64 = append_tenths(@mutable buf[..], 0u64, s.pwr.max_junction_dc);
+            let p2: u64 = append_str(@mutable buf[..], p1, " C");
+            make_text(@buf[..], p2)
+        },
+        selector == SEL_LAST_KEY -> {
+            let p1: u64 = append_note_name(@mutable buf[..], 0u64, s.synth.last_key_idx);
+            make_text(@buf[..], p1)
+        },
+        selector == SEL_VOICES -> {
+            let p1: u64 = append_u64(@mutable buf[..], 0u64, s.synth.active_voices as u64);
+            let p2: u64 = append_str(@mutable buf[..], p1, " active");
+            make_text(@buf[..], p2)
+        },
+        selector == SEL_TV_MODE ->
+            match s.synth.tv_mode {
+                0u32 -> |catalog|::text("Concert Waterfall"),
+                1u32 -> |catalog|::text("CathedralOS GOP"),
+                _ -> |catalog|::text("Audio & Telemetry")
+            },
+        selector == SEL_SOM_STATE ->
+            match s.synth.som_enabled {
+                true -> |catalog|::text("Online (+9.0W)"),
+                false -> |catalog|::text("Bypassed")
+            },
+        selector == SEL_SUSTAIN ->
+            match s.synth.sustain_pedal {
+                true -> |catalog|::text("Pressed"),
+                false -> |catalog|::text("Released")
+            },
+        selector == SEL_DSP_DRC ->
+            match s.boards_audit.dsp_drc_pass && s.boards_audit.dsp_conn_pass {
+                true -> |catalog|::text("PASS (39 nets)"),
+                false -> |catalog|::text("FAIL")
+            },
+        selector == SEL_KS_DRC ->
+            match s.boards_audit.keyscan_drc_pass && s.boards_audit.keyscan_conn_pass {
+                true -> |catalog|::text("PASS (22 opt)"),
+                false -> |catalog|::text("FAIL")
+            },
+        selector == SEL_TV_DRC ->
+            match s.boards_audit.tv_drc_pass && s.boards_audit.tv_conn_pass {
+                true -> |catalog|::text("PASS (26 nets)"),
+                false -> |catalog|::text("FAIL")
+            },
+        selector == SEL_LINKS -> {
+            let p1: u64 = match s.boards_audit.link_keyscan_pass && s.boards_audit.link_tv_midi_pass {
+                true -> append_str(@mutable buf[..], 0u64, "PASS ("),
+                false -> append_str(@mutable buf[..], 0u64, "FAIL (")
+            };
+            let p2: u64 = append_u64(@mutable buf[..], p1, s.boards_audit.total_link_pins as u64);
+            let p3: u64 = append_str(@mutable buf[..], p2, " pins)");
+            make_text(@buf[..], p3)
+        },
+        selector == SEL_ACTIVE_PCB ->
+            match s.active_pcb {
+                1u32 -> |catalog|::text("KEYSCAN-22 2L"),
+                2u32 -> |catalog|::text("TV-PANORAMA 4L"),
+                _ -> |catalog|::text("PIANO-DSP 4L")
+            },
+        _ -> |catalog|::text("-")
+    };
+    res
+}
+
+machine fill_property_values(
+    s: @Session,
+    values: @mutable [|catalog|::Text],
+    i: u64
+)
+    terminates by s.properties.length -| i
+{
+    let active: bool8 = i < s.properties.length && i < values.length;
+    match active {
+        true -> {
+            values[i] = format_property_value(s, s.properties[i].selector);
+        },
+        false -> {}
+    };
+    transition active {
+        true -> fill_property_values(s, values, i + 1u64),
+        false -> {}
+    }
+}
+
+machine build_toolbar(
+    s: @Session
+) -> [|chrome|::ToolbarButton; 7] {
+    [
+        |chrome|::toolbar_button("Demo", s.synth.demo_playing, true),
+        |chrome|::toolbar_button("TV Mode", s.synth.tv_mode != 0u32, true),
+        |chrome|::toolbar_button("X-Ray", s.studio.xray, true),
+        |chrome|::toolbar_button("Cutaway", s.studio.cut_axis != |sh|::CUT_AXIS_OFF, true),
+        |chrome|::toolbar_button("Sustain", s.synth.sustain_pedal, true),
+        |chrome|::toolbar_button("SoM 9W", s.synth.som_enabled, true),
+        |chrome|::toolbar_button("Export Pack", false, s.boards_audit.dsp_drc_pass)
+    ]
+}
+
+machine build_detail_actions(
+    s: @Session,
+    out: @mutable [|chrome|::DetailAction; 8]
+) -> u64 {
+    let idx: u64 = s.selected_part;
+    let count: u64 = match {
+        idx == 4u64 || idx == 5u64 || idx == 6u64 || idx == 7u64 -> {
+            out[0] = |chrome|::detail_action("Tilt 0 deg", s.tilt_mdeg == 0, CMD_TILT_UPRIGHT);
+            out[1] = |chrome|::detail_action("Tilt 18 deg", s.tilt_mdeg >= 17500 && s.tilt_mdeg <= 18500, CMD_TILT_18);
+            out[2] = |chrome|::detail_action("Cycle TV Mode", false, CMD_CYCLE_TV_MODE);
+            out[3] = |chrome|::detail_action("Toggle SoM", s.synth.som_enabled, CMD_TOGGLE_SOM);
+            4u64
+        },
+        idx >= 10u64 && idx <= 13u64 -> {
+            out[0] = |chrome|::detail_action("DSP Main 4L", s.active_pcb == BOARD_DSP, CMD_OPEN_PCB_DSP);
+            out[1] = |chrome|::detail_action("Keyscan 2L", s.active_pcb == BOARD_KEYSCAN, CMD_OPEN_PCB_KS);
+            out[2] = |chrome|::detail_action("TV T-Con 4L", s.active_pcb == BOARD_TV, CMD_OPEN_PCB_TV);
+            out[3] = |chrome|::detail_action("Export Pack", false, CMD_EXPORT_GERBER);
+            4u64
+        },
+        _ -> {
+            out[0] = |chrome|::detail_action("Play C-Maj", false, CMD_PLAY_CHORD);
+            out[1] = |chrome|::detail_action("Toggle Demo", s.synth.demo_playing, CMD_TOGGLE_DEMO);
+            out[2] = |chrome|::detail_action("Sustain Pedal", s.synth.sustain_pedal, CMD_TOGGLE_SUSTAIN);
+            out[3] = |chrome|::detail_action("Export Pack", false, CMD_EXPORT_GERBER);
+            4u64
+        }
+    };
+    count
+}
+
+// --- Command & Input Handling ---
+
+machine run_detail_command(
+    s: @mutable Session,
+    bufs: @mutable SessionBuffers,
+    cmd: u32
+) {
+    match cmd {
+        1u32 -> {
+            |disp|::trigger_key(@mutable s.synth, 39u32, 240u8);
+            |disp|::trigger_key(@mutable s.synth, 43u32, 230u8);
+            |disp|::trigger_key(@mutable s.synth, 46u32, 230u8);
+            |disp|::trigger_key(@mutable s.synth, 51u32, 245u8);
+        },
+        2u32 -> {
+            s.synth.demo_playing = !s.synth.demo_playing;
+        },
+        3u32 -> {
+            s.synth.tv_mode = (s.synth.tv_mode +% 1u32) % 3u32;
+        },
+        4u32 -> {
+            s.tilt_mdeg = 0;
+        },
+        5u32 -> {
+            s.tilt_mdeg = 18000;
+        },
+        6u32 -> {
+            s.synth.sustain_pedal = !s.synth.sustain_pedal;
+        },
+        7u32 -> {
+            s.synth.som_enabled = !s.synth.som_enabled;
+        },
+        8u32 -> {
+            s.active_pcb = BOARD_DSP;
+            s.studio.active_view = VIEW_PCB;
+            rebake_active_pcb_texture(s, bufs);
+        },
+        9u32 -> {
+            s.active_pcb = BOARD_KEYSCAN;
+            s.studio.active_view = VIEW_PCB;
+            rebake_active_pcb_texture(s, bufs);
+        },
+        10u32 -> {
+            s.active_pcb = BOARD_TV;
+            s.studio.active_view = VIEW_PCB;
+            rebake_active_pcb_texture(s, bufs);
+        },
+        11u32 -> {
+            _ = trigger_export_gerber_pack(s, bufs);
+        },
+        _ -> {}
+    };
+    sync_physics_and_scene(s, bufs);
+    s.dirty = true;
+    s.ui_dirty = true;
+}
+
+machine run_toolbar_action(
+    s: @mutable Session,
+    bufs: @mutable SessionBuffers,
+    index: u32
+) {
+    match index {
+        0u32 -> {
+            s.synth.demo_playing = !s.synth.demo_playing;
+        },
+        1u32 -> {
+            s.synth.tv_mode = (s.synth.tv_mode +% 1u32) % 3u32;
+        },
+        2u32 -> {
+            s.studio.xray = !s.studio.xray;
+        },
+        3u32 -> {
+            s.studio.cut_axis = match s.studio.cut_axis == |sh|::CUT_AXIS_OFF {
+                true -> |sh|::CUT_AXIS_Z,
+                false -> |sh|::CUT_AXIS_OFF
+            };
+        },
+        4u32 -> {
+            s.synth.sustain_pedal = !s.synth.sustain_pedal;
+        },
+        5u32 -> {
+            s.synth.som_enabled = !s.synth.som_enabled;
+        },
+        6u32 -> {
+            _ = trigger_export_gerber_pack(s, bufs);
+        },
+        _ -> {}
+    };
+    sync_physics_and_scene(s, bufs);
+    s.dirty = true;
+    s.ui_dirty = true;
+}
+
+// 3-board selector pill rects in top-left of PCB viewport.
+machine pcb_board_pill_rect(
+    vp: |ui|::Rect,
+    idx: u32
+) -> |ui|::Rect {
+    let y: i32 = vp.y +% 54;
+    let h: i32 = 22;
+    let x0: i32 = vp.x +% 14;
+    transition idx {
+        0u32 -> |ui|::rect(x0, y, 96, h),
+        1u32 -> |ui|::rect(x0 +% 102, y, 92, h),
+        _ -> |ui|::rect(x0 +% 200, y, 96, h)
+    }
+}
+
+machine hit_pcb_board_pill(
+    vp: |ui|::Rect,
+    x: i32,
+    y: i32
+) -> i32 {
+    let h0: bool8 = |ui|::contains (pcb_board_pill_rect(vp, 0u32), x, y);
+    let h1: bool8 = |ui|::contains (pcb_board_pill_rect(vp, 1u32), x, y);
+    let h2: bool8 = |ui|::contains (pcb_board_pill_rect(vp, 2u32), x, y);
+    transition {
+        h0 -> 0,
+        h1 -> 1,
+        h2 -> 2,
+        _ -> -1
+    }
+}
+
+machine route_ui(
+    s: @mutable Session,
+    bufs: @mutable SessionBuffers,
+    wheel_y: i32
+) -> |chrome|::WorkbenchEvent
+    terminates?
+{
+    let lay: |chrome|::WorkbenchLayout = current_layout(s);
+    let actions: [|chrome|::ToolbarButton; 7] = build_toolbar(s);
+    mutable det_acts: [|chrome|::DetailAction; 8];
+    let det_raw: u64 = build_detail_actions(s, @mutable det_acts);
+    let det_cnt: u64 = match det_raw <= det_acts.length {
+        true -> det_raw,
+        false -> det_acts.length
+    };
+    let inp: |chrome|::WorkbenchInput = |chrome|::WorkbenchInput {
+        x: s.pointer_x,
+        y: s.pointer_y,
+        down: s.pointer_down,
+        wheel_y: wheel_y,
+        tab: false,
+        shift: false,
+        activate: false,
+        cancel: false
+    };
+    let ev: |chrome|::WorkbenchEvent = match s.studio.active_view == VIEW_3D {
+        true -> {
+            mutable sliders: [|chrome|::SliderSpec; 3];
+            build_piano_sliders(s, @mutable sliders);
+            let sarea: |ui|::Rect = floating_slider_area(lay.viewport);
+            |chrome|::step_studio_chrome(
+                @mutable s.ui,
+                @lay,
+                inp,
+                @actions[..],
+                @s.parts[..],
+                s.selected_part,
+                @s.properties[..],
+                sarea,
+                @mutable sliders[..],
+                @det_acts[..det_cnt]
+            )
+        },
+        false -> |chrome|::route_with_parts(@mutable s.ui, @lay, inp, @actions[..], @s.parts[..], s.selected_part, @s.properties[..], @det_acts[..det_cnt])
+    };
+    match ev.kind {
+        |chrome|::EVENT_TAB -> {
+            s.studio.active_view = ev.index;
+            s.dirty = true;
+            s.ui_dirty = true;
+        },
+        |chrome|::EVENT_ACTION -> run_toolbar_action(s, bufs, ev.index),
+        |chrome|::EVENT_OUTLINER -> {
+            s.selected_part = ev.index as u64;
+            let pid: u32 = outliner_idx_to_part_id(s.selected_part);
+            s.studio.selected_part = match pid < 128u32 {
+                true -> pid as u8,
+                false -> 0u8
+            };
+            match pid == |pmesh|::PART_KEY_C4 {
+                true -> |disp|::trigger_key(@mutable s.synth, 39u32, 235u8),
+                false -> {}
+            };
+            sync_physics_and_scene(s, bufs);
+            s.dirty = true;
+            s.ui_dirty = true;
+        },
+        |chrome|::EVENT_OUTLINER_TOGGLE -> {
+            s.dirty = true;
+            s.ui_dirty = true;
+        },
+        |chrome|::EVENT_DETAIL -> run_detail_command(s, bufs, ev.index),
+        |chrome|::EVENT_SLIDER -> {
+            match ev.index == SLIDER_CMD_TILT {
+                true -> {
+                    s.tilt_mdeg = clamp_i32(ev.slider_value_milli, 0, 22000);
+                },
+                false -> {
+                    _ = |sh|::apply_studio_slider(@mutable s.studio, ev.index, ev.slider_value_milli);
+                }
+            };
+            sync_physics_and_scene(s, bufs);
+            s.dirty = true;
+            s.ui_dirty = true;
+        },
+        _ -> {}
+    };
+    ev
+}
+
+public machine pick_3d_part(
+    s: @Session,
+    bufs: @SessionBuffers,
+    vp_x: f64,
+    vp_y: f64
+) -> u32
+    terminates?
+{
+    let lay: |chrome|::WorkbenchLayout = current_layout(s);
+    let vw: u32 = match lay.viewport.w > 0 {
+        true -> lay.viewport.w as u32,
+        false -> 1u32
+    };
+    let vh: u32 = match lay.viewport.h > 0 {
+        true -> lay.viewport.h as u32,
+        false -> 1u32
+    };
+    let pose: |camera|::Pose = |sh|::studio_camera_pose(@s.studio);
+    |mren|::pick_mesh(
+        @s.mesh_scene,
+        @bufs.mesh_pool.verts[..],
+        @bufs.mesh_pool.opaque_idx[..],
+        @bufs.mesh_pool.xray_idx[..],
+        @bufs.mesh_pool.trans_idx[..],
+        pose,
+        vp_x,
+        vp_y,
+        vw,
+        vh
+    )
+}
+
+public machine button(
+    s: @mutable Session,
+    bufs: @mutable SessionBuffers,
+    btn: u32,
+    down: bool8,
+    x: f64,
+    y: f64
+)
+    terminates?
+{
+    let px: i32 = coord_i32(x);
+    let py: i32 = coord_i32(y);
+    s.pointer_x = px;
+    s.pointer_y = py;
+    let lay: |chrome|::WorkbenchLayout = current_layout(s);
+
+    // Handle camera presets & PCB board/layer pills before generic drag/route.
+    let consumed_overlay: bool8 = match down && btn == LEFT {
+        false -> false,
+        true ->
+            match {
+                s.studio.active_view == VIEW_3D -> {
+                    let cp: i32 = |chrome|::hit_camera_preset(lay.viewport, px, py);
+                    match cp >= 0 {
+                        true -> {
+                            apply_piano_camera_preset(s, cp as u32);
+                            true
+                        },
+                        false -> false
+                    }
+                },
+                s.studio.active_view == VIEW_PCB -> {
+                    let bp: i32 = hit_pcb_board_pill(lay.viewport, px, py);
+                    let lp: i32 = |pcb_view|::hit_pcb_layer_pill(lay.viewport, px, py);
+                    match {
+                        bp >= 0 -> {
+                            s.active_pcb = bp as u32;
+                            s.studio.selected_pcb_fp = -1;
+                            s.studio.selected_pcb_net = 0u16;
+                            rebake_active_pcb_texture(s, bufs);
+                            s.dirty = true;
+                            s.ui_dirty = true;
+                            true
+                        },
+                        lp >= 0 -> {
+                            let bit: u8 = |pcb_view|::pcb_layer_pill_bit(lp);
+                            |pcb_view|::toggle_pcb_layer(@mutable s.studio.pcb_layers, bit);
+                            s.dirty = true;
+                            s.ui_dirty = true;
+                            true
+                        },
+                        |ui|::contains (lay.viewport, px, py) -> {
+                            let pk: |pcb_view|::PcbPickResult = match s.active_pcb {
+                                1u32 -> |pcb_view|::pick_pcb_cross_probe(lay.viewport, @bufs.keyscan_board, px, py),
+                                2u32 -> |pcb_view|::pick_pcb_cross_probe(lay.viewport, @bufs.tv_board, px, py),
+                                _ -> |pcb_view|::pick_pcb_cross_probe(lay.viewport, @bufs.dsp_board, px, py)
+                            };
+                            match pk.hit {
+                                true -> {
+                                    s.studio.selected_pcb_fp = pk.fp_index;
+                                    s.studio.selected_pcb_net = pk.net_id;
+                                    s.dirty = true;
+                                    s.ui_dirty = true;
+                                },
+                                false -> {}
+                            };
+                            true
+                        },
+                        _ -> false
+                    }
+                },
+                _ -> false
+            }
+    };
+
+    match consumed_overlay {
+        true -> {},
+        false -> {
+            match btn == LEFT {
+                true -> {
+                    s.pointer_down = down;
+                },
+                false -> {}
+            };
+            let ev: |chrome|::WorkbenchEvent = route_ui(s, bufs, 0);
+            let slider_busy: bool8 = s.ui.slider_drag_active || ev.kind == |chrome|::EVENT_SLIDER;
+            let over_vp: bool8 = |ui|::contains (lay.viewport, px, py) && !slider_busy && ev.kind != |chrome|::EVENT_TAB && ev.kind != |chrome|::EVENT_ACTION
+                && ev.kind != |chrome|::EVENT_OUTLINER && ev.kind != |chrome|::EVENT_DETAIL;
+            match {
+                down && over_vp && s.studio.active_view == VIEW_3D -> {
+                    s.drag = Drag { button: btn, moved: false, camera: true, x: x, y: y };
+                },
+                !down && s.drag.camera -> {
+                    let was_click: bool8 = !s.drag.moved && btn == LEFT && s.studio.active_view == VIEW_3D;
+                    s.drag = Drag { .. };
+                    match was_click {
+                        true -> {
+                            let vx_f: f64 = x - |floats|::F64::from_i32(lay.viewport.x);
+                            let vy_f: f64 = y - |floats|::F64::from_i32(lay.viewport.y);
+                            let hit_pid: u32 = pick_3d_part(s, bufs, vx_f, vy_f);
+                            match hit_pid > 0u32 && hit_pid < 128u32 {
+                                true -> {
+                                    s.studio.selected_part = hit_pid as u8;
+                                    s.selected_part = part_id_to_outliner_idx(hit_pid);
+                                    // Direct 3D key playing when clicking any of the 88 keys!
+                                    match hit_pid >= |pmesh|::PART_KEY_FIRST && hit_pid <= |pmesh|::PART_KEY_LAST {
+                                        true -> |disp|::trigger_key(@mutable s.synth, hit_pid -| 1u32, 245u8),
+                                        false ->
+                                            match hit_pid == |pmesh|::PART_PEDAL_DAMPER {
+                                                true -> {
+                                                    s.synth.sustain_pedal = !s.synth.sustain_pedal;
+                                                },
+                                                false -> {}
+                                            }
+                                    };
+                                    sync_physics_and_scene(s, bufs);
+                                    s.dirty = true;
+                                    s.ui_dirty = true;
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                !down -> {
+                    s.drag = Drag { .. };
+                },
+                _ -> {}
+            };
+        }
+    };
+}
+
+public machine motion(
+    s: @mutable Session,
+    bufs: @mutable SessionBuffers,
+    x: f64,
+    y: f64
+)
+    terminates?
+{
+    let px: i32 = coord_i32(x);
+    let py: i32 = coord_i32(y);
+    s.pointer_x = px;
+    s.pointer_y = py;
+    match s.drag.camera && s.studio.active_view == VIEW_3D {
+        true -> {
+            let dx: i32 = coord_i32(x - s.drag.x);
+            let dy: i32 = coord_i32(y - s.drag.y);
+            match dx != 0 || dy != 0 {
+                true -> {
+                    s.drag.moved = true;
+                    s.drag.x = x;
+                    s.drag.y = y;
+                    |sh|::orbit_drag(@mutable s.studio, dx, dy);
+                    s.dirty = true;
+                },
+                false -> {}
+            };
+        },
+        false -> {
+            _ = route_ui(s, bufs, 0);
+            match s.ui.slider_drag_active {
+                true -> {
+                    s.dirty = true;
+                    s.ui_dirty = true;
+                },
+                false -> {}
+            };
+        }
+    };
+}
+
+public machine scroll(
+    s: @mutable Session,
+    bufs: @mutable SessionBuffers,
+    delta: f64,
+    steps: bool8
+)
+    terminates?
+{
+    let lay: |chrome|::WorkbenchLayout = current_layout(s);
+    let wheel: i32 = match steps {
+        true -> coord_i32(delta * 36.0),
+        false -> coord_i32(delta)
+    };
+    match |ui|::contains (lay.viewport, s.pointer_x, s.pointer_y) && s.studio.active_view == VIEW_3D {
+        true -> {
+            |sh|::orbit_zoom(@mutable s.studio, wheel);
+            s.dirty = true;
+        },
+        false -> {
+            _ = route_ui(s, bufs, wheel);
+            s.dirty = true;
+            s.ui_dirty = true;
+        }
+    };
+}
+
+public machine cancel(
+    s: @mutable Session
+) {
+    s.pointer_down = false;
+    s.drag = Drag { .. };
+    s.ui.slider_drag_active = false;
+    s.ui.slider_drag_index = -1;
+}
+
+// Map QWERTY keyboard (ASCII uppercase A/W/S/E/D/F/T/G/Y/H/U/J/K) to C4..C5 (key_idx 39..51).
+machine qwerty_to_piano_key(
+    code: u32
+) -> i32 {
+    transition code {
+        65u32 -> 39, // A -> C4
+        87u32 -> 40, // W -> C#4
+        83u32 -> 41, // S -> D4
+        69u32 -> 42, // E -> D#4
+        68u32 -> 43, // D -> E4
+        70u32 -> 44, // F -> F4
+        84u32 -> 45, // T -> F#4
+        71u32 -> 46, // G -> G4
+        89u32 -> 47, // Y -> G#4
+        72u32 -> 48, // H -> A4
+        85u32 -> 49, // U -> A#4
+        74u32 -> 50, // J -> B4
+        75u32 -> 51, // K -> C5
+        _ -> -1
+    }
+}
+
+public machine key_down(
+    s: @mutable Session,
+    bufs: @mutable SessionBuffers,
+    code: u32,
+    repeat: bool8
+) {
+    let pk: i32 = qwerty_to_piano_key(code);
+    match {
+        pk >= 0 && !repeat -> {
+            |disp|::set_key_held(@mutable s.synth, pk as u32, true);
+            sync_physics_and_scene(s, bufs);
+            s.dirty = true;
+            s.ui_dirty = true;
+        },
+        code == 32u32 && !repeat -> {
+            // Space toggles concert sustain damper pedal!
+            s.synth.sustain_pedal = !s.synth.sustain_pedal;
+            sync_physics_and_scene(s, bufs);
+            s.dirty = true;
+            s.ui_dirty = true;
+        },
+        code == 77u32 && !repeat -> {
+            // M cycles panoramic OLED mode (Concert -> CathedralOS -> Scope)!
+            s.synth.tv_mode = (s.synth.tv_mode +% 1u32) % 3u32;
+            sync_physics_and_scene(s, bufs);
+            s.dirty = true;
+            s.ui_dirty = true;
+        },
+        code == 88u32 && !repeat -> {
+            // X toggles X-Ray mode.
+            s.studio.xray = !s.studio.xray;
+            sync_physics_and_scene(s, bufs);
+            s.dirty = true;
+            s.ui_dirty = true;
+        },
+        code == 49u32 -> {
+            s.studio.active_view = VIEW_3D;
+            s.dirty = true;
+            s.ui_dirty = true;
+        },
+        code == 50u32 -> {
+            s.studio.active_view = VIEW_PCB;
+            s.dirty = true;
+            s.ui_dirty = true;
+        },
+        code == 51u32 -> {
+            s.studio.active_view = VIEW_STATICS;
+            s.dirty = true;
+            s.ui_dirty = true;
+        },
+        code == 52u32 -> {
+            s.studio.active_view = VIEW_POWER;
+            s.dirty = true;
+            s.ui_dirty = true;
+        },
+        _ -> {}
+    };
+}
+
+public machine key_up(
+    s: @mutable Session,
+    code: u32
+) {
+    let pk: i32 = qwerty_to_piano_key(code);
+    match pk >= 0 {
+        true -> |disp|::set_key_held(@mutable s.synth, pk as u32, false),
+        false -> {}
+    };
+}
+
+public machine tick(
+    s: @mutable Session,
+    bufs: @mutable SessionBuffers
+) {
+    |disp|::step_synth(@mutable s.synth);
+    sync_physics_and_scene(s, bufs);
+    s.dirty = true;
+}
+
+// --- Custom 2D Tab Renderers: Statics (Side-Elevation CoG & Anti-Tipping) & Power (6-Rail) ---
+
+machine paint_statics_view(
+    p: @mutable |painter|::Painter,
+    surf: |draw|::Surface,
+    vp: |ui|::Rect,
+    stab: |statics|::StabilityReport,
+    stab_sweep: |statics|::StabilityReport,
+    tilt_mdeg: i32
+) -> bool8
+    terminates?
+{
+    let vs: |draw|::Surface = |painter|::clip(surf, vp);
+    let bg_ok: bool8 = |painter|::fill(p, vs, vp, 0, |chrome|::COL_BG);
+
+    // Header banner & UL-1678 pass badge.
+    let hdr_ok: bool8 = bg_ok && |chrome|::draw_text(
+        p,
+        vs,
+        "SIDE-ELEVATION CENTER-OF-MASS & UL-1678 / IEC-62368 ANTI-TIPPING ANALYSIS",
+        vp.x +% 18,
+        vp.y +% 26,
+        13u64,
+        |chrome|::COL_TEXT
+    );
+    let badge_r: |ui|::Rect = |ui|::rect(|ui|::right(vp) -% 156, vp.y +% 10, 140, 24);
+    let badge_bg: u32 = match stab_sweep.ul_tip_pass {
+        true -> |chrome|::COL_PASS_BG,
+        false -> |chrome|::COL_FAIL_BG
+    };
+    let badge_fg: u32 = match stab_sweep.ul_tip_pass {
+        true -> |chrome|::COL_PASS,
+        false -> |chrome|::COL_FAIL
+    };
+    let badge_txt: @[u8] = match stab_sweep.ul_tip_pass {
+        true -> "UL-1678 PASS 0..22",
+        false -> "UL-1678 FAIL"
+    };
+    let b_ok: bool8 = hdr_ok && |chrome|::pill(p, vs, badge_r, badge_txt, 11u64, badge_bg, badge_fg, badge_fg);
+
+    // Diagram canvas (left ~62% of viewport) + Metrics card (right ~36%).
+    let diag_w: i32 = (vp.w *% 60) / 100;
+    let diag_r: |ui|::Rect = |ui|::rect(vp.x +% 16, vp.y +% 44, diag_w, vp.h -% 60);
+    let card_r: |ui|::Rect = |ui|::rect(|ui|::right(diag_r) +% 12, vp.y +% 44, |ui|::right(vp) -% |ui|::right(diag_r) -% 28, vp.h -% 60);
+    let box_ok: bool8 = b_ok && |chrome|::bordered_rect(p, vs, diag_r, 8, |chrome|::COL_PANEL, |chrome|::COL_BORDER) && |chrome|::bordered_rect(
+        p,
+        vs,
+        card_r,
+        8,
+        |chrome|::COL_PANEL,
+        |chrome|::COL_BORDER
+    );
+
+    // Coordinate mapping for side elevation:
+    //   Horizontal axis = Z depth (-650 mm rear on left -> +360 mm front on right)
+    //   Vertical axis   = Y height (0 mm floor at bottom -> 1420 mm top)
+    let pad: i32 = 34;
+    let plot_w: f64 = |floats|::F64::from_i32(diag_r.w -% pad *% 2);
+    let plot_h: f64 = |floats|::F64::from_i32(diag_r.h -% pad *% 2);
+    let scale_x: f64 = plot_w / 1060.0;
+    let scale_y: f64 = plot_h / 1460.0;
+    let sc: f64 = match scale_x < scale_y {
+        true -> scale_x,
+        false -> scale_y
+    };
+    let origin_x: f64 = |floats|::F64::from_i32(diag_r.x +% diag_r.w / 2) + 150.0 * sc;
+    let floor_y: f64 = |floats|::F64::from_i32(|ui|::bottom(diag_r) -% 40);
+
+    // Floor datum line.
+    let fy_i: i32 = coord_i32(floor_y);
+    let fl_ok: bool8 = box_ok && |draw|::rect(p.pixels, vs, diag_r.x +% 14, fy_i, diag_r.w -% 28, 2, 0, |chrome|::COL_MUTED);
+
+    // Support footprint bar (-560 mm .. +260 mm).
+    let sx0: i32 = coord_i32(origin_x + |pm|::SUPPORT_MIN_Z_MM * sc);
+    let sx1: i32 = coord_i32(origin_x + |pm|::SUPPORT_MAX_Z_MM * sc);
+    let foot_ok: bool8 = fl_ok && |draw|::rect(p.pixels, vs, sx0, fy_i -% 14, sx1 -% sx0, 14, 3, 0x3b4558ffu32) && |draw|::rect(
+        p.pixels,
+        vs,
+        sx0,
+        fy_i +% 4,
+        sx1 -% sx0,
+        4,
+        2,
+        |chrome|::COL_PASS
+    );
+
+    // Cast-iron rear counterweight block (z = -435..-345, y = 20..90).
+    let bx0: i32 = coord_i32(origin_x - 435.0 * sc);
+    let bw: i32 = coord_i32(90.0 * sc);
+    let bh: i32 = coord_i32(70.0 * sc);
+    let bal_ok: bool8 = foot_ok && |draw|::rect(p.pixels, vs, bx0, fy_i -% 14 -% bh, bw, bh, 2, 0x6a7890ffu32);
+
+    // Twin steel vertical TV column (z = -238..-192, y = 30..975).
+    let cx0: i32 = coord_i32(origin_x - 238.0 * sc);
+    let cw: i32 = coord_i32(46.0 * sc);
+    let ch: i32 = coord_i32(945.0 * sc);
+    let col_ok: bool8 = bal_ok && |draw|::rect(p.pixels, vs, cx0, fy_i -% ch -% 10, cw, ch, 2, 0x4b566affu32);
+
+    // Piano cabinet side silhouette (z = -200..+128, y = 610..820) + keybed front lip.
+    let px0: i32 = coord_i32(origin_x - 200.0 * sc);
+    let pw: i32 = coord_i32(328.0 * sc);
+    let py_top: i32 = coord_i32(floor_y - 820.0 * sc);
+    let ph: i32 = coord_i32(210.0 * sc);
+    let cab_ok: bool8 = col_ok && |draw|::rect(p.pixels, vs, px0, py_top, pw, ph, 4, 0x7c5032ffu32);
+
+    // Tilting panoramic TV side-profile drawn as a rotated multi-segment bar around (TV_PIVOT_Z, TV_PIVOT_Y)!
+    let ang: f64 = |pm|::tilt_deg_to_rad(|floats|::F64::from_i32(clamp_i32(tilt_mdeg, 0, 22000)) * 0.001);
+    let ca: f64 = |math|::cos(ang);
+    let sa: f64 = |math|::sin(ang);
+    let tv_ok: bool8 = cab_ok && draw_tilted_tv_bar(p, vs, origin_x, floor_y, sc, ca, sa, 0u32);
+
+    // Pivot marker dot (amber) at (TV_PIVOT_Z, TV_PIVOT_Y).
+    let piv_x: i32 = coord_i32(origin_x + |pm|::TV_PIVOT_Z_MM * sc);
+    let piv_y: i32 = coord_i32(floor_y - |pm|::TV_PIVOT_Y_MM * sc);
+    let piv_ok: bool8 = tv_ok && |draw|::rect(p.pixels, vs, piv_x -% 5, piv_y -% 5, 10, 10, 5, |chrome|::COL_ACCENT);
+
+    // 100 N UL-1678 horizontal tip-force arrow at top TV bezel (1,255 mm).
+    let tip_y: i32 = coord_i32(floor_y - |pm|::TV_TOP_BEZEL_Y_MM * sc);
+    let arrow_ok: bool8 = piv_ok && |draw|::rect(p.pixels, vs, piv_x +% 18, tip_y -% 2, 68, 4, 2, |chrome|::COL_FAIL) && |chrome|::draw_text(
+        p,
+        vs,
+        "100 N UL-1678",
+        piv_x +% 20,
+        tip_y -% 8,
+        11u64,
+        |chrome|::COL_FAIL
+    );
+
+    // Live Center-of-Mass crosshair + vertical plumb line down to the floor support span!
+    let cog_x: i32 = coord_i32(origin_x + f64_of(stab.cog_z_mm) * sc);
+    let cog_y: i32 = coord_i32(floor_y - f64_of(stab.cog_y_mm) * sc);
+    let cog_ok: bool8 = arrow_ok && |draw|::rect(p.pixels, vs, cog_x, cog_y, 2, fy_i -% cog_y, 0, |chrome|::COL_CYAN) && |draw|::rect(
+        p.pixels,
+        vs,
+        cog_x -% 7,
+        cog_y -% 7,
+        14,
+        14,
+        7,
+        |chrome|::COL_PASS
+    ) && |chrome|::draw_text(p, vs, "CoG", cog_x +% 10, cog_y +% 4, 12u64, |chrome|::COL_PASS) && |chrome|::draw_text(
+        p,
+        vs,
+        "-560 mm (Rear)",
+        sx0,
+        fy_i +% 22,
+        10u64,
+        |chrome|::COL_MUTED
+    ) && |chrome|::draw_text(p, vs, "+260 mm (Front)", sx1 -% 88, fy_i +% 22, 10u64, |chrome|::COL_MUTED);
+
+    // Right metrics breakdown card.
+    mutable tbuf: [u8; 64];
+    let cx: i32 = card_r.x +% 14;
+    let rx: i32 = |ui|::right(card_r) -% 14;
+    let m0: bool8 = cog_ok && |chrome|::draw_text(p, vs, "STABILITY METRICS", cx, card_r.y +% 24, 12u64, |chrome|::COL_ACCENT);
+
+    let l1: u64 = append_tenths(@mutable tbuf[..], 0u64, stab.total_mass_g / 100);
+    let l1b: u64 = append_str(@mutable tbuf[..], l1, " kg");
+    let m1: bool8 = m0 && draw_metric_row(p, vs, cx, rx, card_r.y +% 52, "Assembly Mass", safe_str(@tbuf[..], l1b), |chrome|::COL_TEXT);
+
+    let l2: u64 = append_tenths(@mutable tbuf[..], 0u64, tilt_mdeg / 100);
+    let l2b: u64 = append_str(@mutable tbuf[..], l2, " deg");
+    let m2: bool8 = m1 && draw_metric_row(p, vs, cx, rx, card_r.y +% 80, "Live TV Tilt", safe_str(@tbuf[..], l2b), |chrome|::COL_ACCENT);
+
+    let l3: u64 = append_tenths(@mutable tbuf[..], 0u64, coord_i32(f64_of(stab.cog_z_mm) * 10.0));
+    let l3b: u64 = append_str(@mutable tbuf[..], l3, " mm");
+    let m3: bool8 = m2 && draw_metric_row(p, vs, cx, rx, card_r.y +% 108, "CoG Depth (Z)", safe_str(@tbuf[..], l3b), |chrome|::COL_CYAN);
+
+    let l4: u64 = append_tenths(@mutable tbuf[..], 0u64, coord_i32(f64_of(stab.cog_y_mm) * 10.0));
+    let l4b: u64 = append_str(@mutable tbuf[..], l4, " mm");
+    let m4: bool8 = m3 && draw_metric_row(p, vs, cx, rx, card_r.y +% 136, "CoG Height (Y)", safe_str(@tbuf[..], l4b), |chrome|::COL_TEXT);
+
+    let l5: u64 = append_hundredths(@mutable tbuf[..], 0u64, coord_i32(f64_of(stab.tip_sf_front) * 100.0));
+    let l5b: u64 = append_str(@mutable tbuf[..], l5, "x");
+    let m5: bool8 = m4 && draw_metric_row(p, vs, cx, rx, card_r.y +% 172, "Front Tip SF", safe_str(@tbuf[..], l5b), |chrome|::COL_PASS);
+
+    let l6: u64 = append_hundredths(@mutable tbuf[..], 0u64, coord_i32(f64_of(stab.tip_sf_back) * 100.0));
+    let l6b: u64 = append_str(@mutable tbuf[..], l6, "x");
+    let m6: bool8 = m5 && draw_metric_row(p, vs, cx, rx, card_r.y +% 200, "Rear Tip SF", safe_str(@tbuf[..], l6b), |chrome|::COL_PASS);
+
+    let l7: u64 = append_hundredths(@mutable tbuf[..], 0u64, stab.hinge_torque_mnm / 10);
+    let l7b: u64 = append_str(@mutable tbuf[..], l7, " N*m");
+    let m7: bool8 = m6 && draw_metric_row(p, vs, cx, rx, card_r.y +% 228, "Clutch Torque", safe_str(@tbuf[..], l7b), |chrome|::COL_ACCENT);
+
+    let l8: u64 = append_hundredths(@mutable tbuf[..], 0u64, coord_i32(f64_of(stab_sweep.tip_sf_back) * 100.0));
+    let l8b: u64 = append_str(@mutable tbuf[..], l8, "x (22 deg)");
+    let m8: bool8 = m7 && draw_metric_row(p, vs, cx, rx, card_r.y +% 264, "Worst Sweep SF", safe_str(@tbuf[..], l8b), |chrome|::COL_PASS);
+
+    let l9: u64 = append_i32(@mutable tbuf[..], 0u64, coord_i32(f64_of(stab.margin_front_mm)));
+    let l9b: u64 = append_str(@mutable tbuf[..], l9, " / ");
+    let l9c: u64 = append_i32(@mutable tbuf[..], l9b, coord_i32(f64_of(stab.margin_back_mm)));
+    let l9d: u64 = append_str(@mutable tbuf[..], l9c, " mm");
+    m8 && draw_metric_row(p, vs, cx, rx, card_r.y +% 292, "Margins F/B", safe_str(@tbuf[..], l9d), |chrome|::COL_MUTED)
+
+    machine draw_tilted_tv_bar(
+        p: @mutable |painter|::Painter,
+        vs: |draw|::Surface,
+        origin_x: f64,
+        floor_y: f64,
+        sc: f64,
+        ca: f64,
+        sa: f64,
+        k: u32
+    ) -> bool8
+        requires k <= 24u32
+        terminates?
+    {
+        let ok: bool8 = match k < 24u32 {
+            false -> true,
+            true -> {
+                // Sample along TV vertical span from bottom bezel (881 mm) to top bezel (1255 mm).
+                let frac: f64 = |floats|::F64::from_u32(k) / 23.0;
+                let y0: f64 = 881.0 + frac * 374.0;
+                let z0: f64 = -190.0;
+                let dy: f64 = y0 - |pm|::TV_PIVOT_Y_MM;
+                let dz: f64 = z0 - |pm|::TV_PIVOT_Z_MM;
+                let wy: f64 = |pm|::TV_PIVOT_Y_MM + dy * ca + dz * sa;
+                let wz: f64 = |pm|::TV_PIVOT_Z_MM - dy * sa + dz * ca;
+                let sx: i32 = coord_i32(origin_x + wz * sc);
+                let sy: i32 = coord_i32(floor_y - wy * sc);
+                |draw|::rect(p.pixels, vs, sx -% 6, sy -% 6, 12, 12, 3, |chrome|::COL_CYAN)
+            }
+        };
+        transition k == 24u32 || !ok {
+            true -> ok,
+            false -> draw_tilted_tv_bar(p, vs, origin_x, floor_y, sc, ca, sa, k + 1u32)
+        }
+    }
+
+    machine draw_metric_row(
+        p: @mutable |painter|::Painter,
+        vs: |draw|::Surface,
+        x0: i32,
+        x1: i32,
+        y: i32,
+        label: @[u8],
+        val: @[u8],
+        vcol: u32
+    ) -> bool8
+        terminates?
+    {
+        |chrome|::draw_text(p, vs, label, x0, y, 12u64, |chrome|::COL_MUTED) && |chrome|::text_right(p, vs, val, x1, y, 12u64, vcol)
+    }
+}
+
+machine paint_power_view(
+    p: @mutable |painter|::Painter,
+    surf: |draw|::Surface,
+    vp: |ui|::Rect,
+    pwr: |pt|::PowerTreeReport
+) -> bool8
+    terminates?
+{
+    let vs: |draw|::Surface = |painter|::clip(surf, vp);
+    let bg_ok: bool8 = |painter|::fill(p, vs, vp, 0, |chrome|::COL_BG);
+
+    let hdr_ok: bool8 = bg_ok && |chrome|::draw_text(
+        p,
+        vs,
+        "6-RAIL ISOLATED STUDIO AUDIO & PANORAMIC OLED POWER / THERMAL TELEMETRY",
+        vp.x +% 18,
+        vp.y +% 26,
+        13u64,
+        |chrome|::COL_TEXT
+    );
+    let healthy: bool8 = pwr.valid && !pwr.any_overload && !pwr.brownout && !pwr.thermal_fault;
+    let b_r: |ui|::Rect = |ui|::rect(|ui|::right(vp) -% 148, vp.y +% 10, 132, 24);
+    let b_ok: bool8 = hdr_ok && |chrome|::pill(
+        p,
+        vs,
+        b_r,
+        match healthy {
+            true -> "ALL RAILS PASS",
+            false -> "POWER FAULT"
+        },
+        11u64,
+        match healthy {
+            true -> |chrome|::COL_PASS_BG,
+            false -> |chrome|::COL_FAIL_BG
+        },
+        match healthy {
+            true -> |chrome|::COL_PASS,
+            false -> |chrome|::COL_FAIL
+        },
+        match healthy {
+            true -> |chrome|::COL_PASS,
+            false -> |chrome|::COL_FAIL
+        }
+    );
+
+    // Top summary strip (4 KPI cards: 24V Bus, Total Input, Converter Loss, Peak Tj).
+    let kpi_w: i32 = (vp.w -% 68) / 4;
+    let kpi_y: i32 = vp.y +% 44;
+    mutable tbuf: [u8; 48];
+    let n0: u64 = append_hundredths(@mutable tbuf[..], 0u64, pwr.source_mv / 10);
+    let n0b: u64 = append_str(@mutable tbuf[..], n0, " V");
+    let k0: bool8 = b_ok && draw_kpi(p, vs, vp.x +% 16, kpi_y, kpi_w, "24V Studio PSU", safe_str(@tbuf[..], n0b), |chrome|::COL_CYAN);
+
+    let n1: u64 = append_tenths(@mutable tbuf[..], 0u64, pwr.total_input_mw / 100);
+    let n1b: u64 = append_str(@mutable tbuf[..], n1, " W");
+    let k1: bool8 = k0 && draw_kpi(p, vs, vp.x +% 28 +% kpi_w, kpi_y, kpi_w, "Total Input", safe_str(@tbuf[..], n1b), |chrome|::COL_ACCENT);
+
+    let n2: u64 = append_tenths(@mutable tbuf[..], 0u64, pwr.total_loss_mw / 100);
+    let n2b: u64 = append_str(@mutable tbuf[..], n2, " W");
+    let k2: bool8 = k1 && draw_kpi(p, vs, vp.x +% 40 +% kpi_w *% 2, kpi_y, kpi_w, "Regulator Loss", safe_str(@tbuf[..], n2b), |chrome|::COL_MUTED);
+
+    let n3: u64 = append_tenths(@mutable tbuf[..], 0u64, pwr.max_junction_dc);
+    let n3b: u64 = append_str(@mutable tbuf[..], n3, " C");
+    let k3: bool8 = k2 && draw_kpi(p, vs, vp.x +% 52 +% kpi_w *% 3, kpi_y, kpi_w, "Peak Junction Tj", safe_str(@tbuf[..], n3b), |chrome|::COL_PASS);
+
+    // 6-Rail table panel.
+    let panel_r: |ui|::Rect = |ui|::rect(vp.x +% 16, kpi_y +% 68, vp.w -% 32, vp.h -% 126);
+    let p_ok: bool8 = k3 && |chrome|::bordered_rect(p, vs, panel_r, 8, |chrome|::COL_PANEL, |chrome|::COL_BORDER);
+    p_ok && draw_rails(p, vs, panel_r, pwr, 0u64)
+
+    machine draw_kpi(
+        p: @mutable |painter|::Painter,
+        vs: |draw|::Surface,
+        x: i32,
+        y: i32,
+        w: i32,
+        title: @[u8],
+        val: @[u8],
+        vcol: u32
+    ) -> bool8
+        terminates?
+    {
+        let r: |ui|::Rect = |ui|::rect(x, y, w, 54);
+        |chrome|::bordered_rect(p, vs, r, 6, |chrome|::COL_PANEL, |chrome|::COL_BORDER) && |chrome|::draw_text(
+            p,
+            vs,
+            title,
+            x +% 12,
+            y +% 18,
+            11u64,
+            |chrome|::COL_MUTED
+        ) && |chrome|::draw_text(p, vs, val, x +% 12, y +% 42, 16u64, vcol)
+    }
+
+    machine rail_name(
+        i: u64
+    ) -> @[u8] {
+        transition i {
+            0u64 -> "Rail 0  +12.0V Analog LDO (DAC / OPA1612 / Class-A HP)",
+            1u64 -> "Rail 1  -12.0V Inverting Post-Reg (Balanced XLR Return)",
+            2u64 -> "Rail 2  +5.0V  Buck (eDP T-Con / USB-MIDI / CathedralOS SoM)",
+            3u64 -> "Rail 3  +3.3V  Buck (DSP I/O / SDRAM / 4x Optical Keyscan)",
+            4u64 -> "Rail 4  +1.2V  Core Buck (Audio DSP + Panoramic T-Con)",
+            _ -> "Rail 5  +24.0V Direct Bus (Bi-Amp Class-D + 50.1\" OLED)"
+        }
+    }
+
+    machine rail_max_ma(
+        i: u64
+    ) -> i32 {
+        transition i {
+            0u64 -> 600,
+            1u64 -> 400,
+            2u64 -> 4000,
+            3u64 -> 2500,
+            4u64 -> 3500,
+            _ -> 3500
+        }
+    }
+
+    machine draw_rails(
+        p: @mutable |painter|::Painter,
+        vs: |draw|::Surface,
+        panel: |ui|::Rect,
+        pwr: |pt|::PowerTreeReport,
+        i: u64
+    ) -> bool8
+        terminates?
+    {
+        let active: bool8 = i < 6u64;
+        let ok: bool8 = match active {
+            false -> true,
+            true -> {
+                let row_h: i32 = (panel.h -% 24) / 6;
+                let y0: i32 = panel.y +% 12 +% ((i as i32) *% row_h);
+                let rs: |pt|::RailStatus = pwr.rail_status[i];
+                let max_ma: i32 = rail_max_ma(i);
+                let pct: i32 = match max_ma > 0 {
+                    true -> clamp_i32((rs.load_ma *% 100) / max_ma, 0, 100),
+                    false -> 0
+                };
+                let bar_x: i32 = panel.x +% 16;
+                let bar_w: i32 = panel.w -% 32;
+                let fill_w: i32 = (bar_w *% pct) / 100;
+                let bar_col: u32 = match {
+                    rs.overloaded -> |chrome|::COL_FAIL,
+                    i < 2u64 -> |chrome|::COL_ACCENT,
+                    _ -> |chrome|::COL_CYAN
+                };
+                mutable rbuf: [u8; 48];
+                let p1: u64 = append_i32(@mutable rbuf[..], 0u64, rs.load_ma);
+                let p2: u64 = append_str(@mutable rbuf[..], p1, " mA  |  ");
+                let p3: u64 = append_tenths(@mutable rbuf[..], p2, rs.output_mw / 100);
+                let p4: u64 = append_str(@mutable rbuf[..], p3, " W  (");
+                let p5: u64 = append_i32(@mutable rbuf[..], p4, pct);
+                let p6: u64 = append_str(@mutable rbuf[..], p5, "%)");
+                |chrome|::draw_text(p, vs, rail_name(i), bar_x, y0 +% 16, 12u64, |chrome|::COL_TEXT) && |chrome|::text_right(
+                    p,
+                    vs,
+                    safe_str(@rbuf[..], p6),
+                    bar_x +% bar_w,
+                    y0 +% 16,
+                    12u64,
+                    bar_col
+                ) && |draw|::rect(p.pixels, vs, bar_x, y0 +% 24, bar_w, 12, 4, |chrome|::COL_PANEL_ALT) && match fill_w > 0 {
+                    true -> |draw|::rect(p.pixels, vs, bar_x, y0 +% 24, fill_w, 12, 4, bar_col),
+                    false -> true
+                }
+            }
+        };
+        transition active && ok {
+            true -> draw_rails(p, vs, panel, pwr, i + 1u64),
+            false -> ok
+        }
+    }
+}
+
+// --- Custom Header Tab Label Overlay ("Statics" & "Power" on tabs 2 & 3) ---
+
+machine repaint_custom_tab_labels(
+    p: @mutable |painter|::Painter,
+    surf: |draw|::Surface,
+    lay: @|chrome|::WorkbenchLayout,
+    active_view: u32
+) -> bool8
+    terminates?
+{
+    let hdr_s: |draw|::Surface = |painter|::clip(surf, lay.header);
+    paint_one(p, hdr_s, lay.tabs[2], "Statics", active_view == VIEW_STATICS) && paint_one(p, hdr_s, lay.tabs[3], "Power", active_view == VIEW_POWER)
+
+    machine paint_one(
+        p: @mutable |painter|::Painter,
+        s: |draw|::Surface,
+        r: |ui|::Rect,
+        label: @[u8],
+        sel: bool8
+    ) -> bool8
+        terminates?
+    {
+        let bg: u32 = match sel {
+            true -> |chrome|::COL_BTN_ACTIVE,
+            false -> |chrome|::COL_BTN
+        };
+        let bd: u32 = match sel {
+            true -> |chrome|::COL_ACCENT,
+            false -> |chrome|::COL_BORDER
+        };
+        let fg: u32 = match sel {
+            true -> |chrome|::COL_ACCENT,
+            false -> |chrome|::COL_TEXT
+        };
+        |chrome|::bordered_rect(p, s, r, 5, bg, bd) && |painter|::centered(p, s, r, label, 13u64, fg)
+    }
+}
+
+// --- Master Frame Renderer ---
+
+public machine paint_rgba_masked(
+    s: @mutable Session,
+    bufs: @mutable SessionBuffers,
+    rgba: @mutable [u8]
+) -> u32
+    terminates?
+{
+    let w: u32 = s.width;
+    let h: u32 = s.height;
+    let need: u64 = (w as u64) *| (h as u64) *| 4u64;
+    let ok_buf: bool8 = w > 0u32 && h > 0u32 && need <= rgba.length;
+    let res: u32 = match !ok_buf {
+        true -> 0u32,
+        false -> {
+            let lay: |chrome|::WorkbenchLayout = current_layout(s);
+            sync_gpu_packets(s, @lay);
+
+            // Fast path: when GPU is active on VIEW_3D and UI chrome is clean, only refresh GPU (bit 1)!
+            let ui_needed: bool8 = s.ui_dirty || !s.gpu_active || s.studio.active_view != VIEW_3D;
+            match !ui_needed {
+                true -> 1u32,
+                false -> {
+                    let vp: |ui|::Rect = lay.viewport;
+                    let vw: u32 = match vp.w > 0 {
+                        true -> vp.w as u32,
+                        false -> 1u32
+                    };
+                    let vh: u32 = match vp.h > 0 {
+                        true -> vp.h as u32,
+                        false -> 1u32
+                    };
+
+                    // Clear target buffer: transparent (alpha=0) over 3D viewport when GPU is active,
+                    // opaque studio background otherwise.
+                    clear_frame(rgba, w, h, s.gpu_active && s.studio.active_view == VIEW_3D, vp);
+
+                    // CPU software 3D fallback when GPU is not active on VIEW_3D.
+                    match !s.gpu_active && s.studio.active_view == VIEW_3D && ((vw as u64) *| (vh as u64) <= bufs.depth_buf.length) {
+                        true -> {
+                            let pose: |camera|::Pose = |sh|::studio_camera_pose(@s.studio);
+                            // Render into a tight viewport-aligned stride via sub-blitting into top-left of rgba,
+                            // or directly when vp starts at (0, header_h).
+                            render_cpu_3d_into_viewport(s, bufs, pose, vp, rgba, w);
+                        },
+                        false -> {}
+                    };
+
+                    // Pre-compute read-only UI chrome strings & tables BEFORE mutably borrowing `s.scratch` in Painter!
+                    mutable tele: [u8; 48];
+                    let t1: u64 = append_str(@mutable tele[..], 0u64, "Tilt ");
+                    let t2: u64 = append_i32(@mutable tele[..], t1, s.tilt_mdeg / 1000);
+                    let t3: u64 = append_str(@mutable tele[..], t2, " deg | SF ");
+                    let t4: u64 = append_tenths(@mutable tele[..], t3, coord_i32(f64_of(s.stab.tip_sf_back) * 10.0));
+                    let t5: u64 = append_str(@mutable tele[..], t4, "x | ");
+                    let t6: u64 = append_i32(@mutable tele[..], t5, s.pwr.total_input_mw / 1000);
+                    let t7: u64 = append_str(@mutable tele[..], t6, "W");
+
+                    let actions: [|chrome|::ToolbarButton; 7] = build_toolbar(s);
+                    mutable values: [|catalog|::Text; 40];
+                    fill_property_values(s, @mutable values[..], 0u64);
+                    mutable det_acts: [|chrome|::DetailAction; 8];
+                    let det_raw: u64 = build_detail_actions(s, @mutable det_acts);
+                    let det_cnt: u64 = match det_raw <= det_acts.length {
+                        true -> det_raw,
+                        false -> det_acts.length
+                    };
+                    mutable sliders: [|chrome|::SliderSpec; 3];
+                    build_piano_sliders(s, @mutable sliders);
+
+                    let flen: u64 = match s.font.length <= s.font.bytes.length {
+                        true -> s.font.length,
+                        false -> s.font.bytes.length
+                    };
+                    let pcb_opts: |pcb_view|::PcbViewOptions = |sh|::studio_pcb_options(@s.studio);
+                    mutable p: |painter|::Painter = |chrome|::make_painter(rgba, @s.font.bytes[..flen], s.font.face, @mutable s.scratch);
+                    let surf: |draw|::Surface = |draw|::surface(w as u64, h as u64, (w as u64) *| 4u64);
+
+                    // Paint 2D views inside viewport when not in 3D view.
+                    match {
+                        s.studio.active_view == VIEW_PCB -> {
+                            let net_hi: u64 = 0x0eu64;
+                            let _pcb_ok: bool8 = match s.active_pcb {
+                                1u32 -> |pcb_view|::draw_pcb_view_ex(@mutable p, surf, vp, @bufs.keyscan_board, s.drc_ks, net_hi, 0u32, pcb_opts),
+                                2u32 -> |pcb_view|::draw_pcb_view_ex(@mutable p, surf, vp, @bufs.tv_board, s.drc_tv, net_hi, 0u32, pcb_opts),
+                                _ -> |pcb_view|::draw_pcb_view_ex(@mutable p, surf, vp, @bufs.dsp_board, s.drc_dsp, net_hi, 0u32, pcb_opts)
+                            };
+                            // 3-board selector pills below layer pill bar.
+                            let vs: |draw|::Surface = |painter|::clip(surf, vp);
+                            _ = paint_board_pills(@mutable p, vs, vp, s.active_pcb);
+                        },
+                        s.studio.active_view == VIEW_STATICS -> {
+                            _ = paint_statics_view(@mutable p, surf, vp, s.stab, s.stab_sweep, s.tilt_mdeg);
+                        },
+                        s.studio.active_view == VIEW_POWER -> {
+                            _ = paint_power_view(@mutable p, surf, vp, s.pwr);
+                        },
+                        _ -> {
+                            // 3D Viewport floating overlays: top-left camera preset strip + bottom-left Studio sliders.
+                            _ = |chrome|::draw_camera_presets(@mutable p, surf, vp, s.studio.active_preset);
+                            let sarea: |ui|::Rect = floating_slider_area(vp);
+                            let vs: |draw|::Surface = |painter|::clip(surf, vp);
+                            _ = |chrome|::bordered_rect(@mutable p, vs, sarea, 8, 0x161b24e8u32, |chrome|::COL_BORDER);
+                            _ = |chrome|::paint_sliders(@mutable p, surf, @s.ui, sarea, @sliders[..]);
+                        }
+                    };
+
+                    // Paint shared Fabrica Studio Workbench chrome (header, bottom bar, outliner, details).
+                    _ = |chrome|::paint_chrome(
+                        @mutable p,
+                        surf,
+                        @s.ui,
+                        @lay,
+                        "Concert Piano 88 + TV",
+                        safe_str(@tele[..], t7),
+                        s.studio.active_view,
+                        @actions[..],
+                        @s.parts[..],
+                        s.selected_part,
+                        @s.properties[..],
+                        @values[..],
+                        @det_acts[..det_cnt]
+                    );
+                    _ = repaint_custom_tab_labels(@mutable p, surf, @lay, s.studio.active_view);
+
+                    s.ui_dirty = false;
+                    3u32
+                }
+            }
+        }
+    };
+    res
+
+    machine paint_board_pills(
+        p: @mutable |painter|::Painter,
+        vs: |draw|::Surface,
+        vp: |ui|::Rect,
+        active: u32
+    ) -> bool8
+        terminates?
+    {
+        one(p, vs, pcb_board_pill_rect(vp, 0u32), "DSP Main 4L", active == 0u32) && one(p, vs, pcb_board_pill_rect(vp, 1u32), "Keyscan 2L", active == 1u32)
+            && one(p, vs, pcb_board_pill_rect(vp, 2u32), "TV T-Con 4L", active == 2u32)
+
+        machine one(
+            p: @mutable |painter|::Painter,
+            vs: |draw|::Surface,
+            r: |ui|::Rect,
+            lbl: @[u8],
+            sel: bool8
+        ) -> bool8
+            terminates?
+        {
+            let bg: u32 = match sel {
+                true -> |chrome|::COL_BTN_ACTIVE,
+                false -> |chrome|::COL_BTN
+            };
+            let bd: u32 = match sel {
+                true -> |chrome|::COL_ACCENT,
+                false -> |chrome|::COL_BORDER
+            };
+            let fg: u32 = match sel {
+                true -> |chrome|::COL_ACCENT,
+                false -> |chrome|::COL_TEXT
+            };
+            |chrome|::pill(p, vs, r, lbl, 11u64, bg, bd, fg)
+        }
+    }
+
+    machine clear_frame(
+        rgba: @mutable [u8],
+        w: u32,
+        h: u32,
+        gpu_transparent_vp: bool8,
+        vp: |ui|::Rect
+    ) {
+        let total_px: u64 = (w as u64) *| (h as u64);
+        let fill_a: u8 = match gpu_transparent_vp {
+            true -> 0u8,
+            false -> 255u8
+        };
+        let _keep: i32 = vp.w;
+        fill_loop(rgba, total_px, fill_a, 0u64);
+
+        machine fill_loop(
+            rgba: @mutable [u8],
+            total_px: u64,
+            a: u8,
+            i: u64
+        )
+            requires i <= total_px
+            terminates by total_px - i
+        {
+            match i < total_px {
+                true -> {
+                    let b0: u64 = i *| 4u64;
+                    let b1: u64 = b0 +| 1u64;
+                    let b2: u64 = b0 +| 2u64;
+                    let b3: u64 = b0 +| 3u64;
+                    match b0 < rgba.length && b1 < rgba.length && b2 < rgba.length && b3 < rgba.length {
+                        true -> {
+                            rgba[b0] = 18u8;
+                            rgba[b1] = 21u8;
+                            rgba[b2] = 27u8;
+                            rgba[b3] = a;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition i == total_px {
+                true -> {},
+                false -> fill_loop(rgba, total_px, a, i + 1u64)
+            }
+        }
+    }
+
+    machine render_cpu_3d_into_viewport(
+        s: @Session,
+        bufs: @mutable SessionBuffers,
+        pose: |camera|::Pose,
+        vp: |ui|::Rect,
+        rgba: @mutable [u8],
+        full_w: u32
+    ) {
+        let vw: u32 = match vp.w > 0 {
+            true -> vp.w as u32,
+            false -> 1u32
+        };
+        let vh: u32 = match vp.h > 0 {
+            true -> vp.h as u32,
+            false -> 1u32
+        };
+        // Software rasterizer renders tightly packed vw x vh into the start of `rgba`,
+        // then we shift rows bottom-up into `(vp.x, vp.y)` in-place with zero extra allocation!
+        let vp_bytes: u64 = (vw as u64) *| (vh as u64) *| 4u64;
+        match vp_bytes <= rgba.length {
+            true -> {
+                _ = |mren|::render_mesh_rgba_with_pcb(
+                    @s.mesh_scene,
+                    @bufs.mesh_pool.verts[..],
+                    @bufs.mesh_pool.opaque_idx[..],
+                    @bufs.mesh_pool.xray_idx[..],
+                    @bufs.mesh_pool.trans_idx[..],
+                    pose,
+                    @bufs.screen_bgr555[..],
+                    @bufs.mesh_pool.pcb_tex[..],
+                    |pmesh|::PCB_TEX_W,
+                    |pmesh|::PCB_TEX_H,
+                    @mutable rgba[..vp_bytes],
+                    @mutable bufs.depth_buf[..],
+                    vw,
+                    vh
+                );
+                let vx_u: u64 = match vp.x > 0 {
+                    true -> vp.x as u64,
+                    false -> 0u64
+                };
+                let vy_u: u64 = match vp.y > 0 {
+                    true -> vp.y as u64,
+                    false -> 0u64
+                };
+                blit_bottom_up(rgba, vw as u64, vh as u64, vx_u, vy_u, full_w as u64, vh as u64);
+            },
+            false -> {}
+        };
+
+        machine blit_bottom_up(
+            rgba: @mutable [u8],
+            vw: u64,
+            vh: u64,
+            vx: u64,
+            vy: u64,
+            fw: u64,
+            rem: u64
+        )
+            requires rem <= vh
+            terminates by rem
+        {
+            match rem > 0u64 {
+                true -> {
+                    let row: u64 = rem - 1u64;
+                    let src_off: u64 = row *| vw *| 4u64;
+                    let dst_off: u64 = ((vy +| row) *| fw +| vx) *| 4u64;
+                    let row_bytes: u64 = vw *| 4u64;
+                    match dst_off != src_off && src_off +| row_bytes <= rgba.length && dst_off +| row_bytes <= rgba.length {
+                        true -> copy_row_rev(rgba, src_off, dst_off, row_bytes),
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition rem == 0u64 {
+                true -> {},
+                false -> blit_bottom_up(rgba, vw, vh, vx, vy, fw, rem - 1u64)
+            }
+        }
+
+        machine copy_row_rev(
+            rgba: @mutable [u8],
+            src: u64,
+            dst: u64,
+            rem: u64
+        )
+            terminates by rem
+        {
+            match rem > 0u64 {
+                true -> {
+                    let k: u64 = rem - 1u64;
+                    let s_i: u64 = src +| k;
+                    let d_i: u64 = dst +| k;
+                    match s_i < rgba.length && d_i < rgba.length {
+                        true -> {
+                            rgba[d_i] = rgba[s_i];
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition rem == 0u64 {
+                true -> {},
+                false -> copy_row_rev(rgba, src, dst, rem - 1u64)
+            }
+        }
+    }
+}
+
+public machine paint_rgba(
+    s: @mutable Session,
+    bufs: @mutable SessionBuffers,
+    rgba: @mutable [u8]
+) -> bool8
+    terminates?
+{
+    paint_rgba_masked(s, bufs, rgba) != 0u32
+}

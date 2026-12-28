@@ -2,7 +2,7 @@
 
 [Home](../../README.md) · [Repository architecture](repository_layout.md) · [Physical projects](projects.md)
 
-This document is the canonical API reference for external hardware repositories consuming `CathedralOS/Fabrica` — including `CathedralOS/Atlantis` (Game Boy DMG-01, Game Boy Advance AGB-001, and folding Game Boy Advance SP AGS-101) and future multi-board physical devices.
+This document is the canonical API reference for external hardware repositories consuming `CathedralOS/Fabrica` — from handheld consoles (`CathedralOS/Atlantis`: Game Boy DMG-01, AGB-001, folding AGS-101) to meter-scale multi-board studio instruments and cantilevered display assemblies (e.g., 88-key DIN 8996 concert digital pianos with tilting panoramic OLED monitors).
 
 Every core Fabrica library package is pure Omega with **zero heap allocation**, **zero external dependencies**, and deterministic `reaches none` verification so the exact same models run on native macOS/Linux, `wasm32_freestanding` browser builds, and headless CI verifiers.
 
@@ -12,12 +12,12 @@ Every core Fabrica library package is pure Omega with **zero heap allocation**, 
 
 | Package (`build.omg` name) | Path | Primary Entry Points | Responsibilities | `wasm32_freestanding` & `reaches none` |
 | :--- | :--- | :--- | :--- | :--- |
-| `geometry` | `source/geometry/` | `profiles.omg`, `loft.omg`, `hinge.omg`, `normals.omg`, `dfm_print.omg`, `sketch.omg`, `solid.omg`, `fit.omg`, `turning.omg` | Cubic Bézier 2D contours (`DMG`, `AGB`, `AGS-101`), multi-cutout lofted shells, barrel-hinge knuckles & bosses, crease-aware smooth normals, FDM/SLA 3D-print DFM & enclosure fit checks. | Yes (`reaches none`, zero alloc) |
+| `geometry` | `source/geometry/` | `profiles.omg`, `loft.omg`, `hinge.omg`, `normals.omg`, `dfm_print.omg`, `sketch.omg`, `solid.omg`, `fit.omg`, `turning.omg`, `structural.omg`, `statics.omg` | Cubic Bézier 2D contours, multi-cutout lofted shells, barrel-hinge knuckles, crease-aware normals, FDM/SLA print DFM, DIN 8996 concert piano keys, structural steel box tubes, CNC trunnion yokes, brass pedals, and 3D CoG/anti-tipping statics. | Yes (`reaches none`, zero alloc) |
 | `fabrica_manufacturing` | `source/manufacturing/` | `plate_3mf.omg`, `three_mf.omg`, `stl.omg`, `obj.omg`, `fab_pack.omg`, `zip32.omg`, `crc32.omg` | Multi-part auto-nested `.3mf` build plates, IEEE-754 binary `.stl` (+ `verify_binary_stl`), Wavefront `.obj`, and 11-file (2L) / 13-file (4L) JLCPCB/PCBWay `gerbers.zip` streaming packager. | Yes (`reaches none`, zero alloc) |
-| `fabrica_pcb` | `source/pcb/` | `board.omg`, `packages.omg`, `router.omg`, `interconnect.omg`, `drc.omg`, `connectivity.omg`, `gerber.omg`, `gerber_verify.omg`, `kicad.omg`, `silk_font.omg`, `layouts.omg` | 2-layer & 4-layer PCB data model (`In1.Cu`/`In2.Cu` `CopperZone` planes), 26 JEDEC/IPC-7351 packages, MST + Lee-wavefront auto-router, cross-board connector verifier, DRC, connectivity, RS-274X Gerber X2 / Excellon emitter + self-verifier, KiCad 8 round-trip codec. | Yes (`reaches none`, zero alloc) |
-| `electrical` | `source/electrical/` | `power_tree.omg`, `dc_solver.omg`, `network.omg`, `contacts.omg` | Multi-rail DC/DC & LDO power tree solver (`SRC_AA_2X`/`4X`, `SRC_LIION_1S`, `SRC_USB_5V`; `TOPO_BUCK`/`BOOST`/`INVERTING`/`LDO`/`LED_DRIVER`) with junction thermal estimation ($T_j$), runtime, and brownout flags; nodal DC solver & protected battery contacts. | Yes (`reaches none`, zero alloc) |
-| `fabrica_rendering` | `source/rendering/` | `mesh_packet.omg`, `kinematics.omg`, `mesh_scene.omg`, `mesh_render.omg`, `pcb_texture.omg`, `primitives.omg`, `math3d.omg` | Binary GPU triangle-mesh PBR contract (`MeshVertex` 40 B, `PartMatrix` 80 B, `MeshUniforms` 320 B), depth-8 cycle-safe parent-child `mat4` kinematics, CPU depth-buffered PBR + ray-mesh picker, live RGBA8 3D PCB surface texture baker (`MAT_PCB_TEXTURED`). | Yes (`reaches none`, zero alloc) |
-| `fabrica_rendering_gpu` | `source/rendering/gpu/` | `mesh_pass.omg`, `mesh_shader.omg` | Native Metal 2-pass renderer over `CathedralOS/Gpu`: Pass 1 `1024×1024` depth shadow map (`render_shadow_pass`), Pass 2 `4× MSAA` Retina resolve (`begin_with_msaa_depth` + `record`), PCF 3×3 soft contact shadows, Display Optics (`IPS`/`AGB`/`DMG`/`OLED`), 2D UI overlay. | Native macOS Metal (`ForeignCodeExecution`) |
+| `fabrica_pcb` | `source/pcb/` | `board.omg`, `packages.omg`, `router.omg`, `interconnect.omg`, `drc.omg`, `connectivity.omg`, `gerber.omg`, `gerber_verify.omg`, `kicad.omg`, `silk_font.omg`, `layouts.omg`, `concert_boards.omg` | 2-layer & 4-layer PCB model (`In1.Cu`/`In2.Cu` `CopperZone` planes), 26 JEDEC/IPC-7351 packages, MST + Lee auto-router, cross-board connector verifier, DRC, connectivity, Gerber X2 / Excellon emitter + self-verifier, KiCad 8 codec, handheld & concert reference PCBs. | Yes (`reaches none`, zero alloc) |
+| `electrical` | `source/electrical/` | `power_tree.omg`, `concert_power.omg`, `dc_solver.omg`, `network.omg`, `contacts.omg` | Multi-rail DC/DC & LDO power tree solver (`SRC_AA_2X`/`4X`, `SRC_LIION_1S`, `SRC_USB_5V`, `SRC_STUDIO_24V`; `TOPO_BUCK`/`BOOST`/`INVERTING`/`LDO`/`LED_DRIVER`) with junction thermal estimation ($T_j$), runtime, brownout flags, and 6-rail isolated studio/OLED power model. | Yes (`reaches none`, zero alloc) |
+| `fabrica_rendering` | `source/rendering/` | `mesh_packet.omg`, `kinematics.omg`, `mesh_scene.omg`, `mesh_render.omg`, `pcb_texture.omg`, `primitives.omg`, `math3d.omg` | Binary GPU PBR contract (`MeshVertex` 40 B, `PartMatrix[128]` 10,240 B, `MeshUniforms` 320 B), depth-8 cycle-safe 128-part parent-child `mat4` kinematics, CPU depth-buffered PBR + ray-mesh picker, `MAT_WOOD_SATIN` procedural wood grain, live RGBA8 3D PCB baker. | Yes (`reaches none`, zero alloc) |
+| `fabrica_rendering_gpu` | `source/rendering/gpu/` | `mesh_pass.omg`, `mesh_shader.omg` | Native Metal 2-pass renderer over `CathedralOS/Gpu`: Pass 1 `1024×1024` shadow map (`render_shadow_pass`, `PartMatrix[128]`), Pass 2 `4× MSAA` Retina resolve, scale-adaptive PCF 3×3 contact shadows, Display Optics (`IPS`/`AGB`/`DMG`/`OLED`), 2D UI overlay. | Native macOS Metal (`ForeignCodeExecution`) |
 | `fabrica_headless` | `source/platform/headless/` | `studio_cli.omg`, `commands.omg`, `devices.omg`, `json.omg`, `png.omg`, `report.omg`, `snapshot.omg`, `verify_outputs.omg` | Library helpers (`png.omg`, `json.omg`, `report.omg`, `snapshot.omg` are `reaches none`) + standalone `fabrica-headless` CLI binary (`studio_build.omg`) for CI inspection, DFM, auto-routing, interconnect, STL/OBJ, PCB textures, and fab-pack verification. | Library: Yes (`reaches none`); CLI binary: Native host |
 | `fabrica_inspector` | `source/distribution/desktop/` | `chrome.omg`, `pcb_view.omg`, `cart_bus_view.omg`, `fit_view.omg`, `trace_view.omg`, `wasm.html.in`, `studio_host.omg` | Reusable workbench UI chrome, 2D PCB viewer, cartridge bus inspector, turning/clamshell fit view, logic waveform analyzer, desktop Metal host scaffold (`studio_host.omg`), and zero-dependency WebGPU / WebGL 2 / Canvas browser template (`wasm.html.in`). | UI views: Yes (`reaches none`); `studio_host.omg`: Native host |
 
@@ -37,14 +37,17 @@ All binary structs in `{fabrica_rendering}/mesh_packet.omg` are naturally 4-byte
 | `32..35` | `8` | `color_rgba` | `u32` | Little-endian RGBA8 (`R \| G<<8 \| B<<16 \| A<<24`); for opaque meshes `A` carries baked vertex AO. |
 | `36..39` | `9` | `meta` | `u32` | Packed `part_id:8 \| (mat_flags:16 << 8) \| (group_id:8 << 24)`. |
 
-Key material flags (`{fabrica_rendering}/primitives.omg`): `MAT_MATTE (1)`, `MAT_METAL (2)`, `MAT_PCB_MASK (4)`, `MAT_COPPER (8)`, `MAT_GLASS (16)`, `MAT_EMISSIVE (32)`, `MAT_SCREEN (64)`, `MAT_CUTAWAY (128)`, `MAT_XRAY (256)`, `MAT_ABS_PLASTIC (512)`, `MAT_GLACIER_SHELL (1024)`, `MAT_RUBBER (2048)`, `MAT_GOLD_ENIG (4096)`, `MAT_EPOXY_IC (8192)`, `MAT_BRUSHED_METAL (16384)`, `MAT_PCB_TEXTURED (32768)`.
+Material flags (`{fabrica_rendering}/primitives.omg`): `MAT_MATTE / MAT_WOOD_SATIN (1)`, `MAT_METAL (2)`, `MAT_PCB_MASK (4)`, `MAT_COPPER (8)`, `MAT_GLASS (16)`, `MAT_EMISSIVE (32)`, `MAT_SCREEN (64)`, `MAT_CUTAWAY (128)`, `MAT_XRAY (256)`, `MAT_ABS_PLASTIC (512)`, `MAT_GLACIER_SHELL (1024)`, `MAT_RUBBER (2048)`, `MAT_GOLD_ENIG (4096)`, `MAT_EPOXY_IC (8192)`, `MAT_BRUSHED_METAL (16384)`, `MAT_PCB_TEXTURED (32768)`. When `MAT_WOOD_SATIN (1u32)` is set without metal/glass/ABS/PCB/IC/rubber bits, Metal, WebGPU, WebGL 2, and CPU shaders evaluate 3D world-space procedural satin wood grain (roughness `0.42`) with a soft clearcoat specular lobe.
 
-### `PartMatrix` — 80 bytes (`20 × u32` = `5 × vec4`, `64 parts = 5,120 bytes`)
+### `PartMatrix[128]` — 80 bytes/part (`MAX_MESH_PARTS = 128` → `10,240 bytes` / `2,560 × u32`)
 
 | Byte Offset | Words | Field | Type | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `0..63` | `0..15` | `model` | `[f32; 16]` | Column-major 4×4 world transform matrix (`col0=0..3, col1=4..7, col2=8..11, col3=12..15`) solved by `{fabrica_rendering}/kinematics.omg::solve_kinematics`. |
+| `0..63` | `0..15` | `model` | `[f32; 16]` | Column-major 4×4 world transform matrix (`col0=0..3, col1=4..7, col2=8..11, col3=12..15`) solved by `{fabrica_rendering}/kinematics.omg::solve_kinematics` (depth ≤ 8, cycle-safe). |
 | `64..79` | `16..19` | `flags_pad` | `[u32; 4]` | `[state_flags, parent_part, 0, 0]` where `state_flags` is a bitmask of `PART_STATE_HIDDEN (1)`, `PART_STATE_EMISSIVE (2)`, `PART_STATE_HIGHLIGHT (4)`, `PART_STATE_TRANSLUCENT (8)`. |
+
+- **Total buffer size**: `MAX_MESH_PARTS = 128`, `PART_MATRIX_WORDS = 20`, `MESH_PARTS_WORDS = ALL_PART_MATRICES_WORDS = 2,560` (`10,240 bytes`).
+- **Backend bindings**: Metal `device const PartMatrix* parts` (`10,240 B`), WebGPU `storage` buffer (`10,240 B`), and **WebGL 2 UBO `vec4 u_parts[640]`** (`128 × 5 vec4 = 640 vec4`, `10,240 B`, indexed as `(part_id & 127u) * 5u`).
 
 ### `MeshUniforms` — 320 bytes (`80 × u32` = `20 × vec4`)
 
@@ -54,16 +57,16 @@ Key material flags (`{fabrica_rendering}/primitives.omg`): `MAT_MATTE (1)`, `MAT
 | `16..79` | `4..19` | `view_proj` | `[f32; 16]` | Column-major perspective View-Projection matrix (NDC Z ∈ `[0, 1]`), optionally sub-rect mapped via `pack_uniforms_subrect`. |
 | `80..95` | `20..23` | `cam_pos` | `[f32; 4]` | `[eye.x, eye.y, eye.z, cutaway_plane]`. |
 | `96..111` | `24..27` | `viewport_wh_flags` | `[f32; 4]` | `[width, height, xray_alpha, explode_factor]`. |
-| `112..127` | `28..31` | `light_dir` | `[f32; 4]` | `[lx, ly, lz, shadow_bias]` (normalized direction toward key light). |
+| `112..127` | `28..31` | `light_dir` | `[f32; 4]` | `[lx, ly, lz, shadow_bias]` (normalized direction toward key light; default bias `0.0025`). |
 | `128..143` | `32..35` | `selected_part_hover_part` | `[u32; 4]` | `[selected_part, hover_part, bg_top_rgb24, bg_bottom_rgb24]`. |
 | `144..159` | `36..39` | `screen_params` | `[f32; 4]` | `[brightness, subpixel_strength, powered (0/1), lcd_aspect]`. |
 | `160..175` | `40..43` | `screen_dims` | `[u32; 4]` | `[screen_w, screen_h, opaque_draw_count, display_profile]` (`DISPLAY_IPS=0`, `DISPLAY_AGB_REFLECTIVE=1`, `DISPLAY_DMG_OLIVE=2`, `DISPLAY_OLED=3`). |
-| `176..239` | `44..59` | `light_vp` | `[f32; 16]` | Column-major orthographic directional shadow-map View-Projection matrix from `build_light_view_proj`. |
+| `176..239` | `44..59` | `light_vp` | `[f32; 16]` | Column-major orthographic directional shadow-map View-Projection matrix from `build_light_view_proj(bounds, key_dir)`. |
 | `240..319` | `60..79` | `reserved` | `[u32; 20]` | `reserved[0] = translucent_draw_count`, `reserved[1..19] = 0`. |
 
 ### `source/distribution/desktop/wasm.html.in` Export Contract
 
-`wasm.html.in` auto-detects the Wave 1C Mesh GPU path when `gpu_set_active`, `mesh_uniforms_ptr`, `mesh_parts_ptr`, `mesh_verts_ptr`, and `mesh_indices_ptr` are exported, running **WebGPU** (with 4× MSAA + 1024×1024 PCF shadows + 3D PCB texture) with automatic fallback to **WebGL 2** and **Canvas 2D software**.
+`wasm.html.in` auto-detects the Mesh GPU path when `gpu_set_active`, `mesh_uniforms_ptr`, `mesh_parts_ptr`, `mesh_verts_ptr`, and `mesh_indices_ptr` are exported, running **WebGPU** (4× MSAA + 1024×1024 PCF shadows + 3D PCB texture) with automatic fallback to **WebGL 2** (`vec4 u_parts[640]` UBO) and **Canvas 2D software**.
 
 | Wasm Export | Signature | Role |
 | :--- | :--- | :--- |
@@ -72,7 +75,7 @@ Key material flags (`{fabrica_rendering}/primitives.omg`): `MAT_MATTE (1)`, `MAT
 | `button`, `motion`, `cancel`, `scroll`, `key` | `(state, ...)` | Pointer, drag, wheel, and keyboard routing. |
 | `gpu_set_active` | `(state, active: u32)` | Enables/disables GPU pass (switches `paint` between alpha-0 overlay and CPU rasterizer). |
 | `mesh_uniforms_ptr` | `(state) -> u32` | Pointer to 320-byte `MeshUniforms` (`magic == 0x464D5348` when 3D view is active). |
-| `mesh_parts_ptr` | `(state) -> u32` | Pointer to 5,120-byte `[PartMatrix; 64]` buffer updated every frame. |
+| `mesh_parts_ptr` | `(state) -> u32` | Pointer to 10,240-byte `[PartMatrix; 128]` (`2,560 × u32`) buffer updated every frame. |
 | `mesh_verts_ptr`, `mesh_verts_count` | `(state) -> u32` | Pointer to `[MeshVertex]` (`count * 40` bytes) and vertex count. |
 | `mesh_indices_ptr`, `mesh_opaque_count`, `mesh_xray_count`, `mesh_trans_count` | `(state) -> u32` | Pointer to concatenated `[opaque \| xray \| trans]` `u32` indices and per-bucket index counts. |
 | `mesh_generation` | `(state) -> u32` | Monotonic generation counter; bump only when static vertex/index buffers change. |
@@ -82,11 +85,44 @@ Key material flags (`{fabrica_rendering}/primitives.omg`): `MAT_MATTE (1)`, `MAT
 
 ---
 
-## 3. End-to-End Consumer Recipes
+## 3. Large-Scale Structural CAD, CoG/Anti-Tipping Statics & Scale-Adaptive Shadows
+
+With `MAX_MESH_PARTS = 128` (supporting e.g. 88 individually articulated keys + pedals + tilting panoramic monitor + multi-part cabinet & steel stand in one GPU packet), Fabrica scales cleanly from palm-sized handhelds to meter-scale studio furniture:
+
+- **Parametric Structural & Concert CAD (`{geometry}/structural.omg`)**: Zero-alloc watertight 2-manifold solid generators in integer micrometres (`1 cm = 10,000 um`), emitting directly into `loft::LoftVertex` / `u32` pools:
+  - **DIN 8996 88-Key Piano**: Exact layout helpers (`PIANO_88_SPAN_UM = 1,227,200`, `piano_key_is_black`, `piano_key_white_shape`, `piano_key_center_x_um`), `append_piano_white_key` (full/left/right/double-notched L/T profiles with 0.8 mm 45° top chamfer), and `append_piano_black_key` (12.6 → 10.6 mm crown taper with 12° sloped front playing ramp).
+  - **Heavy Stand & Articulation Hardware**: `append_hollow_rect_tube` (hollow structural steel box section with inner bore and mitered annular end rims along `AXIS_X/Y/Z`), `append_cnc_trunnion_yoke` (billet tombstone yoke arm with cylindrical through-bore, hardened steel through-axle, retaining collar, and 12-flute friction-locking handwheel), and `append_concert_pedal` (8-station lofted, swan-neck arched brass pedal lever).
+- **3D Center-of-Mass, Anti-Tipping & Hinge-Torque Statics (`{geometry}/statics.omg`)**:
+  - Models heavy standing assemblies (`MassBody { mass_g, x_mm, y_mm, z_mm, tilt_group }`) with rigid tilting sub-assemblies (`tilt_group == 1` rotated about `TiltPivot { x_mm, y_mm, z_mm, incline_rad }`) over a floor footprint (`SupportBounds`).
+  - `analyze_stability` computes a single-pose `StabilityReport` (`total_mass_g`, `cog_x/y/z_mm`, 4-side support margins, front/back overturning safety factors `tip_sf_front`/`tip_sf_back`, signed `hinge_torque_mnm` in mN·m, `cog_inside_support`, and `ul_tip_pass` requiring both front/back SF ≥ 2.0 per UL-1678 / IEC-62368).
+  - `sweep_tilt_stability` evaluates `steps + 1` evenly spaced angles across `[0, max_incline_rad]`, returning worst-case margins, minimum safety factors, tightest-point CoG, and peak-magnitude hinge torque.
+- **Concert Reference PCBs & Isolated Studio Power (`concert_boards.omg`, `concert_power.omg`)**:
+  - `{fabrica_pcb}/concert_boards.omg` provides three DRC-clean, JLCPCB-ready boards — `piano_dsp_mainboard()` (4L 220×120 mm mixed-signal DSP/DAC/XLR with 5 mm split digital/analog plane moat), `keyscan_optical_bank()` (2L 306×45 mm daisy-chainable 22-key optical/Hall strip, 4× span 1,224 mm), and `tv_panorama_mainboard()` (4L 240×130 mm 8-lane eDP T-Con + CathedralOS SoM carrier) — plus verified cross-board links `piano_to_keyscan_link()` and `piano_to_tv_midi_link()`.
+  - `{electrical}/concert_power.omg` defines `SRC_STUDIO_24V` (24 V / 120 W / 150 mΩ DC PSU) and `concert_piano_tv_power_model` / `concert_piano_tv_power_tree(brightness_pct, active_voices, som_enabled)` solving 6 isolated domains (`+12 V` LDO, `-12 V` inverting, `+5 V`/`+3.3 V`/`+1.2 V` bucks, `+24 V` Class-D/OLED bus) across 12 thermal loads.
+- **Scale-Adaptive Shadows (Metal, WebGPU, WebGL 2)**:
+  - `build_light_view_proj(bounds, key_dir)` fits the orthographic shadow frustum to `1.35 ×` the scene bounding-sphere radius, so the same 1024×1024 depth map covers 8 cm handhelds or 140 cm studio stands without tuning.
+  - Every GPU backend (`mesh_shader.omg` and `wasm.html.in`) extracts `world_span = 2.0 / max(length(light_vp.col0.xyz), 1e-4)` directly from `light_vp` and applies a scale-adaptive normal receiver offset `n_off = clamp(world_span * 0.0014, 0.012, 0.25)` alongside slope-scaled depth bias over the 3×3 PCF kernel — eliminating peter-panning at handheld scale and shadow acne at furniture scale.
+
+```omega
+use {geometry}/structural.omg as st;
+use {geometry}/statics.omg as stat;
+
+// Emit a notched DIN 8996 C4 white key + CNC trunnion pivot yoke into a LoftVertex pool.
+let ok_k: bool8 = |st|::append_piano_white_key(|st|::piano_key_center_x_um(39u32), 0, 0, |st|::piano_key_white_shape(39u32), @mutable verts[..], @mutable idx[..], @mutable cur);
+let ok_y: bool8 = |st|::append_cnc_trunnion_yoke(-600000, 120000, 920000, 24000, 56000, 90000, 10000, @mutable verts[..], @mutable idx[..], @mutable cur);
+
+// Sweep tilting panoramic monitor from 0 to 25 deg (0.436 rad) under a 100 N horizontal tip test at 1.1 m height.
+let piv: |stat|::TiltPivot = |stat|::TiltPivot { x_mm: 0.0f32, y_mm: 920.0f32, z_mm: -120.0f32, incline_rad: 0.0f32 };
+let foot: |stat|::SupportBounds = |stat|::SupportBounds { min_x_mm: -660.0f32, max_x_mm: 660.0f32, min_z_mm: -340.0f32, max_z_mm: 280.0f32 };
+let rep: |stat|::StabilityReport = |stat|::sweep_tilt_stability(@bodies[..], piv, 0.436f32, 16u32, foot, 100.0f32, 1100.0f32);
+// Check: rep.ul_tip_pass && rep.cog_inside_support && rep.tip_sf_front >= 2.0f32 && rep.tip_sf_back >= 2.0f32
+```
+
+---
+
+## 4. End-to-End Consumer Recipes
 
 ### Recipe 1: Sculpted Multi-Cutout Shell + Folding Barrel Hinge + DFM & 3D Export
-
-Use `profiles.omg`, `loft.omg`, `hinge.omg`, `normals.omg`, `dfm_print.omg`, and `plate_3mf.omg` / `stl.omg` / `obj.omg`:
 
 ```omega
 use {geometry}/profiles.omg;
@@ -94,9 +130,7 @@ use {geometry}/loft.omg;
 use {geometry}/hinge.omg;
 use {geometry}/normals.omg;
 use {geometry}/dfm_print.omg as dfm;
-use {fabrica_manufacturing}/plate_3mf.omg;
 use {fabrica_manufacturing}/stl.omg;
-use {fabrica_manufacturing}/obj.omg;
 
 // 1. Author a folding AGS-101 base shell contour (82.0 x 84.6 mm) with multi-cutout top face.
 let rings: [|loft|::Ring2D; 4] = [
@@ -114,15 +148,13 @@ mutable idx: [u32; 12288];
 mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
 let ok_shell: bool8 = |loft|::append_lofted_shell_multi_cutout(@rings[..], true, @cuts[..], @mutable verts[..], @mutable idx[..], @mutable cur);
 
-// 2. Attach mating barrel-hinge knuckles (even knuckles on base, odd on lid) + heat-set bosses.
+// 2. Attach mating barrel-hinge knuckles + recompute crease-aware smooth normals.
 let ok_hinge: bool8 = |hinge|::append_barrel_hinge_knuckles(0, 42300, 11500, 68000, 4200, 1800, 5u32, false, 300, 20u32, @mutable verts[..], @mutable idx[..], @mutable cur);
 |normals|::recompute_smooth_normals(@mutable verts[..], cur.vcount, @idx[..], cur.icount, 0.743f32);
 
-// 3. Verify printability under FDM (1.2 mm wall, 45 deg overhang) & SLA (0.8 mm wall) rules.
+// 3. Verify printability under FDM (1.2 mm wall, 45 deg overhang) & SLA (0.8 mm wall) rules, then export STL.
 let rep_fdm: |dfm|::PrintDfmReport = |dfm|::check_print_dfm(@verts[..], cur.vcount, @idx[..], cur.icount, |dfm|::fdm_rules());
 let rep_sla: |dfm|::PrintDfmReport = |dfm|::check_print_dfm(@verts[..], cur.vcount, @idx[..], cur.icount, |dfm|::sla_rules());
-
-// 4. Export verified binary STL, Wavefront OBJ, or auto-nested multi-part 3MF build plate.
 mutable stl_out: [u8; 262144];
 let stl_len: u64 = |stl|::write_binary_stl(@verts[..], cur.vcount, @idx[..], cur.icount, "AGS-101 Base Shell (mm)", @mutable stl_out[..]);
 let stl_ok: bool8 = |stl|::verify_binary_stl(@stl_out[..stl_len]);
@@ -130,56 +162,52 @@ let stl_ok: bool8 = |stl|::verify_binary_stl(@stl_out[..stl_len]);
 
 ### Recipe 2: 4-Layer Auto-Routed PCB + Cross-Board Interconnect + 13-File JLCPCB Fab-Pack
 
-Use `board.omg`, `packages.omg`, `router.omg`, `interconnect.omg`, `gerber_verify.omg`, and `fab_pack.omg`:
-
 ```omega
 use {fabrica_pcb}/board.omg as pcb;
-use {fabrica_pcb}/packages.omg as pkg;
 use {fabrica_pcb}/router.omg;
 use {fabrica_pcb}/interconnect.omg as ic;
 use {fabrica_pcb}/gerber.omg;
 use {fabrica_pcb}/gerber_verify.omg as gv;
 use {fabrica_pcb}/layouts.omg;
+use {fabrica_pcb}/concert_boards.omg as cb;
 use {fabrica_manufacturing}/fab_pack.omg;
 
 // 1. Build a 4-layer board (`layer_count = 4`, inner GND/PWR CopperZones) & auto-route all nets.
 mutable sp_board: |pcb|::Board = |layouts|::ags_sp_unrouted_pcb();
 let r_rep: |router|::RouteReport = |router|::route_board(@mutable sp_board, |router|::default_route_config());
-// r_rep.all_connected && r_rep.drc_clean == true
 
-// 2. Verify cross-board mating (e.g. Mainboard J2 <-> Cartridge EDGE1 voltage & net alignment).
-let hh: |pcb|::Board = |layouts|::handheld_pcb();
-let cart: |pcb|::Board = |layouts|::cartridge_pcb(|layouts|::CART_SAVE_FLASH128, true);
-let link: |ic|::BoardLink = |ic|::agb_cartridge_link();
-let ic_rep: |ic|::InterconnectReport = |ic|::verify_board_link(@hh, @cart, @link);
+// 2. Verify cross-board mating (e.g. Piano DSP J7 <-> Keyscan J_IN, or Mainboard J2 <-> Cartridge EDGE1).
+let dsp: |pcb|::Board = |cb|::piano_dsp_mainboard();
+let ks: |pcb|::Board = |cb|::keyscan_optical_bank();
+let link: |ic|::BoardLink = |cb|::piano_to_keyscan_link();
+let ic_rep: |ic|::InterconnectReport = |ic|::verify_board_link(@dsp, @ks, @link);
 
 // 3. Audit RS-274X Gerber X2 + Excellon drill output and stream 13-file 4-layer JLCPCB ZIP.
 mutable gbr_buf: [u8; 65536];
 let n_top: u64 = |gerber|::emit_gerber_top(@sp_board, @mutable gbr_buf[..]);
 let audit_top: |gv|::GerberAudit = |gv|::verify_gerber(@gbr_buf[..n_top]);
-
 mutable zip_buf: [u8; 524288];
 let zip_len: u64 = |fab_pack|::write_gerber_zip(@sp_board, @mutable zip_buf[..]); // 13 files for 4L, 11 for 2L
 ```
 
 ### Recipe 3: Multi-Rail Power & Thermal Simulation
 
-Use `{electrical}/power_tree.omg` (includes built-in presets `dmg01_power_tree`, `agb001_power_tree`, `ags101_power_tree`, or build custom trees with `empty_power_tree`, `add_rail`, `add_load`):
+Use `{electrical}/power_tree.omg` (`dmg01_power_tree`, `agb001_power_tree`, `ags101_power_tree`) or `{electrical}/concert_power.omg` (`concert_piano_tv_power_tree`):
 
 ```omega
 use {electrical}/power_tree.omg as pt;
+use {electrical}/concert_power.omg as cp;
 
-// Evaluate a 1S Li-Ion folding handheld (AGS-101: 3.3V Buck, 1.8V LDO, 12V LED Backlight Boost)
-// at 80% battery SoC and 25.0 C ambient (250 deci-degC).
-let tree: |pt|::PowerTree = |pt|::ags101_power_tree(80u32, true, true);
-let rep: |pt|::PowerTreeReport = |pt|::solve_power_tree(@tree, 250);
-// Check: rep.all_rails_ok, rep.thermal_ok, rep.max_tj_dc (<= 850 = 85.0 C),
-//        rep.runtime_min, rep.total_power_mw, rep.brownout
+// 1S Li-Ion handheld (AGS-101 at 3.85 V, brightness level 2, USB charging off)
+let hh_tree: |pt|::PowerTree = |pt|::ags101_power_tree(3850, 2u32, false);
+let hh_rep: |pt|::PowerTreeReport = |pt|::solve_power_tree(@hh_tree);
+
+// 24V/120W 6-rail concert piano + panoramic OLED TV (80% brightness, 32 active voices, CathedralOS SoM active)
+let cp_rep: |pt|::PowerTreeReport = |cp|::concert_piano_tv_power_tree(80u32, 32u32, true);
+// Check: rep.all_rails_ok, rep.thermal_ok, rep.max_tj_dc, rep.total_power_mw, rep.brownout
 ```
 
-### Recipe 4: Parent-Child `mat4` Kinematics + 3D Textured PCB + Shadows + 4× MSAA + Display Optics
-
-Use `kinematics.omg`, `pcb_texture.omg`, `mesh_packet.omg`, `mesh_scene.omg`, `mesh_render.omg`, and (on native macOS) `mesh_pass.omg`:
+### Recipe 4: 128-Part Parent-Child `mat4` Kinematics + 3D Textured PCB + Shadows + 4× MSAA
 
 ```omega
 use {fabrica_rendering}/mesh_packet.omg as mp;
@@ -187,17 +215,16 @@ use {fabrica_rendering}/mesh_scene.omg as ms;
 use {fabrica_rendering}/pcb_texture.omg as pcb_tex;
 use {fabrica_rendering_gpu}/mesh_pass.omg;
 
-// 1. Configure folding clamshell parent-child hierarchy:
-//    Screen (part 4) & Lid Bezel (part 3) are children of Lid Shell (part 2) pivoting at hinge axis Y=4.23, Z=1.15.
+// 1. Configure articulated parent-child hierarchy (up to 128 parts, cycle-safe depth <= 8):
 |ms|::set_part_parent(@mutable scene, 3u32, 2u8);
 |ms|::set_part_parent(@mutable scene, 4u32, 2u8);
 |ms|::set_part_pose(@mutable scene, 2u32, 0.0, 0.0, 0.0, 0.0, 4.23, 1.15, lid_angle_rad, 0.0, 0.0, 0u32);
-|ms|::set_display_profile(@mutable scene, |mp|::DISPLAY_IPS); // or DISPLAY_DMG_OLIVE / DISPLAY_AGB_REFLECTIVE / DISPLAY_OLED
+|ms|::set_display_profile(@mutable scene, |mp|::DISPLAY_OLED); // DISPLAY_IPS / DISPLAY_AGB_REFLECTIVE / DISPLAY_DMG_OLIVE / DISPLAY_OLED
 |ms|::set_shadows_enabled(@mutable scene, true);
 |ms|::set_has_pcb_texture(@mutable scene, true);
-|ms|::resolve_kinematics(@mutable scene); // populates scene.part_mats[0..64]
+|ms|::resolve_kinematics(@mutable scene); // populates scene.part_mats[0..128] (10,240 bytes)
 
-// 2. Bake live 512x256 RGBA8 3D PCB texture whenever net_high_mask changes (assign MAT_PCB_TEXTURED to PCB surface quads).
+// 2. Bake live 512x256 RGBA8 3D PCB texture whenever net_high_mask changes (MAT_PCB_TEXTURED).
 _ = |pcb_tex|::bake_pcb_texture(@board, true, net_high_mask, @mutable pcb_rgba[..], 512u32, 256u32);
 _ = |mesh_pass|::update_pcb_rgba(@mutable renderer, @device, @pcb_rgba[..], 512u32, 256u32);
 
@@ -212,28 +239,23 @@ _ = |gpu_pres|::present(@mutable pass);
 
 ### Recipe 5: Headless CLI Verification Workflow (`fabrica-headless`)
 
-Build the pure-Omega headless CLI with `make fabrica-headless` (outputs `build/fabrica-headless`) or run the complete CI verification suite with `make test-headless`:
+Build with `make fabrica-headless` (`build/fabrica-headless`) or run the CI verification suite with `make test-headless`:
 
 ```sh
-# 1. Structured JSON device inspection (PCB, DRC, connectivity, DC solver, power, fit, assembly)
 build/fabrica-headless inspect flashlight > build/headless_out/flashlight.json
-build/fabrica-headless inspect handheld   > build/headless_out/handheld.json
-
-# 2. 3D print DFM checks (FDM + SLA wall, overhang, bed fit, manifold, volume_mm3)
-build/fabrica-headless dfm-check flashlight
-build/fabrica-headless dfm-check handheld
 build/fabrica-headless dfm-check ags_sp
-
-# 3. 4-layer auto-routing + DRC + connectivity + KiCad 8 export
 build/fabrica-headless auto-route ags_sp build/headless_out/ags_sp_routed.kicad_pcb
 build/fabrica-headless kicad-check build/headless_out/ags_sp_routed.kicad_pcb
-
-# 4. Cross-board 32-pin interconnect check (handheld <-> cartridge)
 build/fabrica-headless interconnect-check
-
-# 5. Verified binary STL, Wavefront OBJ, 3D PCB texture PNGs, and 2L (11-file) / 4L (13-file) JLCPCB ZIPs
 build/fabrica-headless stl flashlight build/headless_out/flashlight.stl
-build/fabrica-headless obj handheld   build/headless_out/handheld.obj
 build/fabrica-headless pcb-tex ags_sp build/headless_out/ags_sp_pcb_tex.png
 build/fabrica-headless fab-pack ags_sp build/headless_out/ags_sp_gerbers.zip
 ```
+
+---
+
+## 5. Architectural Note: OS & Display-Sink Integration (`MAT_SCREEN`)
+
+`Fabrica` deliberately never imports or couples to any CPU/OS emulator (`CathedralOS/OsEmu`, `CathedralOS/Atlantis`, etc.). Instead, it exposes a **display-sink contract**: any mesh quad tagged with `MAT_SCREEN (64)` and `[0, 1]` UVs receives live pixels via `MeshScene::set_screen_state(w, h, powered, brightness, subpixel)` + `set_display_profile(DISPLAY_OLED | DISPLAY_IPS | ...)` and host framebuffer upload (`mesh_pass::update_lcd_rgba` for RGBA8 scanout, `mesh_pass::update_lcd_bgr555` / `gpu_screen_ptr` for BGR555).
+
+External workbench hosts compose both sides with strict one-way dependencies (`Host -> Fabrica` and `Host -> OsEmu`): for example, a concert piano + panoramic monitor host can run `CathedralOS` inside `CathedralOS/OsEmu`, read the guest's UEFI GOP linear framebuffer scanout each frame, and upload/pack it directly into the tilting monitor's `MAT_SCREEN` surface (`DISPLAY_OLED`) while routing host keyboard/MIDI/pointer events back into the guest — keeping `Fabrica` pure, deterministic, and `wasm32_freestanding`-clean.
