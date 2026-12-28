@@ -1,0 +1,1152 @@
+// Sony PlayStation 1 GPU (IC203: CXD8561BQ) Hardware Model.
+//
+// Implements:
+//   - GP0 (0x1F80_1810) command FIFO:
+//       * 0x00 NOP, 0x01 Clear Texture Cache
+//       * 0x02 Fill Rectangle in VRAM
+//       * 0x20 / 0x22 Monochrome Triangle, 0x28 / 0x2A Monochrome Quad
+//       * 0x30 / 0x32 Gouraud-Shaded Triangle, 0x38 / 0x3A Gouraud-Shaded Quad
+//       * 0xA0 CPU -> VRAM rectangle blit, 0xC0 VRAM -> CPU rectangle readback
+//       * 0xE1 Draw Mode, 0xE2 Texture Window, 0xE3 Draw Area Top-Left,
+//         0xE4 Draw Area Bottom-Right, 0xE5 Draw Offset, 0xE6 Mask Bit
+//   - GP1 (0x1F80_1814) display control:
+//       * 0x00 Reset, 0x01 Reset FIFO, 0x02 Ack IRQ, 0x03 Display Enable,
+//         0x04 DMA Direction, 0x05 Display VRAM Start, 0x06 H-Range,
+//         0x07 V-Range, 0x08 Display Mode
+//   - GPUSTAT status word + GPUREAD streaming readback.
+//   - Caller-backed 16-bit BGR555 VRAM (default 1024x512 = 1 MiB, or compact stride).
+
+public const VRAM_DEFAULT_WIDTH: u32 = 1_024u32;
+public const VRAM_DEFAULT_HEIGHT: u32 = 512u32;
+
+public data GpuTransferMode [copy] {
+    case Command;
+    case CpuToVram;
+    case VramToCpu;
+}
+
+public data GpuState [copy] {
+    vram_stride: u32;
+    vram_height: u32;
+    // GP0 packet assembly buffer (max 12 words per primitive).
+    fifo_words: [u32; 16];
+    fifo_count: u32;
+    fifo_expected: u32;
+    active_opcode: u8;
+    transfer_mode: GpuTransferMode;
+    // Active CPU<->VRAM rectangle transfer cursors.
+    blit_x: u32;
+    blit_y: u32;
+    blit_w: u32;
+    blit_h: u32;
+    blit_cur_x: u32;
+    blit_cur_y: u32;
+    // Drawing environment registers (GP0 0xE1..0xE6).
+    draw_mode: u32;
+    tex_window: u32;
+    draw_area_x1: u32;
+    draw_area_y1: u32;
+    draw_area_x2: u32;
+    draw_area_y2: u32;
+    draw_offset_x: i32;
+    draw_offset_y: i32;
+    mask_bit_setting: u32;
+    // Display control registers (GP1 0x00..0x08).
+    display_disabled: bool8;
+    dma_direction: u32;
+    display_vram_x: u32;
+    display_vram_y: u32;
+    display_horiz_range: u32;
+    display_vert_range: u32;
+    display_mode: u32;
+    gpu_irq_pending: bool8;
+    gpu_read_latch: u32;
+    // Telemetry counters.
+    gp0_commands_executed: u64;
+    polygons_rasterized: u64;
+    pixels_written: u64;
+}
+
+public machine create_gpu_state(
+    vram_stride: u32,
+    vram_height: u32
+) -> GpuState
+    reaches none
+{
+    let safe_stride: u32 = match vram_stride == 0u32 {
+        true -> VRAM_DEFAULT_WIDTH,
+        false -> vram_stride
+    };
+    let safe_height: u32 = match vram_height == 0u32 {
+        true -> VRAM_DEFAULT_HEIGHT,
+        false -> vram_height
+    };
+    GpuState {
+        vram_stride: safe_stride,
+        vram_height: safe_height,
+        fifo_count: 0u32,
+        fifo_expected: 0u32,
+        active_opcode: 0u8,
+        transfer_mode: GpuTransferMode::Command,
+        blit_x: 0u32,
+        blit_y: 0u32,
+        blit_w: 0u32,
+        blit_h: 0u32,
+        blit_cur_x: 0u32,
+        blit_cur_y: 0u32,
+        draw_mode: 0u32,
+        tex_window: 0u32,
+        draw_area_x1: 0u32,
+        draw_area_y1: 0u32,
+        draw_area_x2: 319u32,
+        draw_area_y2: 239u32,
+        draw_offset_x: 0i32,
+        draw_offset_y: 0i32,
+        mask_bit_setting: 0u32,
+        display_disabled: true,
+        dma_direction: 0u32,
+        display_vram_x: 0u32,
+        display_vram_y: 0u32,
+        display_horiz_range: 0x0C60_0260u32,
+        display_vert_range: 0x0040_0010u32,
+        display_mode: 0u32,
+        gpu_irq_pending: false,
+        gpu_read_latch: 0u32,
+        gp0_commands_executed: 0u64,
+        polygons_rasterized: 0u64,
+        pixels_written: 0u64,
+        ..
+    }
+}
+
+public machine rgb888_to_bgr555(
+    red: u32,
+    green: u32,
+    blue: u32
+) -> u16
+    reaches none
+{
+    let r5: u32 = (red >>% 3u32) & 0x1Fu32;
+    let g5: u32 = (green >>% 3u32) & 0x1Fu32;
+    let b5: u32 = (blue >>% 3u32) & 0x1Fu32;
+    ((r5 | (g5 <<% 5u32) | (b5 <<% 10u32)) & 0x7FFFu32) as u16
+}
+
+public machine unpack_ps1_color_r(
+    color_word: u32
+) -> u32
+    reaches none
+{
+    color_word & 0xFFu32
+}
+
+public machine unpack_ps1_color_g(
+    color_word: u32
+) -> u32
+    reaches none
+{
+    (color_word >>% 8u32) & 0xFFu32
+}
+
+public machine unpack_ps1_color_b(
+    color_word: u32
+) -> u32
+    reaches none
+{
+    (color_word >>% 16u32) & 0xFFu32
+}
+
+machine sign_extend_11(
+    raw_bits: u32
+) -> i32
+    reaches none
+{
+    let masked: u32 = raw_bits & 0x7FFu32;
+    let positive: i32 = masked as i32;
+    transition masked >= 1_024u32 {
+        true -> positive -% 2_048i32,
+        false -> positive
+    }
+}
+
+public machine vram_write_pixel(
+    gpu: @mutable GpuState,
+    vram: @mutable [u16],
+    pixel_x: u32,
+    pixel_y: u32,
+    bgr555: u16
+)
+    reaches none
+{
+    let in_bounds: bool8 = (pixel_x < gpu.vram_stride) && (pixel_y < gpu.vram_height);
+    transition in_bounds {
+        false -> {},
+        true -> commit_pixel(gpu, vram, ((pixel_y as u64) *% (gpu.vram_stride as u64)) +% (pixel_x as u64), bgr555)
+    }
+
+    machine commit_pixel(
+        gpu: @mutable GpuState,
+        vram: @mutable [u16],
+        vram_index: u64,
+        bgr555: u16
+    )
+        reaches none
+    {
+        transition vram_index < vram.length {
+            false -> {},
+            true -> store_pixel(gpu, vram, vram_index, bgr555)
+        }
+    }
+
+    machine store_pixel(
+        gpu: @mutable GpuState,
+        vram: @mutable [u16],
+        vram_index: u64,
+        bgr555: u16
+    )
+        requires vram_index < vram.length
+        reaches none
+    {
+        vram[vram_index] = bgr555;
+        gpu.pixels_written = gpu.pixels_written +% 1u64;
+    }
+}
+
+public machine vram_read_pixel(
+    gpu: @GpuState,
+    vram: @[u16],
+    pixel_x: u32,
+    pixel_y: u32
+) -> u16
+    reaches none
+{
+    let in_bounds: bool8 = (pixel_x < gpu.vram_stride) && (pixel_y < gpu.vram_height);
+    transition in_bounds {
+        false -> 0u16,
+        true -> fetch_pixel(vram, ((pixel_y as u64) *% (gpu.vram_stride as u64)) +% (pixel_x as u64))
+    }
+
+    machine fetch_pixel(
+        vram: @[u16],
+        vram_index: u64
+    ) -> u16
+        reaches none
+    {
+        transition vram_index < vram.length {
+            false -> 0u16,
+            true -> load_pixel(vram, vram_index)
+        }
+    }
+
+    machine load_pixel(
+        vram: @[u16],
+        vram_index: u64
+    ) -> u16
+        requires vram_index < vram.length
+        reaches none
+    {
+        vram[vram_index]
+    }
+}
+
+// Compute GPUSTAT (0x1F80_1814 read) reflecting display mode, ready bits, DMA dir, and IRQ.
+public machine gpu_read_stat(
+    gpu: @GpuState
+) -> u32
+    reaches none
+{
+    let disp_dis_bit: u32 = match gpu.display_disabled {
+        true -> 0x0080_0000u32,
+        false -> 0u32
+    };
+    let irq_bit: u32 = match gpu.gpu_irq_pending {
+        true -> 0x0100_0000u32,
+        false -> 0u32
+    };
+    let vram_ready_bit: u32 = match gpu.transfer_mode {
+        GpuTransferMode::VramToCpu -> 0x0800_0000u32,
+        _ -> 0u32
+    };
+    let dma_dir_bits: u32 = (gpu.dma_direction & 3u32) <<% 29u32;
+    let mode_bits: u32 = ((gpu.display_mode & 0x3Fu32) <<% 17u32) | ((gpu.display_mode & 0x40u32) <<% 10u32);
+    // Bits 26 (ready for cmd), 28 (ready for DMA block), 25 (DMA data request) always ready when idle.
+    let ready_bits: u32 = 0x1600_0000u32;
+    (gpu.draw_mode & 0x7FFu32) | mode_bits | disp_dis_bit | irq_bit | ready_bits | vram_ready_bit | dma_dir_bits
+}
+
+public machine gpu_read_data(
+    gpu: @mutable GpuState,
+    vram: @[u16]
+) -> u32
+    reaches none
+{
+    transition gpu.transfer_mode {
+        GpuTransferMode::VramToCpu -> read_vram_word(gpu, vram),
+        _ -> gpu.gpu_read_latch
+    }
+
+    machine read_vram_word(
+        gpu: @mutable GpuState,
+        vram: @[u16]
+    ) -> u32
+        reaches none
+    {
+        let low_pixel: u16 = pop_vram_pixel(gpu, vram);
+        let high_pixel: u16 = pop_vram_pixel(gpu, vram);
+        let word: u32 = (low_pixel as u32) | ((high_pixel as u32) <<% 16u32);
+        gpu.gpu_read_latch = word;
+        word
+    }
+
+    machine pop_vram_pixel(
+        gpu: @mutable GpuState,
+        vram: @[u16]
+    ) -> u16
+        reaches none
+    {
+        transition gpu.transfer_mode {
+            GpuTransferMode::VramToCpu -> advance_vram_read(gpu, vram),
+            _ -> 0u16
+        }
+    }
+
+    machine advance_vram_read(
+        gpu: @mutable GpuState,
+        vram: @[u16]
+    ) -> u16
+        reaches none
+    {
+        let pixel: u16 = vram_read_pixel(gpu, vram, gpu.blit_x +% gpu.blit_cur_x, gpu.blit_y +% gpu.blit_cur_y);
+        gpu.blit_cur_x = gpu.blit_cur_x +% 1u32;
+        match gpu.blit_cur_x >= gpu.blit_w {
+            true -> {
+                gpu.blit_cur_x = 0u32;
+                gpu.blit_cur_y = gpu.blit_cur_y +% 1u32;
+                match gpu.blit_cur_y >= gpu.blit_h {
+                    true -> {
+                        gpu.transfer_mode = GpuTransferMode::Command;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        pixel
+    }
+}
+
+public machine gpu_write_gp1(
+    gpu: @mutable GpuState,
+    command_word: u32
+)
+    reaches none
+{
+    let opcode: u32 = (command_word >>% 24u32) & 0x3Fu32;
+    let parameter: u32 = command_word & 0x00FF_FFFFu32;
+    transition opcode {
+        0x00u32 -> reset_gpu(gpu),
+        0x01u32 -> reset_fifo(gpu),
+        0x02u32 -> ack_irq(gpu),
+        0x03u32 -> set_display_enable(gpu, parameter),
+        0x04u32 -> set_dma_dir(gpu, parameter),
+        0x05u32 -> set_display_start(gpu, parameter),
+        0x06u32 -> set_horiz_range(gpu, parameter),
+        0x07u32 -> set_vert_range(gpu, parameter),
+        0x08u32 -> set_display_mode(gpu, parameter),
+        _ -> {}
+    }
+
+    machine reset_gpu(
+        gpu: @mutable GpuState
+    )
+        reaches none
+    {
+        let stride: u32 = gpu.vram_stride;
+        let height: u32 = gpu.vram_height;
+        $gpu = create_gpu_state(stride, height);
+    }
+
+    machine reset_fifo(
+        gpu: @mutable GpuState
+    )
+        reaches none
+    {
+        gpu.fifo_count = 0u32;
+        gpu.fifo_expected = 0u32;
+        gpu.transfer_mode = GpuTransferMode::Command;
+    }
+
+    machine ack_irq(
+        gpu: @mutable GpuState
+    )
+        reaches none
+    {
+        gpu.gpu_irq_pending = false;
+    }
+
+    machine set_display_enable(
+        gpu: @mutable GpuState,
+        parameter: u32
+    )
+        reaches none
+    {
+        gpu.display_disabled = (parameter & 1u32) != 0u32;
+    }
+
+    machine set_dma_dir(
+        gpu: @mutable GpuState,
+        parameter: u32
+    )
+        reaches none
+    {
+        gpu.dma_direction = parameter & 3u32;
+    }
+
+    machine set_display_start(
+        gpu: @mutable GpuState,
+        parameter: u32
+    )
+        reaches none
+    {
+        gpu.display_vram_x = parameter & 0x3FEu32;
+        gpu.display_vram_y = (parameter >>% 10u32) & 0x1FFu32;
+    }
+
+    machine set_horiz_range(
+        gpu: @mutable GpuState,
+        parameter: u32
+    )
+        reaches none
+    {
+        gpu.display_horiz_range = parameter;
+    }
+
+    machine set_vert_range(
+        gpu: @mutable GpuState,
+        parameter: u32
+    )
+        reaches none
+    {
+        gpu.display_vert_range = parameter;
+    }
+
+    machine set_display_mode(
+        gpu: @mutable GpuState,
+        parameter: u32
+    )
+        reaches none
+    {
+        gpu.display_mode = parameter & 0xFFu32;
+    }
+}
+
+machine gp0_command_length(
+    opcode: u8
+) -> u32
+    reaches none
+{
+    transition opcode {
+        0x02u8 -> 3u32,
+        0x20u8 -> 4u32,
+        0x22u8 -> 4u32,
+        0x28u8 -> 5u32,
+        0x2Au8 -> 5u32,
+        0x30u8 -> 6u32,
+        0x32u8 -> 6u32,
+        0x38u8 -> 8u32,
+        0x3Au8 -> 8u32,
+        0xA0u8 -> 3u32,
+        0xC0u8 -> 3u32,
+        _ -> 1u32
+    }
+}
+
+public machine gpu_write_gp0(
+    gpu: @mutable GpuState,
+    vram: @mutable [u16],
+    word: u32
+)
+    reaches none
+{
+    transition gpu.transfer_mode {
+        GpuTransferMode::CpuToVram -> push_cpu_to_vram_word(gpu, vram, word),
+        _ -> push_command_word(gpu, vram, word)
+    }
+
+    machine push_cpu_to_vram_word(
+        gpu: @mutable GpuState,
+        vram: @mutable [u16],
+        word: u32
+    )
+        reaches none
+    {
+        put_blit_pixel(gpu, vram, (word & 0xFFFFu32) as u16);
+        put_blit_pixel(gpu, vram, ((word >>% 16u32) & 0xFFFFu32) as u16);
+    }
+
+    machine put_blit_pixel(
+        gpu: @mutable GpuState,
+        vram: @mutable [u16],
+        pixel: u16
+    )
+        reaches none
+    {
+        transition gpu.transfer_mode {
+            GpuTransferMode::CpuToVram -> store_blit_pixel(gpu, vram, pixel),
+            _ -> {}
+        }
+    }
+
+    machine store_blit_pixel(
+        gpu: @mutable GpuState,
+        vram: @mutable [u16],
+        pixel: u16
+    )
+        reaches none
+    {
+        vram_write_pixel(gpu, vram, gpu.blit_x +% gpu.blit_cur_x, gpu.blit_y +% gpu.blit_cur_y, pixel);
+        gpu.blit_cur_x = gpu.blit_cur_x +% 1u32;
+        match gpu.blit_cur_x >= gpu.blit_w {
+            true -> {
+                gpu.blit_cur_x = 0u32;
+                gpu.blit_cur_y = gpu.blit_cur_y +% 1u32;
+                match gpu.blit_cur_y >= gpu.blit_h {
+                    true -> {
+                        gpu.transfer_mode = GpuTransferMode::Command;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+    }
+
+    machine push_command_word(
+        gpu: @mutable GpuState,
+        vram: @mutable [u16],
+        word: u32
+    )
+        reaches none
+    {
+        match gpu.fifo_count == 0u32 {
+            true -> {
+                let op: u8 = ((word >>% 24u32) & 0xFFu32) as u8;
+                gpu.active_opcode = op;
+                gpu.fifo_expected = gp0_command_length(op);
+            },
+            false -> {}
+        };
+        let slot: u64 = (gpu.fifo_count & 15u32) as u64;
+        store_fifo_word(gpu, slot, word);
+        gpu.fifo_count = gpu.fifo_count +% 1u32;
+        match gpu.fifo_count >= gpu.fifo_expected {
+            true -> {
+                execute_gp0_packet(gpu, vram);
+                gpu.fifo_count = 0u32;
+                gpu.fifo_expected = 0u32;
+            },
+            false -> {}
+        };
+    }
+
+    machine store_fifo_word(
+        gpu: @mutable GpuState,
+        slot: u64,
+        word: u32
+    )
+        requires slot < 16u64
+        reaches none
+    {
+        gpu.fifo_words[slot] = word;
+    }
+}
+
+machine execute_gp0_packet(
+    gpu: @mutable GpuState,
+    vram: @mutable [u16]
+)
+    reaches none
+{
+    let opcode: u8 = gpu.active_opcode;
+    gpu.gp0_commands_executed = gpu.gp0_commands_executed +% 1u64;
+    transition opcode {
+        0x02u8 -> exec_fill_rect(gpu, vram),
+        0x20u8 -> exec_mono_triangle(gpu, vram),
+        0x22u8 -> exec_mono_triangle(gpu, vram),
+        0x28u8 -> exec_mono_quad(gpu, vram),
+        0x2Au8 -> exec_mono_quad(gpu, vram),
+        0x30u8 -> exec_gouraud_triangle(gpu, vram),
+        0x32u8 -> exec_gouraud_triangle(gpu, vram),
+        0x38u8 -> exec_gouraud_quad(gpu, vram),
+        0x3Au8 -> exec_gouraud_quad(gpu, vram),
+        0xA0u8 -> setup_vram_blit(gpu, GpuTransferMode::CpuToVram),
+        0xC0u8 -> setup_vram_blit(gpu, GpuTransferMode::VramToCpu),
+        0xE1u8 -> set_draw_mode(gpu),
+        0xE2u8 -> set_tex_window(gpu),
+        0xE3u8 -> set_draw_area_tl(gpu),
+        0xE4u8 -> set_draw_area_br(gpu),
+        0xE5u8 -> set_draw_offset(gpu),
+        0xE6u8 -> set_mask_bit(gpu),
+        _ -> {}
+    }
+
+    machine set_draw_mode(
+        gpu: @mutable GpuState
+    )
+        reaches none
+    {
+        gpu.draw_mode = gpu.fifo_words[0u64] & 0x00FF_FFFFu32;
+    }
+
+    machine set_tex_window(
+        gpu: @mutable GpuState
+    )
+        reaches none
+    {
+        gpu.tex_window = gpu.fifo_words[0u64] & 0x00FF_FFFFu32;
+    }
+
+    machine set_draw_area_tl(
+        gpu: @mutable GpuState
+    )
+        reaches none
+    {
+        let word: u32 = gpu.fifo_words[0u64];
+        gpu.draw_area_x1 = word & 0x3FFu32;
+        gpu.draw_area_y1 = (word >>% 10u32) & 0x3FFu32;
+    }
+
+    machine set_draw_area_br(
+        gpu: @mutable GpuState
+    )
+        reaches none
+    {
+        let word: u32 = gpu.fifo_words[0u64];
+        gpu.draw_area_x2 = word & 0x3FFu32;
+        gpu.draw_area_y2 = (word >>% 10u32) & 0x3FFu32;
+    }
+
+    machine set_draw_offset(
+        gpu: @mutable GpuState
+    )
+        reaches none
+    {
+        let word: u32 = gpu.fifo_words[0u64];
+        gpu.draw_offset_x = sign_extend_11(word & 0x7FFu32);
+        gpu.draw_offset_y = sign_extend_11((word >>% 11u32) & 0x7FFu32);
+    }
+
+    machine set_mask_bit(
+        gpu: @mutable GpuState
+    )
+        reaches none
+    {
+        gpu.mask_bit_setting = gpu.fifo_words[0u64] & 3u32;
+    }
+
+    machine setup_vram_blit(
+        gpu: @mutable GpuState,
+        mode: GpuTransferMode
+    )
+        reaches none
+    {
+        let coord: u32 = gpu.fifo_words[1u64];
+        let size: u32 = gpu.fifo_words[2u64];
+        let width_raw: u32 = size & 0x3FFu32;
+        let height_raw: u32 = (size >>% 16u32) & 0x1FFu32;
+        gpu.blit_x = coord & 0x3FFu32;
+        gpu.blit_y = (coord >>% 16u32) & 0x1FFu32;
+        gpu.blit_w = match width_raw == 0u32 {
+            true -> 1_024u32,
+            false -> width_raw
+        };
+        gpu.blit_h = match height_raw == 0u32 {
+            true -> 512u32,
+            false -> height_raw
+        };
+        gpu.blit_cur_x = 0u32;
+        gpu.blit_cur_y = 0u32;
+        gpu.transfer_mode = mode;
+    }
+
+    machine exec_fill_rect(
+        gpu: @mutable GpuState,
+        vram: @mutable [u16]
+    )
+        reaches none
+    {
+        let color_word: u32 = gpu.fifo_words[0u64];
+        let bgr555: u16 = rgb888_to_bgr555(unpack_ps1_color_r(color_word), unpack_ps1_color_g(color_word), unpack_ps1_color_b(color_word));
+        let start_x: u32 = gpu.fifo_words[1u64] & 0x3F0u32;
+        let start_y: u32 = (gpu.fifo_words[1u64] >>% 16u32) & 0x1FFu32;
+        let rect_w: u32 = ((gpu.fifo_words[2u64] & 0x3FFu32) +% 0x0Fu32) & 0x3F0u32;
+        let rect_h: u32 = (gpu.fifo_words[2u64] >>% 16u32) & 0x1FFu32;
+        fill_rows(gpu, vram, start_x, start_y, rect_w, rect_h, 0u32, bgr555);
+    }
+
+    machine fill_rows(
+        gpu: @mutable GpuState,
+        vram: @mutable [u16],
+        start_x: u32,
+        start_y: u32,
+        rect_w: u32,
+        rect_h: u32,
+        row_offset: u32,
+        bgr555: u16
+    )
+        requires row_offset <= rect_h
+        terminates by rect_h - row_offset
+        reaches none
+    {
+        transition row_offset == rect_h {
+            true -> {},
+            false -> fill_one_row(gpu, vram, start_x, start_y, rect_w, rect_h, row_offset, bgr555)
+        }
+    }
+
+    machine fill_one_row(
+        gpu: @mutable GpuState,
+        vram: @mutable [u16],
+        start_x: u32,
+        start_y: u32,
+        rect_w: u32,
+        rect_h: u32,
+        row_offset: u32,
+        bgr555: u16
+    )
+        requires row_offset < rect_h
+        terminates by rect_h - row_offset
+        reaches none
+    {
+        fill_cols(gpu, vram, start_x, start_y +% row_offset, rect_w, 0u32, bgr555);
+        fill_rows(gpu, vram, start_x, start_y, rect_w, rect_h, row_offset + 1u32, bgr555);
+    }
+
+    machine fill_cols(
+        gpu: @mutable GpuState,
+        vram: @mutable [u16],
+        start_x: u32,
+        pixel_y: u32,
+        rect_w: u32,
+        col_offset: u32,
+        bgr555: u16
+    )
+        requires col_offset <= rect_w
+        terminates by rect_w - col_offset
+        reaches none
+    {
+        transition col_offset == rect_w {
+            true -> {},
+            false -> fill_one_col(gpu, vram, start_x, pixel_y, rect_w, col_offset, bgr555)
+        }
+    }
+
+    machine fill_one_col(
+        gpu: @mutable GpuState,
+        vram: @mutable [u16],
+        start_x: u32,
+        pixel_y: u32,
+        rect_w: u32,
+        col_offset: u32,
+        bgr555: u16
+    )
+        requires col_offset < rect_w
+        terminates by rect_w - col_offset
+        reaches none
+    {
+        vram_write_pixel(gpu, vram, start_x +% col_offset, pixel_y, bgr555);
+        fill_cols(gpu, vram, start_x, pixel_y, rect_w, col_offset + 1u32, bgr555);
+    }
+
+    machine exec_mono_triangle(
+        gpu: @mutable GpuState,
+        vram: @mutable [u16]
+    )
+        reaches none
+    {
+        let color: u32 = gpu.fifo_words[0u64];
+        rasterize_shaded_triangle(gpu, vram, gpu.fifo_words[1u64], color, gpu.fifo_words[2u64], color, gpu.fifo_words[3u64], color);
+    }
+
+    machine exec_mono_quad(
+        gpu: @mutable GpuState,
+        vram: @mutable [u16]
+    )
+        reaches none
+    {
+        let color: u32 = gpu.fifo_words[0u64];
+        let v0: u32 = gpu.fifo_words[1u64];
+        let v1: u32 = gpu.fifo_words[2u64];
+        let v2: u32 = gpu.fifo_words[3u64];
+        let v3: u32 = gpu.fifo_words[4u64];
+        rasterize_shaded_triangle(gpu, vram, v0, color, v1, color, v2, color);
+        rasterize_shaded_triangle(gpu, vram, v1, color, v2, color, v3, color);
+    }
+
+    machine exec_gouraud_triangle(
+        gpu: @mutable GpuState,
+        vram: @mutable [u16]
+    )
+        reaches none
+    {
+        rasterize_shaded_triangle(
+            gpu,
+            vram,
+            gpu.fifo_words[1u64],
+            gpu.fifo_words[0u64],
+            gpu.fifo_words[3u64],
+            gpu.fifo_words[2u64],
+            gpu.fifo_words[5u64],
+            gpu.fifo_words[4u64]
+        );
+    }
+
+    machine exec_gouraud_quad(
+        gpu: @mutable GpuState,
+        vram: @mutable [u16]
+    )
+        reaches none
+    {
+        let c0: u32 = gpu.fifo_words[0u64];
+        let v0: u32 = gpu.fifo_words[1u64];
+        let c1: u32 = gpu.fifo_words[2u64];
+        let v1: u32 = gpu.fifo_words[3u64];
+        let c2: u32 = gpu.fifo_words[4u64];
+        let v2: u32 = gpu.fifo_words[5u64];
+        let c3: u32 = gpu.fifo_words[6u64];
+        let v3: u32 = gpu.fifo_words[7u64];
+        rasterize_shaded_triangle(gpu, vram, v0, c0, v1, c1, v2, c2);
+        rasterize_shaded_triangle(gpu, vram, v1, c1, v2, c2, v3, c3);
+    }
+}
+
+// Integer barycentric edge-function Gouraud triangle rasterizer clipped to
+// GP0 drawing area `(draw_area_x1..x2, draw_area_y1..y2)`.
+machine rasterize_shaded_triangle(
+    gpu: @mutable GpuState,
+    vram: @mutable [u16],
+    v0_word: u32,
+    c0_word: u32,
+    v1_word: u32,
+    c1_word: u32,
+    v2_word: u32,
+    c2_word: u32
+)
+    reaches none
+{
+    let x0: i64 = (sign_extend_11(v0_word & 0x7FFu32) +% gpu.draw_offset_x) as i64;
+    let y0: i64 = (sign_extend_11((v0_word >>% 16u32) & 0x7FFu32) +% gpu.draw_offset_y) as i64;
+    let x1: i64 = (sign_extend_11(v1_word & 0x7FFu32) +% gpu.draw_offset_x) as i64;
+    let y1: i64 = (sign_extend_11((v1_word >>% 16u32) & 0x7FFu32) +% gpu.draw_offset_y) as i64;
+    let x2: i64 = (sign_extend_11(v2_word & 0x7FFu32) +% gpu.draw_offset_x) as i64;
+    let y2: i64 = (sign_extend_11((v2_word >>% 16u32) & 0x7FFu32) +% gpu.draw_offset_y) as i64;
+
+    let signed_area: i64 = edge_fn(x0, y0, x1, y1, x2, y2);
+    gpu.polygons_rasterized = gpu.polygons_rasterized +% 1u64;
+
+    transition signed_area == 0i64 {
+        true -> {},
+        false -> scan_bounding_box(gpu, vram, x0, y0, c0_word, x1, y1, c1_word, x2, y2, c2_word, signed_area)
+    }
+
+    machine edge_fn(
+        ax: i64,
+        ay: i64,
+        bx: i64,
+        by: i64,
+        px: i64,
+        py: i64
+    ) -> i64
+        reaches none
+    {
+        ((px -% ax) *% (by -% ay)) -% ((py -% ay) *% (bx -% ax))
+    }
+
+    machine min_i64(
+        left: i64,
+        right: i64
+    ) -> i64
+        reaches none
+    {
+        transition left < right {
+            true -> left,
+            false -> right
+        }
+    }
+
+    machine max_i64(
+        left: i64,
+        right: i64
+    ) -> i64
+        reaches none
+    {
+        transition left > right {
+            true -> left,
+            false -> right
+        }
+    }
+
+    machine scan_bounding_box(
+        gpu: @mutable GpuState,
+        vram: @mutable [u16],
+        x0: i64,
+        y0: i64,
+        c0_word: u32,
+        x1: i64,
+        y1: i64,
+        c1_word: u32,
+        x2: i64,
+        y2: i64,
+        c2_word: u32,
+        signed_area: i64
+    )
+        requires signed_area != 0i64
+        reaches none
+    {
+        let tri_min_x: i64 = min_i64(x0, min_i64(x1, x2));
+        let tri_max_x: i64 = max_i64(x0, max_i64(x1, x2));
+        let tri_min_y: i64 = min_i64(y0, min_i64(y1, y2));
+        let tri_max_y: i64 = max_i64(y0, max_i64(y1, y2));
+
+        let clip_min_x: i64 = max_i64(tri_min_x, gpu.draw_area_x1 as i64);
+        let clip_max_x: i64 = min_i64(tri_max_x, gpu.draw_area_x2 as i64);
+        let clip_min_y: i64 = max_i64(tri_min_y, gpu.draw_area_y1 as i64);
+        let clip_max_y: i64 = min_i64(tri_max_y, gpu.draw_area_y2 as i64);
+
+        let valid_box: bool8 = (clip_min_x >= 0i64) && (clip_min_y >= 0i64) && (clip_min_x <= clip_max_x) && (clip_min_y <= clip_max_y) && (clip_max_x < 1_024i64)
+            && (clip_max_y < 512i64);
+        transition valid_box {
+            false -> {},
+            true ->
+                launch_scan(
+                    gpu,
+                    vram,
+                    clip_min_x as u32,
+                    (clip_max_x as u32) +% 1u32,
+                    clip_min_y as u32,
+                    (clip_max_y as u32) +% 1u32,
+                    x0,
+                    y0,
+                    c0_word,
+                    x1,
+                    y1,
+                    c1_word,
+                    x2,
+                    y2,
+                    c2_word,
+                    signed_area
+                )
+        }
+    }
+
+    machine launch_scan(
+        gpu: @mutable GpuState,
+        vram: @mutable [u16],
+        min_x: u32,
+        end_x: u32,
+        min_y: u32,
+        end_y: u32,
+        x0: i64,
+        y0: i64,
+        c0_word: u32,
+        x1: i64,
+        y1: i64,
+        c1_word: u32,
+        x2: i64,
+        y2: i64,
+        c2_word: u32,
+        signed_area: i64
+    )
+        requires signed_area != 0i64
+        reaches none
+    {
+        let ok: bool8 = (min_x <= end_x) && (min_y <= end_y) && (end_x <= 1_024u32) && (end_y <= 512u32);
+        transition ok {
+            false -> {},
+            true -> scan_rows(gpu, vram, min_x, end_x, min_y, end_y, x0, y0, c0_word, x1, y1, c1_word, x2, y2, c2_word, signed_area)
+        }
+    }
+
+    machine scan_rows(
+        gpu: @mutable GpuState,
+        vram: @mutable [u16],
+        min_x: u32,
+        end_x: u32,
+        cur_y: u32,
+        end_y: u32,
+        x0: i64,
+        y0: i64,
+        c0_word: u32,
+        x1: i64,
+        y1: i64,
+        c1_word: u32,
+        x2: i64,
+        y2: i64,
+        c2_word: u32,
+        signed_area: i64
+    )
+        requires min_x <= end_x && cur_y <= end_y && end_x <= 1_024u32 && end_y <= 512u32 && signed_area != 0i64
+        terminates by end_y - cur_y
+        reaches none
+    {
+        transition cur_y == end_y {
+            true -> {},
+            false -> scan_one_row(gpu, vram, min_x, end_x, cur_y, end_y, x0, y0, c0_word, x1, y1, c1_word, x2, y2, c2_word, signed_area)
+        }
+    }
+
+    machine scan_one_row(
+        gpu: @mutable GpuState,
+        vram: @mutable [u16],
+        min_x: u32,
+        end_x: u32,
+        cur_y: u32,
+        end_y: u32,
+        x0: i64,
+        y0: i64,
+        c0_word: u32,
+        x1: i64,
+        y1: i64,
+        c1_word: u32,
+        x2: i64,
+        y2: i64,
+        c2_word: u32,
+        signed_area: i64
+    )
+        requires min_x <= end_x && cur_y < end_y && end_x <= 1_024u32 && end_y <= 512u32 && signed_area != 0i64
+        terminates by end_y - cur_y
+        reaches none
+    {
+        scan_cols(gpu, vram, min_x, end_x, cur_y, x0, y0, c0_word, x1, y1, c1_word, x2, y2, c2_word, signed_area);
+        scan_rows(gpu, vram, min_x, end_x, cur_y + 1u32, end_y, x0, y0, c0_word, x1, y1, c1_word, x2, y2, c2_word, signed_area);
+    }
+
+    machine scan_cols(
+        gpu: @mutable GpuState,
+        vram: @mutable [u16],
+        cur_x: u32,
+        end_x: u32,
+        cur_y: u32,
+        x0: i64,
+        y0: i64,
+        c0_word: u32,
+        x1: i64,
+        y1: i64,
+        c1_word: u32,
+        x2: i64,
+        y2: i64,
+        c2_word: u32,
+        signed_area: i64
+    )
+        requires cur_x <= end_x && end_x <= 1_024u32 && signed_area != 0i64
+        terminates by end_x - cur_x
+        reaches none
+    {
+        transition cur_x == end_x {
+            true -> {},
+            false -> shade_pixel(gpu, vram, cur_x, end_x, cur_y, x0, y0, c0_word, x1, y1, c1_word, x2, y2, c2_word, signed_area)
+        }
+    }
+
+    machine shade_pixel(
+        gpu: @mutable GpuState,
+        vram: @mutable [u16],
+        cur_x: u32,
+        end_x: u32,
+        cur_y: u32,
+        x0: i64,
+        y0: i64,
+        c0_word: u32,
+        x1: i64,
+        y1: i64,
+        c1_word: u32,
+        x2: i64,
+        y2: i64,
+        c2_word: u32,
+        signed_area: i64
+    )
+        requires cur_x < end_x && end_x <= 1_024u32 && signed_area != 0i64
+        terminates by end_x - cur_x
+        reaches none
+    {
+        let px: i64 = cur_x as i64;
+        let py: i64 = cur_y as i64;
+        let w0_raw: i64 = edge_fn(x1, y1, x2, y2, px, py);
+        let w1_raw: i64 = edge_fn(x2, y2, x0, y0, px, py);
+        let w2_raw: i64 = edge_fn(x0, y0, x1, y1, px, py);
+        let positive_wind: bool8 = signed_area > 0i64;
+        let inside: bool8 = match positive_wind {
+            true -> (w0_raw >= 0i64) && (w1_raw >= 0i64) && (w2_raw >= 0i64),
+            false -> (w0_raw <= 0i64) && (w1_raw <= 0i64) && (w2_raw <= 0i64)
+        };
+        match inside {
+            true -> plot_gouraud(gpu, vram, cur_x, cur_y, w0_raw, w1_raw, w2_raw, signed_area, positive_wind, c0_word, c1_word, c2_word),
+            false -> {}
+        };
+        scan_cols(gpu, vram, cur_x + 1u32, end_x, cur_y, x0, y0, c0_word, x1, y1, c1_word, x2, y2, c2_word, signed_area);
+    }
+
+    machine abs_i64_to_u64(
+        value: i64
+    ) -> u64
+        reaches none
+    {
+        transition {
+            value >= 0i64 -> value as u64,
+            value > - 9_000_000_000_000_000_000i64 -> (0i64 - value) as u64,
+            _ -> 9_000_000_000_000_000_000u64
+        }
+    }
+
+    machine plot_gouraud(
+        gpu: @mutable GpuState,
+        vram: @mutable [u16],
+        cur_x: u32,
+        cur_y: u32,
+        w0_raw: i64,
+        w1_raw: i64,
+        w2_raw: i64,
+        signed_area: i64,
+        positive_wind: bool8,
+        c0_word: u32,
+        c1_word: u32,
+        c2_word: u32
+    )
+        reaches none
+    {
+        let _wind: bool8 = positive_wind;
+        let area_abs: u64 = abs_i64_to_u64(signed_area);
+        let w0: u64 = abs_i64_to_u64(w0_raw);
+        let w1: u64 = abs_i64_to_u64(w1_raw);
+        let w2: u64 = abs_i64_to_u64(w2_raw);
+        transition area_abs > 0u64 {
+            false -> {},
+            true -> blend_and_write(gpu, vram, cur_x, cur_y, w0, w1, w2, area_abs, c0_word, c1_word, c2_word)
+        }
+    }
+
+    machine blend_and_write(
+        gpu: @mutable GpuState,
+        vram: @mutable [u16],
+        cur_x: u32,
+        cur_y: u32,
+        w0: u64,
+        w1: u64,
+        w2: u64,
+        area_abs: u64,
+        c0_word: u32,
+        c1_word: u32,
+        c2_word: u32
+    )
+        requires area_abs > 0u64
+        reaches none
+    {
+        let r_sum: u64 = (w0 *% (unpack_ps1_color_r(c0_word) as u64)) +% (w1 *% (unpack_ps1_color_r(c1_word) as u64)) +% (w2 *% (unpack_ps1_color_r(c2_word) as u64));
+        let g_sum: u64 = (w0 *% (unpack_ps1_color_g(c0_word) as u64)) +% (w1 *% (unpack_ps1_color_g(c1_word) as u64)) +% (w2 *% (unpack_ps1_color_g(c2_word) as u64));
+        let b_sum: u64 = (w0 *% (unpack_ps1_color_b(c0_word) as u64)) +% (w1 *% (unpack_ps1_color_b(c1_word) as u64)) +% (w2 *% (unpack_ps1_color_b(c2_word) as u64));
+        let red: u32 = ((r_sum / area_abs) & 0xFFu64) as u32;
+        let green: u32 = ((g_sum / area_abs) & 0xFFu64) as u32;
+        let blue: u32 = ((b_sum / area_abs) & 0xFFu64) as u32;
+        vram_write_pixel(gpu, vram, cur_x, cur_y, rgb888_to_bgr555(red, green, blue));
+    }
+}

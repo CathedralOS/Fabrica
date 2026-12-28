@@ -1,0 +1,473 @@
+// Authentic PlayStation 1 (SCPH-1001 / PU-8) 32-bit Physical Bus & Address Decoder.
+//
+// Implements `{silicon_core}/bus.omg::HardwareBus<Ps1BusContext<'mem>>` with
+// zero-vtable static specialization for `silicon_mips::r3000a`:
+//   - 0x0000_0000..0x007F_FFFF : 2 MiB Main EDO DRAM (mirrored every 2 MiB)
+//   - 0x1F80_0000..0x1F80_03FF : 1 KiB Scratchpad Data SRAM
+//   - 0x1F80_1000..0x1F80_1FFF : Hardware MMIO (MEMCTRL, I_STAT/I_MASK, DMA0..6,
+//                                Timers 0..2, CDROM CXD2510Q, GPU CXD8561BQ, SPU CXD2925Q)
+//   - 0x1FC0_0000..0x1FC7_FFFF : 512 KiB Boot BIOS Mask ROM (read-only)
+//   - 0xFFFE_0130              : BIU / Cache Control Register
+
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {silicon_memory}/ram_bank.omg;
+use mechanics/cd_spinner.omg as spinner;
+use silicon/gpu.omg;
+use silicon/spu.omg;
+use silicon/cdrom_ctrl.omg as cdrom;
+use silicon/dma_irq_timers.omg as io;
+
+public data Ps1BusRegs [copy] {
+    scratchpad: [u8; 1024];
+    cache_control: u32;
+    ram_size_reg: u32;
+    exp1_base_addr: u32;
+    exp2_base_addr: u32;
+    exp1_delay_size: u32;
+    exp3_delay_size: u32;
+    bios_delay_size: u32;
+    spu_delay_size: u32;
+    cdrom_delay_size: u32;
+    exp2_delay_size: u32;
+    com_delay: u32;
+}
+
+public machine create_bus_regs(
+) -> Ps1BusRegs
+    reaches none
+{
+    Ps1BusRegs {
+        cache_control: 0u32,
+        ram_size_reg: 0x0000_0B88u32,
+        exp1_base_addr: 0x1F00_0000u32,
+        exp2_base_addr: 0x1F80_2000u32,
+        exp1_delay_size: 0x0013_243Fu32,
+        exp3_delay_size: 0x0000_3022u32,
+        bios_delay_size: 0x0013_243Fu32,
+        spu_delay_size: 0x2009_31E1u32,
+        cdrom_delay_size: 0x0002_0843u32,
+        exp2_delay_size: 0x0007_0777u32,
+        com_delay: 0x0003_1125u32,
+        ..
+    }
+}
+
+public data Ps1BusContext<'mem> {
+    regs: @'mem mutable Ps1BusRegs;
+    gpu: @'mem mutable |gpu|::GpuState;
+    spu: @'mem mutable |spu|::SpuState;
+    cd_ctrl: @'mem mutable |cdrom|::CdromCtrlState;
+    cd_drive: @'mem mutable |spinner|::CdSpinnerState;
+    dma: @'mem mutable |io|::DmaControllerState;
+    irq: @'mem mutable |io|::IrqControllerState;
+    timers: @'mem mutable |io|::RootTimersState;
+    main_ram: @'mem mutable [u8];
+    bios_rom: @'mem [u8];
+    vram: @'mem mutable [u16];
+    disc_image: @'mem [u8];
+}
+
+// Strip KSEG0 (0x8000_0000) and KSEG1 (0xA000_0000) top segment bits; preserve 0xFFFE_0130.
+public machine virtual_to_physical(
+    virtual_address: u32
+) -> u32
+    reaches none
+{
+    let segment: u32 = virtual_address >>% 29u32;
+    transition segment {
+        4u32 -> virtual_address & 0x1FFF_FFFFu32,
+        5u32 -> virtual_address & 0x1FFF_FFFFu32,
+        _ -> virtual_address
+    }
+}
+
+machine read_le_slice(
+    bytes: @[u8],
+    offset: u64,
+    width: |bus|::BusWidth,
+    wait_cycles: u32
+) -> |bus|::BusReadResult
+    reaches none
+{
+    transition width {
+        |bus|::BusWidth::Byte8 -> read_b(bytes, offset, wait_cycles),
+        |bus|::BusWidth::Halfword16 -> read_h(bytes, offset, wait_cycles),
+        _ -> read_w(bytes, offset, wait_cycles)
+    }
+
+    machine read_b(
+        bytes: @[u8],
+        offset: u64,
+        wait_cycles: u32
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let res: |ram_bank|::RamReadU8Result = |ram_bank|::try_read_u8(bytes, offset);
+        transition res {
+            |ram_bank|::RamReadU8Result::Value { byte } -> |bus|::ok_read(byte as u32, wait_cycles),
+            |ram_bank|::RamReadU8Result::OutOfBounds -> |bus|::ok_read(0u32, wait_cycles)
+        }
+    }
+
+    machine read_h(
+        bytes: @[u8],
+        offset: u64,
+        wait_cycles: u32
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let res: |ram_bank|::RamReadU16Result = |ram_bank|::read_u16_le_aligned(bytes, offset);
+        transition res {
+            |ram_bank|::RamReadU16Result::Value { halfword } -> |bus|::ok_read(halfword as u32, wait_cycles),
+            |ram_bank|::RamReadU16Result::OutOfBounds -> |bus|::ok_read(0u32, wait_cycles)
+        }
+    }
+
+    machine read_w(
+        bytes: @[u8],
+        offset: u64,
+        wait_cycles: u32
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let res: |ram_bank|::RamReadU32Result = |ram_bank|::read_u32_le_aligned(bytes, offset);
+        transition res {
+            |ram_bank|::RamReadU32Result::Value { word } -> |bus|::ok_read(word, wait_cycles),
+            |ram_bank|::RamReadU32Result::OutOfBounds -> |bus|::ok_read(0u32, wait_cycles)
+        }
+    }
+}
+
+machine write_le_slice(
+    bytes: @mutable [u8],
+    offset: u64,
+    width: |bus|::BusWidth,
+    value: u32,
+    wait_cycles: u32
+) -> |bus|::BusWriteResult
+    reaches none
+{
+    transition width {
+        |bus|::BusWidth::Byte8 -> write_b(bytes, offset, value, wait_cycles),
+        |bus|::BusWidth::Halfword16 -> write_h(bytes, offset, value, wait_cycles),
+        _ -> write_w(bytes, offset, value, wait_cycles)
+    }
+
+    machine write_b(
+        bytes: @mutable [u8],
+        offset: u64,
+        value: u32,
+        wait_cycles: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        _ = |ram_bank|::try_write_u8(bytes, offset, (value & 0xFFu32) as u8);
+        |bus|::ok_write(wait_cycles)
+    }
+
+    machine write_h(
+        bytes: @mutable [u8],
+        offset: u64,
+        value: u32,
+        wait_cycles: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        _ = |ram_bank|::write_u16_le_aligned(bytes, offset, (value & 0xFFFFu32) as u16);
+        |bus|::ok_write(wait_cycles)
+    }
+
+    machine write_w(
+        bytes: @mutable [u8],
+        offset: u64,
+        value: u32,
+        wait_cycles: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        _ = |ram_bank|::write_u32_le_aligned(bytes, offset, value);
+        |bus|::ok_write(wait_cycles)
+    }
+}
+
+machine read_mmio<'mem>(
+    board: @mutable Ps1BusContext<'mem>,
+    phys: u32,
+    width: |bus|::BusWidth
+) -> |bus|::BusReadResult
+    reaches none
+{
+    transition {
+        phys == 0x1F80_1060u32 -> |bus|::ok_read(board.regs.ram_size_reg, 1u32),
+        phys == 0x1F80_1070u32 -> |bus|::ok_read(board.irq.i_stat, 1u32),
+        phys == 0x1F80_1074u32 -> |bus|::ok_read(board.irq.i_mask, 1u32),
+        phys >= 0x1F80_1080u32 && phys < 0x1F80_1100u32 -> read_dma_io(board.dma, phys - 0x1F80_1080u32),
+        phys >= 0x1F80_1100u32 && phys < 0x1F80_1130u32 -> read_timer_io(board.timers, phys - 0x1F80_1100u32),
+        phys >= 0x1F80_1800u32 && phys <= 0x1F80_1803u32 -> read_cdrom_io(board.cd_ctrl, phys - 0x1F80_1800u32),
+        phys == 0x1F80_1810u32 -> read_gpu_data_io(board.gpu, board.vram),
+        phys == 0x1F80_1814u32 -> read_gpu_stat_io(board.gpu),
+        phys >= 0x1F80_1C00u32 && phys < 0x1F80_2000u32 -> read_spu_io(board.spu, phys - 0x1F80_1C00u32, width),
+        _ -> |bus|::ok_read(0u32, 1u32)
+    }
+
+    machine read_dma_io(
+        dma: @|io|::DmaControllerState,
+        offset: u32
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let word: u32 = |io|::dma_read_u32(dma, offset);
+        |bus|::ok_read(word, 1u32)
+    }
+
+    machine read_timer_io(
+        timers: @mutable |io|::RootTimersState,
+        offset: u32
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let word: u32 = |io|::timer_read_u32(timers, offset);
+        |bus|::ok_read(word, 1u32)
+    }
+
+    machine read_cdrom_io(
+        cd_ctrl: @mutable |cdrom|::CdromCtrlState,
+        offset: u32
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let byte_val: u32 = |cdrom|::cdrom_read_u8(cd_ctrl, offset) as u32;
+        |bus|::ok_read(byte_val, 2u32)
+    }
+
+    machine read_gpu_data_io(
+        gpu_state: @mutable |gpu|::GpuState,
+        vram: @[u16]
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let word: u32 = |gpu|::gpu_read_data(gpu_state, vram);
+        |bus|::ok_read(word, 1u32)
+    }
+
+    machine read_gpu_stat_io(
+        gpu_state: @|gpu|::GpuState
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let word: u32 = |gpu|::gpu_read_stat(gpu_state);
+        |bus|::ok_read(word, 1u32)
+    }
+
+    machine read_spu_io(
+        spu_state: @|spu|::SpuState,
+        offset: u32,
+        width: |bus|::BusWidth
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let lo: u32 = |spu|::spu_read_u16(spu_state, offset) as u32;
+        let hi: u32 = |spu|::spu_read_u16(spu_state, offset +% 2u32) as u32;
+        transition width {
+            |bus|::BusWidth::Word32 -> |bus|::ok_read(lo | (hi <<% 16u32), 2u32),
+            _ -> |bus|::ok_read(lo, 2u32)
+        }
+    }
+}
+
+machine write_mmio<'mem>(
+    board: @mutable Ps1BusContext<'mem>,
+    phys: u32,
+    width: |bus|::BusWidth,
+    value: u32
+) -> |bus|::BusWriteResult
+    reaches none
+{
+    transition {
+        phys == 0x1F80_1060u32 -> write_ram_size(board, value),
+        phys == 0x1F80_1070u32 -> write_istat(board, value),
+        phys == 0x1F80_1074u32 -> write_imask(board, value),
+        phys >= 0x1F80_1080u32 && phys < 0x1F80_1100u32 -> write_dma(board, phys - 0x1F80_1080u32, value),
+        phys >= 0x1F80_1100u32 && phys < 0x1F80_1130u32 -> write_timer(board, phys - 0x1F80_1100u32, value),
+        phys >= 0x1F80_1800u32 && phys <= 0x1F80_1803u32 -> write_cdrom(board, phys - 0x1F80_1800u32, value),
+        phys == 0x1F80_1810u32 -> write_gp0(board, value),
+        phys == 0x1F80_1814u32 -> write_gp1(board, value),
+        phys >= 0x1F80_1C00u32 && phys < 0x1F80_2000u32 -> write_spu_io(board, phys - 0x1F80_1C00u32, width, value),
+        _ -> |bus|::ok_write(1u32)
+    }
+
+    machine write_ram_size<'mem>(
+        board: @mutable Ps1BusContext<'mem>,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        board.regs.ram_size_reg = value;
+        |bus|::ok_write(1u32)
+    }
+
+    machine write_istat<'mem>(
+        board: @mutable Ps1BusContext<'mem>,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        |io|::irq_write_stat(board.irq, value);
+        |bus|::ok_write(1u32)
+    }
+
+    machine write_imask<'mem>(
+        board: @mutable Ps1BusContext<'mem>,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        |io|::irq_write_mask(board.irq, value);
+        |bus|::ok_write(1u32)
+    }
+
+    machine write_dma<'mem>(
+        board: @mutable Ps1BusContext<'mem>,
+        offset: u32,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        |io|::dma_write_u32(board.dma, board.irq, board.gpu, board.vram, board.cd_ctrl, board.main_ram, offset, value);
+        |bus|::ok_write(1u32)
+    }
+
+    machine write_timer<'mem>(
+        board: @mutable Ps1BusContext<'mem>,
+        offset: u32,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        |io|::timer_write_u32(board.timers, offset, value);
+        |bus|::ok_write(1u32)
+    }
+
+    machine write_cdrom<'mem>(
+        board: @mutable Ps1BusContext<'mem>,
+        offset: u32,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        |cdrom|::cdrom_write_u8(board.cd_ctrl, board.cd_drive, board.disc_image, offset, (value & 0xFFu32) as u8);
+        match board.cd_ctrl.irq_pulse_pending {
+            true -> {
+                |io|::irq_raise(board.irq, |io|::IRQ_CDROM);
+                board.cd_ctrl.irq_pulse_pending = false;
+            },
+            false -> {}
+        };
+        |bus|::ok_write(2u32)
+    }
+
+    machine write_gp0<'mem>(
+        board: @mutable Ps1BusContext<'mem>,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        |gpu|::gpu_write_gp0(board.gpu, board.vram, value);
+        |bus|::ok_write(1u32)
+    }
+
+    machine write_gp1<'mem>(
+        board: @mutable Ps1BusContext<'mem>,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        |gpu|::gpu_write_gp1(board.gpu, value);
+        |bus|::ok_write(1u32)
+    }
+
+    machine write_spu_io<'mem>(
+        board: @mutable Ps1BusContext<'mem>,
+        offset: u32,
+        width: |bus|::BusWidth,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        |spu|::spu_write_u16(board.spu, offset, (value & 0xFFFFu32) as u16);
+        match width {
+            |bus|::BusWidth::Word32 -> |spu|::spu_write_u16(board.spu, offset +% 2u32, ((value >>% 16u32) & 0xFFFFu32) as u16),
+            _ -> {}
+        };
+        |bus|::ok_write(2u32)
+    }
+}
+
+machine read_scratchpad(
+    regs: @Ps1BusRegs,
+    offset: u64,
+    width: |bus|::BusWidth
+) -> |bus|::BusReadResult
+    reaches none
+{
+    read_le_slice(@regs.scratchpad[..], offset, width, 0u32)
+}
+
+machine write_scratchpad(
+    regs: @mutable Ps1BusRegs,
+    offset: u64,
+    width: |bus|::BusWidth,
+    value: u32
+) -> |bus|::BusWriteResult
+    reaches none
+{
+    write_le_slice(@mutable regs.scratchpad[..], offset, width, value, 0u32)
+}
+
+public Ps1HardwareBus<'mem> satisfies |bus|::HardwareBus<Ps1BusContext<'mem>> {
+    machine read(
+        board: @mutable Ps1BusContext<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        let phys: u32 = virtual_to_physical(access.address);
+        transition {
+            access.address == 0xFFFE_0130u32 -> |bus|::ok_read(board.regs.cache_control, 0u32),
+            phys < 0x0080_0000u32 -> read_le_slice(board.main_ram, (phys & 0x001F_FFFFu32) as u64, access.width, 0u32),
+            phys >= 0x1F80_0000u32 && phys < 0x1F80_0400u32 -> read_scratchpad(board.regs, (phys - 0x1F80_0000u32) as u64, access.width),
+            phys >= 0x1F80_1000u32 && phys < 0x1F80_3000u32 -> read_mmio(board, phys, access.width),
+            phys >= 0x1FC0_0000u32 && phys < 0x1FC8_0000u32 -> read_le_slice(board.bios_rom, (phys - 0x1FC0_0000u32) as u64, access.width, 1u32),
+            _ -> |bus|::fault_read(|fault|::HardwareFaultKind::UnmappedRead, 0xFFFF_FFFFu32, 0u32)
+        }
+    }
+
+    machine write(
+        board: @mutable Ps1BusContext<'mem>,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let phys: u32 = virtual_to_physical(access.address);
+        transition {
+            access.address == 0xFFFE_0130u32 -> write_cache_ctrl(board, value),
+            phys < 0x0080_0000u32 -> write_le_slice(board.main_ram, (phys & 0x001F_FFFFu32) as u64, access.width, value, 0u32),
+            phys >= 0x1F80_0000u32 && phys < 0x1F80_0400u32 -> write_scratchpad(board.regs, (phys - 0x1F80_0000u32) as u64, access.width, value),
+            phys >= 0x1F80_1000u32 && phys < 0x1F80_3000u32 -> write_mmio(board, phys, access.width, value),
+            phys >= 0x1FC0_0000u32 && phys < 0x1FC8_0000u32 -> |bus|::ok_write(0u32),
+            _ -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+        }
+
+        machine write_cache_ctrl<'mem>(
+            board: @mutable Ps1BusContext<'mem>,
+            value: u32
+        ) -> |bus|::BusWriteResult
+            reaches none
+        {
+            board.regs.cache_control = value;
+            |bus|::ok_write(0u32)
+        }
+    }
+}
