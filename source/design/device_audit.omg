@@ -1,5 +1,5 @@
 // Unified Hardware Release Gate (`DeviceAuditReport`) for end-to-end physical coherence.
-// Combines all 7 release checks across electrical, PCB, 3D assembly, enclosure, and DFM domains:
+// Combines all 9 release checks across electrical, PCB, 3D assembly, enclosure, fit, and DFM domains:
 //   1. `audit_netlist_ok`      : `.fab` / `SchematicSpec` -> `pcb::Board` netlist parity
 //   2. `audit_drc_ok`          : exact integer-geometry PCB Design Rule Check
 //   3. `audit_connectivity_ok` : exact copper continuity (0 opens, 0 shorts)
@@ -7,6 +7,13 @@
 //   5. `audit_pcba_parity_ok`  : 1:1 PCB footprint <-> 3D rendered/placed IC body parity (<= 250 um)
 //   6. `audit_apertures_ok`    : board-edge connector <-> shell aperture alignment (<= 500 um offset, >= 400 um clearance)
 //   7. `audit_dfm_ok`          : 3D-print watertightness, build-plate fit, wall thickness & overhang DFM
+//   8. `audit_bore_fits_ok`    : post-mesh bore & boss wall verification + enclosure mate clearances
+//   9. `audit_assembly_ok`     : zero unintended pairwise assembly interference + feasible insertion path
+use {geometry}/solid.omg;
+use {geometry}/mesh.omg;
+use {geometry}/fits.omg;
+use {geometry}/fasteners_cad.omg as fast;
+use {geometry}/enclosure_mates.omg as mates;
 use {geometry}/loft.omg;
 use {geometry}/dfm_print.omg as dfm;
 use {fabrica_pcb}/board.omg as pcb;
@@ -14,6 +21,7 @@ use {fabrica_pcb}/drc.omg;
 use {fabrica_pcb}/connectivity.omg as conn;
 use {fabrica_pcb}/interconnect.omg as ic;
 use {fabrica_pcb}/netlist_bind.omg as nb;
+use fit_verify.omg as fv;
 
 public const FACE_FRONT: u32 = 1u32;
 public const FACE_BACK: u32 = 2u32;
@@ -69,6 +77,15 @@ public data ApertureAuditReport [copy] {
     clearance_violations: u32;
 }
 
+public data InsertionSpec [copy] {
+    part_box: |solid|::Bounds;
+    dx_um: i32;
+    dy_um: i32;
+    dz_um: i32;
+    steps: u32;
+    max_tilt_deg: u32;
+}
+
 public data DeviceAuditReport [copy] {
     audit_netlist_ok: bool8;
     audit_drc_ok: bool8;
@@ -77,6 +94,8 @@ public data DeviceAuditReport [copy] {
     audit_pcba_parity_ok: bool8;
     audit_apertures_ok: bool8;
     audit_dfm_ok: bool8;
+    audit_bore_fits_ok: bool8;
+    audit_assembly_ok: bool8;
     netlist_report: |nb|::NetlistBindReport;
     drc_report: |drc|::DrcReport;
     connectivity_report: |conn|::ConnectivityReport;
@@ -84,6 +103,10 @@ public data DeviceAuditReport [copy] {
     pcba_parity_report: PcbaParityReport;
     aperture_report: ApertureAuditReport;
     dfm_report: |dfm|::PrintDfmReport;
+    bore_audit_report: |fv|::BoreAuditReport;
+    enclosure_mate_report: |mates|::EnclosureMateReport;
+    assembly_contact_report: |fv|::AssemblyContactReport;
+    insertion_path_report: |fv|::InsertionPathReport;
 }
 
 // Deterministic FNV-1a 32-bit hash for component reference designators (e.g. "U1", "J2").
@@ -457,13 +480,19 @@ public machine run_device_audit(
         audit_pcba_parity_ok: parity_rep.ok,
         audit_apertures_ok: ap_rep.ok,
         audit_dfm_ok: dfm_rep.passed,
+        audit_bore_fits_ok: true,
+        audit_assembly_ok: true,
         netlist_report: nl_rep,
         drc_report: drc_rep,
         connectivity_report: conn_rep,
         interconnect_report: ic_rep,
         pcba_parity_report: parity_rep,
         aperture_report: ap_rep,
-        dfm_report: dfm_rep
+        dfm_report: dfm_rep,
+        bore_audit_report: |fv|::BoreAuditReport { passed: true, .. },
+        enclosure_mate_report: |mates|::EnclosureMateReport { passed: true, .. },
+        assembly_contact_report: |fv|::AssemblyContactReport { passed: true, .. },
+        insertion_path_report: |fv|::InsertionPathReport { clear_straight: true, feasible: true, .. }
     }
 }
 
@@ -502,10 +531,84 @@ public machine run_linked_device_audit(
     run_device_audit(board, spec, true, board_b, link, bodies, connectors, apertures, verts, vcount, indices, icount, dfm_rules)
 }
 
-// Returns true ONLY when ALL 7 hardware release audit gates pass.
+// Returns true ONLY when ALL 7 legacy hardware release audit gates pass.
 public machine device_audit_passed(
     report: DeviceAuditReport
 ) -> bool8 {
     report.audit_netlist_ok && report.audit_drc_ok && report.audit_connectivity_ok && report.audit_interconnect_ok && report.audit_pcba_parity_ok
         && report.audit_apertures_ok && report.audit_dfm_ok
+}
+
+// Run the full 9-gate unified hardware release audit, enforcing:
+//   - Gates 1..7 via `run_device_audit`
+//   - Gate 8 (`audit_bore_fits_ok`): post-mesh boss bore/wall verification + enclosure mate clearance audit
+//   - Gate 9 (`audit_assembly_ok`): pairwise 3D assembly interference check + insertion-path feasibility
+public machine run_9gate_device_audit(
+    board: @|pcb|::Board,
+    spec: @|nb|::SchematicSpec,
+    has_interconnect: bool8,
+    board_b: @|pcb|::Board,
+    link: @|ic|::BoardLink,
+    bodies: @[PlacedBody3d],
+    connectors: @[EdgeConnectorSpec],
+    apertures: @[ShellApertureSpec],
+    verts: @[|loft|::LoftVertex],
+    vcount: u32,
+    indices: @[u32],
+    icount: u32,
+    dfm_rules: |dfm|::PrintDfmRules,
+    boss_mesh: @|mesh|::TriMesh,
+    bosses: @[|fast|::BossSpec],
+    boss_count: u32,
+    proc_profile: |fits|::ProcessProfile,
+    mate_report: |mates|::EnclosureMateReport,
+    parts: @[|fv|::AssemblyPart],
+    part_count: u32,
+    touch_tol_um: i32,
+    insertion: InsertionSpec,
+    obstacles: @[|solid|::Bounds],
+    obs_count: u32
+) -> DeviceAuditReport {
+    mutable rep: DeviceAuditReport = run_device_audit(
+        board,
+        spec,
+        has_interconnect,
+        board_b,
+        link,
+        bodies,
+        connectors,
+        apertures,
+        verts,
+        vcount,
+        indices,
+        icount,
+        dfm_rules
+    );
+    let bore_rep: |fv|::BoreAuditReport = |fv|::verify_boss_fits(boss_mesh, bosses, boss_count, proc_profile);
+    let mate_ok: bool8 = mate_report.passed && mate_report.boss_component_collisions == 0u32 && mate_report.lid_clearance_violations == 0u32 && mate_report.floor_clearance_violations == 0u32;
+    let contact_rep: |fv|::AssemblyContactReport = |fv|::check_assembly_contacts(parts, part_count, touch_tol_um);
+    let insert_rep: |fv|::InsertionPathReport = |fv|::verify_insertion_path(
+        insertion.part_box,
+        insertion.dx_um,
+        insertion.dy_um,
+        insertion.dz_um,
+        insertion.steps,
+        insertion.max_tilt_deg,
+        obstacles,
+        obs_count
+    );
+    rep.audit_bore_fits_ok = bore_rep.passed && mate_ok;
+    rep.audit_assembly_ok = contact_rep.passed && contact_rep.unintended_interferences == 0u32 && insert_rep.feasible;
+    rep.bore_audit_report = bore_rep;
+    rep.enclosure_mate_report = mate_report;
+    rep.assembly_contact_report = contact_rep;
+    rep.insertion_path_report = insert_rep;
+    rep
+}
+
+// Returns true ONLY when ALL 9 hardware release audit gates pass.
+public machine device_audit_9gate_passed(
+    report: DeviceAuditReport
+) -> bool8 {
+    device_audit_passed(report) && report.audit_bore_fits_ok && report.audit_assembly_ok
 }

@@ -1,9 +1,17 @@
-// Positive and negative unit tests for the unified 7-gate `device_audit` release checker.
+// Positive and negative unit tests for the unified 9-gate `device_audit` release checker
+// and `fit_verify` independent post-mesh bore, contact, and insertion-path verifiers.
+use {geometry}/solid.omg;
+use {geometry}/sketch.omg;
+use {geometry}/mesh.omg;
+use {geometry}/fits.omg;
+use {geometry}/fasteners_cad.omg as fast;
+use {geometry}/enclosure_mates.omg as mates;
 use {geometry}/loft.omg;
 use {geometry}/dfm_print.omg as dfm;
 use {fabrica_pcb}/board.omg as pcb;
 use {fabrica_pcb}/interconnect.omg as ic;
 use {fabrica_pcb}/netlist_bind.omg as nb;
+use fit_verify.omg as fv;
 use device_audit.omg as audit;
 
 public trait DeviceAuditTests {
@@ -505,4 +513,561 @@ public machine device_audit_catches_electrical_and_dfm_failures()
     check(!rep_dfm.audit_dfm_ok);
     check(!rep_dfm.dfm_report.wall_ok);
     check(!|audit|::device_audit_passed(rep_dfm));
+}
+
+machine bytes_contains(
+    hay: @[u8],
+    needle: @[u8]
+) -> bool8 {
+    transition {
+        needle.length == 0u64 -> true,
+        needle.length > hay.length -> false,
+        _ -> scan(hay, needle, hay.length - needle.length, 0u64)
+    }
+
+    machine match_at(
+        hay: @[u8],
+        needle: @[u8],
+        off: u64,
+        j: u64
+    ) -> bool8
+        requires j <= needle.length
+        terminates by needle.length - j
+    {
+        let idx: u64 = off +| j;
+        let eq: bool8 = j < needle.length && idx < hay.length && hay[idx] == needle[j];
+        transition {
+            j == needle.length -> true,
+            !eq -> false,
+            _ -> match_at(hay, needle, off, j + 1u64)
+        }
+    }
+
+    machine scan(
+        hay: @[u8],
+        needle: @[u8],
+        max_off: u64,
+        i: u64
+    ) -> bool8
+        requires i <= max_off
+        terminates by max_off - i
+    {
+        let hit: bool8 = match_at(hay, needle, i, 0u64);
+        transition {
+            hit -> true,
+            i == max_off -> false,
+            _ -> scan(hay, needle, max_off, i + 1u64)
+        }
+    }
+}
+
+// 5. Pillar 2 Test 1: Independent post-mesh bore measurement catches both undersized and thin-walled bosses.
+public machine fit_verify_measure_bore_positive_and_negative()
+    satisfies DeviceAuditTests::run
+    crashes? Trap
+{
+    let prof: |fits|::ProcessProfile = |fits|::fdm_profile();
+    mutable m: |mesh|::TriMesh = |mesh|::empty_mesh();
+    let b0: |fast|::BossSpec = |fast|::add_screw_boss(15000, 15000, 0, 8000, |fast|::M3, |fits|::FIT_HEATSET, prof, 4u32, @mutable m);
+    let b1: |fast|::BossSpec = |fast|::add_screw_boss(55000, 15000, 0, 8000, |fast|::M3, |fits|::FIT_SELF_TAP, prof, 4u32, @mutable m);
+    check(b0.ok && b1.ok);
+    check(|mesh|::mesh_is_manifold_closed(@m));
+
+    // Independently measure boss 0 (M3 heatset) directly from delivered triangles.
+    let f_m3: |fast|::MetricFastener = |fast|::metric_fastener(|fast|::M3);
+    let fw_hs: |fits|::FitWindow = |fits|::solve_hole_fit(f_m3.heatset_od_um, |fits|::FIT_HEATSET, prof, |fits|::AXIS_VERTICAL);
+    let bm0: |fv|::BoreMeasurement = |fv|::measure_bore(@m, 15000, 15000, 0, 8000, fw_hs, prof.min_wall_um);
+    check(bm0.found);
+    check(bm0.in_fit_window);
+    check(bm0.wall_ok);
+    let err0: i32 = match bm0.measured_id_um >= fw_hs.drawn_dia_um {
+        true -> bm0.measured_id_um -| fw_hs.drawn_dia_um,
+        false -> fw_hs.drawn_dia_um -| bm0.measured_id_um
+    };
+    check(err0 <= |fv|::BORE_TESSELLATION_TOL_UM);
+    check(bm0.measured_wall_um >= prof.min_wall_um);
+    check(bm0.radial_roundness_um <= 10);
+
+    // Aggregate verify_boss_fits passes both bosses on the mesh.
+    let bosses: [|fast|::BossSpec; 2] = [b0, b1];
+    let rep_ok: |fv|::BoreAuditReport = |fv|::verify_boss_fits(@m, @bosses[..], 2u32, prof);
+    check(rep_ok.passed);
+    check(rep_ok.bosses_checked == 2u32);
+    check(rep_ok.bosses_passed == 2u32);
+    check(rep_ok.bore_fit_failures == 0u32);
+    check(rep_ok.thin_wall_failures == 0u32);
+
+    // Negative Case A: Deliberately undersized M2 bore audited against M3 heatset FitWindow.
+    mutable m_under: |mesh|::TriMesh = |mesh|::empty_mesh();
+    let b_m2: |fast|::BossSpec = |fast|::add_screw_boss(20000, 20000, 0, 8000, |fast|::M2, |fits|::FIT_SELF_TAP, prof, 2u32, @mutable m_under);
+    check(b_m2.ok);
+    let bm_under: |fv|::BoreMeasurement = |fv|::measure_bore(@m_under, 20000, 20000, 0, 8000, fw_hs, prof.min_wall_um);
+    check(bm_under.found);
+    check(!bm_under.in_fit_window);
+    check(bm_under.measured_id_um < fw_hs.drawn_dia_um -| 1000);
+
+    // Negative Case B: Deliberately thin-walled boss (wall = 700 um < 1200 um FDM min wall).
+    let fw_st: |fits|::FitWindow = |fits|::solve_hole_fit(f_m3.nominal_um, |fits|::FIT_SELF_TAP, prof, |fits|::AXIS_VERTICAL);
+    let r_bore: i32 = fw_st.drawn_dia_um / 2;
+    let ext_base: |sketch|::Extrusion = |sketch|::Extrusion {
+        profile: |sketch|::rect_profile(0, 0, 40000, 40000),
+        z_base: 0,
+        height: 2000,
+        ..
+    };
+    let ext: |sketch|::Extrusion = |sketch|::add_boss(ext_base, |sketch|::Boss { cx: 20000, cy: 20000, outer_r: r_bore +| 700, hole_r: r_bore, height: 8000 });
+    mutable m_thin: |mesh|::TriMesh = |mesh|::empty_mesh();
+    check(|mesh|::mesh_extrusion(@ext, @mutable m_thin));
+    let bm_thin: |fv|::BoreMeasurement = |fv|::measure_bore(@m_thin, 20000, 20000, 2000, 10000, fw_st, prof.min_wall_um);
+    check(bm_thin.found);
+    check(bm_thin.in_fit_window);
+    check(!bm_thin.wall_ok);
+    check(bm_thin.measured_wall_um >= 650 && bm_thin.measured_wall_um <= 750);
+
+    let thin_specs: [|fast|::BossSpec; 1] = [|fast|::BossSpec { cx_um: 20000, cy_um: 20000, z_base_um: 2000, height_um: 8000, size_id: |fast|::M3, fit_intent: |fits|::FIT_SELF_TAP,.. }];
+    let rep_thin: |fv|::BoreAuditReport = |fv|::verify_boss_fits(@m_thin, @thin_specs[..], 1u32, prof);
+    check(!rep_thin.passed);
+    check(rep_thin.thin_wall_failures == 1u32);
+    check(rep_thin.bore_fit_failures == 0u32);
+}
+
+// 6. Pillar 2 Test 2: Pairwise assembly contact & interference graph + compact LLM formatter.
+public machine fit_verify_assembly_contacts_and_compact_format()
+    satisfies DeviceAuditTests::run
+    crashes? Trap
+{
+    let g_lower: u32 = 1u32;
+    let g_pcb: u32 = 2u32;
+    let g_lid: u32 = 4u32;
+    let g_cap: u32 = 8u32;
+
+    mutable lower_m: |mesh|::TriMesh = |mesh|::empty_mesh();
+    check(|mesh|::append_box(|solid|::Box { x: 0, y: 0, z: 0, sx: 80000, sy: 60000, sz: 5000 }, @mutable lower_m));
+    mutable lid_m: |mesh|::TriMesh = |mesh|::empty_mesh();
+    check(|mesh|::append_box(|solid|::Box { x: 0, y: 0, z: 14000, sx: 80000, sy: 60000, sz: 4000 }, @mutable lid_m));
+
+    let p_lower: |fv|::AssemblyPart = |fv|::part_from_trimesh(@lower_m, "lower", g_lower, g_pcb | g_lid);
+    let p_pcb: |fv|::AssemblyPart = |fv|::part_from_bounds(10000, 10000, 5000, 70000, 50000, 6600, "pcb", g_pcb, g_lower | g_cap);
+    let p_lid: |fv|::AssemblyPart = |fv|::part_from_trimesh(@lid_m, "lid", g_lid, g_lower);
+    let p_cap_ok: |fv|::AssemblyPart = |fv|::part_from_bounds(20000, 20000, 6600, 28000, 28000, 12600, "cap", g_cap, g_pcb);
+
+    let clean_parts: [|fv|::AssemblyPart; 4] = [p_lower, p_pcb, p_lid, p_cap_ok];
+    let rep_ok: |fv|::AssemblyContactReport = |fv|::check_assembly_contacts(@clean_parts[..], 4u32, 100);
+    check(rep_ok.passed);
+    check(rep_ok.part_count == 4u32);
+    check(rep_ok.pair_count == 6u32);
+    check(rep_ok.unintended_interferences == 0u32);
+    check(rep_ok.worst_overlap_um == 0);
+    check(rep_ok.min_clearance_um == 1400);
+    check(rep_ok.touching_pairs >= 2u32);
+    check(rep_ok.clear_pairs >= 3u32);
+
+    mutable txt_ok: [u8; 256];
+    let len_ok: u64 = |fv|::format_contact_report_compact(@rep_ok, @clean_parts[..], @mutable txt_ok[..]);
+    check(len_ok > 30u64 && len_ok < 160u64);
+    let n_ok: u64 = match len_ok > 256u64 {
+        true -> 256u64,
+        false -> len_ok
+    };
+    check(bytes_contains(@txt_ok[..n_ok], "CONTACTS parts=4 ok"));
+    check(bytes_contains(@txt_ok[..n_ok], "interferences=0"));
+    check(bytes_contains(@txt_ok[..n_ok], "min_clr=+1.40mm"));
+
+    // Negative case: tall capacitor (z=6600..15500) penetrates upper lid (z=14000..18000) by 1.50 mm!
+    let p_cap_tall: |fv|::AssemblyPart = |fv|::part_from_bounds(20000, 20000, 6600, 28000, 28000, 15500, "cap", g_cap, g_pcb);
+    let bad_parts: [|fv|::AssemblyPart; 4] = [p_lower, p_pcb, p_lid, p_cap_tall];
+    let rep_bad: |fv|::AssemblyContactReport = |fv|::check_assembly_contacts(@bad_parts[..], 4u32, 100);
+    check(!rep_bad.passed);
+    check(rep_bad.unintended_interferences == 1u32);
+    check(rep_bad.worst_overlap_um == -1500);
+    check(rep_bad.min_clearance_um == -1500);
+
+    mutable txt_bad: [u8; 256];
+    let len_bad: u64 = |fv|::format_contact_report_compact(@rep_bad, @bad_parts[..], @mutable txt_bad[..]);
+    check(len_bad > 40u64 && len_bad < 200u64);
+    let n_bad: u64 = match len_bad > 256u64 {
+        true -> 256u64,
+        false -> len_bad
+    };
+    check(bytes_contains(@txt_bad[..n_bad], "CONTACTS parts=4 FAIL"));
+    check(bytes_contains(@txt_bad[..n_bad], "interferences=1"));
+    check(bytes_contains(@txt_bad[..n_bad], "worst=-1.50mm"));
+    check(bytes_contains(@txt_bad[..n_bad], "[lid<>cap:-1.50mm]"));
+}
+
+// 7. Pillar 2 Test 3: Straight +Z drop-in, tilted port-first entry past overhang, and blocked internal rib.
+public machine fit_verify_insertion_path_straight_tilted_and_blocked()
+    satisfies DeviceAuditTests::run
+    crashes? Trap
+{
+    let pcb_box: |solid|::Bounds = |solid|::Bounds {
+        min_x: 10000,
+        min_y: 10000,
+        min_z: 5000,
+        max_x: 70000,
+        max_y: 50000,
+        max_z: 6600
+    };
+    let w_left: |solid|::Bounds = |solid|::Bounds {
+        min_x: 0,
+        min_y: 0,
+        min_z: 0,
+        max_x: 8000,
+        max_y: 60000,
+        max_z: 18000
+    };
+    let w_right: |solid|::Bounds = |solid|::Bounds {
+        min_x: 72000,
+        min_y: 0,
+        min_z: 0,
+        max_x: 80000,
+        max_y: 60000,
+        max_z: 18000
+    };
+    let w_front: |solid|::Bounds = |solid|::Bounds {
+        min_x: 0,
+        min_y: 0,
+        min_z: 0,
+        max_x: 80000,
+        max_y: 8000,
+        max_z: 18000
+    };
+    let w_back: |solid|::Bounds = |solid|::Bounds {
+        min_x: 0,
+        min_y: 52000,
+        min_z: 0,
+        max_x: 80000,
+        max_y: 60000,
+        max_z: 18000
+    };
+
+    // Case A: Straight +Z drop-in clears all 4 shell walls with 2.00 mm clearance.
+    let walls: [|solid|::Bounds; 4] = [w_left, w_right, w_front, w_back];
+    let rep_straight: |fv|::InsertionPathReport = |fv|::verify_insertion_path(pcb_box, 0, 0, 25000, 16u32, 20u32, @walls[..], 4u32);
+    check(rep_straight.clear_straight);
+    check(rep_straight.feasible);
+    check(rep_straight.min_path_clearance_um == 2000);
+
+    // Case B: Overhanging port bezel on -X wall (x=8..13mm, z=12..18mm) blocks straight drop-in,
+    // but 20-deg port-first tilted entry slips cleanly past the lip!
+    let lip: |solid|::Bounds = |solid|::Bounds {
+        min_x: 8000,
+        min_y: 10000,
+        min_z: 12000,
+        max_x: 13000,
+        max_y: 50000,
+        max_z: 18000
+    };
+    let walls_lip: [|solid|::Bounds; 5] = [w_left, w_right, w_front, w_back, lip];
+    let rep_tilt: |fv|::InsertionPathReport = |fv|::verify_insertion_path(pcb_box, 0, 0, 25000, 16u32, 20u32, @walls_lip[..], 5u32);
+    check(!rep_tilt.clear_straight);
+    check(rep_tilt.clear_tilted);
+    check(rep_tilt.feasible);
+    check(rep_tilt.blocking_obstacle_idx == 4u32);
+
+    // With max_tilt_deg = 0, the overhanging lip is infeasible.
+    let rep_notilt: |fv|::InsertionPathReport = |fv|::verify_insertion_path(pcb_box, 0, 0, 25000, 16u32, 0u32, @walls_lip[..], 5u32);
+    check(!rep_notilt.clear_straight);
+    check(!rep_notilt.clear_tilted);
+    check(!rep_notilt.feasible);
+
+    // Case C: Internal structural rib across center cavity blocks both straight and tilted entry!
+    let rib: |solid|::Bounds = |solid|::Bounds {
+        min_x: 36000,
+        min_y: 8000,
+        min_z: 10000,
+        max_x: 44000,
+        max_y: 52000,
+        max_z: 18000
+    };
+    let walls_rib: [|solid|::Bounds; 5] = [w_left, w_right, w_front, w_back, rib];
+    let rep_rib: |fv|::InsertionPathReport = |fv|::verify_insertion_path(pcb_box, 0, 0, 25000, 16u32, 20u32, @walls_rib[..], 5u32);
+    check(!rep_rib.clear_straight);
+    check(!rep_rib.clear_tilted);
+    check(!rep_rib.feasible);
+    check(rep_rib.blocking_obstacle_idx == 4u32);
+    check(rep_rib.min_path_clearance_um < 0);
+}
+
+// 8. Pillar 2 Test 4: 9-gate hardware release audit passes all 9/9 gates and catches Gate 8 & Gate 9 independently.
+public machine device_audit_9gate_positive_and_negative()
+    satisfies DeviceAuditTests::run
+    crashes? Trap
+{
+    let spec: |nb|::SchematicSpec = build_mainboard_spec();
+    mutable main_b: |pcb|::Board = build_routed_mainboard(@spec);
+    // Add 2 mounting holes well clear of U1 (x=18) and J1 (x=50).
+    check(|pcb|::add_hole(@mutable main_b, |pcb|::Hole { x_um: 6000, y_um: 6000, diameter_um: 3200 }));
+    check(|pcb|::add_hole(@mutable main_b, |pcb|::Hole { x_um: 34000, y_um: 6000, diameter_um: 3200 }));
+    let sub_b: |pcb|::Board = build_routed_daughterboard();
+    let link: |ic|::BoardLink = build_board_link();
+
+    mutable bodies: [|audit|::PlacedBody3d; 2];
+    check(|audit|::placed_bodies_from_board(@main_b, @mutable bodies[..]) == 2u32);
+
+    let j1_hash: u32 = |audit|::hash_refdes("J1");
+    let connectors: [|audit|::EdgeConnectorSpec; 1] = [|audit|::EdgeConnectorSpec { refdes_hash: j1_hash, face: |audit|::FACE_RIGHT, cx_um: 20000, cy_um: 6000, width_um: 18000, height_um: 4000 }];
+    let apertures: [|audit|::ShellApertureSpec; 1] = [|audit|::ShellApertureSpec { refdes_hash: j1_hash, face: |audit|::FACE_RIGHT, cx_um: 20100, cy_um: 6000, width_um: 19400, height_um: 5200 }];
+
+    mutable verts: [|loft|::LoftVertex; 512];
+    mutable indices: [u32; 1024];
+    mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+    check(build_clean_shell_mesh(@mutable verts[..], @mutable indices[..], @mutable cur));
+
+    // Gate 8 setup: PCB-driven lower bosses & upper counterbore pockets.
+    let prof: |fits|::ProcessProfile = |fits|::fdm_profile();
+    let plan: |mates|::BoardMountPlan = |mates|::extract_board_mounts(@main_b, 10000, 10000, 5000);
+    mutable lower_mesh: |mesh|::TriMesh = |mesh|::empty_mesh();
+    mutable upper_mesh: |mesh|::TriMesh = |mesh|::empty_mesh();
+    let mate_ok: |mates|::EnclosureMateReport = |mates|::emit_pcb_driven_bosses(
+        @plan,
+        0,
+        16000,
+        |fast|::M3,
+        |fits|::FIT_SELF_TAP,
+        prof,
+        @mutable lower_mesh,
+        @mutable upper_mesh
+    );
+    check(mate_ok.passed);
+
+    let bosses_ok: [|fast|::BossSpec; 2] = [
+        |fast|::BossSpec {
+            cx_um: 16000,
+            cy_um: 16000,
+            z_base_um: 0,
+            height_um: 5000,
+            size_id: |fast|::M3,
+            fit_intent: |fits|::FIT_SELF_TAP,
+            ..
+        },
+        |fast|::BossSpec {
+            cx_um: 44000,
+            cy_um: 16000,
+            z_base_um: 0,
+            height_um: 5000,
+            size_id: |fast|::M3,
+            fit_intent: |fits|::FIT_SELF_TAP,
+            ..
+        }
+    ];
+
+    // Gate 9 setup: clean multi-part contact graph & straight +Z PCB insertion.
+    let p_lower: |fv|::AssemblyPart = |fv|::part_from_bounds(0, 0, 0, 80000, 60000, 5000, "lower", 1u32, 2u32 | 4u32);
+    let p_pcb: |fv|::AssemblyPart = |fv|::part_from_bounds(10000, 10000, 5000, 70000, 50000, 6600, "pcb", 2u32, 1u32);
+    let p_lid: |fv|::AssemblyPart = |fv|::part_from_bounds(0, 0, 16000, 80000, 60000, 19000, "lid", 4u32, 1u32);
+    let parts_ok: [|fv|::AssemblyPart; 3] = [p_lower, p_pcb, p_lid];
+
+    let ins_spec: |audit|::InsertionSpec = |audit|::InsertionSpec {
+        part_box: |solid|::Bounds {
+            min_x: 10000,
+            min_y: 10000,
+            min_z: 5000,
+            max_x: 70000,
+            max_y: 50000,
+            max_z: 6600
+        },
+        dx_um: 0,
+        dy_um: 0,
+        dz_um: 20000,
+        steps: 12u32,
+        max_tilt_deg: 20u32
+    };
+    let walls: [|solid|::Bounds; 4] = [
+        |solid|::Bounds {
+            min_x: 0,
+            min_y: 0,
+            min_z: 0,
+            max_x: 8000,
+            max_y: 60000,
+            max_z: 16000
+        },
+        |solid|::Bounds {
+            min_x: 72000,
+            min_y: 0,
+            min_z: 0,
+            max_x: 80000,
+            max_y: 60000,
+            max_z: 16000
+        },
+        |solid|::Bounds {
+            min_x: 0,
+            min_y: 0,
+            min_z: 0,
+            max_x: 80000,
+            max_y: 8000,
+            max_z: 16000
+        },
+        |solid|::Bounds {
+            min_x: 0,
+            min_y: 52000,
+            min_z: 0,
+            max_x: 80000,
+            max_y: 60000,
+            max_z: 16000
+        }
+    ];
+
+    // Positive: All 9/9 gates pass!
+    let rep_all: |audit|::DeviceAuditReport = |audit|::run_9gate_device_audit(
+        @main_b,
+        @spec,
+        true,
+        @sub_b,
+        @link,
+        @bodies[..],
+        @connectors[..],
+        @apertures[..],
+        @verts[..],
+        cur.vcount,
+        @indices[..],
+        cur.icount,
+        |dfm|::fdm_rules(),
+        @lower_mesh,
+        @bosses_ok[..],
+        2u32,
+        prof,
+        mate_ok,
+        @parts_ok[..],
+        3u32,
+        100,
+        ins_spec,
+        @walls[..],
+        4u32
+    );
+    check(|audit|::device_audit_passed(rep_all));
+    check(rep_all.audit_bore_fits_ok);
+    check(rep_all.audit_assembly_ok);
+    check(rep_all.bore_audit_report.bosses_passed == 2u32);
+    check(rep_all.assembly_contact_report.unintended_interferences == 0u32);
+    check(rep_all.insertion_path_report.feasible);
+    check(|audit|::device_audit_9gate_passed(rep_all));
+
+    // Negative Gate 8: Wrong bore fit (auditing M3 mesh against M4 boss spec) fails Gate 8 only.
+    let bosses_bad: [|fast|::BossSpec; 2] = [
+        |fast|::BossSpec {
+            cx_um: 16000,
+            cy_um: 16000,
+            z_base_um: 0,
+            height_um: 5000,
+            size_id: |fast|::M4,
+            fit_intent: |fits|::FIT_SELF_TAP,
+            ..
+        },
+        bosses_ok[1]
+    ];
+    let rep_g8: |audit|::DeviceAuditReport = |audit|::run_9gate_device_audit(
+        @main_b,
+        @spec,
+        true,
+        @sub_b,
+        @link,
+        @bodies[..],
+        @connectors[..],
+        @apertures[..],
+        @verts[..],
+        cur.vcount,
+        @indices[..],
+        cur.icount,
+        |dfm|::fdm_rules(),
+        @lower_mesh,
+        @bosses_bad[..],
+        2u32,
+        prof,
+        mate_ok,
+        @parts_ok[..],
+        3u32,
+        100,
+        ins_spec,
+        @walls[..],
+        4u32
+    );
+    check(|audit|::device_audit_passed(rep_g8));
+    check(!rep_g8.audit_bore_fits_ok);
+    check(rep_g8.bore_audit_report.bore_fit_failures == 1u32);
+    check(rep_g8.audit_assembly_ok);
+    check(!|audit|::device_audit_9gate_passed(rep_g8));
+
+    // Negative Gate 9A: Unintended pairwise interference (tall IC hits upper lid) fails Gate 9 only.
+    let p_tall: |fv|::AssemblyPart = |fv|::part_from_bounds(20000, 20000, 6600, 30000, 30000, 17500, "tall_cap", 8u32, 2u32);
+    let parts_bad: [|fv|::AssemblyPart; 4] = [p_lower, p_pcb, p_lid, p_tall];
+    let rep_g9a: |audit|::DeviceAuditReport = |audit|::run_9gate_device_audit(
+        @main_b,
+        @spec,
+        true,
+        @sub_b,
+        @link,
+        @bodies[..],
+        @connectors[..],
+        @apertures[..],
+        @verts[..],
+        cur.vcount,
+        @indices[..],
+        cur.icount,
+        |dfm|::fdm_rules(),
+        @lower_mesh,
+        @bosses_ok[..],
+        2u32,
+        prof,
+        mate_ok,
+        @parts_bad[..],
+        4u32,
+        100,
+        ins_spec,
+        @walls[..],
+        4u32
+    );
+    check(|audit|::device_audit_passed(rep_g9a));
+    check(rep_g9a.audit_bore_fits_ok);
+    check(!rep_g9a.audit_assembly_ok);
+    check(rep_g9a.assembly_contact_report.unintended_interferences == 1u32);
+    check(!|audit|::device_audit_9gate_passed(rep_g9a));
+
+    // Negative Gate 9B: Clean contacts, but blocked insertion rib fails Gate 9 only.
+    let walls_rib: [|solid|::Bounds; 5] = [
+        walls[0],
+        walls[1],
+        walls[2],
+        walls[3],
+        |solid|::Bounds {
+            min_x: 36000,
+            min_y: 8000,
+            min_z: 10000,
+            max_x: 44000,
+            max_y: 52000,
+            max_z: 16000
+        }
+    ];
+    let rep_g9b: |audit|::DeviceAuditReport = |audit|::run_9gate_device_audit(
+        @main_b,
+        @spec,
+        true,
+        @sub_b,
+        @link,
+        @bodies[..],
+        @connectors[..],
+        @apertures[..],
+        @verts[..],
+        cur.vcount,
+        @indices[..],
+        cur.icount,
+        |dfm|::fdm_rules(),
+        @lower_mesh,
+        @bosses_ok[..],
+        2u32,
+        prof,
+        mate_ok,
+        @parts_ok[..],
+        3u32,
+        100,
+        ins_spec,
+        @walls_rib[..],
+        5u32
+    );
+    check(|audit|::device_audit_passed(rep_g9b));
+    check(rep_g9b.audit_bore_fits_ok);
+    check(!rep_g9b.audit_assembly_ok);
+    check(rep_g9b.assembly_contact_report.passed);
+    check(!rep_g9b.insertion_path_report.feasible);
+    check(!|audit|::device_audit_9gate_passed(rep_g9b));
 }

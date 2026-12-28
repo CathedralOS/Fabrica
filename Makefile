@@ -267,7 +267,7 @@ test-concert-piano: concert-piano-export
 	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir $(CONCERT_PIANO_OUT)/view_check $(CONCERT_PIANO)/view_check_build.omg
 	$(CONCERT_PIANO_OUT)/view_check/omega-program
 
-.PHONY: test-gpu fabrica-headless test-headless
+.PHONY: test-gpu fabrica-headless test-headless fabrica-mcp test-mcp
 
 test-gpu:
 	mkdir -p build/gpu_test
@@ -312,8 +312,42 @@ test-headless: fabrica-headless
 	build/fabrica-headless pcb-tex handheld build/headless_out/handheld_pcb_tex.png
 	build/fabrica-headless pcb-tex cartridge build/headless_out/cartridge_pcb_tex.png
 	build/fabrica-headless pcb-tex ags_sp build/headless_out/ags_sp_pcb_tex.png
+	printf 'process("fdm")\nbase = box(60, 40, 4) | fillet(1.5)\nboss1 = boss(M3, heatset, h=8, ribs=4) | at(-20, -12, 4)\nboss2 = boss(M3, heatset, h=8, ribs=4) | at(20, 12, 4)\n' > build/headless_out/bracket.fpart
+	build/fabrica-headless lint flashlight > build/headless_out/flashlight_lint.txt
+	build/fabrica-headless lint handheld > build/headless_out/handheld_lint.txt
+	build/fabrica-headless lint concert_piano > build/headless_out/concert_piano_lint.txt
+	build/fabrica-headless lint build/headless_out/bracket.fpart > build/headless_out/bracket_lint.txt
+	build/fabrica-headless draw flashlight build/headless_out/flashlight.svg
+	build/fabrica-headless draw handheld build/headless_out/handheld.svg
+	build/fabrica-headless draw concert_piano build/headless_out/concert_piano.svg
+	build/fabrica-headless draw build/headless_out/bracket.fpart build/headless_out/bracket.svg
+	build/fabrica-headless step flashlight build/headless_out/flashlight.step
+	build/fabrica-headless step concert_piano build/headless_out/concert_piano.step
+	build/fabrica-headless step build/headless_out/bracket.fpart build/headless_out/bracket.step
+	build/fabrica-headless coupon fdm build/headless_out/fdm_coupon.3mf
+	build/fabrica-headless coupon sla build/headless_out/sla_coupon.3mf
 	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/verify_outputs source/platform/headless/verify_outputs_build.omg
 	build/verify_outputs/omega-program build/headless_out
+
+fabrica-mcp:
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/mcp_server source/platform/headless/mcp_build.omg
+	rm -f build/fabrica-mcp && cp build/mcp_server/omega-program build/fabrica-mcp
+
+test-mcp: fabrica-mcp
+	mkdir -p build/mcp_out
+	printf '%s\n' \
+	  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"make-test","version":"1.0"}}}' \
+	  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+	  '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+	  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"eval","arguments":{"code":"process(\"fdm\")\nbase = box(60, 40, 4) | fillet(1.5)\nboss1 = boss(M3, heatset, h=8, ribs=4) | at(-20, -12, 4)\nboss2 = boss(M3, heatset, h=8, ribs=4) | at(20, 12, 4)\n"}}}' \
+	  '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"eval","arguments":{"code":"cube(10)\n"}}}' \
+	  '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"inspect","arguments":{}}}' \
+	  '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"render","arguments":{"out":"build/mcp_out/part.svg","part":"base","section_z_mm":2.0}}}' \
+	  '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"export","arguments":{"out":"build/mcp_out/part.step","format":"step","part":"base"}}}' \
+	  '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"export","arguments":{"out":"build/mcp_out/coupon.3mf","format":"coupon","part":"fdm"}}}' \
+	  | build/fabrica-mcp > build/mcp_out/responses.jsonl
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/verify_outputs source/platform/headless/verify_outputs_build.omg
+	build/verify_outputs/omega-program --mcp build/mcp_out
 
 scenario-host:
 	OMEGA="$(OMEGA)" OMEGA_REPO="$(OMEGA_REPO)" sh source/platform/scenario-host/build.sh

@@ -1,0 +1,1093 @@
+// Pure-Omega Pillar 1-3 CAD commands for `fabrica-headless` and `fabrica-mcp`:
+//   lint <device|script.fpart>
+//   draw <device|script.fpart> <out.svg>
+//   step <device|script.fpart> <out.step>
+//   coupon [fdm|sla|mjf] <out.3mf>
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg as err;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {fabrica_design}/assembly.omg as asm;
+use {fabrica_design}/fit_verify.omg as fv;
+use {fabrica_manufacturing}/step_ap214.omg as step;
+use {fabrica_manufacturing}/svg_blueprint.omg as bp;
+use {fabrica_manufacturing}/three_mf.omg as tmf;
+use {fabrica_pcb}/board.omg as pcb;
+use {fabrica_pcb}/concert_boards.omg as concert;
+use {fabrica_pcb}/layouts.omg;
+use {geometry}/dfm_print.omg as dfm;
+use {geometry}/fasteners_cad.omg as fast;
+use {geometry}/fits.omg;
+use {geometry}/loft.omg;
+use {geometry}/mesh.omg;
+use {geometry}/part_dsl.omg as dsl;
+use {geometry}/sketch.omg;
+use {geometry}/solid.omg;
+use devices.omg as devm;
+
+public const DEV_CONCERT_PIANO: u32 = 5u32;
+public const PROC_UNKNOWN: u32 = 99u32;
+
+public data FileReadResult [copy] {
+    ok: bool8;
+    length: u64;
+}
+
+public data LintOut [copy] {
+    len: u64;
+    passed: bool8;
+}
+
+public data ScriptMeshResult [copy] {
+    ok: bool8;
+    name: |dsl|::Name16;
+    mesh: |mesh|::TriMesh;
+    err_msg: |dsl|::ErrMsg;
+}
+
+machine min_u64(
+    a: u64,
+    b: u64
+) -> u64
+    ensures result <= a && result <= b
+{
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine round_u64(
+    v: f64
+) -> u64 {
+    let clamped: f64 = match v > 0.0 {
+        true -> v + 0.5,
+        false -> 0.0
+    };
+    let sat: u64 in |numeric_policy|::Saturating = |floats|::U64::from_f64(clamped);
+    sat as - |numeric_policy|::Saturating
+}
+
+machine put_bytes(
+    out: @mutable [u8],
+    pos: u64,
+    src: @[u8]
+) -> u64
+    ensures result <= out.length
+{
+    let p: u64 = min_u64(pos, out.length);
+    let n: u64 = min_u64(src.length, out.length - p);
+    _ = |slice|::copy_range::<u8>(src, out, 0u64, p, n);
+    p + n
+}
+
+machine put_u64(
+    out: @mutable [u8],
+    pos: u64,
+    val: u64
+) -> u64
+    ensures result <= out.length
+{
+    mutable tmp: [u8; 20];
+    let st: u64 = fill(@mutable tmp[..], 20u64, val);
+    put_bytes(out, pos, @tmp[st..20u64])
+
+    machine fill(
+        buf: @mutable [u8],
+        end: u64,
+        v: u64
+    ) -> u64
+        requires end > 0u64 && end <= buf.length
+        ensures result < end
+        terminates by end
+    {
+        buf[end - 1u64] = (48u64 + (v % 10u64)) as u8;
+        transition v < 10u64 || end == 1u64 {
+            true -> end - 1u64,
+            false -> fill(buf, end - 1u64, v / 10u64)
+        }
+    }
+}
+
+machine put_mm2(
+    out: @mutable [u8],
+    pos: u64,
+    um: i32
+) -> u64
+    ensures result <= out.length
+{
+    let neg: bool8 = um < 0;
+    let p0: u64 = match neg {
+        true -> put_bytes(out, pos, "-"),
+        false -> min_u64(pos, out.length)
+    };
+    let mag: u64 = match neg {
+        true -> (0i64 -| (um as i64)) as u64,
+        false -> um as u64
+    };
+    let sc: u64 = (mag +| 5u64) / 10u64;
+    let p1: u64 = put_u64(out, p0, sc / 100u64);
+    let frac: [u8; 3] = [
+        46u8,
+        (48u64 + ((sc % 100u64) / 10u64)) as u8,
+        (48u64 + (sc % 10u64)) as u8
+    ];
+    put_bytes(out, p1, @frac[..])
+}
+
+public machine write_u64_stdout(
+    n: u64
+)
+    reaches |process|::StandardOutput
+{
+    mutable buf: [u8; 20];
+    let len: u64 = put_u64(@mutable buf[..], 0u64, n);
+    |console|::Console::write(@buf[..len]);
+}
+
+public machine read_file_bytes(
+    target: @[u8],
+    out: @mutable [u8]
+) -> FileReadResult
+    blocks?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let ok_path: bool8 = target.length > 0u64 && |bytes|::no_nul(target);
+    let res: FileReadResult = match ok_path {
+        false -> FileReadResult { ok: false, length: 0u64 },
+        true ->
+            match blocks? |fs|::Filesystem::read_all(target as + |paths|::Path, out, out.length) {
+                |fs|::IoResult::Ok { count } if count <= out.length -> FileReadResult { ok: true, length: count },
+                _ -> FileReadResult { ok: false, length: 0u64 }
+            }
+    };
+    res
+}
+
+public machine write_file_bytes(
+    target: @[u8],
+    data: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let ok_path: bool8 = target.length > 0u64 && |bytes|::no_nul(target);
+    let ok: bool8 = match ok_path {
+        false -> false,
+        true ->
+            match blocks? |fs|::Filesystem::write_all(target as + |paths|::Path, data) {
+                |fs|::UnitResult::Ok -> true,
+                _ -> false
+            }
+    };
+    ok
+}
+
+// === Device, Script & Process Parsers ===
+
+public machine ends_with(
+    s: @[u8],
+    suffix: @[u8]
+) -> bool8 {
+    transition s.length >= suffix.length {
+        false -> false,
+        true -> |slice|::bytes_equal(@s[(s.length - suffix.length)..], suffix)
+    }
+}
+
+public machine is_script_path(
+    arg: @[u8]
+) -> bool8 {
+    ends_with(arg, ".fpart") || ends_with(arg, ".pipe")
+}
+
+public machine parse_cad_device(
+    name: @[u8]
+) -> u32 {
+    let base: u32 = |devm|::parse_device(name);
+    let is_piano: bool8 = |slice|::bytes_equal(name, "concert_piano");
+    transition {
+        base == |devm|::DEV_FLASHLIGHT -> |devm|::DEV_FLASHLIGHT,
+        base == |devm|::DEV_HANDHELD -> |devm|::DEV_HANDHELD,
+        base == |devm|::DEV_AGS_SP -> |devm|::DEV_AGS_SP,
+        is_piano -> DEV_CONCERT_PIANO,
+        _ -> |devm|::DEV_UNKNOWN
+    }
+}
+
+public machine cad_device_name(
+    dev: u32
+) -> @[u8] {
+    transition {
+        dev == DEV_CONCERT_PIANO -> "concert_piano",
+        _ -> |devm|::device_name(dev)
+    }
+}
+
+public machine parse_process_id(
+    name: @[u8]
+) -> u32 {
+    let is_fdm: bool8 = |slice|::bytes_equal(name, "fdm") || |slice|::bytes_equal(name, "FDM");
+    let is_sla: bool8 = |slice|::bytes_equal(name, "sla") || |slice|::bytes_equal(name, "SLA");
+    let is_mjf: bool8 = |slice|::bytes_equal(name, "mjf") || |slice|::bytes_equal(name, "MJF");
+    let is_cnc: bool8 = |slice|::bytes_equal(name, "cnc") || |slice|::bytes_equal(name, "CNC");
+    let is_inj: bool8 = |slice|::bytes_equal(name, "injection") || |slice|::bytes_equal(name, "INJ");
+    transition {
+        is_fdm -> |fits|::PROCESS_FDM,
+        is_sla -> |fits|::PROCESS_SLA,
+        is_mjf -> |fits|::PROCESS_MJF,
+        is_cnc -> |fits|::PROCESS_CNC,
+        is_inj -> |fits|::PROCESS_INJECTION,
+        _ -> PROC_UNKNOWN
+    }
+}
+
+public machine process_name(
+    proc_id: u32
+) -> @[u8] {
+    transition {
+        proc_id == |fits|::PROCESS_SLA -> "sla",
+        proc_id == |fits|::PROCESS_MJF -> "mjf",
+        proc_id == |fits|::PROCESS_CNC -> "cnc",
+        proc_id == |fits|::PROCESS_INJECTION -> "injection",
+        _ -> "fdm"
+    }
+}
+
+// === Mesh Conversions & Device CAD Builders ===
+
+public machine loft_to_trimesh(
+    verts: @[|loft|::LoftVertex],
+    vcount: u32,
+    indices: @[u32],
+    icount: u32,
+    out: @mutable |mesh|::TriMesh
+) -> bool8 {
+    let tc: u32 = icount / 3u32;
+    let fits_cap: bool8 = (icount % 3u32) == 0u32 && vcount >= 3u32 && vcount <= |mesh|::MAX_MESH_VERTS && tc >= 1u32 && tc <= |mesh|::MAX_MESH_TRIS;
+    let ok: bool8 = match fits_cap {
+        false -> false,
+        true -> {
+            let exported: bool8 = |loft|::export_to_um(verts, vcount, indices, icount, @mutable out.verts[..], @mutable out.tris[..]);
+            out.vcount = match exported {
+                true -> vcount,
+                false -> 0u32
+            };
+            out.tcount = match exported {
+                true -> tc,
+                false -> 0u32
+            };
+            out.overflow = !exported;
+            exported
+        }
+    };
+    ok
+}
+
+public machine trimesh_to_loft(
+    m: @|mesh|::TriMesh,
+    verts: @mutable [|loft|::LoftVertex],
+    indices: @mutable [u32],
+    cursor: @mutable |loft|::MeshCursor
+) -> bool8 {
+    let vc: u64 = min_u64(m.vcount as u64, |mesh|::MAX_MESH_VERTS as u64);
+    let tc: u64 = min_u64(m.tcount as u64, |mesh|::MAX_MESH_TRIS as u64);
+    let ok: bool8 = !m.overflow && vc >= 3u64 && tc >= 1u64 && vc <= verts.length && (tc *| 3u64) <= indices.length;
+    match ok {
+        true -> {
+            mutable nx: [f64; 512];
+            mutable ny: [f64; 512];
+            mutable nz: [f64; 512];
+            accum_normals(m, vc, tc, @mutable nx, @mutable ny, @mutable nz, 0u64);
+            emit_verts(m, vc, @nx, @ny, @nz, verts, cursor, 0u64);
+            emit_tris(m, tc, indices, cursor, 0u64);
+        },
+        false -> {}
+    };
+    ok && !cursor.overflow
+
+    machine accum_normals(
+        m: @|mesh|::TriMesh,
+        vc: u64,
+        tc: u64,
+        nx: @mutable [f64; 512],
+        ny: @mutable [f64; 512],
+        nz: @mutable [f64; 512],
+        i: u64
+    )
+        requires vc <= 512u64 && tc <= 1024u64 && i <= tc
+        terminates by tc - i
+    {
+        match i < tc {
+            true -> {
+                let t: |mesh|::Tri = m.tris[i];
+                let i0: u64 = t.v0 as u64;
+                let i1: u64 = t.v1 as u64;
+                let i2: u64 = t.v2 as u64;
+                match i0 < vc && i1 < vc && i2 < vc {
+                    true -> {
+                        let a: |mesh|::Vec3Um = m.verts[i0];
+                        let b: |mesh|::Vec3Um = m.verts[i1];
+                        let c: |mesh|::Vec3Um = m.verts[i2];
+                        let e1x: f64 = |floats|::F64::from_i32(b.x -| a.x);
+                        let e1y: f64 = |floats|::F64::from_i32(b.y -| a.y);
+                        let e1z: f64 = |floats|::F64::from_i32(b.z -| a.z);
+                        let e2x: f64 = |floats|::F64::from_i32(c.x -| a.x);
+                        let e2y: f64 = |floats|::F64::from_i32(c.y -| a.y);
+                        let e2z: f64 = |floats|::F64::from_i32(c.z -| a.z);
+                        let fx: f64 = e1y * e2z - e1z * e2y;
+                        let fy: f64 = e1z * e2x - e1x * e2z;
+                        let fz: f64 = e1x * e2y - e1y * e2x;
+                        nx[i0] = nx[i0] + fx;
+                        ny[i0] = ny[i0] + fy;
+                        nz[i0] = nz[i0] + fz;
+                        nx[i1] = nx[i1] + fx;
+                        ny[i1] = ny[i1] + fy;
+                        nz[i1] = nz[i1] + fz;
+                        nx[i2] = nx[i2] + fx;
+                        ny[i2] = ny[i2] + fy;
+                        nz[i2] = nz[i2] + fz;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == tc {
+            true -> {},
+            false -> accum_normals(m, vc, tc, nx, ny, nz, i + 1u64)
+        }
+    }
+
+    machine emit_verts(
+        m: @|mesh|::TriMesh,
+        vc: u64,
+        nx: @[f64; 512],
+        ny: @[f64; 512],
+        nz: @[f64; 512],
+        verts: @mutable [|loft|::LoftVertex],
+        cursor: @mutable |loft|::MeshCursor,
+        i: u64
+    )
+        requires vc <= 512u64 && i <= vc
+        terminates by vc - i
+    {
+        match i < vc {
+            true -> {
+                let p: |mesh|::Vec3Um = m.verts[i];
+                let ln: f64 = |math|::sqrt_f64(nx[i] * nx[i] + ny[i] * ny[i] + nz[i] * nz[i]);
+                let ux: f64 = match ln > 0.0001 {
+                    true -> nx[i] / ln,
+                    false -> 0.0
+                };
+                let uy: f64 = match ln > 0.0001 {
+                    true -> ny[i] / ln,
+                    false -> 0.0
+                };
+                let uz: f64 = match ln > 0.0001 {
+                    true -> nz[i] / ln,
+                    false -> 1.0
+                };
+                _ = |loft|::push_loft_vertex(
+                    verts,
+                    cursor,
+                    |loft|::um_to_cm_f64(p.x),
+                    |loft|::um_to_cm_f64(p.y),
+                    |loft|::um_to_cm_f64(p.z),
+                    ux,
+                    uy,
+                    uz,
+                    0.0,
+                    0.0
+                );
+            },
+            false -> {}
+        };
+        transition i == vc {
+            true -> {},
+            false -> emit_verts(m, vc, nx, ny, nz, verts, cursor, i + 1u64)
+        }
+    }
+
+    machine emit_tris(
+        m: @|mesh|::TriMesh,
+        tc: u64,
+        indices: @mutable [u32],
+        cursor: @mutable |loft|::MeshCursor,
+        i: u64
+    )
+        requires tc <= 1024u64 && i <= tc
+        terminates by tc - i
+    {
+        match i < tc {
+            true -> {
+                let t: |mesh|::Tri = m.tris[i];
+                _ = |loft|::push_loft_tri(indices, cursor, t.v0, t.v1, t.v2);
+            },
+            false -> {}
+        };
+        transition i == tc {
+            true -> {},
+            false -> emit_tris(m, tc, indices, cursor, i + 1u64)
+        }
+    }
+}
+
+public machine build_concert_piano_baseplate_mesh(
+    out: @mutable |mesh|::TriMesh
+) -> bool8 {
+    let prof: |sketch|::Profile2D = |sketch|::rounded_rect_profile(0, 0, 244000, 142000, 6000);
+    mutable ext: |sketch|::Extrusion = |sketch|::Extrusion { profile: prof, height: 4000, z_base: 0, boss_count: 4u32, .. };
+    ext.bosses[0] = |sketch|::Boss {
+        cx: 18000,
+        cy: 17000,
+        outer_r: 4000,
+        hole_r: 2000,
+        height: 8000
+    };
+    ext.bosses[1] = |sketch|::Boss {
+        cx: 226000,
+        cy: 17000,
+        outer_r: 4000,
+        hole_r: 2000,
+        height: 8000
+    };
+    ext.bosses[2] = |sketch|::Boss {
+        cx: 226000,
+        cy: 125000,
+        outer_r: 4000,
+        hole_r: 2000,
+        height: 8000
+    };
+    ext.bosses[3] = |sketch|::Boss {
+        cx: 18000,
+        cy: 125000,
+        outer_r: 4000,
+        hole_r: 2000,
+        height: 8000
+    };
+    |mesh|::mesh_extrusion(@ext, out)
+}
+
+public machine build_device_trimesh(
+    dev: u32,
+    out: @mutable |mesh|::TriMesh
+) -> bool8 {
+    $out = |mesh|::empty_mesh();
+    let res: bool8 = match dev == DEV_CONCERT_PIANO {
+        true -> build_concert_piano_baseplate_mesh(out),
+        false -> {
+            mutable verts: [|loft|::LoftVertex; 512];
+            mutable indices: [u32; 3072];
+            mutable cursor: |loft|::MeshCursor = |loft|::empty_cursor();
+            let built: bool8 = |devm|::build_device_cad_mesh(dev, @mutable verts[..], @mutable indices[..], @mutable cursor);
+            match built && !cursor.overflow {
+                true -> loft_to_trimesh(@verts[..], cursor.vcount, @indices[..], cursor.icount, out),
+                false -> false
+            }
+        }
+    };
+    res
+}
+
+public machine mesh_bbox_um(
+    m: @|mesh|::TriMesh
+) -> |solid|::Bounds {
+    let vc: u64 = min_u64(m.vcount as u64, |mesh|::MAX_MESH_VERTS as u64);
+    let res: |solid|::Bounds = match vc == 0u64 {
+        true -> |solid|::Bounds { .. },
+        false -> {
+            let p0: |mesh|::Vec3Um = m.verts[0];
+            scan(m, vc, 1u64, |solid|::Bounds { min_x: p0.x, min_y: p0.y, min_z: p0.z, max_x: p0.x, max_y: p0.y, max_z: p0.z })
+        }
+    };
+    res
+
+    machine scan(
+        m: @|mesh|::TriMesh,
+        vc: u64,
+        i: u64,
+        b: |solid|::Bounds
+    ) -> |solid|::Bounds
+        requires vc <= 512u64 && i <= vc
+        terminates by vc - i
+    {
+        let nb: |solid|::Bounds = match i < vc {
+            false -> b,
+            true -> {
+                let p: |mesh|::Vec3Um = m.verts[i];
+                |solid|::Bounds {
+                    min_x: match p.x < b.min_x {
+                        true -> p.x,
+                        false -> b.min_x
+                    },
+                    min_y: match p.y < b.min_y {
+                        true -> p.y,
+                        false -> b.min_y
+                    },
+                    min_z: match p.z < b.min_z {
+                        true -> p.z,
+                        false -> b.min_z
+                    },
+                    max_x: match p.x > b.max_x {
+                        true -> p.x,
+                        false -> b.max_x
+                    },
+                    max_y: match p.y > b.max_y {
+                        true -> p.y,
+                        false -> b.max_y
+                    },
+                    max_z: match p.z > b.max_z {
+                        true -> p.z,
+                        false -> b.max_z
+                    }
+                }
+            }
+        };
+        transition i == vc {
+            true -> b,
+            false -> scan(m, vc, i + 1u64, nb)
+        }
+    }
+}
+
+// === Shared Lint, Blueprint, STEP & Coupon Generators ===
+
+machine part_from_asm(
+    model: @|asm|::Assembly,
+    part_id: u32,
+    label: @[u8],
+    bit: u32,
+    allow_mask: u32
+) -> |fv|::AssemblyPart {
+    let b: |solid|::Bounds = |asm|::world_bounds(model, part_id);
+    |fv|::part_from_bounds(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z, label, bit, allow_mask)
+}
+
+public machine lint_dsl_scene(
+    scene: @|dsl|::DslScene,
+    out: @mutable [u8]
+) -> LintOut
+    ensures result.len <= out.length
+{
+    let obs_len: u64 = |dsl|::observe_dsl_scene(scene, out);
+    let cnt: u32 = min_u64(scene.part_count as u64, 8u64) as u32;
+    mutable parts: [|fv|::AssemblyPart; 8];
+    fill_parts(scene, cnt as u64, @mutable parts[..], 0u64);
+    let rep: |fv|::AssemblyContactReport = |fv|::check_assembly_contacts(@parts[..], cnt, 50);
+    mutable cbuf: [u8; 384];
+    let clen: u64 = |fv|::format_contact_report_compact(@rep, @parts[..], @mutable cbuf[..]);
+    let p1: u64 = put_bytes(out, obs_len, @cbuf[..min_u64(clen, cbuf.length)]);
+    let p2: u64 = put_bytes(out, p1, "\n");
+    LintOut { len: p2, passed: scene.last_ok && rep.passed }
+
+    machine fill_parts(
+        s: @|dsl|::DslScene,
+        cnt: u64,
+        dst: @mutable [|fv|::AssemblyPart],
+        i: u64
+    )
+        requires cnt <= 8u64 && cnt <= dst.length && i <= cnt
+        terminates by cnt - i
+    {
+        match i < cnt {
+            true -> {
+                let sl: u64 = |dsl|::part_slot(s, i as u32) as u64;
+                let nlen: u64 = min_u64(s.pool[sl].name.used as u64, 16u64);
+                dst[i] = |fv|::part_from_trimesh(@s.pool[sl].mesh, @s.pool[sl].name.bytes[..nlen], 1u32 << (i as u32), 0u32);
+            },
+            false -> {}
+        };
+        transition i == cnt {
+            true -> {},
+            false -> fill_parts(s, cnt, dst, i + 1u64)
+        }
+    }
+}
+
+machine put_flag(
+    out: @mutable [u8],
+    pos: u64,
+    ok: bool8,
+    t: @[u8],
+    f: @[u8]
+) -> u64
+    ensures result <= out.length
+{
+    transition ok {
+        true -> put_bytes(out, pos, t),
+        false -> put_bytes(out, pos, f)
+    }
+}
+
+public machine lint_device_compact(
+    dev: u32,
+    out: @mutable [u8]
+) -> LintOut
+    ensures result.len <= out.length
+{
+    mutable parts: [|fv|::AssemblyPart; 10];
+    mutable pcount: u32 = 0u32;
+    mutable dfm_ok: bool8 = false;
+    mutable bore_ok: bool8 = false;
+    mutable tri_count: u64 = 0u64;
+    mutable vol_mm3: u64 = 0u64;
+    let prof: |fits|::ProcessProfile = |fits|::fdm_profile();
+    let m3_fit: |fits|::FitWindow = |fits|::solve_hole_fit(3000, |fits|::FIT_CLOSE, prof, |fits|::AXIS_VERTICAL);
+
+    // Build and verify a canonical FDM M3 heat-set boss for bore-fit audit.
+    mutable boss_mesh: |mesh|::TriMesh = |mesh|::empty_mesh();
+    let boss_spec: |fast|::BossSpec = |fast|::add_screw_boss(0, 0, 0, 8000, |fast|::M3, |fits|::FIT_HEATSET, prof, 0u32, @mutable boss_mesh);
+    let bosses: [|fast|::BossSpec; 1] = [boss_spec];
+    let bore_rep: |fv|::BoreAuditReport = |fv|::verify_boss_fits(@boss_mesh, @bosses[..], 1u32, prof);
+    bore_ok = boss_spec.ok && bore_rep.passed && m3_fit.feasible_as_printed;
+
+    mutable fl_fits_ok: bool8 = true;
+    match {
+        dev == |devm|::DEV_FLASHLIGHT -> {
+            let b: |pcb|::Board = |layouts|::flashlight_pcb();
+            let fl_fit: |devm|::FlashlightFit = |devm|::evaluate_flashlight_fit(|devm|::FL_GAP_UM);
+            let m: |asm|::Assembly = |devm|::build_flashlight_assembly(@b, fl_fit);
+            parts[0] = part_from_asm(@m, |devm|::ASM_FL_REAR_SHELL, "rear_shell", 1u32, 0u32);
+            parts[1] = part_from_asm(@m, |devm|::ASM_FL_BATTERY_BAY, "battery_bay", 2u32, 0u32);
+            parts[2] = part_from_asm(@m, |devm|::ASM_FL_CELL_A, "cell_a", 4u32, 0u32);
+            parts[3] = part_from_asm(@m, |devm|::ASM_FL_CELL_B, "cell_b", 8u32, 0u32);
+            parts[4] = part_from_asm(@m, |devm|::ASM_FL_PCB, "pcb", 16u32, 0u32);
+            parts[5] = part_from_asm(@m, |devm|::ASM_FL_SWITCH_DOME, "switch_dome", 32u32, 0u32);
+            parts[6] = part_from_asm(@m, |devm|::ASM_FL_FRONT_SHELL, "front_shell", 64u32, 0u32);
+            parts[7] = part_from_asm(@m, |devm|::ASM_FL_BUTTON_CAP, "button_cap", 128u32, 0u32);
+            pcount = 8u32;
+            fl_fits_ok = fl_fit.fits;
+        },
+        dev == |devm|::DEV_HANDHELD -> {
+            let b: |pcb|::Board = |layouts|::handheld_pcb();
+            let m: |asm|::Assembly = |devm|::build_handheld_assembly(@b);
+            parts[0] = part_from_asm(@m, |devm|::ASM_HH_REAR_SHELL, "rear_shell", 1u32, 0u32);
+            parts[1] = part_from_asm(@m, |devm|::ASM_HH_FRONT_SHELL, "front_shell", 2u32, 0u32);
+            parts[2] = part_from_asm(@m, |devm|::ASM_HH_PCB, "pcb", 4u32, 0u32);
+            parts[3] = part_from_asm(@m, |devm|::ASM_HH_SWITCH_DOME, "switch_dome", 8u32, 0u32);
+            parts[4] = part_from_asm(@m, |devm|::ASM_HH_BUTTON_CAP, "button_cap", 16u32, 0u32);
+            parts[5] = part_from_asm(@m, |devm|::ASM_HH_BATTERY_BAY, "battery_bay", 32u32, 192u32);
+            parts[6] = part_from_asm(@m, |devm|::ASM_HH_CELL_A, "cell_a", 64u32, 32u32);
+            parts[7] = part_from_asm(@m, |devm|::ASM_HH_CELL_B, "cell_b", 128u32, 32u32);
+            parts[8] = part_from_asm(@m, |devm|::ASM_HH_CART_SLOT, "cart_slot", 256u32, 0u32);
+            parts[9] = part_from_asm(@m, |devm|::ASM_HH_CARTRIDGE, "cartridge", 512u32, 0u32);
+            pcount = 10u32;
+        },
+        dev == |devm|::DEV_AGS_SP -> {
+            parts[0] = |fv|::part_from_bounds(0, 0, 0, 82000, 84600, 2000, "lower_shell", 1u32, 0u32);
+            parts[1] = |fv|::part_from_bounds(9000, 20000, 4200, 73000, 64000, 5200, "mainboard_pcb", 2u32, 0u32);
+            parts[2] = |fv|::part_from_bounds(18000, 6000, 2400, 64000, 19000, 9200, "battery_pack", 4u32, 0u32);
+            parts[3] = |fv|::part_from_bounds(6000, 74000, 9600, 76000, 84600, 14800, "hinge_barrel", 8u32, 0u32);
+            parts[4] = |fv|::part_from_bounds(6000, 12000, 16000, 76000, 70000, 20800, "lcd_module", 16u32, 0u32);
+            parts[5] = |fv|::part_from_bounds(0, 0, 22300, 82000, 84600, 24300, "upper_lid", 32u32, 0u32);
+            pcount = 6u32;
+        },
+        dev == DEV_CONCERT_PIANO -> {
+            let b: |pcb|::Board = |concert|::piano_dsp_mainboard();
+            parts[0] = |fv|::part_from_bounds(0, 0, 0, 244000, 142000, 4000, "dsp_baseplate", 1u32, 0u32);
+            parts[1] = |fv|::part_from_bounds(
+                12000,
+                11000,
+                12000,
+                12000 +| b.outline.width_um,
+                11000 +| b.outline.height_um,
+                12000 +| b.outline.thickness_um,
+                "dsp_mainboard",
+                2u32,
+                0u32
+            );
+            parts[2] = |fv|::part_from_bounds(12000, 146000, 8000, 232000, 191000, 14000, "keyscan_bank", 4u32, 0u32);
+            parts[3] = |fv|::part_from_bounds(16000, 16000, 22000, 116000, 86000, 38000, "psu_module", 8u32, 0u32);
+            parts[4] = |fv|::part_from_bounds(0, 0, 40000, 244000, 142000, 42000, "top_cover", 16u32, 0u32);
+            pcount = 5u32;
+            mutable pm: |mesh|::TriMesh = |mesh|::empty_mesh();
+            let ok_m: bool8 = build_concert_piano_baseplate_mesh(@mutable pm);
+            dfm_ok = ok_m && |mesh|::mesh_is_manifold_closed(@pm) && !b.overflow;
+            tri_count = pm.tcount as u64;
+            let vol_x1000: i64 = |mesh|::mesh_volume_mm3_x1000(@pm);
+            vol_mm3 = match vol_x1000 > 0i64 {
+                true -> (vol_x1000 / 1000i64) as u64,
+                false -> 0u64
+            };
+        },
+        _ -> {}
+    };
+    match dev == |devm|::DEV_FLASHLIGHT || dev == |devm|::DEV_HANDHELD || dev == |devm|::DEV_AGS_SP {
+        true -> {
+            mutable verts: [|loft|::LoftVertex; 1024];
+            mutable indices: [u32; 3072];
+            mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+            let built: bool8 = |devm|::build_device_cad_mesh(dev, @mutable verts[..], @mutable indices[..], @mutable cur);
+            let drep: |dfm|::PrintDfmReport = |dfm|::check_print_dfm(@verts[..], cur.vcount, @indices[..], cur.icount, |dfm|::fdm_rules());
+            dfm_ok = built && !cur.overflow && drep.passed && fl_fits_ok;
+            tri_count = drep.tri_count as u64;
+            vol_mm3 = round_u64(drep.volume_mm3);
+        },
+        false -> {}
+    };
+
+    let crep: |fv|::AssemblyContactReport = |fv|::check_assembly_contacts(@parts[..], pcount, 50);
+    let all_ok: bool8 = pcount > 0u32 && dfm_ok && bore_ok && crep.passed;
+
+    mutable p: u64 = put_bytes(out, 0u64, "LINT device=");
+    p = put_bytes(out, p, cad_device_name(dev));
+    p = put_flag(out, p, all_ok, " status=OK", " status=FAIL");
+    p = put_flag(out, p, dfm_ok, " dfm=ok", " dfm=FAIL");
+    p = put_flag(out, p, bore_ok, " bore=ok(M3_hs=", " bore=FAIL(M3_hs=");
+    p = put_mm2(out, p, boss_spec.bore_dia_um);
+    p = put_bytes(out, p, "mm,M3_clr=");
+    p = put_mm2(out, p, m3_fit.drawn_dia_um);
+    p = put_bytes(out, p, "mm) tris=");
+    p = put_u64(out, p, tri_count);
+    p = put_bytes(out, p, " vol=");
+    p = put_u64(out, p, vol_mm3);
+    p = put_bytes(out, p, "mm3\n");
+    mutable cbuf: [u8; 384];
+    let clen: u64 = |fv|::format_contact_report_compact(@crep, @parts[..], @mutable cbuf[..]);
+    p = put_bytes(out, p, @cbuf[..min_u64(clen, cbuf.length)]);
+    p = put_bytes(out, p, "\n");
+    LintOut { len: p, passed: all_ok }
+}
+
+public machine emit_trimesh_blueprint_svg(
+    m: @|mesh|::TriMesh,
+    title: @[u8],
+    has_sec_z: bool8,
+    sec_z_um: i32,
+    out: @mutable [u8]
+) -> u64 {
+    let bb: |solid|::Bounds = mesh_bbox_um(m);
+    let mid_z: i32 = bb.min_z +| ((bb.max_z -| bb.min_z) / 2);
+    let use_z: i32 = match has_sec_z {
+        true -> sec_z_um,
+        false -> mid_z
+    };
+    let spec: |bp|::BlueprintSpec = |bp|::make_spec(title, "A", |bp|::DEFAULT_BP_WIDTH_PX, |bp|::DEFAULT_BP_HEIGHT_PX, use_z, true);
+    let empty_c: [|bp|::BlueprintCallout; 1] = [|bp|::BlueprintCallout { .. }];
+    |bp|::write_mesh_blueprint_svg(m, spec, @empty_c[..], 0u32, out)
+}
+
+public machine emit_device_blueprint_svg(
+    dev: u32,
+    out: @mutable [u8]
+) -> u64 {
+    let written: u64 = match {
+        dev == |devm|::DEV_FLASHLIGHT -> {
+            mutable m: |mesh|::TriMesh = |mesh|::empty_mesh();
+            match build_device_trimesh(dev, @mutable m) {
+                true -> emit_trimesh_blueprint_svg(@m, "FLASHLIGHT BARREL HOUSING", false, 0, out),
+                false -> 0u64
+            }
+        },
+        dev == |devm|::DEV_HANDHELD -> {
+            let b: |pcb|::Board = |layouts|::handheld_pcb();
+            |bp|::write_board_enclosure_blueprint_svg(@b, 142000, 26000, 82000, "HANDHELD ENCLOSURE ALIGNMENT", out)
+        },
+        dev == |devm|::DEV_AGS_SP -> {
+            let b: |pcb|::Board = |devm|::board_for_device(|devm|::DEV_AGS_SP);
+            |bp|::write_board_enclosure_blueprint_svg(@b, 82000, 24300, 84600, "AGS-SP ENCLOSURE ALIGNMENT", out)
+        },
+        dev == DEV_CONCERT_PIANO -> {
+            let b: |pcb|::Board = |concert|::piano_dsp_mainboard();
+            |bp|::write_board_enclosure_blueprint_svg(@b, 244000, 42000, 142000, "CONCERT PIANO DSP ENCLOSURE", out)
+        },
+        _ -> 0u64
+    };
+    written
+}
+
+public machine emit_device_step(
+    dev: u32,
+    out: @mutable [u8]
+) -> u64 {
+    let written: u64 = match {
+        dev == DEV_CONCERT_PIANO -> {
+            mutable plate: |step|::StepPart = |step|::make_plate_part("CONCERT_PIANO_DSP_PLATE", 244000, 142000, 4000, 6000);
+            _ = |step|::add_through_bore(@mutable plate, 18000, 17000, 3400);
+            _ = |step|::add_through_bore(@mutable plate, 226000, 17000, 3400);
+            _ = |step|::add_through_bore(@mutable plate, 226000, 125000, 3400);
+            _ = |step|::add_through_bore(@mutable plate, 18000, 125000, 3400);
+            _ = |step|::add_boss(@mutable plate, 122000, 32000, 8400, 4200, 8000);
+            _ = |step|::add_boss(@mutable plate, 122000, 110000, 8400, 4200, 8000);
+            |step|::write_analytic_plate_step(@plate, out)
+        },
+        dev == |devm|::DEV_FLASHLIGHT || dev == |devm|::DEV_HANDHELD || dev == |devm|::DEV_AGS_SP -> {
+            mutable m: |mesh|::TriMesh = |mesh|::empty_mesh();
+            match build_device_trimesh(dev, @mutable m) {
+                true -> |step|::write_trimesh_step_ap214(@m, cad_device_name(dev), out),
+                false -> 0u64
+            }
+        },
+        _ -> 0u64
+    };
+    written
+}
+
+public machine emit_coupon_3mf(
+    proc_id: u32,
+    out: @mutable [u8]
+) -> u64 {
+    let prof: |fits|::ProcessProfile = |fits|::process_profile(proc_id);
+    mutable m: |mesh|::TriMesh = |mesh|::empty_mesh();
+    let spec: |fits|::CouponSpec = |fits|::build_calibration_coupon_mesh(prof, true, @mutable m);
+    let ok: bool8 = spec.ok && |mesh|::mesh_is_manifold_closed(@m);
+    transition ok {
+        true -> |tmf|::write_trimesh_3mf(@m, "calibration_coupon", out),
+        false -> 0u64
+    }
+}
+
+machine eval_script_primary_mesh(
+    script: @[u8]
+) -> ScriptMeshResult {
+    mutable scene: |dsl|::DslScene = |dsl|::empty_scene(true);
+    let res: |dsl|::EvalResult = |dsl|::eval_script(@mutable scene, script);
+    let ok: bool8 = res.ok && scene.part_count > 0u32;
+    let sl: u64 = |dsl|::part_slot(@scene, 0u32) as u64;
+    ScriptMeshResult {
+        ok: ok,
+        name: scene.pool[sl].name,
+        mesh: scene.pool[sl].mesh,
+        err_msg: scene.last_error
+    }
+}
+
+// === CLI Subcommand 13: lint <device|script.fpart> ===
+
+public machine run_lint(
+    target: @[u8]
+) -> i32
+    blocks?
+    reaches |process|::StandardOutput + |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let status: i32 = match is_script_path(target) {
+        true -> {
+            mutable raw: [u8; 65536];
+            let rd: FileReadResult = blocks? read_file_bytes(target, @mutable raw[..]);
+            match rd.ok && rd.length <= raw.length {
+                false -> {
+                    |err|::ErrorConsole::write_line("fabrica-headless: failed to read script file");
+                    2i32
+                },
+                true -> {
+                    mutable scene: |dsl|::DslScene = |dsl|::empty_scene(true);
+                    _ = |dsl|::eval_script(@mutable scene, @raw[..rd.length]);
+                    mutable out: [u8; 2048];
+                    let res: LintOut = lint_dsl_scene(@scene, @mutable out[..]);
+                    |console|::Console::write(@out[..res.len]);
+                    match res.passed {
+                        true -> 0i32,
+                        false -> 2i32
+                    }
+                }
+            }
+        },
+        false -> {
+            let dev: u32 = parse_cad_device(target);
+            match dev == |devm|::DEV_UNKNOWN {
+                true -> {
+                    |err|::ErrorConsole::write_line("fabrica-headless: lint expects flashlight|handheld|ags_sp|concert_piano|<script.fpart>");
+                    1i32
+                },
+                false -> {
+                    mutable out: [u8; 2048];
+                    let res: LintOut = lint_device_compact(dev, @mutable out[..]);
+                    |console|::Console::write(@out[..res.len]);
+                    match res.passed {
+                        true -> 0i32,
+                        false -> 2i32
+                    }
+                }
+            }
+        }
+    };
+    status
+}
+
+machine load_script_primary_mesh(
+    target: @[u8]
+) -> ScriptMeshResult
+    blocks?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable raw: [u8; 65536];
+    let rd: FileReadResult = blocks? read_file_bytes(target, @mutable raw[..]);
+    let res: ScriptMeshResult = match rd.ok && rd.length <= raw.length {
+        true -> eval_script_primary_mesh(@raw[..rd.length]),
+        false -> ScriptMeshResult { .. }
+    };
+    res
+}
+
+// === CLI Subcommand 14: draw <device|script.fpart> <out.svg> ===
+
+public machine run_draw(
+    target: @[u8],
+    out_path: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable svg_buf: [u8; 262144];
+    let written: u64 = match is_script_path(target) {
+        true -> {
+            let sr: ScriptMeshResult = blocks? load_script_primary_mesh(target);
+            match sr.ok {
+                true -> emit_trimesh_blueprint_svg(@sr.mesh, @sr.name.bytes[..min_u64(sr.name.used as u64, 16u64)], false, 0, @mutable svg_buf[..]),
+                false -> 0u64
+            }
+        },
+        false -> emit_device_blueprint_svg(parse_cad_device(target), @mutable svg_buf[..])
+    };
+    let safe_n: u64 = min_u64(written, svg_buf.length);
+    let valid: bool8 = safe_n > 0u64 && |bp|::verify_svg_blueprint(@svg_buf[..safe_n]);
+    let status: i32 = match valid {
+        false -> {
+            |err|::ErrorConsole::write_line("fabrica-headless: blueprint SVG export or verification failed");
+            2i32
+        },
+        true ->
+            match blocks? write_file_bytes(out_path, @svg_buf[..safe_n]) {
+                true -> {
+                    |console|::Console::write("Exported and verified ");
+                    |console|::Console::write(target);
+                    |console|::Console::write(" SVG blueprint (");
+                    write_u64_stdout(safe_n);
+                    |console|::Console::write(" bytes) to ");
+                    |console|::Console::write_line(out_path);
+                    0i32
+                },
+                false -> {
+                    |err|::ErrorConsole::write_line("fabrica-headless: failed to write SVG file");
+                    3i32
+                }
+            }
+    };
+    status
+}
+
+// === CLI Subcommand 15: step <device|script.fpart> <out.step> ===
+
+public machine run_step(
+    target: @[u8],
+    out_path: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable step_buf: [u8; 524288];
+    let written: u64 = match is_script_path(target) {
+        true -> {
+            let sr: ScriptMeshResult = blocks? load_script_primary_mesh(target);
+            match sr.ok {
+                true -> |step|::write_trimesh_step_ap214(@sr.mesh, @sr.name.bytes[..min_u64(sr.name.used as u64, 16u64)], @mutable step_buf[..]),
+                false -> 0u64
+            }
+        },
+        false -> emit_device_step(parse_cad_device(target), @mutable step_buf[..])
+    };
+    let safe_n: u64 = min_u64(written, step_buf.length);
+    let audit: |step|::StepAuditReport = match safe_n > 0u64 {
+        true -> |step|::verify_step_ap214(@step_buf[..safe_n]),
+        false -> |step|::StepAuditReport { .. }
+    };
+    let valid: bool8 = safe_n > 0u64 && audit.valid && audit.dangling_ref_count == 0u32;
+    let status: i32 = match valid {
+        false -> {
+            |err|::ErrorConsole::write_line("fabrica-headless: STEP AP214 export or verification failed");
+            2i32
+        },
+        true ->
+            match blocks? write_file_bytes(out_path, @step_buf[..safe_n]) {
+                true -> {
+                    |console|::Console::write("Exported and verified ");
+                    |console|::Console::write(target);
+                    |console|::Console::write(" STEP AP214 (");
+                    write_u64_stdout(safe_n);
+                    |console|::Console::write(" bytes, ");
+                    write_u64_stdout(audit.entity_count as u64);
+                    |console|::Console::write(" entities, 0 dangling refs) to ");
+                    |console|::Console::write_line(out_path);
+                    0i32
+                },
+                false -> {
+                    |err|::ErrorConsole::write_line("fabrica-headless: failed to write STEP file");
+                    3i32
+                }
+            }
+    };
+    status
+}
+
+// === CLI Subcommand 16: coupon [fdm|sla|mjf] <out.3mf> ===
+
+machine run_coupon_with(
+    proc_id: u32,
+    out_path: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let status: i32 = match proc_id == PROC_UNKNOWN || out_path.length == 0u64 {
+        true -> {
+            |err|::ErrorConsole::write_line("usage: fabrica-headless coupon [fdm|sla|mjf] <out.3mf>");
+            1i32
+        },
+        false -> {
+            mutable out_buf: [u8; 262144];
+            let written: u64 = emit_coupon_3mf(proc_id, @mutable out_buf[..]);
+            let safe_n: u64 = min_u64(written, out_buf.length);
+            let magic_ok: bool8 = safe_n > 22u64 && out_buf[0] == 0x50u8 && out_buf[1] == 0x4bu8 && out_buf[2] == 0x03u8 && out_buf[3] == 0x04u8;
+            match magic_ok {
+                false -> {
+                    |err|::ErrorConsole::write_line("fabrica-headless: calibration coupon 3MF export failed");
+                    2i32
+                },
+                true ->
+                    match blocks? write_file_bytes(out_path, @out_buf[..safe_n]) {
+                        true -> {
+                            |console|::Console::write("Exported ");
+                            |console|::Console::write(process_name(proc_id));
+                            |console|::Console::write(" 72x28x6mm calibration coupon 3MF (");
+                            write_u64_stdout(safe_n);
+                            |console|::Console::write(" bytes, 6+1 bores) to ");
+                            |console|::Console::write_line(out_path);
+                            0i32
+                        },
+                        false -> {
+                            |err|::ErrorConsole::write_line("fabrica-headless: failed to write coupon 3MF file");
+                            3i32
+                        }
+                    }
+            }
+        }
+    };
+    status
+}
+
+public machine run_coupon(
+    arg2: @[u8],
+    arg3: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let pid: u32 = parse_process_id(arg2);
+    transition arg3.length > 0u64 {
+        true -> blocks? run_coupon_with(pid, arg3),
+        false -> blocks? run_coupon_with(|fits|::PROCESS_FDM, arg2)
+    }
+}
