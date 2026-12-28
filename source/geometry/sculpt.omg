@@ -1,0 +1,1096 @@
+// Pure-Omega Industrial-Design Sculpted CAD Solid & Loft Builders.
+//
+// Emits watertight, closed 2-manifold, outward-wound `|mesh|::TriMesh` solids
+// (inputs in f64 mm, stored in exact micrometres matching `mesh.omg`):
+//   1. `SculptStation` & `loft_multi_station` / `loft_multi_station_axis`
+//   2. `add_filleted_slab` (true 3D 12-edge + 8-spherical-octant filleted box)
+//   3. `add_chamfered_key` (white natural key with ivory lip + tapered black key)
+//   4. `add_parting_seam` & `add_louver_bank`
+//   5. `compute_crease_normals`, `trimesh_to_loft`, `mesh_bbox_mm`
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use mesh.omg;
+use loft.omg;
+use loft_core.omg as core;
+use normals.omg;
+
+public const AXIS_X: u32 = 0u32;
+public const AXIS_Y: u32 = 1u32;
+public const AXIS_Z: u32 = 2u32;
+
+public const TRANS_LINEAR: u32 = 0u32;
+public const TRANS_COSINE: u32 = 1u32;
+public const TRANS_CUBIC: u32 = 2u32;
+
+const PI: f64 = 3.14159265358979324;
+const HALF_PI: f64 = 1.57079632679489662;
+const QUARTER_PI: f64 = 0.78539816339744831;
+const TAU: f64 = 6.28318530717958648;
+const DEG_TO_RAD: f64 = 0.017453292519943295;
+
+public data BBoxMm [copy] {
+    min_x: f64;
+    max_x: f64;
+    min_y: f64;
+    max_y: f64;
+    min_z: f64;
+    max_z: f64;
+    valid: bool8;
+}
+
+public data SculptStation [copy] {
+    spine_mm: f64;
+    x0: f64;
+    x1: f64;
+    y0: f64;
+    y1: f64;
+    r_bl: f64;
+    r_br: f64;
+    r_tr: f64;
+    r_tl: f64;
+    top_arch_mm: f64;
+    side_taper_mm: f64;
+    super_exp: f64;
+    transition_kind: u32;
+    sub_steps: u32;
+}
+
+data Pt2 [copy] {
+    u: f64;
+    v: f64;
+}
+
+data LoftCtx [copy] {
+    axis: u32;
+    n: u64;
+    rev: bool8;
+}
+
+data FilletedCtx [copy] {
+    c: [f64; 3];
+    h: [f64; 3];
+    r: f64;
+    s: u64;
+    m: u64;
+    stride: u64;
+}
+
+data LouverCtx [copy] {
+    c: [f64; 3];
+    blen: f64;
+    hs: f64;
+    u1: f64;
+    u2: f64;
+    v1: f64;
+    v2: f64;
+    axis: u32;
+    sc: u64;
+}
+
+data ProfileEval [copy] {
+    x0_b: f64;
+    x1_b: f64;
+    x0_t: f64;
+    x1_t: f64;
+    y0: f64;
+    y1: f64;
+    r: [f64; 4];
+    arch: f64;
+    seg: [f64; 8];
+    cum: [f64; 8];
+}
+
+// --- Core Helpers ---
+
+public machine mm_to_um(
+    mm: f64
+) -> i32 {
+    |core|::round_i32(mm * 1000.0)
+}
+
+public machine um_to_mm(
+    um: i32
+) -> f64 {
+    |floats|::F64::from_i32(um) * 0.001
+}
+
+machine lerp_f(
+    a: f64,
+    b: f64,
+    t: f64
+) -> f64 {
+    a + (b - a) * t
+}
+
+machine signed_pow(
+    v: f64,
+    e: f64
+) -> f64 {
+    let cx: f64 = |core|::clamp_range(|core|::abs_f64(v), 0.0, 1.0);
+    let ce: f64 = |core|::clamp_range(e, 0.05, 2.0);
+    let init: [f64; 2] = match ce >= 1.0 {
+        true -> [cx, ce - 1.0],
+        false -> [1.0, ce]
+    };
+    let mag: f64 = match {
+        cx <= 0.000000000001 -> 0.0,
+        cx >= 0.999999999999 -> 1.0,
+        _ -> frac_pow(cx, init[1], init[0], 0u32)
+    };
+    transition v < 0.0 {
+        true -> 0.0 - mag,
+        false -> mag
+    }
+
+    machine frac_pow(
+        root: f64,
+        rem: f64,
+        acc: f64,
+        step: u32
+    ) -> f64
+        requires step <= 14u32
+        terminates by 14u32 - step
+    {
+        let on: bool8 = step < 14u32;
+        let nr: f64 = match on {
+            true -> |math|::sqrt_f64(root),
+            false -> root
+        };
+        let dbl: f64 = rem * 2.0;
+        let nxt: [f64; 2] = match on && dbl >= 1.0 {
+            true -> [dbl - 1.0, acc * nr],
+            false -> [dbl, acc]
+        };
+        transition on {
+            true -> frac_pow(nr, nxt[0], nxt[1], step + 1u32),
+            false -> acc
+        }
+    }
+}
+
+machine push_mm(
+    out: @mutable |mesh|::TriMesh,
+    x: f64,
+    y: f64,
+    z: f64
+) -> u32 {
+    |mesh|::push_vert(out, mm_to_um(x), mm_to_um(y), mm_to_um(z))
+}
+
+machine push_tri_opt(
+    out: @mutable |mesh|::TriMesh,
+    a: u32,
+    b: u32,
+    c: u32,
+    flip: bool8
+) {
+    match flip {
+        false -> {
+            _ = |mesh|::push_tri(out, a, b, c);
+        },
+        true -> {
+            _ = |mesh|::push_tri(out, a, c, b);
+        }
+    };
+}
+
+machine push_quad_opt(
+    out: @mutable |mesh|::TriMesh,
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    flip: bool8
+) {
+    push_tri_opt(out, a, b, c, flip);
+    push_tri_opt(out, a, c, d, flip);
+}
+
+machine push_rect_xz(
+    out: @mutable |mesh|::TriMesh,
+    x0: f64,
+    x1: f64,
+    y: f64,
+    z0: f64,
+    z1: f64
+) -> [u32; 4] {
+    [
+        push_mm(out, x0, y, z0),
+        push_mm(out, x1, y, z0),
+        push_mm(out, x1, y, z1),
+        push_mm(out, x0, y, z1)
+    ]
+}
+
+machine connect_rings4(
+    out: @mutable |mesh|::TriMesh,
+    a: @[u32; 4],
+    b: @[u32; 4],
+    flip: bool8
+) {
+    push_quad_opt(out, a[1], a[0], b[0], b[1], flip);
+    push_quad_opt(out, a[2], a[1], b[1], b[2], flip);
+    push_quad_opt(out, a[3], a[2], b[2], b[3], flip);
+    push_quad_opt(out, a[0], a[3], b[3], b[0], flip);
+}
+
+machine push_axis_pt(
+    c: @[f64; 3],
+    u: f64,
+    v: f64,
+    w: f64,
+    axis: u32,
+    out: @mutable |mesh|::TriMesh
+) -> u32 {
+    let p: |core|::Vec3F = |core|::axis_frame(axis, u, v, w);
+    push_mm(out, c[0] + p.x, c[1] + p.y, c[2] + p.z)
+}
+
+machine emit_prism_4(
+    c: @[f64; 3],
+    pts: @[Pt2; 4],
+    hl: f64,
+    axis: u32,
+    out: @mutable |mesh|::TriMesh
+) {
+    let a: [u32; 4] = [
+        push_axis_pt(c, pts[0].u, pts[0].v, 0.0 - hl, axis, out),
+        push_axis_pt(c, pts[1].u, pts[1].v, 0.0 - hl, axis, out),
+        push_axis_pt(c, pts[2].u, pts[2].v, 0.0 - hl, axis, out),
+        push_axis_pt(c, pts[3].u, pts[3].v, 0.0 - hl, axis, out)
+    ];
+    let b: [u32; 4] = [
+        push_axis_pt(c, pts[0].u, pts[0].v, hl, axis, out),
+        push_axis_pt(c, pts[1].u, pts[1].v, hl, axis, out),
+        push_axis_pt(c, pts[2].u, pts[2].v, hl, axis, out),
+        push_axis_pt(c, pts[3].u, pts[3].v, hl, axis, out)
+    ];
+    push_quad_opt(out, a[0], a[3], a[2], a[1], false);
+    push_quad_opt(out, b[0], b[1], b[2], b[3], false);
+    connect_rings4(out, @a, @b, true);
+}
+
+// ============================================================================
+// 1. Multi-Station Sculpted Solid Loft (`SculptStation` & `loft_multi_station`)
+// ============================================================================
+
+machine lerp_station(
+    a: SculptStation,
+    b: SculptStation,
+    t_lin: f64
+) -> SculptStation {
+    let tc: f64 = |core|::clamp_range(t_lin, 0.0, 1.0);
+    let e: f64 = match a.transition_kind {
+        1u32 -> 0.5 - 0.5 * |math|::cos(PI * tc),
+        2u32 -> tc * tc * (3.0 - 2.0 * tc),
+        _ -> tc
+    };
+    SculptStation {
+        spine_mm: lerp_f(a.spine_mm, b.spine_mm, t_lin),
+        x0: lerp_f(a.x0, b.x0, e),
+        x1: lerp_f(a.x1, b.x1, e),
+        y0: lerp_f(a.y0, b.y0, e),
+        y1: lerp_f(a.y1, b.y1, e),
+        r_bl: lerp_f(a.r_bl, b.r_bl, e),
+        r_br: lerp_f(a.r_br, b.r_br, e),
+        r_tr: lerp_f(a.r_tr, b.r_tr, e),
+        r_tl: lerp_f(a.r_tl, b.r_tl, e),
+        top_arch_mm: lerp_f(a.top_arch_mm, b.top_arch_mm, e),
+        side_taper_mm: lerp_f(a.side_taper_mm, b.side_taper_mm, e),
+        super_exp: lerp_f(a.super_exp, b.super_exp, e),
+        transition_kind: a.transition_kind,
+        sub_steps: 0u32
+    }
+}
+
+machine scale_fit(
+    a: f64,
+    b: f64,
+    lim: f64
+) -> f64 {
+    let s: f64 = a + b;
+    transition s > lim {
+        true -> lim / s,
+        false -> 1.0
+    }
+}
+
+machine prepare_profile(
+    st: SculptStation
+) -> ProfileEval {
+    let w: f64 = |math|::max_f64(st.x1 - st.x0, 0.01);
+    let h: f64 = |math|::max_f64(st.y1 - st.y0, 0.01);
+    let tap: f64 = |core|::clamp_range(st.side_taper_mm, 0.0 - w * 0.42, w * 0.42);
+    let x0_t: f64 = st.x0 + tap;
+    let x1_t: f64 = st.x1 - tap;
+    let wt: f64 = |math|::max_f64(x1_t - x0_t, 0.01);
+    let mrb: f64 = |math|::min_f64(w, h) * 0.48;
+    let mrt: f64 = |math|::min_f64(wt, h) * 0.48;
+    let rb0: f64 = |core|::clamp_range(st.r_bl, 0.0, mrb);
+    let rb1: f64 = |core|::clamp_range(st.r_br, 0.0, mrb);
+    let rt1: f64 = |core|::clamp_range(st.r_tr, 0.0, mrt);
+    let rt0: f64 = |core|::clamp_range(st.r_tl, 0.0, mrt);
+    let kb: f64 = scale_fit(rb0, rb1, w * 0.96);
+    let kt: f64 = scale_fit(rt0, rt1, wt * 0.96);
+    let kl: f64 = scale_fit(rb0 * kb, rt0 * kt, h * 0.96);
+    let kr: f64 = scale_fit(rb1 * kb, rt1 * kt, h * 0.96);
+    let r_bl: f64 = rb0 * kb * kl;
+    let r_br: f64 = rb1 * kb * kr;
+    let r_tr: f64 = rt1 * kt * kr;
+    let r_tl: f64 = rt0 * kt * kl;
+    let dxr: f64 = x1_t - st.x1;
+    let dyr: f64 = (st.y1 - r_tr) - (st.y0 + r_br);
+    let dxl: f64 = st.x0 - x0_t;
+    let dyl: f64 = (st.y0 + r_bl) - (st.y1 - r_tl);
+    let s0: f64 = |math|::sqrt_f64(dxr * dxr + dyr * dyr);
+    let s1: f64 = HALF_PI * r_tr;
+    let s2: f64 = |math|::max_f64((x1_t - r_tr) - (x0_t + r_tl), 0.0);
+    let s3: f64 = HALF_PI * r_tl;
+    let s4: f64 = |math|::sqrt_f64(dxl * dxl + dyl * dyl);
+    let s5: f64 = HALF_PI * r_bl;
+    let s6: f64 = |math|::max_f64((st.x1 - r_br) - (st.x0 + r_bl), 0.0);
+    let s7: f64 = HALF_PI * r_br;
+    let c0: f64 = s0;
+    let c1: f64 = c0 + s1;
+    let c2: f64 = c1 + s2;
+    let c3: f64 = c2 + s3;
+    let c4: f64 = c3 + s4;
+    let c5: f64 = c4 + s5;
+    let c6: f64 = c5 + s6;
+    ProfileEval {
+        x0_b: st.x0,
+        x1_b: st.x1,
+        x0_t: x0_t,
+        x1_t: x1_t,
+        y0: st.y0,
+        y1: st.y1,
+        r: [r_bl, r_br, r_tr, r_tl],
+        arch: st.top_arch_mm,
+        seg: [s0, s1, s2, s3, s4, s5, s6, s7],
+        cum: [c0, c1, c2, c3, c4, c5, c6, |math|::max_f64(c6 + s7, 0.0001)]
+    }
+}
+
+machine sample_station_pt(
+    st: SculptStation,
+    pe: ProfileEval,
+    i: u64,
+    n: u64
+) -> Pt2 {
+    let frac: f64 = |floats|::F64::from_u64(i) / |floats|::F64::from_u64(n);
+    let res: Pt2 = match st.super_exp > 0.05 {
+        true -> {
+            let rx: f64 = |math|::max_f64((st.x1 - st.x0) * 0.5, 0.01);
+            let ry: f64 = |math|::max_f64((st.y1 - st.y0) * 0.5, 0.01);
+            let ang: f64 = frac * TAU;
+            let ei: f64 = 2.0 / |core|::clamp_range(st.super_exp, 1.0, 16.0);
+            let ux0: f64 = signed_pow(|math|::cos(ang), ei);
+            let vy0: f64 = signed_pow(|math|::sin(ang), ei);
+            let tap: f64 = |core|::clamp_range(st.side_taper_mm, 0.0 - rx * 0.84, rx * 0.84);
+            let crx: f64 = |math|::max_f64(rx - tap * |core|::clamp_range((vy0 + 1.0) * 0.5, 0.0, 1.0), 0.01);
+            let aa: f64 = match vy0 > 0.0 {
+                true -> st.top_arch_mm * vy0 * (1.0 - ux0 * ux0),
+                false -> 0.0
+            };
+            Pt2 {
+                u: (st.x0 + st.x1) * 0.5 + crx * ux0,
+                v: (st.y0 + st.y1) * 0.5 + ry * vy0 + aa
+            }
+        },
+        false -> {
+            let s: f64 = frac * pe.cum[7];
+            let r_bl: f64 = pe.r[0];
+            let r_br: f64 = pe.r[1];
+            let r_tr: f64 = pe.r[2];
+            let r_tl: f64 = pe.r[3];
+            match {
+                s < pe.cum[0] && pe.seg[0] > 0.000001 ->
+                    Pt2 {
+                        u: lerp_f(pe.x1_b, pe.x1_t, s / pe.seg[0]),
+                        v: lerp_f(pe.y0 + r_br, pe.y1 - r_tr, s / pe.seg[0])
+                    },
+                s < pe.cum[1] && pe.seg[1] > 0.000001 -> arc_pt(pe.x1_t - r_tr, pe.y1 - r_tr, r_tr, ((s - pe.cum[0]) / pe.seg[1]) * HALF_PI),
+                s < pe.cum[2] && pe.seg[2] > 0.000001 ->
+                    Pt2 {
+                        u: lerp_f(pe.x1_t - r_tr, pe.x0_t + r_tl, (s - pe.cum[1]) / pe.seg[2]),
+                        v: pe.y1 + pe.arch * |math|::sin(PI * ((s - pe.cum[1]) / pe.seg[2]))
+                    },
+                s < pe.cum[3] && pe.seg[3] > 0.000001 -> arc_pt(pe.x0_t + r_tl, pe.y1 - r_tl, r_tl, HALF_PI + ((s - pe.cum[2]) / pe.seg[3]) * HALF_PI),
+                s < pe.cum[4] && pe.seg[4] > 0.000001 ->
+                    Pt2 {
+                        u: lerp_f(pe.x0_t, pe.x0_b, (s - pe.cum[3]) / pe.seg[4]),
+                        v: lerp_f(pe.y1 - r_tl, pe.y0 + r_bl, (s - pe.cum[3]) / pe.seg[4])
+                    },
+                s < pe.cum[5] && pe.seg[5] > 0.000001 -> arc_pt(pe.x0_b + r_bl, pe.y0 + r_bl, r_bl, PI + ((s - pe.cum[4]) / pe.seg[5]) * HALF_PI),
+                s < pe.cum[6] && pe.seg[6] > 0.000001 -> Pt2 {
+                        u: lerp_f(pe.x0_b + r_bl, pe.x1_b - r_br, (s - pe.cum[5]) / pe.seg[6]),
+                        v: pe.y0
+                    },
+                pe.seg[7] > 0.000001 ->
+                    arc_pt(pe.x1_b - r_br, pe.y0 + r_br, r_br, PI + HALF_PI + |core|::clamp_range((s - pe.cum[6]) / pe.seg[7], 0.0, 1.0) * HALF_PI),
+                _ -> Pt2 { u: pe.x1_b, v: pe.y0 + r_br }
+            }
+        }
+    };
+    res
+
+    machine arc_pt(
+        cx: f64,
+        cy: f64,
+        r: f64,
+        ang: f64
+    ) -> Pt2 {
+        Pt2 { u: cx + r * |math|::cos(ang), v: cy + r * |math|::sin(ang) }
+    }
+}
+
+public machine loft_multi_station_axis(
+    stations: @[SculptStation],
+    count: u32,
+    axis: u32,
+    ring_segs: u32,
+    cap_start: bool8,
+    cap_end: bool8,
+    out_mesh: @mutable |mesh|::TriMesh
+) -> bool8 {
+    let cnt: u64 = count as u64;
+    let n: u64 = (
+        match {
+            ring_segs < 4u32 -> 4u32,
+            ring_segs > 64u32 -> 64u32,
+            _ -> ring_segs
+        }
+    ) as u64;
+    let ok: bool8 = !out_mesh.overflow && cnt >= 2u64 && cnt <= stations.length && axis <= 2u32;
+    match ok {
+        true -> {
+            let st0: SculptStation = stations[0];
+            let st1: SculptStation = stations[cnt - 1u64];
+            let lc: LoftCtx = LoftCtx { axis: axis, n: n, rev: st1.spine_mm < st0.spine_mm };
+            let orig: [f64; 3] = [0.0, 0.0, 0.0];
+            let r0: u32 = out_mesh.vcount;
+            emit_ring(st0, prepare_profile(st0), lc, out_mesh, 0u64);
+            match cap_start {
+                true -> {
+                    let c0: u32 = push_axis_pt(@orig, (st0.x0 + st0.x1) * 0.5, (st0.y0 + st0.y1) * 0.5, st0.spine_mm, lc.axis, out_mesh);
+                    emit_faces_n(c0, r0, lc.n, true, !lc.rev, out_mesh, 0u64);
+                },
+                false -> {}
+            };
+            let rl: u32 = emit_spans(stations, cnt, lc, r0, out_mesh, 0u64);
+            match cap_end {
+                true -> {
+                    let c1: u32 = push_axis_pt(@orig, (st1.x0 + st1.x1) * 0.5, (st1.y0 + st1.y1) * 0.5, st1.spine_mm, lc.axis, out_mesh);
+                    emit_faces_n(c1, rl, lc.n, true, lc.rev, out_mesh, 0u64);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    ok && !out_mesh.overflow
+
+    machine emit_ring(
+        st: SculptStation,
+        pe: ProfileEval,
+        lc: LoftCtx,
+        out: @mutable |mesh|::TriMesh,
+        i: u64
+    )
+        requires lc.n >= 4u64 && lc.n <= 64u64 && i <= lc.n
+        terminates by lc.n - i
+    {
+        match i < lc.n {
+            true -> {
+                let pt: Pt2 = sample_station_pt(st, pe, i, lc.n);
+                let orig: [f64; 3] = [0.0, 0.0, 0.0];
+                _ = push_axis_pt(@orig, pt.u, pt.v, st.spine_mm, lc.axis, out);
+            },
+            false -> {}
+        };
+        transition i == lc.n {
+            true -> {},
+            false -> emit_ring(st, pe, lc, out, i + 1u64)
+        }
+    }
+
+    machine emit_faces_n(
+        r0: u32,
+        r1: u32,
+        n: u64,
+        is_fan: bool8,
+        flip: bool8,
+        out: @mutable |mesh|::TriMesh,
+        i: u64
+    )
+        requires n >= 4u64 && n <= 64u64 && i <= n
+        terminates by n - i
+    {
+        match i < n {
+            true -> {
+                let j: u64 = (i + 1u64) % n;
+                match is_fan {
+                    true -> push_tri_opt(out, r0, r1 +| (i as u32), r1 +| (j as u32), flip),
+                    false -> push_quad_opt(out, r0 +| (i as u32), r0 +| (j as u32), r1 +| (j as u32), r1 +| (i as u32), flip)
+                };
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> emit_faces_n(r0, r1, n, is_fan, flip, out, i + 1u64)
+        }
+    }
+
+    machine emit_sub(
+        a: SculptStation,
+        b: SculptStation,
+        steps: u64,
+        lc: LoftCtx,
+        prev_row: u32,
+        out: @mutable |mesh|::TriMesh,
+        k: u64
+    ) -> u32
+        requires steps >= 1u64 && steps <= 16u64 && lc.n >= 4u64 && lc.n <= 64u64 && k <= steps
+        terminates by steps - k
+    {
+        let next_row: u32 = match k < steps {
+            true -> {
+                let st: SculptStation = match k + 1u64 == steps {
+                    true -> b,
+                    false -> lerp_station(a, b, |floats|::F64::from_u64(k + 1u64) / |floats|::F64::from_u64(steps))
+                };
+                let row: u32 = out.vcount;
+                emit_ring(st, prepare_profile(st), lc, out, 0u64);
+                emit_faces_n(prev_row, row, lc.n, false, lc.rev, out, 0u64);
+                row
+            },
+            false -> prev_row
+        };
+        transition k == steps {
+            true -> prev_row,
+            false -> emit_sub(a, b, steps, lc, next_row, out, k + 1u64)
+        }
+    }
+
+    machine emit_spans(
+        stations: @[SculptStation],
+        cnt: u64,
+        lc: LoftCtx,
+        prev_row: u32,
+        out: @mutable |mesh|::TriMesh,
+        idx: u64
+    ) -> u32
+        requires cnt >= 2u64 && cnt <= stations.length && lc.n >= 4u64 && lc.n <= 64u64 && idx <= cnt - 1u64
+        terminates by cnt - idx
+    {
+        let next_row: u32 = match idx < cnt - 1u64 {
+            true -> {
+                let a: SculptStation = stations[idx];
+                let raw: u64 = (a.sub_steps as u64) +| 1u64;
+                let steps: u64 = match raw > 16u64 {
+                    true -> 16u64,
+                    false -> raw
+                };
+                emit_sub(a, stations[idx + 1u64], steps, lc, prev_row, out, 0u64)
+            },
+            false -> prev_row
+        };
+        transition idx == cnt - 1u64 {
+            true -> prev_row,
+            false -> emit_spans(stations, cnt, lc, next_row, out, idx + 1u64)
+        }
+    }
+}
+
+public machine loft_multi_station(
+    stations: @[SculptStation],
+    count: u32,
+    ring_segs: u32,
+    cap_start: bool8,
+    cap_end: bool8,
+    out_mesh: @mutable |mesh|::TriMesh
+) -> bool8 {
+    loft_multi_station_axis(stations, count, AXIS_Z, ring_segs, cap_start, cap_end, out_mesh)
+}
+
+// ============================================================================
+// 2. True 3D Multi-Segment Filleted Slab (`add_filleted_slab`)
+// ============================================================================
+
+public machine add_filleted_slab(
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    w: f64,
+    h: f64,
+    d: f64,
+    fillet_r: f64,
+    segs_per_corner: u32,
+    out_mesh: @mutable |mesh|::TriMesh
+) -> bool8 {
+    let valid: bool8 = !out_mesh.overflow && w > 0.01 && h > 0.01 && d > 0.01;
+    match valid {
+        true -> {
+            let hx: f64 = w * 0.5;
+            let hy: f64 = h * 0.5;
+            let hz: f64 = d * 0.5;
+            let r: f64 = |core|::clamp_range(fillet_r, 0.0, |math|::min_f64(hx, |math|::min_f64(hy, hz)) * 0.48);
+            let s: u64 = match r <= 0.001 || segs_per_corner == 0u32 {
+                true -> 0u64,
+                false ->
+                    match segs_per_corner > 4u32 {
+                        true -> 4u64,
+                        false -> segs_per_corner as u64
+                    }
+            };
+            let m: u64 = s * 2u64 + 1u64;
+            let ctx: FilletedCtx = FilletedCtx {
+                c: [cx, cy, cz],
+                h: [hx, hy, hz],
+                r: match s == 0u64 {
+                    true -> 0.0,
+                    false -> r
+                },
+                s: s,
+                m: m,
+                stride: m + 1u64
+            };
+            mutable vmap: [u32; 1000];
+            emit_all(ctx, m * m, 6u64 * m * m, @mutable vmap, out_mesh, 0u64);
+        },
+        false -> {}
+    };
+    valid && !out_mesh.overflow
+
+    machine axis_dir(
+        k: u64,
+        s: u64
+    ) -> f64 {
+        let res: f64 = match {
+            s == 0u64 ->
+                match k == 0u64 {
+                    true -> -1.0,
+                    false -> 1.0
+                },
+            k < s -> {
+                let a: f64 = (|floats|::F64::from_u64(s -| k) / |floats|::F64::from_u64(s)) * QUARTER_PI;
+                0.0 - (|math|::sin(a) / |math|::cos(a))
+            },
+            k > s +| 1u64 -> {
+                let a: f64 = (|floats|::F64::from_u64(k -| s -| 1u64) / |floats|::F64::from_u64(s)) * QUARTER_PI;
+                |math|::sin(a) / |math|::cos(a)
+            },
+            _ -> 0.0
+        };
+        res
+    }
+
+    machine get_v(
+        ctx: FilletedCtx,
+        face: u64,
+        a: u64,
+        b: u64,
+        vmap: @mutable [u32; 1000],
+        out: @mutable |mesh|::TriMesh
+    ) -> u32
+        requires ctx.m >= 1u64 && ctx.m <= 9u64 && ctx.stride == ctx.m + 1u64 && a <= ctx.m && b <= ctx.m
+    {
+        let ixyz: [u64; 3] = match face {
+            0u64 -> [a, b, ctx.m],
+            1u64 -> [a, b, 0u64],
+            2u64 -> [a, ctx.m, b],
+            3u64 -> [a, 0u64, b],
+            4u64 -> [ctx.m, a, b],
+            _ -> [0u64, a, b]
+        };
+        let slot: u64 = (ixyz[2] * 10u64 + ixyz[1]) * 10u64 + ixyz[0];
+        let cur: u32 = vmap[slot];
+        let res: u32 = match cur > 0u32 {
+            true -> cur -| 1u32,
+            false -> {
+                let dx: f64 = axis_dir(ixyz[0], ctx.s);
+                let dy: f64 = axis_dir(ixyz[1], ctx.s);
+                let dz: f64 = axis_dir(ixyz[2], ctx.s);
+                let lsq: f64 = dx * dx + dy * dy + dz * dz;
+                let inv: f64 = match lsq > 0.0000000001 {
+                    true -> ctx.r / |math|::sqrt_f64(lsq),
+                    false -> 0.0
+                };
+                let cx_o: f64 = match ixyz[0] <= ctx.s {
+                    true -> ctx.r - ctx.h[0],
+                    false -> ctx.h[0] - ctx.r
+                };
+                let cy_o: f64 = match ixyz[1] <= ctx.s {
+                    true -> ctx.r - ctx.h[1],
+                    false -> ctx.h[1] - ctx.r
+                };
+                let cz_o: f64 = match ixyz[2] <= ctx.s {
+                    true -> ctx.r - ctx.h[2],
+                    false -> ctx.h[2] - ctx.r
+                };
+                let idx: u32 = push_mm(out, ctx.c[0] + cx_o + dx * inv, ctx.c[1] + cy_o + dy * inv, ctx.c[2] + cz_o + dz * inv);
+                vmap[slot] = idx +| 1u32;
+                idx
+            }
+        };
+        res
+    }
+
+    machine emit_all(
+        ctx: FilletedCtx,
+        m2: u64,
+        total: u64,
+        vmap: @mutable [u32; 1000],
+        out: @mutable |mesh|::TriMesh,
+        cell: u64
+    )
+        requires ctx.m >= 1u64 && ctx.m <= 9u64 && ctx.stride == ctx.m + 1u64 && m2 >= 1u64 && cell <= total
+        terminates by total - cell
+    {
+        match cell < total {
+            true -> {
+                let face: u64 = cell / m2;
+                let rem: u64 = cell % m2;
+                let a: u64 = rem % ctx.m;
+                let b: u64 = rem / ctx.m;
+                let a1: u64 = a +| 1u64;
+                let b1: u64 = b +| 1u64;
+                match a < ctx.m && b < ctx.m && a1 <= ctx.m && b1 <= ctx.m {
+                    true -> {
+                        let v00: u32 = get_v(ctx, face, a, b, vmap, out);
+                        let v10: u32 = get_v(ctx, face, a1, b, vmap, out);
+                        let v11: u32 = get_v(ctx, face, a1, b1, vmap, out);
+                        let v01: u32 = get_v(ctx, face, a, b1, vmap, out);
+                        push_quad_opt(out, v00, v10, v11, v01, face == 1u64 || face == 2u64 || face == 5u64);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition cell == total {
+            true -> {},
+            false -> emit_all(ctx, m2, total, vmap, out, cell + 1u64)
+        }
+    }
+}
+
+// ============================================================================
+// 3. Authentic Piano Key Geometry (`add_chamfered_key`)
+// ============================================================================
+
+public machine add_chamfered_key(
+    x0: f64,
+    x1: f64,
+    y_bot: f64,
+    y_top: f64,
+    z_back: f64,
+    z_front: f64,
+    lip_overhang_mm: f64,
+    bevel_mm: f64,
+    is_sharp: bool8,
+    out_mesh: @mutable |mesh|::TriMesh
+) -> bool8 {
+    let w: f64 = x1 - x0;
+    let h: f64 = y_top - y_bot;
+    let dz: f64 = z_front - z_back;
+    let len: f64 = |core|::abs_f64(dz);
+    let valid: bool8 = !out_mesh.overflow && w > 0.5 && h > 0.5 && len > 2.0;
+    let zs: f64 = match dz >= 0.0 {
+        true -> 1.0,
+        false -> -1.0
+    };
+    let flip: bool8 = dz < 0.0;
+    match valid {
+        true ->
+            match is_sharp {
+                false -> {
+                    let lip: f64 = |core|::clamp_range(lip_overhang_mm, 0.2, len * 0.25);
+                    let lip_h: f64 = |core|::clamp_range(|math|::max_f64(h * 0.28, 3.0), 1.0, h * 0.55);
+                    let b: f64 = |core|::clamp_range(bevel_mm, 0.1, |math|::min_f64(w * 0.22, |math|::min_f64(lip_h * 0.42, len * 0.08)));
+                    let yv: [f64; 3] = [y_bot, y_top - lip_h, y_top - b];
+                    let zv: [f64; 3] = [z_back, z_front - zs * lip, z_front];
+                    let l: [u32; 6] = push_l_side(x0, @yv, @zv, out_mesh);
+                    let r: [u32; 6] = push_l_side(x1, @yv, @zv, out_mesh);
+                    let t: [u32; 4] = push_rect_xz(out_mesh, x0 + b, x1 - b, y_top, z_back + zs * b, z_front - zs * b);
+                    let sh: [u32; 4] = [l[5], r[5], r[4], l[4]];
+                    push_quad_opt(out_mesh, l[0], l[1], l[2], l[5], flip);
+                    push_quad_opt(out_mesh, l[2], l[3], l[4], l[5], flip);
+                    push_quad_opt(out_mesh, r[0], r[5], r[2], r[1], flip);
+                    push_quad_opt(out_mesh, r[2], r[5], r[4], r[3], flip);
+                    push_quad_opt(out_mesh, l[0], r[0], r[1], l[1], flip);
+                    push_quad_opt(out_mesh, l[1], r[1], r[2], l[2], flip);
+                    push_quad_opt(out_mesh, l[2], r[2], r[3], l[3], flip);
+                    push_quad_opt(out_mesh, l[3], r[3], r[4], l[4], flip);
+                    push_quad_opt(out_mesh, l[5], r[5], r[0], l[0], flip);
+                    connect_rings4(out_mesh, @sh, @t, flip);
+                    push_quad_opt(out_mesh, t[0], t[3], t[2], t[1], flip);
+                },
+                true -> {
+                    let st: f64 = |math|::min_f64(w * 0.12, h * 0.16);
+                    let nr: f64 = |math|::min_f64(h * 0.24, len * 0.14);
+                    let rd: f64 = |math|::min_f64(h * 0.05, len * 0.03);
+                    let b: f64 = |core|::clamp_range(
+                        bevel_mm,
+                        0.1,
+                        |math|::min_f64(|math|::max_f64(w - 2.0 * st, 0.5) * 0.22, |math|::min_f64(h * 0.22, |math|::max_f64(len - nr - rd, 1.0) * 0.12))
+                    );
+                    let z_sb: f64 = z_back + zs * rd;
+                    let z_sf: f64 = z_front - zs * nr;
+                    let rb: [u32; 4] = push_rect_xz(out_mesh, x0, x1, y_bot, z_back, z_front);
+                    let rs: [u32; 4] = push_rect_xz(out_mesh, x0 + st, x1 - st, y_top - b, z_sb, z_sf);
+                    let rt: [u32; 4] = push_rect_xz(out_mesh, x0 + st + b, x1 - st - b, y_top, z_sb + zs * b, z_sf - zs * b);
+                    push_quad_opt(out_mesh, rb[0], rb[1], rb[2], rb[3], flip);
+                    connect_rings4(out_mesh, @rb, @rs, flip);
+                    connect_rings4(out_mesh, @rs, @rt, flip);
+                    push_quad_opt(out_mesh, rt[0], rt[3], rt[2], rt[1], flip);
+                }
+            },
+        false -> {}
+    };
+    valid && !out_mesh.overflow
+
+    machine push_l_side(
+        x: f64,
+        y: @[f64; 3],
+        z: @[f64; 3],
+        out: @mutable |mesh|::TriMesh
+    ) -> [u32; 6] {
+        [
+            push_mm(out, x, y[0], z[0]),
+            push_mm(out, x, y[0], z[1]),
+            push_mm(out, x, y[1], z[1]),
+            push_mm(out, x, y[1], z[2]),
+            push_mm(out, x, y[2], z[2]),
+            push_mm(out, x, y[2], z[0])
+        ]
+    }
+}
+
+// ============================================================================
+// 4. Parting Seams & Cooling Vent Louver Banks
+// ============================================================================
+
+public machine add_parting_seam(
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    len: f64,
+    width: f64,
+    depth: f64,
+    axis: u32,
+    out_mesh: @mutable |mesh|::TriMesh
+) -> bool8 {
+    let valid: bool8 = !out_mesh.overflow && len > 0.1 && width > 0.05 && depth > 0.05 && axis <= 2u32;
+    match valid {
+        true -> {
+            let hwo: f64 = width * 0.5;
+            let hwf: f64 = hwo * 0.55;
+            let hd: f64 = depth * 0.5;
+            let ctr: [f64; 3] = [cx, cy, cz];
+            let pts: [Pt2; 4] = [
+                Pt2 { u: 0.0 - hwf, v: 0.0 - hd },
+                Pt2 { u: hwf, v: 0.0 - hd },
+                Pt2 { u: hwo, v: hd },
+                Pt2 { u: 0.0 - hwo, v: hd }
+            ];
+            emit_prism_4(@ctr, @pts, len * 0.5, axis, out_mesh);
+        },
+        false -> {}
+    };
+    valid && !out_mesh.overflow
+}
+
+public machine add_louver_bank(
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    bank_len: f64,
+    slat_span: f64,
+    slat_thick: f64,
+    slat_depth: f64,
+    slat_count: u32,
+    tilt_deg: f64,
+    axis: u32,
+    out_mesh: @mutable |mesh|::TriMesh
+) -> bool8 {
+    let valid: bool8 = !out_mesh.overflow && bank_len > 0.5 && slat_span > 0.5 && slat_thick > 0.1 && slat_depth > 0.1 && slat_count >= 1u32 && slat_count <= 48u32
+        && axis <= 2u32;
+    match valid {
+        true -> {
+            let rad: f64 = |core|::clamp_range(tilt_deg, -65.0, 65.0) * DEG_TO_RAD;
+            let ct: f64 = |math|::cos(rad);
+            let st: f64 = |math|::sin(rad);
+            let ht: f64 = slat_thick * 0.5;
+            let hd: f64 = slat_depth * 0.5;
+            let lc: LouverCtx = LouverCtx {
+                c: [cx, cy, cz],
+                blen: bank_len,
+                hs: slat_span * 0.5,
+                u1: ht * ct + hd * st,
+                u2: ht * ct - hd * st,
+                v1: ht * st - hd * ct,
+                v2: ht * st + hd * ct,
+                axis: axis,
+                sc: slat_count as u64
+            };
+            emit_slats(lc, out_mesh, 0u64);
+        },
+        false -> {}
+    };
+    valid && !out_mesh.overflow
+
+    machine emit_slats(
+        lc: LouverCtx,
+        out: @mutable |mesh|::TriMesh,
+        i: u64
+    )
+        requires lc.sc >= 1u64 && lc.sc <= 48u64 && i <= lc.sc
+        terminates by lc.sc - i
+    {
+        match i < lc.sc {
+            true -> {
+                let uo: f64 = ((|floats|::F64::from_u64(i) + 0.5) / |floats|::F64::from_u64(lc.sc) - 0.5) * lc.blen;
+                let pts: [Pt2; 4] = [
+                    Pt2 { u: uo - lc.u2, v: 0.0 - lc.v2 },
+                    Pt2 { u: uo + lc.u1, v: lc.v1 },
+                    Pt2 { u: uo + lc.u2, v: lc.v2 },
+                    Pt2 { u: uo - lc.u1, v: 0.0 - lc.v1 }
+                ];
+                emit_prism_4(@lc.c, @pts, lc.hs, lc.axis, out);
+            },
+            false -> {}
+        };
+        transition i == lc.sc {
+            true -> {},
+            false -> emit_slats(lc, out, i + 1u64)
+        }
+    }
+}
+
+// ============================================================================
+// 5. Crease-Aware Smooth Normals, Bounding Box & Loft Bridge
+// ============================================================================
+
+public machine mesh_bbox_mm(
+    m: @|mesh|::TriMesh
+) -> BBoxMm {
+    mutable bb: BBoxMm = BBoxMm { .. };
+    match !m.overflow && m.vcount > 0u32 && m.vcount <= |mesh|::MAX_MESH_VERTS {
+        true -> {
+            let p0: |mesh|::Vec3Um = m.verts[0];
+            bb = BBoxMm {
+                min_x: um_to_mm(p0.x),
+                max_x: um_to_mm(p0.x),
+                min_y: um_to_mm(p0.y),
+                max_y: um_to_mm(p0.y),
+                min_z: um_to_mm(p0.z),
+                max_z: um_to_mm(p0.z),
+                valid: true
+            };
+            scan(m, m.vcount as u64, @mutable bb, 1u64);
+        },
+        false -> {}
+    };
+    bb
+
+    machine scan(
+        m: @|mesh|::TriMesh,
+        vc: u64,
+        bb: @mutable BBoxMm,
+        i: u64
+    )
+        requires vc <= 512u64 && i <= vc
+        terminates by vc - i
+    {
+        match i < vc {
+            true -> {
+                let p: |mesh|::Vec3Um = m.verts[i];
+                let x: f64 = um_to_mm(p.x);
+                let y: f64 = um_to_mm(p.y);
+                let z: f64 = um_to_mm(p.z);
+                bb.min_x = |math|::min_f64(bb.min_x, x);
+                bb.max_x = |math|::max_f64(bb.max_x, x);
+                bb.min_y = |math|::min_f64(bb.min_y, y);
+                bb.max_y = |math|::max_f64(bb.max_y, y);
+                bb.min_z = |math|::min_f64(bb.min_z, z);
+                bb.max_z = |math|::max_f64(bb.max_z, z);
+            },
+            false -> {}
+        };
+        transition i == vc {
+            true -> {},
+            false -> scan(m, vc, bb, i + 1u64)
+        }
+    }
+}
+
+public machine trimesh_to_loft(
+    m: @|mesh|::TriMesh,
+    verts: @mutable [|loft|::LoftVertex],
+    indices: @mutable [u32],
+    cursor: @mutable |loft|::MeshCursor
+) -> bool8 {
+    let ok: bool8 = !m.overflow && !cursor.overflow && m.vcount >= 3u32 && m.tcount >= 1u32 && m.vcount <= |mesh|::MAX_MESH_VERTS && m.tcount <= |mesh|::MAX_MESH_TRIS;
+    match ok {
+        true -> emit_t(m, m.vcount as u64, m.tcount as u64, verts, indices, cursor, 0u64),
+        false -> {}
+    };
+    ok && !cursor.overflow
+
+    machine emit_t(
+        m: @|mesh|::TriMesh,
+        vc: u64,
+        tc: u64,
+        verts: @mutable [|loft|::LoftVertex],
+        indices: @mutable [u32],
+        cursor: @mutable |loft|::MeshCursor,
+        i: u64
+    )
+        requires vc <= 512u64 && tc <= 1024u64 && i <= tc
+        terminates by tc - i
+    {
+        match i < tc {
+            true -> {
+                let t: |mesh|::Tri = m.tris[i];
+                let i0: u64 = t.v0 as u64;
+                let i1: u64 = t.v1 as u64;
+                let i2: u64 = t.v2 as u64;
+                match i0 < vc && i1 < vc && i2 < vc {
+                    true -> {
+                        let a: |mesh|::Vec3Um = m.verts[i0];
+                        let b: |mesh|::Vec3Um = m.verts[i1];
+                        let c: |mesh|::Vec3Um = m.verts[i2];
+                        let pa: |core|::Vec3F = |core|::v3(|loft|::um_to_cm_f64(a.x), |loft|::um_to_cm_f64(a.y), |loft|::um_to_cm_f64(a.z));
+                        let pb: |core|::Vec3F = |core|::v3(|loft|::um_to_cm_f64(b.x), |loft|::um_to_cm_f64(b.y), |loft|::um_to_cm_f64(b.z));
+                        let pc: |core|::Vec3F = |core|::v3(|loft|::um_to_cm_f64(c.x), |loft|::um_to_cm_f64(c.y), |loft|::um_to_cm_f64(c.z));
+                        let n: |core|::Vec3F = |core|::v3_norm(|core|::v3_cross(|core|::v3_sub(pb, pa), |core|::v3_sub(pc, pa)));
+                        |core|::push_flat_tri(verts, indices, cursor, pa, pb, pc, n);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == tc {
+            true -> {},
+            false -> emit_t(m, vc, tc, verts, indices, cursor, i + 1u64)
+        }
+    }
+}
+
+public machine compute_crease_normals(
+    m: @|mesh|::TriMesh,
+    crease_cos: f64,
+    verts: @mutable [|loft|::LoftVertex],
+    indices: @mutable [u32],
+    cursor: @mutable |loft|::MeshCursor
+) -> bool8 {
+    let ok: bool8 = trimesh_to_loft(m, verts, indices, cursor);
+    match ok {
+        true -> |normals|::recompute_smooth_normals(verts, cursor.vcount, indices, cursor.icount, |floats|::F32::from_f64(crease_cos)),
+        false -> {}
+    };
+    ok
+}

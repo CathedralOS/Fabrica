@@ -1,0 +1,1145 @@
+// Procedural 3D Electronic IC & Passive Parts Library (pure Omega, zero heap).
+//
+// Canonical local component coordinate system (millimetres):
+//   +X : width (centered at 0)
+//   +Y : depth / outward mating direction (centered at 0)
+//   +Z : height UP from the PCB mounting surface (z = 0 sits flush on PCB)
+//
+// All emitters write watertight, CCW outward-wound multi-material triangle meshes
+// directly into caller-owned `MeshScene` + vertex/opaque index slices via a
+// right-handed orthonormal `PartFrame` (supporting arbitrary board orientations
+// and scene unit scales without duplicating geometry).
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use math3d.omg as m3;
+use primitives.omg as prim;
+use mesh_packet.omg as mp;
+use mesh_scene.omg as ms;
+
+public const PI_F64: f64 = 3.14159265358979323;
+public const TWO_PI_F64: f64 = 6.28318530717958647;
+public const DEG_TO_RAD: f64 = 0.017453292519943295;
+
+// Shared realistic electronic material palette (0xRRGGBB).
+public const COL_EPOXY_IC: u32 = 0x1b1e24u32;
+public const COL_EPOXY_MARK: u32 = 0x101217u32;
+public const COL_BGA_SUBSTRATE: u32 = 0x183a28u32;
+public const COL_TIN_LEAD: u32 = 0xc8cfd8u32;
+public const COL_CHROME_METAL: u32 = 0xd6dce4u32;
+public const COL_BRUSHED_ALUM: u32 = 0xc4cbd4u32;
+public const COL_GOLD_CONTACT: u32 = 0xdcb448u32;
+public const COL_BRASS_PRONG: u32 = 0xd4a83cu32;
+public const COL_MLCC_TAN: u32 = 0xb58652u32;
+public const COL_RES_DARK: u32 = 0x1e2128u32;
+public const COL_FERRITE_DARK: u32 = 0x262930u32;
+public const COL_FERRITE_CAP: u32 = 0x32363fu32;
+public const COL_CAP_BLUE: u32 = 0x1a4684u32;
+public const COL_CAP_BLACK: u32 = 0x1d2028u32;
+public const COL_CAP_STRIPE: u32 = 0xd6dce6u32;
+public const COL_CAVITY_DARK: u32 = 0x090b0fu32;
+public const COL_HOUSING_DARK: u32 = 0x21242cu32;
+public const COL_HOUSING_CHARCOAL: u32 = 0x2a2e38u32;
+public const COL_PLUNGER_DARK: u32 = 0x181a20u32;
+public const COL_CERAMIC_WHITE: u32 = 0xe8e5dcu32;
+public const COL_LED_GREEN: u32 = 0x32e862u32;
+public const COL_RCA_YELLOW: u32 = 0xe6c428u32;
+public const COL_RCA_WHITE: u32 = 0xeaecefu32;
+public const COL_RCA_RED: u32 = 0xd42626u32;
+public const COL_ROCKER_RED: u32 = 0xcc2224u32;
+
+// Right-handed orthonormal local-to-world frame (det(u, v, w) = +1).
+public data PartFrame [copy] {
+    o: |m3|::Vec3;
+    u: |m3|::Vec3;
+    v: |m3|::Vec3;
+    w: |m3|::Vec3;
+    inv_scale: f64;
+}
+
+public data PartStyle [copy] {
+    color: u32;
+    meta: u32;
+}
+
+public data CylSpec [copy] {
+    cx: f64;
+    cy: f64;
+    z0: f64;
+    z1: f64;
+    r0: f64;
+    r1: f64;
+    nrs: f64;
+    nzs: f64;
+    st: PartStyle;
+}
+
+data RowSpec [copy] {
+    edge: f64;
+    span: f64;
+    lw: f64;
+    ll: f64;
+    mz: f64;
+    st: PartStyle;
+}
+
+public machine style(
+    pid: u32,
+    rgb: u32,
+    mat: u32
+) -> PartStyle {
+    PartStyle {
+        color: |mp|::pack_rgb_hex(rgb, 255u8),
+        meta: |mp|::pack_meta(pid, mat, 0u32)
+    }
+}
+
+machine f32_of(
+    v: f64
+) -> f32 {
+    |floats|::F32::from_f64(v)
+}
+
+public machine clamp_pos(
+    v: f64,
+    lo: f64
+) -> f64 {
+    |m3|::max_f64(v, lo)
+}
+
+machine row_s(
+    edge: f64,
+    span: f64,
+    lw: f64,
+    ll: f64,
+    mz: f64,
+    st: PartStyle
+) -> RowSpec {
+    RowSpec { edge: edge, span: span, lw: lw, ll: ll, mz: mz, st: st }
+}
+
+public machine frame_xy_up(
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    yaw_deg: f64,
+    mm_per_unit: f64
+) -> PartFrame {
+    let rad: f64 = yaw_deg * DEG_TO_RAD;
+    let c: f64 = |math|::cos(rad);
+    let s: f64 = |math|::sin(rad);
+    let sc: f64 = match mm_per_unit > 0.0001 {
+        true -> 1.0 / mm_per_unit,
+        false -> 1.0
+    };
+    PartFrame {
+        o: |m3|::vec3(cx, cy, cz),
+        u: |m3|::vec3(c, s, 0.0),
+        v: |m3|::vec3(0.0 - s, c, 0.0),
+        w: |m3|::vec3(0.0, 0.0, 1.0),
+        inv_scale: sc
+    }
+}
+
+public machine frame_rotate_yaw(
+    f: PartFrame,
+    yaw_deg: f64
+) -> PartFrame {
+    let rad: f64 = yaw_deg * DEG_TO_RAD;
+    let c: f64 = |math|::cos(rad);
+    let s: f64 = |math|::sin(rad);
+    PartFrame {
+        o: f.o,
+        u: |m3|::vec3(f.u.x * c + f.v.x * s, f.u.y * c + f.v.y * s, f.u.z * c + f.v.z * s),
+        v: |m3|::vec3(f.v.x * c - f.u.x * s, f.v.y * c - f.u.y * s, f.v.z * c - f.u.z * s),
+        w: f.w,
+        inv_scale: f.inv_scale
+    }
+}
+
+public machine frame_point(
+    f: PartFrame,
+    lx: f64,
+    ly: f64,
+    lz: f64
+) -> |m3|::Vec3 {
+    let sx: f64 = lx * f.inv_scale;
+    let sy: f64 = ly * f.inv_scale;
+    let sz: f64 = lz * f.inv_scale;
+    |m3|::vec3(f.o.x + sx * f.u.x + sy * f.v.x + sz * f.w.x, f.o.y + sx * f.u.y + sy * f.v.y + sz * f.w.y, f.o.z + sx * f.u.z + sy * f.v.z + sz * f.w.z)
+}
+
+public machine frame_dir(
+    f: PartFrame,
+    nx: f64,
+    ny: f64,
+    nz: f64
+) -> |m3|::Vec3 {
+    |m3|::normalize(|m3|::vec3(nx * f.u.x + ny * f.v.x + nz * f.w.x, nx * f.u.y + ny * f.v.y + nz * f.w.y, nx * f.u.z + ny * f.v.z + nz * f.w.z))
+}
+
+public machine frame_sub(
+    f: PartFrame,
+    dx_mm: f64,
+    dy_mm: f64,
+    dz_mm: f64
+) -> PartFrame {
+    PartFrame {
+        o: frame_point(f, dx_mm, dy_mm, dz_mm),
+        u: f.u,
+        v: f.v,
+        w: f.w,
+        inv_scale: f.inv_scale
+    }
+}
+
+public machine frame_y_as_z(
+    f: PartFrame
+) -> PartFrame {
+    PartFrame {
+        o: f.o,
+        u: f.u,
+        v: |m3|::vec3(0.0 - f.w.x, 0.0 - f.w.y, 0.0 - f.w.z),
+        w: f.v,
+        inv_scale: f.inv_scale
+    }
+}
+
+// ============================================================================
+// Direct Watertight Local-Frame Mesh Primitives
+// ============================================================================
+public machine emit_tri(
+    s: @mutable |ms|::MeshScene,
+    ix: @mutable [u32],
+    a: u32,
+    b: u32,
+    c: u32
+) {
+    let cur: u32 = s.opaque_icount;
+    let i0: u64 = cur as u64;
+    let i1: u64 = i0 +| 1u64;
+    let i2: u64 = i0 +| 2u64;
+    match !s.overflow && i0 < ix.length && i1 < ix.length && i2 < ix.length {
+        true -> {
+            ix[i0] = a;
+            ix[i1] = b;
+            ix[i2] = c;
+            s.opaque_icount = cur +| 3u32;
+        },
+        false -> {
+            s.overflow = true;
+        }
+    };
+}
+
+public machine push_local_v(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    f: PartFrame,
+    lx: f64,
+    ly: f64,
+    lz: f64,
+    nx: f64,
+    ny: f64,
+    nz: f64,
+    u: f64,
+    uv: f64,
+    col: u32,
+    meta: u32
+) -> u32 {
+    let wp: |m3|::Vec3 = frame_point(f, lx, ly, lz);
+    let wn: |m3|::Vec3 = frame_dir(f, nx, ny, nz);
+    |ms|::push_vertex(s, v, f32_of(wp.x), f32_of(wp.y), f32_of(wp.z), f32_of(wn.x), f32_of(wn.y), f32_of(wn.z), f32_of(u), f32_of(uv), col, meta)
+}
+
+public machine emit_quad_pts(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    f: PartFrame,
+    p0: |m3|::Vec3,
+    p1: |m3|::Vec3,
+    p2: |m3|::Vec3,
+    p3: |m3|::Vec3,
+    col: u32,
+    meta: u32
+) {
+    let n: |m3|::Vec3 = |m3|::normalize(|m3|::cross(|m3|::sub(p1, p0), |m3|::sub(p3, p0)));
+    let v0: u32 = push_local_v(s, v, f, p0.x, p0.y, p0.z, n.x, n.y, n.z, 0.0, 0.0, col, meta);
+    let v1: u32 = push_local_v(s, v, f, p1.x, p1.y, p1.z, n.x, n.y, n.z, 1.0, 0.0, col, meta);
+    let v2: u32 = push_local_v(s, v, f, p2.x, p2.y, p2.z, n.x, n.y, n.z, 1.0, 1.0, col, meta);
+    let v3: u32 = push_local_v(s, v, f, p3.x, p3.y, p3.z, n.x, n.y, n.z, 0.0, 1.0, col, meta);
+    emit_tri(s, ix, v0, v1, v2);
+    emit_tri(s, ix, v0, v2, v3);
+}
+
+public machine box_s(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    f: PartFrame,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    st: PartStyle
+) {
+    let hx: f64 = clamp_pos(sx, 0.02) * 0.5;
+    let hy: f64 = clamp_pos(sy, 0.02) * 0.5;
+    let hz: f64 = clamp_pos(sz, 0.02) * 0.5;
+    let c000: |m3|::Vec3 = |m3|::vec3(cx - hx, cy - hy, cz - hz);
+    let c100: |m3|::Vec3 = |m3|::vec3(cx + hx, cy - hy, cz - hz);
+    let c110: |m3|::Vec3 = |m3|::vec3(cx + hx, cy + hy, cz - hz);
+    let c010: |m3|::Vec3 = |m3|::vec3(cx - hx, cy + hy, cz - hz);
+    let c001: |m3|::Vec3 = |m3|::vec3(cx - hx, cy - hy, cz + hz);
+    let c101: |m3|::Vec3 = |m3|::vec3(cx + hx, cy - hy, cz + hz);
+    let c111: |m3|::Vec3 = |m3|::vec3(cx + hx, cy + hy, cz + hz);
+    let c011: |m3|::Vec3 = |m3|::vec3(cx - hx, cy + hy, cz + hz);
+    emit_quad_pts(s, v, ix, f, c001, c101, c111, c011, st.color, st.meta);
+    emit_quad_pts(s, v, ix, f, c010, c110, c100, c000, st.color, st.meta);
+    emit_quad_pts(s, v, ix, f, c000, c100, c101, c001, st.color, st.meta);
+    emit_quad_pts(s, v, ix, f, c110, c010, c011, c111, st.color, st.meta);
+    emit_quad_pts(s, v, ix, f, c100, c110, c111, c101, st.color, st.meta);
+    emit_quad_pts(s, v, ix, f, c010, c000, c001, c011, st.color, st.meta);
+}
+
+public machine bev_s(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    f: PartFrame,
+    cx: f64,
+    cy: f64,
+    z0: f64,
+    z1: f64,
+    sx: f64,
+    sy: f64,
+    bev: f64,
+    st: PartStyle
+) {
+    let w: f64 = clamp_pos(sx, 0.05);
+    let d: f64 = clamp_pos(sy, 0.05);
+    let h: f64 = clamp_pos(z1 - z0, 0.05);
+    let b: f64 = |m3|::min_f64(clamp_pos(bev, 0.0), |m3|::min_f64(|m3|::min_f64(w, d) * 0.32, h * 0.45));
+    match b < 0.02 {
+        true -> box_s(s, v, ix, f, cx, cy, (z0 + z1) * 0.5, w, d, h, st),
+        false -> {
+            let x0: f64 = cx - w * 0.5;
+            let x1: f64 = cx + w * 0.5;
+            let y0: f64 = cy - d * 0.5;
+            let y1: f64 = cy + d * 0.5;
+            let zm: f64 = z1 - b;
+            let b0: |m3|::Vec3 = |m3|::vec3(x0, y0, z0);
+            let b1: |m3|::Vec3 = |m3|::vec3(x1, y0, z0);
+            let b2: |m3|::Vec3 = |m3|::vec3(x1, y1, z0);
+            let b3: |m3|::Vec3 = |m3|::vec3(x0, y1, z0);
+            let m0: |m3|::Vec3 = |m3|::vec3(x0, y0, zm);
+            let m1: |m3|::Vec3 = |m3|::vec3(x1, y0, zm);
+            let m2: |m3|::Vec3 = |m3|::vec3(x1, y1, zm);
+            let m3v: |m3|::Vec3 = |m3|::vec3(x0, y1, zm);
+            let t0: |m3|::Vec3 = |m3|::vec3(x0 + b, y0 + b, z1);
+            let t1: |m3|::Vec3 = |m3|::vec3(x1 - b, y0 + b, z1);
+            let t2: |m3|::Vec3 = |m3|::vec3(x1 - b, y1 - b, z1);
+            let t3: |m3|::Vec3 = |m3|::vec3(x0 + b, y1 - b, z1);
+            emit_quad_pts(s, v, ix, f, b3, b2, b1, b0, st.color, st.meta);
+            emit_quad_pts(s, v, ix, f, b0, b1, m1, m0, st.color, st.meta);
+            emit_quad_pts(s, v, ix, f, b1, b2, m2, m1, st.color, st.meta);
+            emit_quad_pts(s, v, ix, f, b2, b3, m3v, m2, st.color, st.meta);
+            emit_quad_pts(s, v, ix, f, b3, b0, m0, m3v, st.color, st.meta);
+            emit_quad_pts(s, v, ix, f, m0, m1, t1, t0, st.color, st.meta);
+            emit_quad_pts(s, v, ix, f, m1, m2, t2, t1, st.color, st.meta);
+            emit_quad_pts(s, v, ix, f, m2, m3v, t3, t2, st.color, st.meta);
+            emit_quad_pts(s, v, ix, f, m3v, m0, t0, t3, st.color, st.meta);
+            emit_quad_pts(s, v, ix, f, t0, t1, t2, t3, st.color, st.meta);
+        }
+    };
+}
+
+machine tri_dir(
+    s: @mutable |ms|::MeshScene,
+    ix: @mutable [u32],
+    ccw: bool8,
+    a: u32,
+    b: u32,
+    c: u32
+) {
+    transition ccw {
+        true -> emit_tri(s, ix, a, b, c),
+        false -> emit_tri(s, ix, a, c, b)
+    }
+}
+
+public machine link_quad_strip(
+    s: @mutable |ms|::MeshScene,
+    ix: @mutable [u32],
+    base: u32,
+    flip: bool8,
+    n: u32,
+    i: u32
+)
+    requires i <= n && n >= 6u32
+    terminates by n - i
+{
+    match i < n {
+        true -> {
+            let j: u32 = match i +| 1u32 == n {
+                true -> 0u32,
+                false -> i +| 1u32
+            };
+            let b0: u32 = base +| (i *| 2u32);
+            let b1: u32 = base +| (j *| 2u32);
+            tri_dir(s, ix, !flip, b0, b1, b1 +| 1u32);
+            tri_dir(s, ix, !flip, b0, b1 +| 1u32, b0 +| 1u32);
+        },
+        false -> {}
+    };
+    transition i == n {
+        true -> {},
+        false -> link_quad_strip(s, ix, base, flip, n, i + 1u32)
+    }
+}
+
+public machine cylz_s(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    f: PartFrame,
+    cx: f64,
+    cy: f64,
+    z0: f64,
+    z1: f64,
+    r0: f64,
+    r1: f64,
+    sides: u32,
+    cap_bot: bool8,
+    cap_top: bool8,
+    st: PartStyle
+) {
+    let n: u32 = match {
+        sides < 6u32 -> 6u32,
+        sides > 32u32 -> 32u32,
+        _ -> sides
+    };
+    let dz: f64 = clamp_pos(z1 - z0, 0.02);
+    let dr: f64 = r0 - r1;
+    let sl: f64 = |math|::sqrt_f64(dz * dz + dr * dr);
+    let cs: CylSpec = CylSpec {
+        cx: cx,
+        cy: cy,
+        z0: z0,
+        z1: z1,
+        r0: r0,
+        r1: r1,
+        nrs: dz / sl,
+        nzs: dr / sl,
+        st: st
+    };
+    let base: u32 = s.vcount;
+    push_side(s, v, f, cs, n, 0u32);
+    link_quad_strip(s, ix, base, false, n, 0u32);
+    match cap_bot && r0 > 0.01 {
+        true -> {
+            let ctr: u32 = push_local_v(s, v, f, cx, cy, z0, 0.0, 0.0, -1.0, 0.5, 0.5, st.color, st.meta);
+            cap_step(s, v, ix, f, cs, ctr, s.vcount, n, false, 0u32);
+        },
+        false -> {}
+    };
+    match cap_top && r1 > 0.01 {
+        true -> {
+            let ctr: u32 = push_local_v(s, v, f, cx, cy, z1, 0.0, 0.0, 1.0, 0.5, 0.5, st.color, st.meta);
+            cap_step(s, v, ix, f, cs, ctr, s.vcount, n, true, 0u32);
+        },
+        false -> {}
+    };
+
+    machine push_side(
+        s: @mutable |ms|::MeshScene,
+        v: @mutable [|mp|::MeshVertex],
+        f: PartFrame,
+        c: CylSpec,
+        n: u32,
+        i: u32
+    )
+        requires i <= n && n >= 6u32
+        terminates by n - i
+    {
+        match i < n {
+            true -> {
+                let u: f64 = |floats|::F64::from_u32(i) / |floats|::F64::from_u32(n);
+                let ca: f64 = |math|::cos(u * TWO_PI_F64);
+                let sa: f64 = |math|::sin(u * TWO_PI_F64);
+                _ = push_local_v(s, v, f, c.cx + c.r0 * ca, c.cy + c.r0 * sa, c.z0, ca * c.nrs, sa * c.nrs, c.nzs, u, 0.0, c.st.color, c.st.meta);
+                _ = push_local_v(s, v, f, c.cx + c.r1 * ca, c.cy + c.r1 * sa, c.z1, ca * c.nrs, sa * c.nrs, c.nzs, u, 1.0, c.st.color, c.st.meta);
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> push_side(s, v, f, c, n, i + 1u32)
+        }
+    }
+
+    machine cap_step(
+        s: @mutable |ms|::MeshScene,
+        v: @mutable [|mp|::MeshVertex],
+        ix: @mutable [u32],
+        f: PartFrame,
+        c: CylSpec,
+        ctr: u32,
+        ring: u32,
+        n: u32,
+        top: bool8,
+        i: u32
+    )
+        requires i <= n && n >= 6u32
+        terminates by n - i
+    {
+        match i < n {
+            true -> {
+                let ang: f64 = (|floats|::F64::from_u32(i) / |floats|::F64::from_u32(n)) * TWO_PI_F64;
+                let ca: f64 = |math|::cos(ang);
+                let sa: f64 = |math|::sin(ang);
+                let z: f64 = match top {
+                    true -> c.z1,
+                    false -> c.z0
+                };
+                let r: f64 = match top {
+                    true -> c.r1,
+                    false -> c.r0
+                };
+                let nz: f64 = match top {
+                    true -> 1.0,
+                    false -> -1.0
+                };
+                _ = push_local_v(s, v, f, c.cx + r * ca, c.cy + r * sa, z, 0.0, 0.0, nz, 0.5 + 0.5 * ca, 0.5 + 0.5 * sa, c.st.color, c.st.meta);
+                match i > 0u32 {
+                    true -> tri_dir(s, ix, top, ctr, ring +| (i -| 1u32), ring +| i),
+                    false -> {}
+                };
+                match i +| 1u32 == n {
+                    true -> tri_dir(s, ix, top, ctr, ring +| i, ring),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> cap_step(s, v, ix, f, c, ctr, ring, n, top, i + 1u32)
+        }
+    }
+}
+
+public machine cyly_s(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    f: PartFrame,
+    cx: f64,
+    y0: f64,
+    y1: f64,
+    cz: f64,
+    r0: f64,
+    r1: f64,
+    sides: u32,
+    cap_lo: bool8,
+    cap_hi: bool8,
+    st: PartStyle
+) {
+    cylz_s(s, v, ix, frame_y_as_z(f), cx, 0.0 - cz, y0, y1, r0, r1, sides, cap_lo, cap_hi, st);
+}
+
+// ============================================================================
+// Deliverable 1A: Electronic IC & Passive Packages
+// ============================================================================
+machine emit_lead_row(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    f: PartFrame,
+    r: RowSpec,
+    cnt: u32,
+    i: u32
+)
+    requires i <= cnt
+    terminates by cnt - i
+{
+    match i < cnt {
+        true -> {
+            let t: f64 = match cnt > 1u32 {
+                true -> |floats|::F64::from_u32(i) / |floats|::F64::from_u32(cnt -| 1u32) - 0.5,
+                false -> 0.0
+            };
+            let sh: f64 = r.ll * 0.45;
+            let ft: f64 = r.ll * 0.55;
+            let th: f64 = |m3|::min_f64(0.24, r.mz * 0.36);
+            box_s(s, v, ix, f, r.edge + sh * 0.5, t * r.span, r.mz * 0.55, sh, r.lw, r.mz * 0.95, r.st);
+            box_s(s, v, ix, f, r.edge + sh + ft * 0.5, t * r.span, th * 0.5, ft, r.lw, th, r.st);
+        },
+        false -> {}
+    };
+    transition i == cnt {
+        true -> {},
+        false -> emit_lead_row(s, v, ix, f, r, cnt, i + 1u32)
+    }
+}
+
+// 1. QFP / LQFP / TQFP: beveled matte-black epoxy + Pin-1 dimple + 4-side gull-wing leads.
+public machine add_ic_qfp_framed(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    f: PartFrame,
+    pid: u32,
+    bw: f64,
+    bd: f64,
+    bh: f64,
+    leads_per_side: u32
+) {
+    let w: f64 = clamp_pos(bw, 3.0);
+    let d: f64 = clamp_pos(bd, 3.0);
+    let h: f64 = clamp_pos(bh, 0.8);
+    let stand: f64 = |m3|::min_f64(0.18, h * 0.15);
+    let bev: f64 = |m3|::min_f64(0.35, h * 0.25);
+    let st_ep: PartStyle = style(pid, COL_EPOXY_IC, |prim|::MAT_EPOXY_IC);
+    let st_mk: PartStyle = style(pid, COL_EPOXY_MARK, |prim|::MAT_MATTE);
+    let st_ld: PartStyle = style(pid, COL_TIN_LEAD, |prim|::MAT_BRUSHED_METAL);
+    bev_s(s, v, ix, f, 0.0, 0.0, stand, h, w, d, bev, st_ep);
+    let dr: f64 = |math|::clamp_f64(|m3|::min_f64(w, d) * 0.06, 0.35, 0.9);
+    cylz_s(s, v, ix, f, 0.0 - w * 0.5 + bev + dr * 1.8, d * 0.5 - bev - dr * 1.8, h - 0.02, h + 0.05, dr, dr, 8u32, false, true, st_mk);
+    let nv: u32 = match {
+        leads_per_side < 3u32 -> 4u32,
+        leads_per_side > 10u32 -> 10u32,
+        _ -> leads_per_side
+    };
+    let ll: f64 = |math|::clamp_f64(|m3|::min_f64(w, d) * 0.11, 0.7, 1.3);
+    let mz: f64 = stand + (h - stand) * 0.45;
+    let ry: RowSpec = row_s(w * 0.5, d * 0.78, |m3|::min_f64(0.36, (d * 0.78 / |floats|::F64::from_u32(nv)) * 0.48), ll, mz, st_ld);
+    let rx: RowSpec = row_s(d * 0.5, w * 0.78, |m3|::min_f64(0.36, (w * 0.78 / |floats|::F64::from_u32(nv)) * 0.48), ll, mz, st_ld);
+    emit_lead_row(s, v, ix, f, ry, nv, 0u32);
+    emit_lead_row(s, v, ix, frame_rotate_yaw(f, 180.0), ry, nv, 0u32);
+    emit_lead_row(s, v, ix, frame_rotate_yaw(f, 90.0), rx, nv, 0u32);
+    emit_lead_row(s, v, ix, frame_rotate_yaw(f, 270.0), rx, nv, 0u32);
+}
+
+public machine add_ic_qfp(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    yaw_deg: f64,
+    pid: u32,
+    bw: f64,
+    bd: f64,
+    bh: f64,
+    leads_per_side: u32
+) {
+    add_ic_qfp_framed(s, v, ix, frame_xy_up(cx, cy, cz, yaw_deg, 1.0), pid, bw, bd, bh, leads_per_side);
+}
+
+// 2. BGA / QFN: dark solder-mask substrate + chamfered silicon cap + perimeter solder-ball skirt.
+public machine add_ic_bga_framed(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    f: PartFrame,
+    pid: u32,
+    bw: f64,
+    bd: f64,
+    bh: f64
+) {
+    let w: f64 = clamp_pos(bw, 3.0);
+    let d: f64 = clamp_pos(bd, 3.0);
+    let h: f64 = clamp_pos(bh, 0.9);
+    let bh0: f64 = |m3|::min_f64(0.32, h * 0.22);
+    let sh0: f64 = |m3|::min_f64(0.42, h * 0.28);
+    let st_b: PartStyle = style(pid, COL_CHROME_METAL, |prim|::MAT_METAL);
+    let st_sub: PartStyle = style(pid, COL_BGA_SUBSTRATE, |prim|::MAT_PCB_MASK);
+    let st_ep: PartStyle = style(pid, COL_EPOXY_IC, |prim|::MAT_EPOXY_IC);
+    let st_mk: PartStyle = style(pid, COL_TIN_LEAD, |prim|::MAT_MATTE);
+    let rx: RowSpec = row_s(w * 0.44, d * 0.44, bh0 * 0.55, 0.0, bh0, st_b);
+    let ry: RowSpec = row_s(d * 0.44, w * 0.44, bh0 * 0.55, 0.0, bh0, st_b);
+    ball_edge(s, v, ix, f, rx, 6u32, 0u32);
+    ball_edge(s, v, ix, frame_rotate_yaw(f, 180.0), rx, 6u32, 0u32);
+    ball_edge(s, v, ix, frame_rotate_yaw(f, 90.0), ry, 6u32, 0u32);
+    ball_edge(s, v, ix, frame_rotate_yaw(f, 270.0), ry, 6u32, 0u32);
+    box_s(s, v, ix, f, 0.0, 0.0, bh0 + sh0 * 0.5, w, d, sh0, st_sub);
+    let cw: f64 = w * 0.92;
+    let cd: f64 = d * 0.92;
+    let bev: f64 = |m3|::min_f64(0.35, (h - bh0 - sh0) * 0.35);
+    bev_s(s, v, ix, f, 0.0, 0.0, bh0 + sh0, h, cw, cd, bev, st_ep);
+    let dr: f64 = |math|::clamp_f64(|m3|::min_f64(w, d) * 0.055, 0.3, 0.8);
+    cylz_s(s, v, ix, f, 0.0 - cw * 0.5 + bev + dr * 1.8, cd * 0.5 - bev - dr * 1.8, h - 0.02, h + 0.05, dr, dr, 8u32, false, true, st_mk);
+
+    machine ball_edge(
+        s: @mutable |ms|::MeshScene,
+        v: @mutable [|mp|::MeshVertex],
+        ix: @mutable [u32],
+        f: PartFrame,
+        r: RowSpec,
+        n: u32,
+        i: u32
+    )
+        requires i <= n && n >= 2u32
+        terminates by n - i
+    {
+        match i < n {
+            true -> {
+                let t: f64 = (|floats|::F64::from_u32(i) / |floats|::F64::from_u32(n -| 1u32)) * 2.0 - 1.0;
+                cylz_s(s, v, ix, f, r.edge, t * r.span, 0.0, r.mz, r.lw, r.lw, 6u32, true, false, r.st);
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> ball_edge(s, v, ix, f, r, n, i + 1u32)
+        }
+    }
+}
+
+public machine add_ic_bga(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    yaw_deg: f64,
+    pid: u32,
+    bw: f64,
+    bd: f64,
+    bh: f64
+) {
+    add_ic_bga_framed(s, v, ix, frame_xy_up(cx, cy, cz, yaw_deg, 1.0), pid, bw, bd, bh);
+}
+
+// 3. DIP (DIP-16 / DIP-28 / DIP-40): retro molded body + Pin-1 end notch + dual folded legs.
+public machine add_ic_dip_framed(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    f: PartFrame,
+    pid: u32,
+    bw: f64,
+    bd: f64,
+    bh: f64,
+    pin_count: u32
+) {
+    let w: f64 = clamp_pos(bw, 8.0);
+    let d: f64 = clamp_pos(bd, 6.0);
+    let h: f64 = clamp_pos(bh, 3.8);
+    let stand: f64 = |m3|::min_f64(1.1, h * 0.28);
+    let st_ep: PartStyle = style(pid, COL_EPOXY_IC, |prim|::MAT_EPOXY_IC);
+    let st_cv: PartStyle = style(pid, COL_CAVITY_DARK, |prim|::MAT_MATTE);
+    let st_ld: PartStyle = style(pid, COL_TIN_LEAD, |prim|::MAT_BRUSHED_METAL);
+    bev_s(s, v, ix, f, 0.0, 0.0, stand, h, w, d, 0.45, st_ep);
+    let nr: f64 = |math|::clamp_f64(d * 0.16, 0.9, 1.8);
+    cylz_s(s, v, ix, f, 0.0 - w * 0.5 + nr * 0.45, 0.0, h - 0.02, h + 0.05, nr, nr, 8u32, false, true, st_cv);
+    cylz_s(s, v, ix, f, 0.0 - w * 0.5 + nr * 1.9, 0.0 - d * 0.28, h - 0.02, h + 0.05, 0.45, 0.45, 8u32, false, true, st_cv);
+    let half: u32 = match {
+        pin_count < 8u32 -> 4u32,
+        pin_count > 28u32 -> 14u32,
+        _ -> pin_count / 2u32
+    };
+    let r: RowSpec = row_s(d * 0.5, w - 2.6, 0.0, 0.0, stand + (h - stand) * 0.45, st_ld);
+    dip_pair(s, v, ix, f, r, half, 0u32);
+
+    machine dip_pair(
+        s: @mutable |ms|::MeshScene,
+        v: @mutable [|mp|::MeshVertex],
+        ix: @mutable [u32],
+        f: PartFrame,
+        r: RowSpec,
+        n: u32,
+        i: u32
+    )
+        requires i <= n
+        terminates by n - i
+    {
+        match i < n {
+            true -> {
+                let t: f64 = match n > 1u32 {
+                    true -> |floats|::F64::from_u32(i) / |floats|::F64::from_u32(n -| 1u32) - 0.5,
+                    false -> 0.0
+                };
+                let lx: f64 = t * r.span;
+                box_s(s, v, ix, f, lx, r.edge + 0.35, r.mz, 1.1, 0.72, 0.28, r.st);
+                box_s(s, v, ix, f, lx, r.edge + 0.65, r.mz * 0.5, 0.62, 0.26, r.mz, r.st);
+                box_s(s, v, ix, f, lx, 0.0 - r.edge - 0.35, r.mz, 1.1, 0.72, 0.28, r.st);
+                box_s(s, v, ix, f, lx, 0.0 - r.edge - 0.65, r.mz * 0.5, 0.62, 0.26, r.mz, r.st);
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> dip_pair(s, v, ix, f, r, n, i + 1u32)
+        }
+    }
+}
+
+public machine add_ic_dip(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    yaw_deg: f64,
+    pid: u32,
+    bw: f64,
+    bd: f64,
+    bh: f64,
+    pin_count: u32
+) {
+    add_ic_dip_framed(s, v, ix, frame_xy_up(cx, cy, cz, yaw_deg, 1.0), pid, bw, bd, bh, pin_count);
+}
+
+// 4. SOIC / TSOP: beveled narrow-body IC + dual gull-wing lead rows.
+public machine add_ic_soic_framed(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    f: PartFrame,
+    pid: u32,
+    bw: f64,
+    bd: f64,
+    bh: f64,
+    leads_per_side: u32
+) {
+    let w: f64 = clamp_pos(bw, 2.4);
+    let d: f64 = clamp_pos(bd, 2.0);
+    let h: f64 = clamp_pos(bh, 0.9);
+    let stand: f64 = |m3|::min_f64(0.15, h * 0.14);
+    let bev: f64 = |m3|::min_f64(0.28, h * 0.24);
+    let st_ep: PartStyle = style(pid, COL_EPOXY_IC, |prim|::MAT_EPOXY_IC);
+    let st_mk: PartStyle = style(pid, COL_EPOXY_MARK, |prim|::MAT_MATTE);
+    let st_ld: PartStyle = style(pid, COL_TIN_LEAD, |prim|::MAT_BRUSHED_METAL);
+    bev_s(s, v, ix, f, 0.0, 0.0, stand, h, w, d, bev, st_ep);
+    let dr: f64 = |math|::clamp_f64(|m3|::min_f64(w, d) * 0.09, 0.25, 0.65);
+    cylz_s(s, v, ix, f, 0.0 - w * 0.5 + bev + dr * 1.6, 0.0 - d * 0.5 + bev + dr * 1.6, h - 0.02, h + 0.05, dr, dr, 8u32, false, true, st_mk);
+    let nv: u32 = match {
+        leads_per_side < 2u32 -> 4u32,
+        leads_per_side > 10u32 -> 10u32,
+        _ -> leads_per_side
+    };
+    let wide: bool8 = w >= d;
+    let span: f64 = match wide {
+        true -> w * 0.80,
+        false -> d * 0.80
+    };
+    let edge: f64 = match wide {
+        true -> d * 0.5,
+        false -> w * 0.5
+    };
+    let ang0: f64 = match wide {
+        true -> 90.0,
+        false -> 0.0
+    };
+    let lw: f64 = |m3|::min_f64(0.42, (span / |floats|::F64::from_u32(nv)) * 0.48);
+    let ll: f64 = |math|::clamp_f64(|m3|::min_f64(w, d) * 0.22, 0.6, 1.15);
+    let r: RowSpec = row_s(edge, span, lw, ll, stand + (h - stand) * 0.42, st_ld);
+    emit_lead_row(s, v, ix, frame_rotate_yaw(f, ang0), r, nv, 0u32);
+    emit_lead_row(s, v, ix, frame_rotate_yaw(f, ang0 + 180.0), r, nv, 0u32);
+}
+
+public machine add_ic_soic(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    yaw_deg: f64,
+    pid: u32,
+    bw: f64,
+    bd: f64,
+    bh: f64,
+    leads_per_side: u32
+) {
+    add_ic_soic_framed(s, v, ix, frame_xy_up(cx, cy, cz, yaw_deg, 1.0), pid, bw, bd, bh, leads_per_side);
+}
+
+// 5. Radial Electrolytic Capacitor: anodized sleeve + brushed silver scored vent disc + polarity stripe.
+public machine add_cap_electrolytic_framed(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    f: PartFrame,
+    pid: u32,
+    diameter: f64,
+    height: f64,
+    sleeve_rgb24: u32
+) {
+    let r: f64 = clamp_pos(diameter, 3.0) * 0.5;
+    let h: f64 = clamp_pos(height, 4.0);
+    let bh: f64 = |m3|::min_f64(0.6, h * 0.1);
+    let sc: u32 = match sleeve_rgb24 == 0u32 {
+        true -> COL_CAP_BLUE,
+        false -> sleeve_rgb24
+    };
+    let st_rb: PartStyle = style(pid, COL_EPOXY_MARK, |prim|::MAT_RUBBER);
+    let st_sl: PartStyle = style(pid, sc, |prim|::MAT_ABS_PLASTIC);
+    let st_tp: PartStyle = style(pid, COL_BRUSHED_ALUM, |prim|::MAT_BRUSHED_METAL);
+    let st_sc: PartStyle = style(pid, COL_HOUSING_CHARCOAL, |prim|::MAT_METAL);
+    let st_st: PartStyle = style(pid, COL_CAP_STRIPE, |prim|::MAT_ABS_PLASTIC);
+    cylz_s(s, v, ix, f, 0.0, 0.0, 0.0, bh, r * 0.94, r * 0.94, 14u32, true, false, st_rb);
+    cylz_s(s, v, ix, f, 0.0, 0.0, bh, h - 0.35, r, r, 16u32, false, false, st_sl);
+    cylz_s(s, v, ix, f, 0.0, 0.0, h - 0.35, h, r, r * 0.88, 16u32, false, true, st_sl);
+    cylz_s(s, v, ix, f, 0.0, 0.0, h - 0.02, h + 0.08, r * 0.84, r * 0.84, 16u32, false, true, st_tp);
+    let sw: f64 = |m3|::max_f64(0.14, r * 0.07);
+    let stw: f64 = |m3|::max_f64(0.6, r * 0.42);
+    box_s(s, v, ix, f, 0.0, 0.0, h + 0.09, r * 1.25, sw, 0.06, st_sc);
+    box_s(s, v, ix, f, 0.0, 0.0, h + 0.09, sw, r * 1.25, 0.06, st_sc);
+    box_s(s, v, ix, f, 0.0 - r * 0.96, 0.0, bh + (h - bh - 0.4) * 0.5, r * 0.16, stw, h - bh - 0.45, st_st);
+}
+
+public machine add_cap_electrolytic(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    yaw_deg: f64,
+    pid: u32,
+    diameter: f64,
+    height: f64,
+    sleeve_rgb24: u32
+) {
+    add_cap_electrolytic_framed(s, v, ix, frame_xy_up(cx, cy, cz, yaw_deg, 1.0), pid, diameter, height, sleeve_rgb24);
+}
+
+// 6. SMD Ceramic MLCC Capacitor / Chip Resistor: chamfered body + twin nickel/tin end caps.
+public machine add_smd_passive_framed(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    f: PartFrame,
+    pid: u32,
+    bw: f64,
+    bd: f64,
+    bh: f64,
+    is_capacitor: bool8
+) {
+    let w: f64 = clamp_pos(bw, 1.0);
+    let d: f64 = clamp_pos(bd, 0.5);
+    let h: f64 = clamp_pos(bh, 0.4);
+    let st_b: PartStyle = match is_capacitor {
+        true -> style(pid, COL_MLCC_TAN, |prim|::MAT_MATTE),
+        false -> style(pid, COL_RES_DARK, |prim|::MAT_EPOXY_IC)
+    };
+    let st_t: PartStyle = style(pid, COL_CHROME_METAL, |prim|::MAT_METAL);
+    let ct: f64 = |math|::clamp_f64(w * 0.22, 0.25, 0.75);
+    let cx: f64 = (w - ct) * 0.5;
+    bev_s(s, v, ix, f, 0.0, 0.0, 0.02, h, |m3|::max_f64(0.3, w - ct * 1.8), d * 0.96, h * 0.12, st_b);
+    bev_s(s, v, ix, f, 0.0 - cx, 0.0, 0.0, h * 1.04, ct, d, h * 0.1, st_t);
+    bev_s(s, v, ix, f, cx, 0.0, 0.0, h * 1.04, ct, d, h * 0.1, st_t);
+}
+
+public machine add_smd_passive(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    yaw_deg: f64,
+    pid: u32,
+    bw: f64,
+    bd: f64,
+    bh: f64,
+    is_capacitor: bool8
+) {
+    add_smd_passive_framed(s, v, ix, frame_xy_up(cx, cy, cz, yaw_deg, 1.0), pid, bw, bd, bh, is_capacitor);
+}
+
+// 7. HC-49S / SMD Metal Crystal: stadium brushed steel oscillator can on ceramic base.
+public machine add_crystal_framed(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    f: PartFrame,
+    pid: u32,
+    bw: f64,
+    bd: f64,
+    bh: f64
+) {
+    let w: f64 = clamp_pos(bw, 3.0);
+    let d: f64 = clamp_pos(bd, 1.5);
+    let h: f64 = clamp_pos(bh, 0.9);
+    let bh0: f64 = |m3|::min_f64(0.35, h * 0.25);
+    let st_b: PartStyle = style(pid, COL_HOUSING_DARK, |prim|::MAT_ABS_PLASTIC);
+    let st_g: PartStyle = style(pid, COL_GOLD_CONTACT, |prim|::MAT_GOLD_ENIG);
+    let st_f: PartStyle = style(pid, COL_CHROME_METAL, |prim|::MAT_METAL);
+    let st_c: PartStyle = style(pid, COL_BRUSHED_ALUM, |prim|::MAT_BRUSHED_METAL);
+    box_s(s, v, ix, f, 0.0, 0.0, bh0 * 0.5, w, d, bh0, st_b);
+    box_s(s, v, ix, f, 0.0 - w * 0.44, 0.0, bh0 * 0.55, w * 0.14, d * 0.75, bh0 * 1.1, st_g);
+    box_s(s, v, ix, f, w * 0.44, 0.0, bh0 * 0.55, w * 0.14, d * 0.75, bh0 * 1.1, st_g);
+    let fw: f64 = w * 0.96;
+    let fd: f64 = d * 0.94;
+    let fr: f64 = |m3|::min_f64(fw, fd) * 0.5;
+    let fsp: f64 = |m3|::max_f64(0.0, fw - fd);
+    box_s(s, v, ix, f, 0.0, 0.0, bh0 + 0.125, |m3|::max_f64(0.1, fsp), fd, 0.25, st_f);
+    cylz_s(s, v, ix, f, 0.0 - fsp * 0.5, 0.0, bh0, bh0 + 0.25, fr, fr, 12u32, true, true, st_f);
+    cylz_s(s, v, ix, f, fsp * 0.5, 0.0, bh0, bh0 + 0.25, fr, fr, 12u32, true, true, st_f);
+    let cw: f64 = w * 0.86;
+    let cd: f64 = d * 0.82;
+    let cr: f64 = |m3|::min_f64(cw, cd) * 0.5;
+    let csp: f64 = |m3|::max_f64(0.0, cw - cd);
+    box_s(s, v, ix, f, 0.0, 0.0, (bh0 + 0.2 + h) * 0.5, |m3|::max_f64(0.1, csp), cd, h - bh0 - 0.2, st_c);
+    cylz_s(s, v, ix, f, 0.0 - csp * 0.5, 0.0, bh0 + 0.2, h, cr, cr, 12u32, true, true, st_c);
+    cylz_s(s, v, ix, f, csp * 0.5, 0.0, bh0 + 0.2, h, cr, cr, 12u32, true, true, st_c);
+}
+
+public machine add_crystal(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    yaw_deg: f64,
+    pid: u32,
+    bw: f64,
+    bd: f64,
+    bh: f64
+) {
+    add_crystal_framed(s, v, ix, frame_xy_up(cx, cy, cz, yaw_deg, 1.0), pid, bw, bd, bh);
+}
+
+// 8. Shielded Power Inductor: chamfered dark ferrite core + drum cap + metallic solder tabs.
+public machine add_inductor_framed(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    f: PartFrame,
+    pid: u32,
+    bw: f64,
+    bd: f64,
+    bh: f64
+) {
+    let w: f64 = clamp_pos(bw, 3.0);
+    let d: f64 = clamp_pos(bd, 3.0);
+    let h: f64 = clamp_pos(bh, 1.5);
+    let st_f: PartStyle = style(pid, COL_FERRITE_DARK, |prim|::MAT_MATTE);
+    let st_c: PartStyle = style(pid, COL_FERRITE_CAP, |prim|::MAT_MATTE);
+    let st_m: PartStyle = style(pid, COL_TIN_LEAD, |prim|::MAT_METAL);
+    bev_s(s, v, ix, f, 0.0, 0.0, 0.08, h * 0.94, w, d, |m3|::min_f64(0.45, h * 0.22), st_f);
+    let dr: f64 = |m3|::min_f64(w, d) * 0.34;
+    cylz_s(s, v, ix, f, 0.0, 0.0, h * 0.9, h, dr, dr * 0.96, 14u32, false, true, st_c);
+    let tw: f64 = |math|::clamp_f64(w * 0.14, 0.45, 1.0);
+    let th: f64 = |m3|::min_f64(0.55, h * 0.28);
+    box_s(s, v, ix, f, 0.0 - w * 0.5 - tw * 0.25, 0.0, th * 0.5, tw, d * 0.55, th, st_m);
+    box_s(s, v, ix, f, w * 0.5 + tw * 0.25, 0.0, th * 0.5, tw, d * 0.55, th, st_m);
+}
+
+public machine add_inductor(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    yaw_deg: f64,
+    pid: u32,
+    bw: f64,
+    bd: f64,
+    bh: f64
+) {
+    add_inductor_framed(s, v, ix, frame_xy_up(cx, cy, cz, yaw_deg, 1.0), pid, bw, bd, bh);
+}
+
+// 9. TO-220 Linear Regulator + Multi-Fin Extruded Aluminum Heatsink.
+public machine add_to220_heatsink_framed(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    f: PartFrame,
+    pid: u32,
+    with_heatsink: bool8
+) {
+    let st_ep: PartStyle = style(pid, COL_EPOXY_IC, |prim|::MAT_EPOXY_IC);
+    let st_mt: PartStyle = style(pid, COL_CHROME_METAL, |prim|::MAT_METAL);
+    let st_al: PartStyle = style(pid, COL_BRUSHED_ALUM, |prim|::MAT_BRUSHED_METAL);
+    let st_cv: PartStyle = style(pid, COL_CAVITY_DARK, |prim|::MAT_MATTE);
+    bev_s(s, v, ix, f, 0.0, 0.0, 3.2, 12.2, 10.0, 4.5, 0.4, st_ep);
+    box_s(s, v, ix, f, 0.0, 1.65, 11.4, 10.0, 1.3, 14.4, st_mt);
+    cyly_s(s, v, ix, f, 0.0, 0.92, 2.38, 15.6, 1.75, 1.75, 10u32, true, true, st_cv);
+    box_s(s, v, ix, f, -2.54, -0.3, 1.65, 0.85, 0.55, 3.3, st_al);
+    box_s(s, v, ix, f, 0.0, -0.3, 1.65, 0.85, 0.55, 3.3, st_al);
+    box_s(s, v, ix, f, 2.54, -0.3, 1.65, 0.85, 0.55, 3.3, st_al);
+    match with_heatsink {
+        true -> {
+            box_s(s, v, ix, f, 0.0, 3.4, 10.8, 18.0, 2.0, 21.0, st_al);
+            cyly_s(s, v, ix, f, 0.0, -0.4, 1.0, 15.6, 2.3, 2.3, 8u32, true, true, st_mt);
+            box_s(s, v, ix, f, -8.0, 7.6, 10.8, 1.35, 6.8, 21.0, st_al);
+            box_s(s, v, ix, f, -4.0, 7.6, 10.8, 1.35, 6.8, 21.0, st_al);
+            box_s(s, v, ix, f, 0.0, 7.6, 10.8, 1.35, 6.8, 21.0, st_al);
+            box_s(s, v, ix, f, 4.0, 7.6, 10.8, 1.35, 6.8, 21.0, st_al);
+            box_s(s, v, ix, f, 8.0, 7.6, 10.8, 1.35, 6.8, 21.0, st_al);
+        },
+        false -> {}
+    };
+}
+
+public machine add_to220_heatsink(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    yaw_deg: f64,
+    pid: u32,
+    with_heatsink: bool8
+) {
+    add_to220_heatsink_framed(s, v, ix, frame_xy_up(cx, cy, cz, yaw_deg, 1.0), pid, with_heatsink);
+}
+
+// 10. SMD LED (switches and screws live in `parts_connectors_3d.omg`).
+public machine add_smd_led_framed(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    f: PartFrame,
+    pid: u32,
+    bw: f64,
+    bd: f64,
+    bh: f64,
+    lens_rgb24: u32
+) {
+    let w: f64 = clamp_pos(bw, 1.4);
+    let d: f64 = clamp_pos(bd, 0.8);
+    let h: f64 = clamp_pos(bh, 0.5);
+    let lc: u32 = match lens_rgb24 == 0u32 {
+        true -> COL_LED_GREEN,
+        false -> lens_rgb24
+    };
+    let st_w: PartStyle = style(pid, COL_CERAMIC_WHITE, |prim|::MAT_ABS_PLASTIC);
+    let st_t: PartStyle = style(pid, COL_CHROME_METAL, |prim|::MAT_METAL);
+    let st_e: PartStyle = style(pid, lc, |prim|::MAT_EMISSIVE);
+    box_s(s, v, ix, f, 0.0, 0.0, h * 0.25, w * 0.76, d, h * 0.5, st_w);
+    box_s(s, v, ix, f, 0.0 - w * 0.42, 0.0, h * 0.28, w * 0.18, d, h * 0.56, st_t);
+    box_s(s, v, ix, f, w * 0.42, 0.0, h * 0.28, w * 0.18, d, h * 0.56, st_t);
+    bev_s(s, v, ix, f, 0.0, 0.0, h * 0.48, h, w * 0.58, d * 0.84, h * 0.16, st_e);
+}
+
+public machine add_smd_led(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    yaw_deg: f64,
+    pid: u32,
+    bw: f64,
+    bd: f64,
+    bh: f64,
+    lens_rgb24: u32
+) {
+    add_smd_led_framed(s, v, ix, frame_xy_up(cx, cy, cz, yaw_deg, 1.0), pid, bw, bd, bh, lens_rgb24);
+}
