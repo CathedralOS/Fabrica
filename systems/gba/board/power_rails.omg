@@ -1,0 +1,252 @@
+// Physical Nintendo Game Boy Advance (AGB-001 / AGB-CPU-01) Power Tree:
+//   2x AA Series Cells (BT1/BT2, 3.0V nominal) -> SW1 Power Slide Switch -> F1 Main Fuse ->
+//   U4 REG AGB (Mitsumi MM1514X DC-DC Regulator) ->
+//     - VDD3  (+3.3V core logic, U1 CPU AGB, U2 EWRAM, GBA Game Pak)
+//     - VDD5  (+5.0V legacy GB/GBC Game Pak via SW2 + U5 AMP AGB audio)
+//     - VDD15 (+13.6V / -15.0V LCD bias via U3 IR3E09N)
+//   + F2 secondary protection, battery load sag, LED1 Green->Red low-battery comparator,
+//   and hard brownout shutdown.
+
+use {electrical}/contacts.omg;
+
+public const AA_CELL_NOMINAL_MV: u32 = 1_500u32;
+public const VBAT_NOMINAL_MV: u32 = 3_000u32;
+public const VBAT_LOW_LED_RED_MV: u32 = 2_250u32;
+public const VBAT_BROWNOUT_CUTOFF_MV: u32 = 1_950u32;
+
+public const NOMINAL_VDD3_MV: u32 = 3_300u32;
+public const NOMINAL_VDD5_MV: u32 = 5_000u32;
+public const NOMINAL_VDD15_POS_MV: u32 = 13_600u32;
+public const NOMINAL_VDD15_NEG_MV: i32 = -15_000i32;
+
+public const MIN_VDD3_GOOD_MV: u32 = 3_000u32;
+public const MIN_VDD5_GOOD_MV: u32 = 4_600u32;
+
+public data AgbFuseId [copy] {
+    case F1MainBattery;
+    case F2CartAndLink;
+}
+
+public data PowerLedColor [copy] {
+    case Off;
+    case Green;
+    case Red;
+}
+
+public data CartVoltageMode [copy] {
+    case ModeGba3v3;
+    case ModeLegacyGb5v0;
+}
+
+public data AgbPowerRails [copy] {
+    // Physical 2xAA cell bay orientations (`contacts::ABSENT` / `SEATED` / `REVERSED`).
+    cell_left_state: u32;
+    cell_right_state: u32;
+    cell_left_mv: u32;
+    cell_right_mv: u32;
+    load_sag_mv: u32;
+    // Physical switches and SMD fuses.
+    sw1_power_on: bool8;
+    sw2_legacy_5v_pressed: bool8;
+    f1_intact: bool8;
+    f2_intact: bool8;
+    // Measured rail voltages (mV).
+    vbat_raw_mv: u32;
+    vbat_after_f1_mv: u32;
+    vdd3_mv: u32;
+    vdd5_mv: u32;
+    vdd15_pos_mv: u32;
+    vdd15_neg_mv: i32;
+    cart_vcc_mv: u32;
+    cart_voltage_mode: CartVoltageMode;
+    // Status flags & LED1 bicolor indicator.
+    battery_series_ok: bool8;
+    vdd3_power_good: bool8;
+    vdd5_power_good: bool8;
+    lcd_bias_good: bool8;
+    low_battery_warning: bool8;
+    brownout_detected: bool8;
+    led1_color: PowerLedColor;
+    power_on_cycles: u64;
+}
+
+public machine create_agb_power_rails(
+) -> AgbPowerRails
+    reaches none
+{
+    mutable rails: AgbPowerRails = AgbPowerRails {
+        cell_left_state: |contacts|::SEATED,
+        cell_right_state: |contacts|::SEATED,
+        cell_left_mv: AA_CELL_NOMINAL_MV,
+        cell_right_mv: AA_CELL_NOMINAL_MV,
+        load_sag_mv: 0u32,
+        sw1_power_on: false,
+        sw2_legacy_5v_pressed: false,
+        f1_intact: true,
+        f2_intact: true,
+        vbat_raw_mv: 0u32,
+        vbat_after_f1_mv: 0u32,
+        vdd3_mv: 0u32,
+        vdd5_mv: 0u32,
+        vdd15_pos_mv: 0u32,
+        vdd15_neg_mv: 0i32,
+        cart_vcc_mv: 0u32,
+        cart_voltage_mode: CartVoltageMode::ModeGba3v3,
+        battery_series_ok: true,
+        vdd3_power_good: false,
+        vdd5_power_good: false,
+        lcd_bias_good: false,
+        low_battery_warning: false,
+        brownout_detected: false,
+        led1_color: PowerLedColor::Off,
+        power_on_cycles: 0u64
+    };
+    recompute_agb_rails(@mutable rails);
+    rails
+}
+
+public machine recompute_agb_rails(
+    rails: @mutable AgbPowerRails
+)
+    reaches none
+{
+    let s0: |contacts|::Supply = |contacts|::start(rails.sw1_power_on);
+    let s1: |contacts|::Supply = |contacts|::cell(s0, rails.cell_left_state);
+    let s2: |contacts|::Supply = |contacts|::cell(s1, rails.cell_right_state);
+    rails.battery_series_ok = s2.valid && !s2.absent && !s2.reversed;
+
+    let open_circuit_mv: u32 = match rails.battery_series_ok {
+        true -> rails.cell_left_mv +| rails.cell_right_mv,
+        false -> 0u32
+    };
+    let loaded_vbat: u32 = match rails.sw1_power_on && rails.battery_series_ok {
+        true -> open_circuit_mv -| rails.load_sag_mv,
+        false -> 0u32
+    };
+    rails.vbat_raw_mv = loaded_vbat;
+
+    // F1 protects the entire board downstream of SW1.
+    rails.vbat_after_f1_mv = match rails.f1_intact {
+        true -> loaded_vbat,
+        false -> 0u32
+    };
+
+    // U4 REG AGB boosts/regulates VBAT >= 1,950 mV into +3.3V (VDD3) and +5.0V (VDD5).
+    let reg_active: bool8 = rails.sw1_power_on && (rails.vbat_after_f1_mv >= VBAT_BROWNOUT_CUTOFF_MV);
+    rails.vdd3_mv = match reg_active {
+        true -> NOMINAL_VDD3_MV,
+        false -> 0u32
+    };
+    rails.vdd5_mv = match reg_active {
+        true -> NOMINAL_VDD5_MV,
+        false -> 0u32
+    };
+    // U3 IR3E09N derives LCD bias rails (+13.6V / -15.0V) from VDD3/VDD5.
+    rails.vdd15_pos_mv = match reg_active {
+        true -> NOMINAL_VDD15_POS_MV,
+        false -> 0u32
+    };
+    rails.vdd15_neg_mv = match reg_active {
+        true -> NOMINAL_VDD15_NEG_MV,
+        false -> 0i32
+    };
+
+    // SW2 physical notch switch selects +3.3V (GBA) vs +5.0V (GB/GBC) on P1 Pin 1 via F2.
+    rails.cart_voltage_mode = match rails.sw2_legacy_5v_pressed {
+        true -> CartVoltageMode::ModeLegacyGb5v0,
+        false -> CartVoltageMode::ModeGba3v3
+    };
+    rails.cart_vcc_mv = match reg_active && rails.f2_intact {
+        false -> 0u32,
+        true ->
+            match rails.sw2_legacy_5v_pressed {
+                true -> rails.vdd5_mv,
+                false -> rails.vdd3_mv
+            }
+    };
+
+    rails.vdd3_power_good = rails.vdd3_mv >= MIN_VDD3_GOOD_MV;
+    rails.vdd5_power_good = rails.vdd5_mv >= MIN_VDD5_GOOD_MV;
+    rails.lcd_bias_good = reg_active && (rails.vdd15_pos_mv >= 12_000u32);
+    rails.low_battery_warning = reg_active && (rails.vbat_after_f1_mv <= VBAT_LOW_LED_RED_MV);
+    rails.brownout_detected = rails.sw1_power_on && !rails.vdd3_power_good;
+    rails.led1_color = match reg_active {
+        false -> PowerLedColor::Off,
+        true ->
+            match rails.low_battery_warning {
+                true -> PowerLedColor::Red,
+                false -> PowerLedColor::Green
+            }
+    };
+}
+
+public machine set_agb_power_switch(
+    rails: @mutable AgbPowerRails,
+    switch_on: bool8
+)
+    reaches none
+{
+    let was_off: bool8 = !rails.sw1_power_on;
+    rails.sw1_power_on = switch_on;
+    match was_off && switch_on {
+        true -> {
+            rails.power_on_cycles = rails.power_on_cycles +% 1u64;
+        },
+        false -> {}
+    };
+    recompute_agb_rails(rails);
+}
+
+public machine set_agb_batteries(
+    rails: @mutable AgbPowerRails,
+    left_state: u32,
+    left_mv: u32,
+    right_state: u32,
+    right_mv: u32
+)
+    reaches none
+{
+    rails.cell_left_state = left_state;
+    rails.cell_left_mv = left_mv;
+    rails.cell_right_state = right_state;
+    rails.cell_right_mv = right_mv;
+    recompute_agb_rails(rails);
+}
+
+public machine set_agb_battery_sag(
+    rails: @mutable AgbPowerRails,
+    sag_mv: u32
+)
+    reaches none
+{
+    rails.load_sag_mv = sag_mv;
+    recompute_agb_rails(rails);
+}
+
+public machine set_agb_sw2_notch(
+    rails: @mutable AgbPowerRails,
+    legacy_5v_pressed: bool8
+)
+    reaches none
+{
+    rails.sw2_legacy_5v_pressed = legacy_5v_pressed;
+    recompute_agb_rails(rails);
+}
+
+public machine set_agb_fuse(
+    rails: @mutable AgbPowerRails,
+    fuse_id: AgbFuseId,
+    intact: bool8
+)
+    reaches none
+{
+    match fuse_id {
+        AgbFuseId::F1MainBattery -> {
+            rails.f1_intact = intact;
+        },
+        AgbFuseId::F2CartAndLink -> {
+            rails.f2_intact = intact;
+        }
+    };
+    recompute_agb_rails(rails);
+}
