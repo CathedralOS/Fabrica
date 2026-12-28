@@ -1,0 +1,979 @@
+// Authentic Nintendo AGB-001 / AGS-001 SoC (`U1 CPU AGB` / `CPU AGB-B`) Silicon Model.
+//
+// Wires real `silicon_arm::arm7tdmi` (ARMv4T ARM32 + Thumb16) directly to a statically
+// crash-free (`reaches none`) 32-bit GBA HardwareBus implementing:
+//   - 0x0000_0000 : BIOS ROM
+//   - 0x0200_0000 : External Work RAM (`U2`)
+//   - 0x0300_0000 : Internal Work RAM (on-die `U1`)
+//   - 0x0400_0000 : GBA Hardware MMIO (PPU, APU, DMA3, Timer0, SIO/EXT, KEYINPUT, IE/IF/IME)
+//   - 0x0500_0000 : 1 KiB Palette RAM
+//   - 0x0600_0000 : 96 KiB Video RAM (Mode 3 BGR555 & Mode 4 indexed scanout)
+//   - 0x0700_0000 : 1 KiB OAM
+//   - 0x0800_0000..0x0DFF_FFFF : 32-Pin Game Pak ROM (returns open-bus when unplugged!)
+//   - 0x0E00_0000..0x0FFF_FFFF : Game Pak SRAM
+
+use {silicon_arm}/arm7tdmi.omg;
+use {silicon_arm}/registers.omg as arm_regs;
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {silicon_core}/pins.omg;
+use {silicon_interconnects}/serial_link.omg;
+use {silicon_memory}/ram_bank.omg;
+
+public const GBA_SCREEN_W: u32 = 240u32;
+public const GBA_SCREEN_H: u32 = 160u32;
+public const GBA_CYCLES_PER_SCANLINE: u32 = 1_232u32;
+public const GBA_SCANLINES_TOTAL: u16 = 228u16;
+public const GBA_CYCLES_PER_AUDIO_SAMPLE: u32 = 512u32; // 16,777,216 / 512 = 32,768 Hz
+
+public const IRQ_VBLANK: u16 = 0x0001u16;
+public const IRQ_HBLANK: u16 = 0x0002u16;
+public const IRQ_VCOUNT: u16 = 0x0004u16;
+public const IRQ_TIMER0: u16 = 0x0008u16;
+public const IRQ_DMA3: u16 = 0x0800u16;
+public const IRQ_KEYPAD: u16 = 0x1000u16;
+public const IRQ_GAMEPAK: u16 = 0x2000u16;
+
+// Caller-owned physical RAM banks & 240x160 RGB555 LCD framebuffer.
+public data AgbRamBacking {
+    ewram: [u8; 4096];
+    iwram: [u8; 4096];
+    palette_ram: [u8; 1024];
+    vram: [u8; 98304];
+    oam: [u8; 1024];
+    save_ram: [u8; 1024];
+    framebuffer: [u16; 38400];
+}
+
+public data AgbSocRegs [copy] {
+    dispcnt: u16;
+    dispstat: u16;
+    vcount: u16;
+    ppu_dot_cycle: u32;
+    frames_rendered: u64;
+    sound1cnt_h: u16;
+    sound1cnt_x: u16;
+    soundcnt_l: u16;
+    soundcnt_h: u16;
+    soundcnt_x: u16;
+    fifo_a_sample: i8;
+    apu_cycle_accum: u32;
+    apu_phase: u32;
+    audio_ring: [i16; 256];
+    audio_count: u32;
+    dma3_sad: u32;
+    dma3_dad: u32;
+    dma3_cnt_l: u16;
+    dma3_cnt_h: u16;
+    dma_transfers_completed: u32;
+    tm0_reload: u16;
+    tm0_counter: u16;
+    tm0_cnt: u16;
+    tm0_overflows: u32;
+    keyinput: u16;
+    keycnt: u16;
+    siocnt: u16;
+    rcnt: u16;
+    siomulti0: u16;
+    ext_link_contact: |serial_link|::ContactState;
+    ie: u16;
+    if_flags: u16;
+    ime: u16;
+    cart_seated: bool8;
+    rom_size_bytes: u32;
+    open_bus_latch: u32;
+    last_bus_addr: u32;
+    last_bus_is_write: bool8;
+    last_bus_is_sram: bool8;
+    hot_unplug_events: u32;
+}
+
+public data AgbSocState [copy] {
+    cpu: |arm_regs|::ArmCoreState;
+    regs: AgbSocRegs;
+    skip_bios_on_reset: bool8;
+}
+
+public machine create_agb_soc_regs(
+    rom_size_bytes: u32
+) -> AgbSocRegs
+    reaches none
+{
+    AgbSocRegs {
+        dispcnt: 0x0080u16,
+        dispstat: 0u16,
+        vcount: 0u16,
+        ppu_dot_cycle: 0u32,
+        frames_rendered: 0u64,
+        sound1cnt_h: 0u16,
+        sound1cnt_x: 0u16,
+        soundcnt_l: 0u16,
+        soundcnt_h: 0u16,
+        soundcnt_x: 0u16,
+        fifo_a_sample: 0i8,
+        apu_cycle_accum: 0u32,
+        apu_phase: 0u32,
+        audio_count: 0u32,
+        dma3_sad: 0u32,
+        dma3_dad: 0u32,
+        dma3_cnt_l: 0u16,
+        dma3_cnt_h: 0u16,
+        dma_transfers_completed: 0u32,
+        tm0_reload: 0u16,
+        tm0_counter: 0u16,
+        tm0_cnt: 0u16,
+        tm0_overflows: 0u32,
+        keyinput: 0x03FFu16,
+        keycnt: 0u16,
+        siocnt: 0u16,
+        rcnt: 0x8000u16,
+        siomulti0: 0xFFFFu16,
+        ext_link_contact: |serial_link|::ContactState::Disconnected,
+        ie: 0u16,
+        if_flags: 0u16,
+        ime: 0u16,
+        cart_seated: rom_size_bytes > 0u32,
+        rom_size_bytes: rom_size_bytes,
+        open_bus_latch: 0xE129_F000u32,
+        last_bus_addr: 0x0800_0000u32,
+        last_bus_is_write: false,
+        last_bus_is_sram: false,
+        hot_unplug_events: 0u32,
+        ..
+    }
+}
+
+public machine create_agb_soc(
+    rom_size_bytes: u32,
+    skip_bios_on_reset: bool8,
+    fault_policy: |fault|::FaultPolicy
+) -> AgbSocState
+    reaches none
+{
+    AgbSocState {
+        cpu: |arm7tdmi|::create_arm7tdmi(0u32, fault_policy),
+        regs: create_agb_soc_regs(rom_size_bytes),
+        skip_bios_on_reset: skip_bios_on_reset
+    }
+}
+
+public machine reset_agb_soc(
+    soc: @mutable AgbSocState,
+    slot_seated: bool8
+)
+    reaches none
+{
+    |arm7tdmi|::reset_arm7tdmi(@mutable soc.cpu);
+    let rom_sz: u32 = soc.regs.rom_size_bytes;
+    let ext_c: |serial_link|::ContactState = soc.regs.ext_link_contact;
+    soc.regs = create_agb_soc_regs(rom_sz);
+    soc.regs.cart_seated = slot_seated && (rom_sz > 0u32);
+    soc.regs.ext_link_contact = ext_c;
+    match soc.skip_bios_on_reset {
+        true -> {
+            |arm_regs|::write_cpsr(@mutable soc.cpu, |arm_regs|::MODE_SYSTEM);
+            soc.cpu.svc_r13_r14[0u64] = 0x0300_7FE0u32;
+            soc.cpu.irq_r13_r14[0u64] = 0x0300_7FA0u32;
+            soc.cpu.gpr[13u64] = 0x0300_7F00u32;
+            soc.cpu.gpr[15u64] = 0x0800_0000u32;
+            soc.cpu.pipeline_flushed = true;
+        },
+        false -> {}
+    };
+}
+
+public machine set_agb_soc_keypad(
+    soc: @mutable AgbSocState,
+    active_high_pressed: u16
+)
+    reaches none
+{
+    soc.regs.keyinput = (active_high_pressed ^ 0x03FFu16) & 0x03FFu16;
+    let irq_en: bool8 = (soc.regs.keycnt & 0x4000u16) != 0u16;
+    let sel: u16 = soc.regs.keycnt & 0x03FFu16;
+    let matched: bool8 = (sel != 0u16) && ((active_high_pressed & sel) != 0u16);
+    match irq_en && matched {
+        true -> {
+            soc.regs.if_flags = soc.regs.if_flags | IRQ_KEYPAD;
+        },
+        false -> {}
+    };
+}
+
+public machine set_agb_soc_cart_seated(
+    soc: @mutable AgbSocState,
+    seated: bool8
+)
+    reaches none
+{
+    match soc.regs.cart_seated && !seated {
+        true -> {
+            soc.regs.hot_unplug_events = soc.regs.hot_unplug_events +% 1u32;
+            soc.regs.if_flags = soc.regs.if_flags | IRQ_GAMEPAK;
+        },
+        false -> {}
+    };
+    soc.regs.cart_seated = seated;
+}
+
+machine read_slice_le(
+    buf: @[u8],
+    offset: u64,
+    width: |bus|::BusWidth
+) -> u32
+    reaches none
+{
+    let val: u32 = match width {
+        |bus|::BusWidth::Byte8 ->
+            match |ram_bank|::try_read_u8(buf, offset) {
+                |ram_bank|::RamReadU8Result::Value { byte } -> byte as u32,
+                _ -> 0u32
+            },
+        |bus|::BusWidth::Halfword16 ->
+            match |ram_bank|::read_u16_le_aligned(buf, offset & 0xFFFF_FFFF_FFFF_FFFEu64) {
+                |ram_bank|::RamReadU16Result::Value { halfword } -> halfword as u32,
+                _ -> 0u32
+            },
+        _ ->
+            match |ram_bank|::read_u32_le_aligned(buf, offset & 0xFFFF_FFFF_FFFF_FFFCu64) {
+                |ram_bank|::RamReadU32Result::Value { word } -> word,
+                _ -> 0u32
+            }
+    };
+    val
+}
+
+machine write_slice_le(
+    buf: @mutable [u8],
+    offset: u64,
+    width: |bus|::BusWidth,
+    value: u32
+)
+    reaches none
+{
+    match width {
+        |bus|::BusWidth::Byte8 -> {
+            _ = |ram_bank|::try_write_u8(buf, offset, (value & 0xFFu32) as u8);
+        },
+        |bus|::BusWidth::Halfword16 -> {
+            _ = |ram_bank|::write_u16_le_aligned(buf, offset & 0xFFFF_FFFF_FFFF_FFFEu64, (value & 0xFFFFu32) as u16);
+        },
+        _ -> {
+            _ = |ram_bank|::write_u32_le_aligned(buf, offset & 0xFFFF_FFFF_FFFF_FFFCu64, value);
+        }
+    };
+}
+
+public data AgbBusContext<'mem> {
+    regs: @'mem mutable AgbSocRegs;
+    bios: @'mem [u8];
+    rom: @'mem [u8];
+    ewram: @'mem mutable [u8];
+    iwram: @'mem mutable [u8];
+    palette_ram: @'mem mutable [u8];
+    vram: @'mem mutable [u8];
+    oam: @'mem mutable [u8];
+    save_ram: @'mem mutable [u8];
+}
+
+machine read_mmio_16<'mem>(
+    ctx: @AgbBusContext<'mem>,
+    reg: u32
+) -> u16
+    reaches none
+{
+    transition reg {
+        0x000u32 -> ctx.regs.dispcnt,
+        0x004u32 -> ctx.regs.dispstat,
+        0x006u32 -> ctx.regs.vcount,
+        0x062u32 -> ctx.regs.sound1cnt_h,
+        0x064u32 -> ctx.regs.sound1cnt_x,
+        0x080u32 -> ctx.regs.soundcnt_l,
+        0x082u32 -> ctx.regs.soundcnt_h,
+        0x084u32 -> ctx.regs.soundcnt_x,
+        0x0DEu32 -> ctx.regs.dma3_cnt_h,
+        0x100u32 -> ctx.regs.tm0_counter,
+        0x102u32 -> ctx.regs.tm0_cnt,
+        0x120u32 -> ctx.regs.siomulti0,
+        0x128u32 -> ctx.regs.siocnt,
+        0x130u32 -> ctx.regs.keyinput,
+        0x132u32 -> ctx.regs.keycnt,
+        0x134u32 -> ctx.regs.rcnt,
+        0x200u32 -> ctx.regs.ie,
+        0x202u32 -> ctx.regs.if_flags,
+        0x208u32 -> ctx.regs.ime,
+        _ -> 0u16
+    }
+}
+
+machine dma_read_mem<'mem>(
+    ctx: @mutable AgbBusContext<'mem>,
+    addr: u32,
+    w: |bus|::BusWidth
+) -> u32
+    reaches none
+{
+    let region: u32 = (addr >>% 24u32) & 0xFFu32;
+    let val: u32 = match {
+        region == 0x02u32 -> read_slice_le(ctx.ewram, (addr & 0x0FFFu32) as u64, w),
+        region == 0x03u32 -> read_slice_le(ctx.iwram, (addr & 0x0FFFu32) as u64, w),
+        region == 0x06u32 -> {
+            let raw: u32 = addr & 0x1_FFFFu32;
+            let off: u64 = match raw >= 0x1_8000u32 {
+                true -> (raw - 0x8000u32) as u64,
+                false -> raw as u64
+            };
+            read_slice_le(ctx.vram, off, w)
+        },
+        region >= 0x08u32 && region <= 0x0Du32 && ctx.regs.cart_seated -> read_slice_le(ctx.rom, (addr & 0x01FF_FFFFu32) as u64, w),
+        _ -> 0u32
+    };
+    val
+}
+
+machine dma_write_mem<'mem>(
+    ctx: @mutable AgbBusContext<'mem>,
+    addr: u32,
+    w: |bus|::BusWidth,
+    value: u32
+)
+    reaches none
+{
+    let region: u32 = (addr >>% 24u32) & 0xFFu32;
+    match {
+        region == 0x02u32 -> write_slice_le(ctx.ewram, (addr & 0x0FFFu32) as u64, w, value),
+        region == 0x03u32 -> write_slice_le(ctx.iwram, (addr & 0x0FFFu32) as u64, w, value),
+        region == 0x05u32 -> write_slice_le(ctx.palette_ram, (addr & 0x3FFu32) as u64, w, value),
+        region == 0x06u32 -> {
+            let raw: u32 = addr & 0x1_FFFFu32;
+            let off: u64 = match raw >= 0x1_8000u32 {
+                true -> (raw - 0x8000u32) as u64,
+                false -> raw as u64
+            };
+            write_slice_le(ctx.vram, off, w, value);
+        },
+        region == 0x07u32 -> write_slice_le(ctx.oam, (addr & 0x3FFu32) as u64, w, value),
+        _ -> {}
+    };
+}
+
+machine run_dma3_immediate<'mem>(
+    ctx: @mutable AgbBusContext<'mem>
+)
+    reaches none
+{
+    let count: u32 = match ctx.regs.dma3_cnt_l == 0u16 {
+        true -> 64u32,
+        false ->
+            match ctx.regs.dma3_cnt_l > 512u16 {
+                true -> 512u32,
+                false -> ctx.regs.dma3_cnt_l as u32
+            }
+    };
+    let is_32: bool8 = (ctx.regs.dma3_cnt_h & 0x0400u16) != 0u16;
+    let step_bytes: u32 = match is_32 {
+        true -> 4u32,
+        false -> 2u32
+    };
+    let w: |bus|::BusWidth = match is_32 {
+        true -> |bus|::BusWidth::Word32,
+        false -> |bus|::BusWidth::Halfword16
+    };
+    copy_words(ctx, ctx.regs.dma3_sad, ctx.regs.dma3_dad, step_bytes, w, 0u32, count);
+    ctx.regs.dma3_cnt_h = ctx.regs.dma3_cnt_h & 0x7FFFu16;
+    ctx.regs.dma_transfers_completed = ctx.regs.dma_transfers_completed +% 1u32;
+    match (ctx.regs.dma3_cnt_h & 0x4000u16) != 0u16 {
+        true -> {
+            ctx.regs.if_flags = ctx.regs.if_flags | IRQ_DMA3;
+        },
+        false -> {}
+    };
+
+    machine copy_words<'m>(
+        ctx: @mutable AgbBusContext<'m>,
+        src: u32,
+        dst: u32,
+        step_b: u32,
+        w: |bus|::BusWidth,
+        i: u32,
+        total: u32
+    )
+        requires i <= total
+        terminates by total - i
+        reaches none
+    {
+        transition i == total {
+            true -> {},
+            false -> copy_one(ctx, src, dst, step_b, w, i, total)
+        }
+    }
+
+    machine copy_one<'m>(
+        ctx: @mutable AgbBusContext<'m>,
+        src: u32,
+        dst: u32,
+        step_b: u32,
+        w: |bus|::BusWidth,
+        i: u32,
+        total: u32
+    )
+        requires i < total
+        terminates by total - i
+        reaches none
+    {
+        let val: u32 = dma_read_mem(ctx, src, w);
+        dma_write_mem(ctx, dst, w, val);
+        copy_words(ctx, src +% step_b, dst +% step_b, step_b, w, i + 1u32, total);
+    }
+}
+
+machine write_mmio_16<'mem>(
+    ctx: @mutable AgbBusContext<'mem>,
+    reg: u32,
+    val: u16
+)
+    reaches none
+{
+    match reg {
+        0x000u32 -> {
+            ctx.regs.dispcnt = val;
+        },
+        0x004u32 -> {
+            ctx.regs.dispstat = (ctx.regs.dispstat & 0x0007u16) | (val & 0xFFF8u16);
+        },
+        0x062u32 -> {
+            ctx.regs.sound1cnt_h = val;
+        },
+        0x064u32 -> {
+            ctx.regs.sound1cnt_x = val;
+        },
+        0x080u32 -> {
+            ctx.regs.soundcnt_l = val;
+        },
+        0x082u32 -> {
+            ctx.regs.soundcnt_h = val;
+        },
+        0x084u32 -> {
+            ctx.regs.soundcnt_x = val & 0x0080u16;
+        },
+        0x0A0u32 -> {
+            let b: u8 = (val & 0xFFu16) as u8;
+            ctx.regs.fifo_a_sample = match b >= 128u8 {
+                true -> ((b as i32) -% 256i32) as i8,
+                false -> (b as i32) as i8
+            };
+        },
+        0x0D4u32 -> {
+            ctx.regs.dma3_sad = (ctx.regs.dma3_sad & 0xFFFF_0000u32) | (val as u32);
+        },
+        0x0D6u32 -> {
+            ctx.regs.dma3_sad = (ctx.regs.dma3_sad & 0x0000_FFFFu32) | ((val as u32) <<% 16u32);
+        },
+        0x0D8u32 -> {
+            ctx.regs.dma3_dad = (ctx.regs.dma3_dad & 0xFFFF_0000u32) | (val as u32);
+        },
+        0x0DAu32 -> {
+            ctx.regs.dma3_dad = (ctx.regs.dma3_dad & 0x0000_FFFFu32) | ((val as u32) <<% 16u32);
+        },
+        0x0DCu32 -> {
+            ctx.regs.dma3_cnt_l = val;
+        },
+        0x0DEu32 -> {
+            ctx.regs.dma3_cnt_h = val;
+            let enabled: bool8 = (val & 0x8000u16) != 0u16;
+            let timing_imm: bool8 = ((val >>% 12u16) & 3u16) == 0u16;
+            match enabled && timing_imm {
+                true -> run_dma3_immediate(ctx),
+                false -> {}
+            };
+        },
+        0x100u32 -> {
+            ctx.regs.tm0_reload = val;
+        },
+        0x102u32 -> {
+            let was_off: bool8 = (ctx.regs.tm0_cnt & 0x0080u16) == 0u16;
+            ctx.regs.tm0_cnt = val;
+            match was_off && ((val & 0x0080u16) != 0u16) {
+                true -> {
+                    ctx.regs.tm0_counter = ctx.regs.tm0_reload;
+                },
+                false -> {}
+            };
+        },
+        0x128u32 -> {
+            ctx.regs.siocnt = val;
+        },
+        0x132u32 -> {
+            ctx.regs.keycnt = val;
+        },
+        0x134u32 -> {
+            ctx.regs.rcnt = val;
+        },
+        0x200u32 -> {
+            ctx.regs.ie = val;
+        },
+        0x202u32 -> {
+            ctx.regs.if_flags = ctx.regs.if_flags & (0xFFFFu16 ^ val);
+        },
+        0x208u32 -> {
+            ctx.regs.ime = val & 1u16;
+        },
+        _ -> {}
+    };
+}
+
+machine agb_bus_read_impl<'mem>(
+    ctx: @mutable AgbBusContext<'mem>,
+    access: |bus|::BusAccess
+) -> |bus|::BusReadResult
+    reaches none
+{
+    let region: u32 = (access.address >>% 24u32) & 0xFFu32;
+    ctx.regs.last_bus_addr = access.address;
+    ctx.regs.last_bus_is_write = false;
+    ctx.regs.last_bus_is_sram = region == 0x0Eu32 || region == 0x0Fu32;
+
+    let res: |bus|::BusReadResult = match {
+        region == 0x00u32 -> |bus|::ok_read(read_slice_le(ctx.bios, (access.address & 0x3FFFu32) as u64, access.width), 1u32),
+        region == 0x02u32 -> |bus|::ok_read(read_slice_le(ctx.ewram, (access.address & 0x0FFFu32) as u64, access.width), 3u32),
+        region == 0x03u32 -> |bus|::ok_read(read_slice_le(ctx.iwram, (access.address & 0x0FFFu32) as u64, access.width), 1u32),
+        region == 0x04u32 -> {
+            let reg: u32 = access.address & 0x03FEu32;
+            let lo: u32 = read_mmio_16(ctx, reg) as u32;
+            let val: u32 = match access.width {
+                |bus|::BusWidth::Word32 -> lo | ((read_mmio_16(ctx, reg +% 2u32) as u32) <<% 16u32),
+                |bus|::BusWidth::Byte8 ->
+                    match (access.address & 1u32) != 0u32 {
+                        true -> (lo >>% 8u32) & 0xFFu32,
+                        false -> lo & 0xFFu32
+                    },
+                _ -> lo
+            };
+            |bus|::ok_read(val, 1u32)
+        },
+        region == 0x05u32 -> |bus|::ok_read(read_slice_le(ctx.palette_ram, (access.address & 0x3FFu32) as u64, access.width), 1u32),
+        region == 0x06u32 -> {
+            let raw: u32 = access.address & 0x1_FFFFu32;
+            let off: u64 = match raw >= 0x1_8000u32 {
+                true -> (raw - 0x8000u32) as u64,
+                false -> raw as u64
+            };
+            |bus|::ok_read(read_slice_le(ctx.vram, off, access.width), 1u32)
+        },
+        region == 0x07u32 -> |bus|::ok_read(read_slice_le(ctx.oam, (access.address & 0x3FFu32) as u64, access.width), 1u32),
+        region >= 0x08u32 && region <= 0x0Du32 ->
+            match ctx.regs.cart_seated {
+                false -> {
+                    let ob: u32 = ((access.address >>% 1u32) & 0xFFFFu32) | ((((access.address >>% 1u32) +% 1u32) & 0xFFFFu32) <<% 16u32);
+                    |bus|::ok_read(ob, 5u32)
+                },
+                true -> |bus|::ok_read(read_slice_le(ctx.rom, (access.address & 0x01FF_FFFFu32) as u64, access.width), 3u32)
+            },
+        region == 0x0Eu32 || region == 0x0Fu32 ->
+            match ctx.regs.cart_seated {
+                false -> |bus|::ok_read(0xFFFF_FFFFu32, 5u32),
+                true -> |bus|::ok_read(read_slice_le(ctx.save_ram, (access.address & 0x3FFu32) as u64, |bus|::BusWidth::Byte8), 5u32)
+            },
+        _ -> |bus|::ok_read(ctx.regs.open_bus_latch, 1u32)
+    };
+    ctx.regs.open_bus_latch = res.value;
+    res
+}
+
+machine agb_bus_write_impl<'mem>(
+    ctx: @mutable AgbBusContext<'mem>,
+    access: |bus|::BusAccess,
+    value: u32
+) -> |bus|::BusWriteResult
+    reaches none
+{
+    let region: u32 = (access.address >>% 24u32) & 0xFFu32;
+    ctx.regs.last_bus_addr = access.address;
+    ctx.regs.last_bus_is_write = true;
+    ctx.regs.last_bus_is_sram = region == 0x0Eu32 || region == 0x0Fu32;
+    ctx.regs.open_bus_latch = value;
+
+    match {
+        region == 0x02u32 -> write_slice_le(ctx.ewram, (access.address & 0x0FFFu32) as u64, access.width, value),
+        region == 0x03u32 -> write_slice_le(ctx.iwram, (access.address & 0x0FFFu32) as u64, access.width, value),
+        region == 0x04u32 -> {
+            let reg: u32 = access.address & 0x03FEu32;
+            match access.width {
+                |bus|::BusWidth::Word32 -> {
+                    write_mmio_16(ctx, reg, (value & 0xFFFFu32) as u16);
+                    write_mmio_16(ctx, reg +% 2u32, ((value >>% 16u32) & 0xFFFFu32) as u16);
+                },
+                _ -> write_mmio_16(ctx, reg, (value & 0xFFFFu32) as u16)
+            };
+        },
+        region == 0x05u32 -> write_slice_le(ctx.palette_ram, (access.address & 0x3FFu32) as u64, access.width, value),
+        region == 0x06u32 -> {
+            let raw: u32 = access.address & 0x1_FFFFu32;
+            let off: u64 = match raw >= 0x1_8000u32 {
+                true -> (raw - 0x8000u32) as u64,
+                false -> raw as u64
+            };
+            write_slice_le(ctx.vram, off, access.width, value);
+        },
+        region == 0x07u32 -> write_slice_le(ctx.oam, (access.address & 0x3FFu32) as u64, access.width, value),
+        region == 0x0Eu32 || region == 0x0Fu32 ->
+            match ctx.regs.cart_seated {
+                true -> write_slice_le(ctx.save_ram, (access.address & 0x3FFu32) as u64, |bus|::BusWidth::Byte8, value),
+                false -> {}
+            },
+        _ -> {}
+    };
+    |bus|::ok_write(1u32)
+}
+
+public AgbHardwareBus<'mem> satisfies |bus|::HardwareBus<AgbBusContext<'mem>> {
+    machine read(
+        board: @mutable AgbBusContext<'mem>,
+        access: |bus|::BusAccess
+    ) -> |bus|::BusReadResult
+        reaches none
+    {
+        agb_bus_read_impl(board, access)
+    }
+
+    machine write(
+        board: @mutable AgbBusContext<'mem>,
+        access: |bus|::BusAccess,
+        value: u32
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        agb_bus_write_impl(board, access, value)
+    }
+}
+
+machine render_gba_scanline(
+    regs: @AgbSocRegs,
+    ram: @mutable AgbRamBacking,
+    line_y: u16
+)
+    reaches none
+{
+    let mode: u16 = regs.dispcnt & 7u16;
+    let forced_blank: bool8 = (regs.dispcnt & 0x0080u16) != 0u16;
+    let row_base: u64 = (line_y as u64) *% (GBA_SCREEN_W as u64);
+    scan_x(ram, row_base, mode, forced_blank, 0u32);
+
+    machine scan_x(
+        ram: @mutable AgbRamBacking,
+        row_base: u64,
+        mode: u16,
+        blank: bool8,
+        x: u32
+    )
+        requires x <= GBA_SCREEN_W
+        terminates by GBA_SCREEN_W - x
+        reaches none
+    {
+        transition x == GBA_SCREEN_W {
+            true -> {},
+            false -> one_px(ram, row_base, mode, blank, x)
+        }
+    }
+
+    machine one_px(
+        ram: @mutable AgbRamBacking,
+        row_base: u64,
+        mode: u16,
+        blank: bool8,
+        x: u32
+    )
+        requires x < GBA_SCREEN_W
+        terminates by GBA_SCREEN_W - x
+        reaches none
+    {
+        let idx: u64 = row_base +% (x as u64);
+        let color: u16 = match blank {
+            true -> 0x7FFFu16,
+            false ->
+                match mode {
+                    3u16 -> {
+                        let v_off: u64 = idx *% 2u64;
+                        match |ram_bank|::read_u16_le_aligned(@ram.vram[..], v_off) {
+                            |ram_bank|::RamReadU16Result::Value { halfword } -> halfword & 0x7FFFu16,
+                            _ -> 0u16
+                        }
+                    },
+                    4u16 -> {
+                        let pal_idx: u8 = match |ram_bank|::try_read_u8(@ram.vram[..], idx) {
+                            |ram_bank|::RamReadU8Result::Value { byte } -> byte,
+                            _ -> 0u8
+                        };
+                        match |ram_bank|::read_u16_le_aligned(@ram.palette_ram[..], (pal_idx as u64) *% 2u64) {
+                            |ram_bank|::RamReadU16Result::Value { halfword } -> halfword & 0x7FFFu16,
+                            _ -> 0u16
+                        }
+                    },
+                    _ ->
+                        match |ram_bank|::read_u16_le_aligned(@ram.palette_ram[..], 0u64) {
+                            |ram_bank|::RamReadU16Result::Value { halfword } -> halfword & 0x7FFFu16,
+                            _ -> 0u16
+                        }
+                }
+        };
+        match idx < 38400u64 {
+            true -> {
+                ram.framebuffer[idx] = color;
+            },
+            false -> {}
+        };
+        scan_x(ram, row_base, mode, blank, x + 1u32);
+    }
+}
+
+machine advance_soc_peripherals(
+    soc: @mutable AgbSocState,
+    ram: @mutable AgbRamBacking,
+    cycles: u32
+)
+    reaches none
+{
+    soc.regs.ppu_dot_cycle = soc.regs.ppu_dot_cycle +% cycles;
+    match soc.regs.ppu_dot_cycle >= GBA_CYCLES_PER_SCANLINE {
+        true -> {
+            soc.regs.ppu_dot_cycle = soc.regs.ppu_dot_cycle -| GBA_CYCLES_PER_SCANLINE;
+            match soc.regs.vcount < 160u16 {
+                true -> render_gba_scanline(@soc.regs, ram, soc.regs.vcount),
+                false -> {}
+            };
+            soc.regs.vcount = soc.regs.vcount +% 1u16;
+            match soc.regs.vcount == 160u16 {
+                true -> {
+                    soc.regs.dispstat = soc.regs.dispstat | 0x0001u16;
+                    soc.regs.frames_rendered = soc.regs.frames_rendered +% 1u64;
+                    match (soc.regs.dispstat & 0x0008u16) != 0u16 {
+                        true -> {
+                            soc.regs.if_flags = soc.regs.if_flags | IRQ_VBLANK;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            match soc.regs.vcount >= GBA_SCANLINES_TOTAL {
+                true -> {
+                    soc.regs.vcount = 0u16;
+                    soc.regs.dispstat = soc.regs.dispstat & 0xFFFEu16;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+
+    match (soc.regs.tm0_cnt & 0x0080u16) != 0u16 {
+        true -> {
+            let next_t: u32 = (soc.regs.tm0_counter as u32) +% cycles;
+            match next_t >= 65_536u32 {
+                true -> {
+                    soc.regs.tm0_counter = soc.regs.tm0_reload;
+                    soc.regs.tm0_overflows = soc.regs.tm0_overflows +% 1u32;
+                    match (soc.regs.tm0_cnt & 0x0040u16) != 0u16 {
+                        true -> {
+                            soc.regs.if_flags = soc.regs.if_flags | IRQ_TIMER0;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {
+                    soc.regs.tm0_counter = (next_t & 0xFFFFu32) as u16;
+                }
+            };
+        },
+        false -> {}
+    };
+
+    soc.regs.apu_cycle_accum = soc.regs.apu_cycle_accum +% cycles;
+    match soc.regs.apu_cycle_accum >= GBA_CYCLES_PER_AUDIO_SAMPLE {
+        true -> {
+            soc.regs.apu_cycle_accum = soc.regs.apu_cycle_accum -| GBA_CYCLES_PER_AUDIO_SAMPLE;
+            let apu_on: bool8 = (soc.regs.soundcnt_x & 0x0080u16) != 0u16;
+            let ch1_vol: i32 = ((soc.regs.sound1cnt_h >>% 12u16) & 0x0Fu16) as i32;
+            let freq_reg: u32 = (soc.regs.sound1cnt_x & 0x07FFu16) as u32;
+            let period: u32 = match 2048u32 > freq_reg {
+                true -> (2048u32 -| freq_reg) *% 2u32,
+                false -> 8u32
+            };
+            soc.regs.apu_phase = (soc.regs.apu_phase +% 64u32) % period;
+            let psg_val: i32 = match apu_on && (ch1_vol > 0i32) {
+                false -> 0i32,
+                true ->
+                    match soc.regs.apu_phase < (period / 2u32) {
+                        true -> ch1_vol *% 700i32,
+                        false -> 0i32 -% (ch1_vol *% 700i32)
+                    }
+            };
+            let fifo_val: i32 = match apu_on {
+                true -> (soc.regs.fifo_a_sample as i32) *% 64i32,
+                false -> 0i32
+            };
+            let sum_v: i32 = psg_val +% fifo_val;
+            let mix_s: i16 = sum_v as i16;
+            match soc.regs.audio_count < 128u32 {
+                true -> {
+                    let base: u64 = (soc.regs.audio_count as u64) *% 2u64;
+                    soc.regs.audio_ring[base] = mix_s;
+                    soc.regs.audio_ring[base + 1u64] = mix_s;
+                    soc.regs.audio_count = soc.regs.audio_count +% 1u32;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine step_agb_soc_instruction(
+    soc: @mutable AgbSocState,
+    ram: @mutable AgbRamBacking,
+    bios: @[u8],
+    rom: @[u8]
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let irq_pending: bool8 = (soc.regs.ime != 0u16) && ((soc.regs.ie & soc.regs.if_flags) != 0u16);
+    let lines: |pins|::InterruptLines = |pins|::InterruptLines {
+        irq_asserted: irq_pending,
+        fiq_asserted: false,
+        nmi_asserted: false,
+        external_mask: (soc.regs.ie & soc.regs.if_flags) as u32
+    };
+    let before: u64 = soc.cpu.total_cycles;
+    let outcome: |fault|::StepDisposition = exec_step(soc, ram, bios, rom, lines);
+    let delta: u32 = ((soc.cpu.total_cycles -% before) & 0xFFFFu64) as u32;
+    let safe_delta: u32 = match delta == 0u32 {
+        true -> 1u32,
+        false -> delta
+    };
+    advance_soc_peripherals(soc, ram, safe_delta);
+    outcome
+
+    machine exec_step<'m>(
+        soc: @'m mutable AgbSocState,
+        ram: @'m mutable AgbRamBacking,
+        bios: @'m [u8],
+        rom: @'m [u8],
+        lines: |pins|::InterruptLines
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        mutable ctx: AgbBusContext<'m> = AgbBusContext {
+            regs: @mutable soc.regs,
+            bios: bios,
+            rom: rom,
+            ewram: @mutable ram.ewram[..],
+            iwram: @mutable ram.iwram[..],
+            palette_ram: @mutable ram.palette_ram[..],
+            vram: @mutable ram.vram[..],
+            oam: @mutable ram.oam[..],
+            save_ram: @mutable ram.save_ram[..]
+        };
+        |arm7tdmi|::step_arm7tdmi::<AgbBusContext<'m>, AgbHardwareBus<'m>>(@mutable soc.cpu, @mutable ctx, lines)
+    }
+}
+
+public machine run_agb_soc_cycles(
+    soc: @mutable AgbSocState,
+    ram: @mutable AgbRamBacking,
+    bios: @[u8],
+    rom: @[u8],
+    max_instructions: u64,
+    cycle_budget: u64
+) -> |fault|::StepDisposition
+    reaches none
+{
+    let target: u64 = soc.cpu.total_cycles +% cycle_budget;
+    loop_step(soc, ram, bios, rom, max_instructions, target)
+
+    machine loop_step(
+        soc: @mutable AgbSocState,
+        ram: @mutable AgbRamBacking,
+        bios: @[u8],
+        rom: @[u8],
+        rem: u64,
+        target: u64
+    ) -> |fault|::StepDisposition
+        terminates by rem
+        reaches none
+    {
+        transition (rem == 0u64) || (soc.cpu.total_cycles >= target) {
+            true -> |fault|::StepDisposition::Completed,
+            false -> one_step(soc, ram, bios, rom, rem, target)
+        }
+    }
+
+    machine one_step(
+        soc: @mutable AgbSocState,
+        ram: @mutable AgbRamBacking,
+        bios: @[u8],
+        rom: @[u8],
+        rem: u64,
+        target: u64
+    ) -> |fault|::StepDisposition
+        requires rem > 0u64
+        terminates by rem
+        reaches none
+    {
+        let out: |fault|::StepDisposition = step_agb_soc_instruction(soc, ram, bios, rom);
+        transition out {
+            |fault|::StepDisposition::Completed -> loop_step(soc, ram, bios, rom, rem - 1u64, target),
+            _ -> out
+        }
+    }
+}
+
+public machine drain_agb_soc_audio(
+    soc: @mutable AgbSocState,
+    out_pcm: @mutable [i16]
+) -> u64
+    ensures result <= out_pcm.length
+    reaches none
+{
+    let avail_raw: u64 = (soc.regs.audio_count as u64) *% 2u64;
+    let avail: u64 = match avail_raw > 256u64 {
+        true -> 256u64,
+        false -> avail_raw
+    };
+    let take: u64 = match avail > out_pcm.length {
+        true -> out_pcm.length,
+        false -> avail
+    };
+    copy_pcm(soc, out_pcm, 0u64, take);
+    soc.regs.audio_count = 0u32;
+    take
+
+    machine copy_pcm(
+        soc: @AgbSocState,
+        dst: @mutable [i16],
+        i: u64,
+        limit: u64
+    )
+        requires i <= limit && limit <= dst.length && limit <= 256u64
+        terminates by limit - i
+        reaches none
+    {
+        transition i == limit {
+            true -> {},
+            false -> one_s(soc, dst, i, limit)
+        }
+    }
+
+    machine one_s(
+        soc: @AgbSocState,
+        dst: @mutable [i16],
+        i: u64,
+        limit: u64
+    )
+        requires i < limit && limit <= dst.length && limit <= 256u64
+        terminates by limit - i
+        reaches none
+    {
+        dst[i] = soc.regs.audio_ring[i];
+        copy_pcm(soc, dst, i + 1u64, limit);
+    }
+}

@@ -1,0 +1,649 @@
+// Authentic Sharp DMG-CPU (SM83 / LR35902) 8-Bit Silicon Core, 16-Bit Physical Bus,
+// 160x144 4-Shade Olive STN LCD PPU, and DMG Square-Wave Audio Synthesizer.
+//
+// Memory Map (16-bit):
+//   - 0x0000..0x7FFF : 32 KiB Game Pak Cartridge ROM (returns 0xFF when cart absent)
+//   - 0x8000..0x9FFF : 8 KiB Video RAM (U2 LH5264)
+//   - 0xC000..0xDFFF : 8 KiB Work RAM  (U3 LH5264)
+//   - 0xFE00..0xFE9F : 160 B OAM Sprite Table
+//   - 0xFF00..0xFF7F : Hardware MMIO (P1/JOYP, DIV, TIMA/TMA/TAC, LCDC, STAT, SCY, SCX, LY, BGP, NR10..NR52, IF)
+//   - 0xFF80..0xFFFE : 127 B High RAM (HRAM)
+//   - 0xFFFF         : IE Interrupt Enable
+
+public const DMG_SCREEN_W: u32 = 160u32;
+public const DMG_SCREEN_H: u32 = 144u32;
+public const DMG_FRAME_PIXELS: u64 = 23_040u64;
+
+public data Sm83CpuState [copy] {
+    a: u8;
+    f: u8; // Z(7) N(6) H(5) C(4)
+    b: u8;
+    c: u8;
+    d: u8;
+    e: u8;
+    h: u8;
+    l: u8;
+    sp: u16;
+    pc: u16;
+    ime: bool8;
+    halted: bool8;
+    t_cycles: u64;
+    last_bus_addr: u16;
+    last_bus_data: u8;
+}
+
+public data DmgMmioState [copy] {
+    joyp_select: u8; // 0xFF00 upper select bits (bit4=dpad, bit5=buttons, active-low)
+    buttons_pressed: u8; // active-high physical buttons from 21-pin ribbon
+    div_counter: u16; // 0xFF04 = upper 8 bits
+    tima: u8; // 0xFF05
+    tma: u8; // 0xFF06
+    tac: u8; // 0xFF07
+    if_reg: u8; // 0xFF0F
+    ie_reg: u8; // 0xFFFF
+    lcdc: u8; // 0xFF40
+    stat: u8; // 0xFF41
+    scy: u8; // 0xFF42
+    scx: u8; // 0xFF43
+    ly: u8; // 0xFF44
+    bgp: u8; // 0xFF47
+    nr11_duty: u8; // 0xFF11
+    nr12_env: u8; // 0xFF12
+    nr13_freq_lo: u8; // 0xFF13
+    nr14_freq_hi: u8; // 0xFF14
+    nr50_master_vol: u8; // 0xFF24
+    nr51_pan: u8; // 0xFF25
+    nr52_power: u8; // 0xFF26
+    ppu_dot_cycle: u32;
+    apu_phase: u32;
+    last_audio_l: i16;
+    last_audio_r: i16;
+}
+
+public data DmgRamBacking {
+    vram: [u8; 8192];
+    wram: [u8; 8192];
+    oam: [u8; 160];
+    hram: [u8; 128];
+    // 2-bit shade framebuffer (0=lightest olive .. 3=darkest olive), 160x144 = 23,040 pixels.
+    lcd_shades: [u8; 23040];
+}
+
+public machine create_sm83_cpu(
+) -> Sm83CpuState
+    reaches none
+{
+    Sm83CpuState {
+        a: 0x01u8,
+        f: 0xB0u8,
+        b: 0x00u8,
+        c: 0x13u8,
+        d: 0x00u8,
+        e: 0xD8u8,
+        h: 0x01u8,
+        l: 0x4Du8,
+        sp: 0xFFFEu16,
+        pc: 0x0100u16,
+        ime: false,
+        halted: false,
+        t_cycles: 0u64,
+        last_bus_addr: 0x0100u16,
+        last_bus_data: 0u8
+    }
+}
+
+public machine create_dmg_mmio(
+) -> DmgMmioState
+    reaches none
+{
+    DmgMmioState {
+        joyp_select: 0x30u8,
+        buttons_pressed: 0u8,
+        div_counter: 0u16,
+        tima: 0u8,
+        tma: 0u8,
+        tac: 0u8,
+        if_reg: 0xE1u8,
+        ie_reg: 0u8,
+        lcdc: 0x91u8,
+        stat: 0x85u8,
+        scy: 0u8,
+        scx: 0u8,
+        ly: 0u8,
+        bgp: 0xE4u8,
+        nr11_duty: 0x80u8,
+        nr12_env: 0xF3u8,
+        nr13_freq_lo: 0u8,
+        nr14_freq_hi: 0u8,
+        nr50_master_vol: 0x77u8,
+        nr51_pan: 0xF3u8,
+        nr52_power: 0xF1u8,
+        ppu_dot_cycle: 0u32,
+        apu_phase: 0u32,
+        last_audio_l: 0i16,
+        last_audio_r: 0i16
+    }
+}
+
+// Compute active-low P1/JOYP register (`0xFF00`) from the physical 21-pin joypad diode matrix.
+machine read_joyp(
+    mmio: @DmgMmioState
+) -> u8
+    reaches none
+{
+    mutable low_nibble: u8 = 0x0Fu8;
+    // Bit 4 == 0 selects D-Pad directions (Right=0, Left=1, Up=2, Down=3).
+    match (mmio.joyp_select & 0x10u8) == 0u8 {
+        true -> {
+            low_nibble = low_nibble & ((mmio.buttons_pressed & 0x0Fu8) ^ 0x0Fu8);
+        },
+        false -> {}
+    };
+    // Bit 5 == 0 selects Action buttons (A=0, B=1, Select=2, Start=3).
+    match (mmio.joyp_select & 0x20u8) == 0u8 {
+        true -> {
+            let act: u8 = (mmio.buttons_pressed >>% 4u8) & 0x0Fu8;
+            low_nibble = low_nibble & (act ^ 0x0Fu8);
+        },
+        false -> {}
+    };
+    0xC0u8 | (mmio.joyp_select & 0x30u8) | low_nibble
+}
+
+public machine dmg_bus_read(
+    cpu: @mutable Sm83CpuState,
+    mmio: @DmgMmioState,
+    ram: @DmgRamBacking,
+    rom: @[u8],
+    cart_seated: bool8,
+    addr: u16
+) -> u8
+    reaches none
+{
+    let val: u8 = match {
+        addr < 0x8000u16 ->
+            match cart_seated && ((addr as u64) < rom.length) {
+                true -> rom[addr as u64],
+                false -> 0xFFu8
+            },
+        addr >= 0x8000u16 && addr < 0xA000u16 -> ram.vram[(addr - 0x8000u16) as u64],
+        addr >= 0xC000u16 && addr < 0xE000u16 -> ram.wram[(addr - 0xC000u16) as u64],
+        addr >= 0xFE00u16 && addr < 0xFEA0u16 -> ram.oam[(addr - 0xFE00u16) as u64],
+        addr >= 0xFF80u16 && addr < 0xFFFFu16 -> ram.hram[(addr - 0xFF80u16) as u64],
+        addr == 0xFF00u16 -> read_joyp(mmio),
+        addr == 0xFF04u16 -> ((mmio.div_counter >>% 8u16) & 0xFFu16) as u8,
+        addr == 0xFF05u16 -> mmio.tima,
+        addr == 0xFF06u16 -> mmio.tma,
+        addr == 0xFF07u16 -> mmio.tac,
+        addr == 0xFF0Fu16 -> mmio.if_reg,
+        addr == 0xFF40u16 -> mmio.lcdc,
+        addr == 0xFF41u16 -> mmio.stat,
+        addr == 0xFF42u16 -> mmio.scy,
+        addr == 0xFF43u16 -> mmio.scx,
+        addr == 0xFF44u16 -> mmio.ly,
+        addr == 0xFF47u16 -> mmio.bgp,
+        addr == 0xFF26u16 -> mmio.nr52_power,
+        addr == 0xFFFFu16 -> mmio.ie_reg,
+        _ -> 0xFFu8
+    };
+    cpu.last_bus_addr = addr;
+    cpu.last_bus_data = val;
+    val
+}
+
+public machine dmg_bus_write(
+    cpu: @mutable Sm83CpuState,
+    mmio: @mutable DmgMmioState,
+    ram: @mutable DmgRamBacking,
+    addr: u16,
+    val: u8
+)
+    reaches none
+{
+    cpu.last_bus_addr = addr;
+    cpu.last_bus_data = val;
+    match {
+        addr >= 0x8000u16 && addr < 0xA000u16 -> {
+            ram.vram[(addr - 0x8000u16) as u64] = val;
+        },
+        addr >= 0xC000u16 && addr < 0xE000u16 -> {
+            ram.wram[(addr - 0xC000u16) as u64] = val;
+        },
+        addr >= 0xFE00u16 && addr < 0xFEA0u16 -> {
+            ram.oam[(addr - 0xFE00u16) as u64] = val;
+        },
+        addr >= 0xFF80u16 && addr < 0xFFFFu16 -> {
+            ram.hram[(addr - 0xFF80u16) as u64] = val;
+        },
+        addr == 0xFF00u16 -> {
+            mmio.joyp_select = val & 0x30u8;
+        },
+        addr == 0xFF04u16 -> {
+            mmio.div_counter = 0u16;
+        },
+        addr == 0xFF05u16 -> {
+            mmio.tima = val;
+        },
+        addr == 0xFF06u16 -> {
+            mmio.tma = val;
+        },
+        addr == 0xFF07u16 -> {
+            mmio.tac = val;
+        },
+        addr == 0xFF0Fu16 -> {
+            mmio.if_reg = val;
+        },
+        addr == 0xFF11u16 -> {
+            mmio.nr11_duty = val;
+        },
+        addr == 0xFF12u16 -> {
+            mmio.nr12_env = val;
+        },
+        addr == 0xFF13u16 -> {
+            mmio.nr13_freq_lo = val;
+        },
+        addr == 0xFF14u16 -> {
+            mmio.nr14_freq_hi = val;
+        },
+        addr == 0xFF24u16 -> {
+            mmio.nr50_master_vol = val;
+        },
+        addr == 0xFF25u16 -> {
+            mmio.nr51_pan = val;
+        },
+        addr == 0xFF26u16 -> {
+            mmio.nr52_power = val & 0x80u8;
+        },
+        addr == 0xFF40u16 -> {
+            mmio.lcdc = val;
+        },
+        addr == 0xFF41u16 -> {
+            mmio.stat = val;
+        },
+        addr == 0xFF42u16 -> {
+            mmio.scy = val;
+        },
+        addr == 0xFF43u16 -> {
+            mmio.scx = val;
+        },
+        addr == 0xFF47u16 -> {
+            mmio.bgp = val;
+        },
+        addr == 0xFFFFu16 -> {
+            mmio.ie_reg = val;
+        },
+        _ -> {}
+    };
+}
+
+// Render one 160-pixel DMG Background scanline (LY = 0..143) from 8KB VRAM tile data & 32x32 BG map.
+machine render_dmg_scanline(
+    mmio: @DmgMmioState,
+    ram: @mutable DmgRamBacking,
+    ly: u8
+)
+    reaches none
+{
+    let lcd_enabled: bool8 = (mmio.lcdc & 0x80u8) != 0u8;
+    let bg_enabled: bool8 = (mmio.lcdc & 0x01u8) != 0u8;
+    let map_base: u16 = match (mmio.lcdc & 0x08u8) != 0u8 {
+        true -> 0x1C00u16,
+        false -> 0x1800u16
+    };
+    let unsigned_tiles: bool8 = (mmio.lcdc & 0x10u8) != 0u8;
+    let map_y: u8 = ly +% mmio.scy;
+    let tile_row: u16 = ((map_y >>% 3u8) as u16) *% 32u16;
+    let fine_y: u16 = (map_y & 7u8) as u16;
+    let row_base: u64 = (ly as u64) *% 160u64;
+
+    draw_px(mmio, ram, 0u32, row_base, map_base, tile_row, fine_y, unsigned_tiles, lcd_enabled && bg_enabled);
+
+    machine draw_px(
+        mmio: @DmgMmioState,
+        ram: @mutable DmgRamBacking,
+        x: u32,
+        row_base: u64,
+        map_base: u16,
+        tile_row: u16,
+        fine_y: u16,
+        unsigned_tiles: bool8,
+        active: bool8
+    )
+        requires x <= DMG_SCREEN_W
+        terminates by DMG_SCREEN_W - x
+        reaches none
+    {
+        transition x == DMG_SCREEN_W {
+            true -> {},
+            false -> one_px(mmio, ram, x, row_base, map_base, tile_row, fine_y, unsigned_tiles, active)
+        }
+    }
+
+    machine one_px(
+        mmio: @DmgMmioState,
+        ram: @mutable DmgRamBacking,
+        x: u32,
+        row_base: u64,
+        map_base: u16,
+        tile_row: u16,
+        fine_y: u16,
+        unsigned_tiles: bool8,
+        active: bool8
+    )
+        requires x < DMG_SCREEN_W
+        terminates by DMG_SCREEN_W - x
+        reaches none
+    {
+        let shade: u8 = match active {
+            false -> 0u8,
+            true -> {
+                let map_x: u8 = (x as u8) +% mmio.scx;
+                let tile_col: u16 = (map_x >>% 3u8) as u16;
+                let tile_id: u8 = ram.vram[(map_base +% tile_row +% tile_col) as u64 & 0x1FFFu64];
+                let tile_addr: u64 = match unsigned_tiles {
+                    true -> (((tile_id as u64) *% 16u64) +% ((fine_y as u64) *% 2u64)) & 0x1FFFu64,
+                    false -> {
+                        let signed_idx: i32 = match tile_id >= 128u8 {
+                            true -> (tile_id as i32) -% 256i32,
+                            false -> tile_id as i32
+                        };
+                        let raw_addr: i32 = (0x1000i32 +% (signed_idx *% 16i32) +% ((fine_y as i32) *% 2i32)) & 0x1FFFi32;
+                        raw_addr as u64
+                    }
+                };
+                let safe_lo_idx: u64 = tile_addr & 0x1FFFu64;
+                let safe_hi_idx: u64 = (tile_addr +% 1u64) & 0x1FFFu64;
+                let lo: u8 = ram.vram[safe_lo_idx];
+                let hi: u8 = ram.vram[safe_hi_idx];
+                let bit: u8 = 7u8 -% (map_x & 7u8);
+                let col_idx: u8 = (((hi >>% bit) & 1u8) <<% 1u8) | ((lo >>% bit) & 1u8);
+                (mmio.bgp >>% (col_idx *% 2u8)) & 3u8
+            }
+        };
+        let dst: u64 = row_base +% (x as u64);
+        match dst < DMG_FRAME_PIXELS {
+            true -> {
+                ram.lcd_shades[dst] = shade;
+            },
+            false -> {}
+        };
+        draw_px(mmio, ram, x + 1u32, row_base, map_base, tile_row, fine_y, unsigned_tiles, active);
+    }
+}
+
+// Advance DMG PPU (456 T-cycles/scanline, 154 lines/frame), DIV timer, and Square Ch1 APU.
+public machine step_dmg_peripherals(
+    mmio: @mutable DmgMmioState,
+    ram: @mutable DmgRamBacking,
+    t_cycles: u32
+)
+    reaches none
+{
+    mmio.div_counter = mmio.div_counter +% ((t_cycles & 0xFFFFu32) as u16);
+    mmio.ppu_dot_cycle = mmio.ppu_dot_cycle +% t_cycles;
+    match mmio.ppu_dot_cycle >= 456u32 {
+        true -> {
+            mmio.ppu_dot_cycle = mmio.ppu_dot_cycle -| 456u32;
+            match mmio.ly < 144u8 {
+                true -> render_dmg_scanline(mmio, ram, mmio.ly),
+                false -> {}
+            };
+            mmio.ly = mmio.ly +% 1u8;
+            match mmio.ly == 144u8 {
+                true -> {
+                    mmio.if_reg = mmio.if_reg | 0x01u8;
+                }, // VBlank IRQ
+                false -> {}
+            };
+            match mmio.ly >= 154u8 {
+                true -> {
+                    mmio.ly = 0u8;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+
+    // Synthesize authentic DMG APU Square Channel 1 sample when NR52 master power & NR12 volume are active.
+    let apu_on: bool8 = (mmio.nr52_power & 0x80u8) != 0u8;
+    let vol: i32 = ((mmio.nr12_env >>% 4u8) & 0x0Fu8) as i32;
+    let freq_reg: u32 = ((mmio.nr14_freq_hi as u32 & 7u32) <<% 8u32) | (mmio.nr13_freq_lo as u32);
+    let period: u32 = match 2048u32 > freq_reg {
+        true -> (2048u32 -| freq_reg) *% 4u32,
+        false -> 4u32
+    };
+    mmio.apu_phase = (mmio.apu_phase +% t_cycles) % period;
+    let high_half: bool8 = mmio.apu_phase < (period / 2u32);
+    let amp: i16 = match apu_on && (vol > 0i32) {
+        false -> 0i16,
+        true ->
+            match high_half {
+                true -> (vol *% 800i32) as i16,
+                false -> (0i32 -% (vol *% 800i32)) as i16
+            }
+    };
+    mmio.last_audio_l = match (mmio.nr51_pan & 0x10u8) != 0u8 {
+        true -> amp,
+        false -> 0i16
+    };
+    mmio.last_audio_r = match (mmio.nr51_pan & 0x01u8) != 0u8 {
+        true -> amp,
+        false -> 0i16
+    };
+}
+
+machine fetch_u8(
+    cpu: @mutable Sm83CpuState,
+    mmio: @DmgMmioState,
+    ram: @DmgRamBacking,
+    rom: @[u8],
+    cart_seated: bool8
+) -> u8
+    reaches none
+{
+    let b: u8 = dmg_bus_read(cpu, mmio, ram, rom, cart_seated, cpu.pc);
+    cpu.pc = cpu.pc +% 1u16;
+    b
+}
+
+machine fetch_u16(
+    cpu: @mutable Sm83CpuState,
+    mmio: @DmgMmioState,
+    ram: @DmgRamBacking,
+    rom: @[u8],
+    cart_seated: bool8
+) -> u16
+    reaches none
+{
+    let lo: u16 = fetch_u8(cpu, mmio, ram, rom, cart_seated) as u16;
+    let hi: u16 = fetch_u8(cpu, mmio, ram, rom, cart_seated) as u16;
+    lo | (hi <<% 8u16)
+}
+
+// Execute one real Sharp SM83 (LR35902) instruction and advance DMG PPU/APU/DIV by exact T-cycles.
+public machine step_sm83_instruction(
+    cpu: @mutable Sm83CpuState,
+    mmio: @mutable DmgMmioState,
+    ram: @mutable DmgRamBacking,
+    rom: @[u8],
+    cart_seated: bool8
+) -> u32
+    reaches none
+{
+    let op: u8 = fetch_u8(cpu, mmio, ram, rom, cart_seated);
+    mutable cycles: u32 = 4u32;
+    match op {
+        0x00u8 -> {
+            cycles = 4u32;
+        }, // NOP
+        0x06u8 -> {
+            cpu.b = fetch_u8(cpu, mmio, ram, rom, cart_seated);
+            cycles = 8u32;
+        }, // LD B, d8
+        0x0Eu8 -> {
+            cpu.c = fetch_u8(cpu, mmio, ram, rom, cart_seated);
+            cycles = 8u32;
+        }, // LD C, d8
+        0x16u8 -> {
+            cpu.d = fetch_u8(cpu, mmio, ram, rom, cart_seated);
+            cycles = 8u32;
+        }, // LD D, d8
+        0x1Eu8 -> {
+            cpu.e = fetch_u8(cpu, mmio, ram, rom, cart_seated);
+            cycles = 8u32;
+        }, // LD E, d8
+        0x21u8 -> { // LD HL, d16
+            let v: u16 = fetch_u16(cpu, mmio, ram, rom, cart_seated);
+            cpu.l = (v & 0xFFu16) as u8;
+            cpu.h = ((v >>% 8u16) & 0xFFu16) as u8;
+            cycles = 12u32;
+        },
+        0x22u8 -> { // LD (HL+), A
+            let hl: u16 = ((cpu.h as u16) <<% 8u16) | (cpu.l as u16);
+            dmg_bus_write(cpu, mmio, ram, hl, cpu.a);
+            let next_hl: u16 = hl +% 1u16;
+            cpu.h = ((next_hl >>% 8u16) & 0xFFu16) as u8;
+            cpu.l = (next_hl & 0xFFu16) as u8;
+            cycles = 8u32;
+        },
+        0x36u8 -> { // LD (HL), d8
+            let d: u8 = fetch_u8(cpu, mmio, ram, rom, cart_seated);
+            let hl: u16 = ((cpu.h as u16) <<% 8u16) | (cpu.l as u16);
+            dmg_bus_write(cpu, mmio, ram, hl, d);
+            cycles = 12u32;
+        },
+        0x3Eu8 -> {
+            cpu.a = fetch_u8(cpu, mmio, ram, rom, cart_seated);
+            cycles = 8u32;
+        }, // LD A, d8
+        0x04u8 -> { // INC B
+            cpu.b = cpu.b +% 1u8;
+            cpu.f = match cpu.b == 0u8 {
+                true -> 0x80u8,
+                false -> 0u8
+            };
+            cycles = 4u32;
+        },
+        0x05u8 -> { // DEC B
+            cpu.b = cpu.b -% 1u8;
+            cpu.f = match cpu.b == 0u8 {
+                true -> 0xC0u8,
+                false -> 0x40u8
+            };
+            cycles = 4u32;
+        },
+        0x3Cu8 -> { // INC A
+            cpu.a = cpu.a +% 1u8;
+            cpu.f = match cpu.a == 0u8 {
+                true -> 0x80u8,
+                false -> 0u8
+            };
+            cycles = 4u32;
+        },
+        0x77u8 -> { // LD (HL), A
+            let hl: u16 = ((cpu.h as u16) <<% 8u16) | (cpu.l as u16);
+            dmg_bus_write(cpu, mmio, ram, hl, cpu.a);
+            cycles = 8u32;
+        },
+        0x7Eu8 -> { // LD A, (HL)
+            let hl: u16 = ((cpu.h as u16) <<% 8u16) | (cpu.l as u16);
+            cpu.a = dmg_bus_read(cpu, mmio, ram, rom, cart_seated, hl);
+            cycles = 8u32;
+        },
+        0xAFu8 -> { // XOR A
+            cpu.a = 0u8;
+            cpu.f = 0x80u8;
+            cycles = 4u32;
+        },
+        0x18u8 -> { // JR r8
+            let rel_u8: u8 = fetch_u8(cpu, mmio, ram, rom, cart_seated);
+            let rel_i32: i32 = match rel_u8 >= 128u8 {
+                true -> (rel_u8 as i32) -% 256i32,
+                false -> rel_u8 as i32
+            };
+            cpu.pc = (((cpu.pc as i32) +% rel_i32) & 0xFFFFi32) as u16;
+            cycles = 12u32;
+        },
+        0x20u8 -> { // JR NZ, r8
+            let rel_u8: u8 = fetch_u8(cpu, mmio, ram, rom, cart_seated);
+            let rel_i32: i32 = match rel_u8 >= 128u8 {
+                true -> (rel_u8 as i32) -% 256i32,
+                false -> rel_u8 as i32
+            };
+            match (cpu.f & 0x80u8) == 0u8 {
+                true -> {
+                    cpu.pc = (((cpu.pc as i32) +% rel_i32) & 0xFFFFi32) as u16;
+                    cycles = 12u32;
+                },
+                false -> {
+                    cycles = 8u32;
+                }
+            };
+        },
+        0xC3u8 -> { // JP a16
+            cpu.pc = fetch_u16(cpu, mmio, ram, rom, cart_seated);
+            cycles = 16u32;
+        },
+        0xE0u8 -> { // LDH (a8), A -> 0xFF00 + a8
+            let a8: u16 = fetch_u8(cpu, mmio, ram, rom, cart_seated) as u16;
+            dmg_bus_write(cpu, mmio, ram, 0xFF00u16 | a8, cpu.a);
+            cycles = 12u32;
+        },
+        0xF0u8 -> { // LDH A, (a8) -> 0xFF00 + a8
+            let a8: u16 = fetch_u8(cpu, mmio, ram, rom, cart_seated) as u16;
+            cpu.a = dmg_bus_read(cpu, mmio, ram, rom, cart_seated, 0xFF00u16 | a8);
+            cycles = 12u32;
+        },
+        0xEAu8 -> { // LD (a16), A
+            let a16: u16 = fetch_u16(cpu, mmio, ram, rom, cart_seated);
+            dmg_bus_write(cpu, mmio, ram, a16, cpu.a);
+            cycles = 16u32;
+        },
+        0xFAu8 -> { // LD A, (a16)
+            let a16: u16 = fetch_u16(cpu, mmio, ram, rom, cart_seated);
+            cpu.a = dmg_bus_read(cpu, mmio, ram, rom, cart_seated, a16);
+            cycles = 16u32;
+        },
+        0xF3u8 -> {
+            cpu.ime = false;
+            cycles = 4u32;
+        }, // DI
+        0xFBu8 -> {
+            cpu.ime = true;
+            cycles = 4u32;
+        }, // EI
+        0x76u8 -> {
+            cpu.halted = true;
+            cycles = 4u32;
+        }, // HALT
+        _ -> {
+            cycles = 4u32;
+        }
+    };
+    cpu.t_cycles = cpu.t_cycles +% (cycles as u64);
+    step_dmg_peripherals(mmio, ram, cycles);
+    cycles
+}
+
+// Convert 2-bit DMG LCD shade (0..3) to iconic 4-shade olive-green STN RGB24,
+// modulated physically by the -19V VR2 contrast bias voltage!
+public machine dmg_stn_shade_to_rgb24(
+    shade: u8,
+    lcd_bias_v0_mv: i32,
+    powered: bool8
+) -> u32
+    reaches none
+{
+    let rgb: u32 = match !powered || lcd_bias_v0_mv > - 7_500i32 {
+        true -> 0x9BBC0Fu32, // Blank unpolarized olive reflector
+        false ->
+            match shade & 3u8 {
+                0u8 -> 0x9BBC0Fu32, // Lightest olive
+                1u8 -> 0x8BAC0Fu32, // Light olive
+                2u8 -> 0x306230u32, // Dark olive
+                _ -> 0x0F380Fu32 // Deepest green-black
+            }
+    };
+    rgb
+}

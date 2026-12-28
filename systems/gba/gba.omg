@@ -1,0 +1,234 @@
+// Top-Level Physical Nintendo Game Boy Advance (AGB-001 / AGB-CPU-01) System Entry Point.
+
+use {silicon_core}/fault.omg;
+use {silicon_interconnects}/serial_link.omg;
+use board/board.omg as agb_board;
+use board/pcb_layout.omg as layout;
+use board/power_rails.omg as power;
+use mechanics/mechanics.omg as mech;
+use mechanics/shell_controls.omg as controls;
+use ports/connectors.omg as conn;
+use ports/ports.omg as port_mod;
+use silicon/agb_soc.omg as soc;
+use silicon/silicon.omg as chip;
+
+public data GbaSystem [copy] {
+    board: |agb_board|::AgbBoardState;
+    mechanics: |mech|::AgbMechanicsState;
+    silicon: |chip|::AgbSiliconState;
+    ports: |port_mod|::AgbPortHarness;
+    instructions_executed: u64;
+}
+
+public machine create_gba_system(
+    revision: |layout|::AgbBoardRevision,
+    rom_size_bytes: u32,
+    skip_bios_on_reset: bool8,
+    ext_link_contact: |serial_link|::ContactState,
+    fault_policy: |fault|::FaultPolicy
+) -> GbaSystem
+    reaches none
+{
+    mutable sys: GbaSystem = GbaSystem {
+        board: |agb_board|::create_agb_board(revision),
+        mechanics: |mech|::create_agb_mechanics(),
+        silicon: |chip|::create_agb_silicon(rom_size_bytes, skip_bios_on_reset, fault_policy),
+        ports: |port_mod|::create_agb_ports(ext_link_contact),
+        instructions_executed: 0u64
+    };
+    match rom_size_bytes > 0u32 {
+        true -> |mech|::insert_gba_cartridge(@mutable sys.mechanics, |controls|::CartridgeFormFactor::GbaGamePakNotched, |controls|::CART_DETENT_SEATED_UM),
+        false -> {}
+    };
+    sync_gba_physical_links(@mutable sys);
+    sys
+}
+
+public machine sync_gba_physical_links(
+    sys: @mutable GbaSystem
+)
+    reaches none
+{
+    |power|::set_agb_sw2_notch(@mutable sys.board.rails, sys.mechanics.shell.cart_slot.sw2_notch_depressed);
+    |agb_board|::sync_board_clocks_to_rails(@mutable sys.board);
+    |chip|::sync_physical_inputs_to_silicon(@mutable sys.silicon, @sys.mechanics.shell, sys.ports.ext_link_contact);
+    _ = |port_mod|::refresh_gamepak_pins(
+        @mutable sys.ports,
+        @sys.board.rails,
+        @sys.mechanics.shell.cart_slot,
+        sys.silicon.chip.regs.last_bus_addr,
+        (sys.silicon.chip.regs.open_bus_latch & 0xFFFFu32) as u16,
+        sys.silicon.chip.regs.last_bus_is_write,
+        sys.silicon.chip.regs.last_bus_is_sram,
+        (sys.silicon.chip.regs.if_flags & |soc|::IRQ_GAMEPAK) != 0u16
+    );
+    _ = |port_mod|::refresh_ext_link_pins(
+        @mutable sys.ports,
+        @sys.board.rails,
+        (sys.silicon.chip.regs.siocnt & 1u16) != 0u16,
+        false,
+        (sys.silicon.chip.regs.rcnt & 1u16) != 0u16,
+        (sys.silicon.chip.regs.siocnt & 2u16) != 0u16
+    );
+}
+
+public machine power_on_gba(
+    sys: @mutable GbaSystem
+)
+    reaches none
+{
+    sys.mechanics.shell.sw1_slide_on = true;
+    |agb_board|::power_on_agb_board(@mutable sys.board);
+    sync_gba_physical_links(sys);
+    let seated: bool8 = match sys.mechanics.shell.cart_slot.contact_state {
+        |controls|::SlotContactState::Seated -> true,
+        _ -> false
+    };
+    match sys.board.rails.vdd3_power_good {
+        true -> |chip|::reset_agb_silicon(@mutable sys.silicon, seated),
+        false -> {}
+    };
+}
+
+public machine power_off_gba(
+    sys: @mutable GbaSystem
+)
+    reaches none
+{
+    sys.mechanics.shell.sw1_slide_on = false;
+    |agb_board|::power_off_agb_board(@mutable sys.board);
+    sync_gba_physical_links(sys);
+}
+
+public machine step_gba_instructions(
+    sys: @mutable GbaSystem,
+    ram: @mutable |soc|::AgbRamBacking,
+    bios: @[u8],
+    rom: @[u8],
+    instruction_budget: u64
+) -> |fault|::StepDisposition
+    terminates by instruction_budget
+    reaches none
+{
+    sync_gba_physical_links(sys);
+    transition {
+        !sys.board.rails.vdd3_power_good -> |fault|::StepDisposition::GuestHalted,
+        instruction_budget == 0u64 -> |fault|::StepDisposition::Completed,
+        _ -> step_one(sys, ram, bios, rom, instruction_budget)
+    }
+
+    machine step_one(
+        sys: @mutable GbaSystem,
+        ram: @mutable |soc|::AgbRamBacking,
+        bios: @[u8],
+        rom: @[u8],
+        budget: u64
+    ) -> |fault|::StepDisposition
+        requires budget > 0u64
+        terminates by budget
+        reaches none
+    {
+        let before: u64 = sys.silicon.chip.cpu.total_cycles;
+        let outcome: |fault|::StepDisposition = |chip|::step_agb_silicon_instruction(@mutable sys.silicon, ram, bios, rom);
+        let delta: u64 = sys.silicon.chip.cpu.total_cycles -% before;
+        let safe_delta: u64 = match delta == 0u64 {
+            true -> 1u64,
+            false -> delta
+        };
+        _ = |agb_board|::step_agb_board_clocks(@mutable sys.board, safe_delta);
+        sys.instructions_executed = sys.instructions_executed +% 1u64;
+        transition outcome {
+            |fault|::StepDisposition::Completed -> step_gba_instructions(sys, ram, bios, rom, budget - 1u64),
+            _ -> outcome
+        }
+    }
+}
+
+public machine run_gba_cycles(
+    sys: @mutable GbaSystem,
+    ram: @mutable |soc|::AgbRamBacking,
+    bios: @[u8],
+    rom: @[u8],
+    max_instructions: u64,
+    cycle_budget: u64
+) -> |fault|::StepDisposition
+    reaches none
+{
+    sync_gba_physical_links(sys);
+    transition sys.board.rails.vdd3_power_good {
+        false -> |fault|::StepDisposition::GuestHalted,
+        true -> run_powered(sys, ram, bios, rom, max_instructions, cycle_budget)
+    }
+
+    machine run_powered(
+        sys: @mutable GbaSystem,
+        ram: @mutable |soc|::AgbRamBacking,
+        bios: @[u8],
+        rom: @[u8],
+        max_instructions: u64,
+        cycle_budget: u64
+    ) -> |fault|::StepDisposition
+        reaches none
+    {
+        let before: u64 = sys.silicon.chip.cpu.total_cycles;
+        let outcome: |fault|::StepDisposition = |chip|::run_agb_silicon_cycles(@mutable sys.silicon, ram, bios, rom, max_instructions, cycle_budget);
+        let delta: u64 = sys.silicon.chip.cpu.total_cycles -% before;
+        _ = |agb_board|::step_agb_board_clocks(@mutable sys.board, delta);
+        sync_gba_physical_links(sys);
+        outcome
+    }
+}
+
+public machine sample_gba_audio_output(
+    sys: @mutable GbaSystem,
+    capture: @mutable |conn|::ExternalAudioCapture,
+    scratch_pcm: @mutable [i16]
+) -> u64
+    reaches none
+{
+    let drained_samples: u64 = |chip|::drain_agb_silicon_audio(@mutable sys.silicon, scratch_pcm);
+    let pairs: u64 = drained_samples / 2u64;
+    let limit: u64 = pairs *% 2u64;
+    let gain: u32 = |controls|::volume_wheel_gain_255(@sys.mechanics.shell);
+    match limit <= scratch_pcm.length {
+        true -> route_pairs(sys, capture, scratch_pcm, gain, 0u64, limit),
+        false -> {}
+    };
+    pairs
+
+    machine route_pairs(
+        sys: @mutable GbaSystem,
+        capture: @mutable |conn|::ExternalAudioCapture,
+        pcm: @[i16],
+        gain: u32,
+        pos: u64,
+        limit: u64
+    )
+        requires pos <= limit && limit <= pcm.length
+        terminates by limit - pos
+        reaches none
+    {
+        transition (limit >= 2u64) && (pos <= limit - 2u64) {
+            false -> {},
+            true -> route_one(sys, capture, pcm, gain, pos, limit)
+        }
+    }
+
+    machine route_one(
+        sys: @mutable GbaSystem,
+        capture: @mutable |conn|::ExternalAudioCapture,
+        pcm: @[i16],
+        gain: u32,
+        pos: u64,
+        limit: u64
+    )
+        requires limit >= 2u64 && pos <= limit - 2u64 && limit <= pcm.length
+        terminates by limit - pos
+        reaches none
+    {
+        let l: i16 = pcm[pos];
+        let r: i16 = pcm[pos + 1u64];
+        |conn|::route_audio_sample(@mutable sys.ports.audio, capture, @sys.board.rails, gain, l, r);
+        route_pairs(sys, capture, pcm, gain, pos + 2u64, limit);
+    }
+}
