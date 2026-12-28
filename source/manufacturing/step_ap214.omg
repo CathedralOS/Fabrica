@@ -1,0 +1,1091 @@
+// Pure-Omega ISO 10303-21 STEP AP214 (AUTOMOTIVE_DESIGN) Exporter & Validator.
+// Zero heap allocation (`reaches none`), streaming directly into `@mutable [u8]`.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use {geometry}/mesh.omg;
+use zip32.omg;
+use three_mf_xml.omg as xml;
+
+public const STEP_FEAT_BORE: u32 = 1u32;
+public const STEP_FEAT_BOSS: u32 = 2u32;
+public const MAX_STEP_FEATURES: u32 = 16u32;
+
+const EDGE_HASH_SIZE: u64 = 4096u64;
+const MAX_VERTS_U64: u64 = 512u64;
+const MAX_TRIS_U64: u64 = 1024u64;
+const MAX_AUDIT_ID: u32 = 65536u32;
+
+public data StepFeature [copy] {
+    kind: u32;
+    cx_um: i32;
+    cy_um: i32;
+    dia_um: i32;
+    inner_dia_um: i32;
+    height_um: i32;
+}
+public data StepPart [copy] {
+    name: [u8; 48];
+    name_len: u32;
+    width_um: i32;
+    depth_um: i32;
+    thickness_um: i32;
+    corner_fillet_um: i32;
+    features: [StepFeature; 16];
+    feature_count: u32;
+}
+public data StepAuditReport [copy] {
+    has_iso_header: bool8;
+    has_iso_trailer: bool8;
+    has_header_sec: bool8;
+    has_file_desc: bool8;
+    has_file_name: bool8;
+    has_ap214_schema: bool8;
+    has_data_sec: bool8;
+    entity_count: u32;
+    max_entity_id: u32;
+    ref_count: u32;
+    dangling_ref_count: u32;
+    duplicate_id_count: u32;
+    manifold_solid_count: u32;
+    closed_shell_count: u32;
+    advanced_face_count: u32;
+    cartesian_point_count: u32;
+    cylindrical_surface_count: u32;
+    plane_count: u32;
+    si_unit_count: u32;
+    valid: bool8;
+}
+
+data StepWriter [copy] {
+    bw: |zip32|::Writer;
+    next_id: u32;
+}
+data MeshCtx [copy] {
+    remap: [u32; 512];
+    uniq_src: [u32; 512];
+    pt_ids: [u32; 512];
+    vp_ids: [u32; 512];
+    uniq_count: u32;
+    ekeys: [u32; 4096];
+    ec_ids: [u32; 4096];
+    faces: [u32; 1024];
+}
+data PlateWork [copy] {
+    faces: [u32; 128];
+    fc: u32;
+    bnds: [[u32; 32]; 2];
+    bc: [u32; 2];
+    xs: [i64; 8];
+    ys: [i64; 8];
+    pb: [u32; 8];
+    pt: [u32; 8];
+    vb: [u32; 8];
+    vt: [u32; 8];
+    ev: [u32; 8];
+    bo: [u32; 8];
+    to: [u32; 8];
+    bw: i64;
+    bd: i64;
+    bt: i64;
+    r: i64;
+}
+
+// --- Part Builders & Helpers ---
+
+machine min_u64(
+    a: u64,
+    b: u64
+) -> u64
+    ensures result <= a && result <= b
+{
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine sel_u32(
+    c: bool8,
+    a: u32,
+    b: u32
+) -> u32
+    ensures (c && result == a) || (!c && result == b)
+{
+    transition c {
+        true -> a,
+        false -> b
+    }
+}
+
+machine sel_u64(
+    c: bool8,
+    a: u64,
+    b: u64
+) -> u64
+    ensures (c && result == a) || (!c && result == b)
+{
+    transition c {
+        true -> a,
+        false -> b
+    }
+}
+
+machine b2u(
+    c: bool8
+) -> u32 {
+    transition c {
+        true -> 1u32,
+        false -> 0u32
+    }
+}
+
+machine f64_i64(
+    v: i64
+) -> f64 {
+    let r: f64 = match v < 0i64 {
+        true -> 0.0 - |floats|::F64::from_u64((0i64 -| v) as u64),
+        false -> |floats|::F64::from_u64(v as u64)
+    };
+    r
+}
+
+machine round_i64(
+    val: f64
+) -> i64 {
+    let s: f64 = match val >= 0.0 {
+        true -> val + 0.5,
+        false -> val - 0.5
+    };
+    let sat: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(s);
+    sat as - |numeric_policy|::Saturating
+}
+
+public machine make_plate_part(
+    name: @[u8],
+    w: i32,
+    d: i32,
+    t: i32,
+    r: i32
+) -> StepPart {
+    let n: u64 = min_u64(name.length, 48u64);
+    mutable p: StepPart = StepPart {
+        name_len: n as u32,
+        width_um: w,
+        depth_um: d,
+        thickness_um: t,
+        corner_fillet_um: r,
+        ..
+    };
+    _ = |slice|::copy_range::<u8>(name, @mutable p.name[..], 0u64, 0u64, n);
+    p
+}
+
+machine push_f(
+    part: @mutable StepPart,
+    f: StepFeature
+) -> bool8 {
+    let ok: bool8 = part.feature_count < MAX_STEP_FEATURES && f.dia_um > 0 && (f.kind == STEP_FEAT_BORE || (f.height_um > 0 && f.inner_dia_um >= 0
+        && f.inner_dia_um < f.dia_um));
+    match ok {
+        true -> {
+            part.features[part.feature_count as u64] = f;
+            part.feature_count = part.feature_count +| 1u32;
+        },
+        false -> {}
+    };
+    ok
+}
+
+public machine add_through_bore(
+    part: @mutable StepPart,
+    cx: i32,
+    cy: i32,
+    dia: i32
+) -> bool8 {
+    push_f(part, StepFeature { kind: STEP_FEAT_BORE, cx_um: cx, cy_um: cy, dia_um: dia,.. })
+}
+
+public machine add_boss(
+    part: @mutable StepPart,
+    cx: i32,
+    cy: i32,
+    od: i32,
+    id: i32,
+    h: i32
+) -> bool8 {
+    push_f(part, StepFeature { kind: STEP_FEAT_BOSS, cx_um: cx, cy_um: cy, dia_um: od, inner_dia_um: id, height_um: h })
+}
+
+// --- Compact STEP AP214 Emitters (reusing zip32::Writer & three_mf_xml::write_u64) ---
+
+// ISO 10303-21 REAL literal from `scaled / 10^4` (0.1 um precision, always contains `.`).
+machine put_r4(
+    w: @mutable StepWriter,
+    out: @mutable [u8],
+    scaled: i64
+) {
+    let mag: u64 = match scaled < 0i64 {
+        true -> {
+            |zip32|::write_byte(@mutable w.bw, out, 45u8);
+            (0i64 -| scaled) as u64
+        },
+        false -> scaled as u64
+    };
+    |xml|::write_u64(@mutable w.bw, out, mag / 10000u64);
+    let f: u64 = mag % 10000u64;
+    let ds: [u8; 5] = [
+        46u8,
+        (48u64 + (f / 1000u64)) as u8,
+        (48u64 + ((f / 100u64) % 10u64)) as u8,
+        (48u64 + ((f / 10u64) % 10u64)) as u8,
+        (48u64 + (f % 10u64)) as u8
+    ];
+    |zip32|::write_bytes(@mutable w.bw, out, @ds[..sel_u64(f > 0u64, 5u64, 1u64)]);
+}
+
+machine put_refs(
+    w: @mutable StepWriter,
+    out: @mutable [u8],
+    ids: @[u32],
+    i: u64
+)
+    requires i <= ids.length
+    terminates by ids.length - i
+{
+    match !w.bw.overflow && i < ids.length {
+        true -> {
+            let p: @[u8] = match i > 0u64 {
+                true -> ",#",
+                false -> "#"
+            };
+            |zip32|::write_bytes(@mutable w.bw, out, p);
+            |xml|::write_u64(@mutable w.bw, out, ids[i] as u64);
+        },
+        false -> {}
+    };
+    transition i == ids.length || w.bw.overflow {
+        true -> {},
+        false -> put_refs(w, out, ids, i + 1u64)
+    }
+}
+
+machine emit_e(
+    w: @mutable StepWriter,
+    out: @mutable [u8],
+    h: @[u8],
+    ids: @[u32],
+    t: @[u8]
+) -> u32 {
+    let id: u32 = w.next_id;
+    w.next_id = id +| 1u32;
+    |zip32|::write_byte(@mutable w.bw, out, 35u8);
+    |xml|::write_u64(@mutable w.bw, out, id as u64);
+    |zip32|::write_bytes(@mutable w.bw, out, h);
+    put_refs(w, out, ids, 0u64);
+    |zip32|::write_bytes(@mutable w.bw, out, t);
+    id
+}
+
+machine emit_r1(
+    w: @mutable StepWriter,
+    out: @mutable [u8],
+    h: @[u8],
+    a: u32,
+    t: @[u8]
+) -> u32 {
+    let r: [u32; 1] = [a];
+    emit_e(w, out, h, @r[..], t)
+}
+
+machine emit_rv(
+    w: @mutable StepWriter,
+    out: @mutable [u8],
+    h: @[u8],
+    a: u32,
+    val_e4: i64
+) -> u32 {
+    let id: u32 = emit_r1(w, out, h, a, ",");
+    put_r4(w, out, val_e4);
+    |zip32|::write_bytes(@mutable w.bw, out, ");\n");
+    id
+}
+
+machine emit_v3(
+    w: @mutable StepWriter,
+    out: @mutable [u8],
+    is_dir: bool8,
+    x: i64,
+    y: i64,
+    z: i64
+) -> u32 {
+    let h: @[u8] = match is_dir {
+        true -> "=DIRECTION('',(",
+        false -> "=CARTESIAN_POINT('',("
+    };
+    let e: [u32; 0] = [];
+    let id: u32 = emit_e(w, out, h, @e[..], "");
+    put_r4(w, out, x);
+    |zip32|::write_byte(@mutable w.bw, out, 44u8);
+    put_r4(w, out, y);
+    |zip32|::write_byte(@mutable w.bw, out, 44u8);
+    put_r4(w, out, z);
+    |zip32|::write_bytes(@mutable w.bw, out, "));\n");
+    id
+}
+
+machine emit_ax(
+    w: @mutable StepWriter,
+    out: @mutable [u8],
+    pt: u32,
+    zd: u32,
+    xd: u32,
+    pl: bool8
+) -> u32 {
+    let r: [u32; 3] = [pt, zd, xd];
+    let ax: u32 = emit_e(w, out, "=AXIS2_PLACEMENT_3D('',", @r[..], ");\n");
+    let res: u32 = match pl {
+        true -> emit_r1(w, out, "=PLANE('',", ax, ");\n"),
+        false -> ax
+    };
+    res
+}
+
+machine emit_line(
+    w: @mutable StepWriter,
+    out: @mutable [u8],
+    v0: u32,
+    v1: u32,
+    p0: u32,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    lm: f64
+) -> u32 {
+    let did: u32 = emit_v3(w, out, true, round_i64(dx * 10000.0), round_i64(dy * 10000.0), round_i64(dz * 10000.0));
+    let vec: u32 = emit_rv(w, out, "=VECTOR('',", did, round_i64(lm * 10000.0));
+    let ab: [u32; 2] = [p0, vec];
+    let r: [u32; 3] = [v0, v1, emit_e(w, out, "=LINE('',", @ab[..], ");\n")];
+    emit_e(w, out, "=EDGE_CURVE('',", @r[..], ",.T.);\n")
+}
+
+machine emit_oe(
+    w: @mutable StepWriter,
+    out: @mutable [u8],
+    ec: u32,
+    s: bool8
+) -> u32 {
+    let t: @[u8] = match s {
+        true -> ",.T.);\n",
+        false -> ",.F.);\n"
+    };
+    emit_r1(w, out, "=ORIENTED_EDGE('',*,*,", ec, t)
+}
+
+machine emit_bound(
+    w: @mutable StepWriter,
+    out: @mutable [u8],
+    oes: @[u32],
+    outer: bool8
+) -> u32 {
+    let h: @[u8] = match outer {
+        true -> "=FACE_OUTER_BOUND('',",
+        false -> "=FACE_BOUND('',"
+    };
+    emit_r1(w, out, h, emit_e(w, out, "=EDGE_LOOP('',(", oes, "));\n"), ",.T.);\n")
+}
+
+machine emit_face(
+    w: @mutable StepWriter,
+    out: @mutable [u8],
+    bs: @[u32],
+    surf: u32,
+    s: bool8
+) -> u32 {
+    let id: u32 = emit_e(w, out, "=ADVANCED_FACE('',(", bs, "),#");
+    |xml|::write_u64(@mutable w.bw, out, surf as u64);
+    let t: @[u8] = match s {
+        true -> ",.T.);\n",
+        false -> ",.F.);\n"
+    };
+    |zip32|::write_bytes(@mutable w.bw, out, t);
+    id
+}
+
+machine emit_preamble(
+    w: @mutable StepWriter,
+    out: @mutable [u8],
+    pn: @[u8]
+) {
+    |zip32|::write_bytes(@mutable w.bw, out, "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Fabrica CAD STEP AP214 Export'),'2;1');\nFILE_NAME('");
+    |zip32|::write_bytes(@mutable w.bw, out, pn);
+    |zip32|::write_bytes(
+        @mutable w.bw,
+        out,
+        "','2026-01-01T00:00:00',('Fabrica'),('Fabrica'),'Fabrica STEP AP214','Fabrica','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n#1=APPLICATION_CONTEXT('automotive mechanical design');\n#2=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#1);\n#3=PRODUCT_CONTEXT('',#1,'mechanical');\n#4=PRODUCT('"
+    );
+    |zip32|::write_bytes(@mutable w.bw, out, pn);
+    |zip32|::write_bytes(@mutable w.bw, out, "','");
+    |zip32|::write_bytes(@mutable w.bw, out, pn);
+    |zip32|::write_bytes(
+        @mutable w.bw,
+        out,
+        "','',(#3));\n#5=PRODUCT_DEFINITION_FORMATION('','',#4);\n#6=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');\n#7=PRODUCT_DEFINITION('design','',#5,#6);\n#8=PRODUCT_DEFINITION_SHAPE('','',#7);\n#9=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\n#10=(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.));\n#11=(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT());\n#12=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-05),#9,'distance_accuracy_value','accuracy');\n#13=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#12)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#9,#10,#11)) REPRESENTATION_CONTEXT('Context #1','3D Context'));\n#14=CARTESIAN_POINT('',(0.,0.,0.));\n#15=DIRECTION('',(0.,0.,1.));\n#16=DIRECTION('',(0.,0.,-1.));\n#17=DIRECTION('',(1.,0.,0.));\n#18=AXIS2_PLACEMENT_3D('',#14,#15,#17);\n"
+    );
+    w.next_id = 19u32;
+}
+
+machine emit_trailer(
+    w: @mutable StepWriter,
+    out: @mutable [u8],
+    pn: @[u8],
+    faces: @[u32]
+) {
+    let sh: u32 = emit_e(w, out, "=CLOSED_SHELL('',(", faces, "));\n");
+    let e: [u32; 0] = [];
+    let sd: u32 = emit_e(w, out, "=MANIFOLD_SOLID_BREP('", @e[..], pn);
+    |zip32|::write_bytes(@mutable w.bw, out, "',#");
+    |xml|::write_u64(@mutable w.bw, out, sh as u64);
+    |zip32|::write_bytes(@mutable w.bw, out, ");\n");
+    let rp: u32 = emit_e(w, out, "=ADVANCED_BREP_SHAPE_REPRESENTATION('", @e[..], pn);
+    |zip32|::write_bytes(@mutable w.bw, out, "',(#");
+    |xml|::write_u64(@mutable w.bw, out, sd as u64);
+    |zip32|::write_bytes(@mutable w.bw, out, ",#18),#13);\n");
+    _ = emit_r1(w, out, "=SHAPE_DEFINITION_REPRESENTATION(#8,", rp, ");\nENDSEC;\nEND-ISO-10303-21;\n");
+}
+
+// --- Deliverable 2A: Analytic Plate + Corner Fillets + Cylindrical Bores & Bosses ---
+
+machine push_p(
+    pw: @mutable PlateWork,
+    kind: u32,
+    id: u32
+) {
+    match {
+        kind == 0u32 && (pw.fc as u64) < 128u64 -> {
+            pw.faces[pw.fc as u64] = id;
+            pw.fc = pw.fc +| 1u32;
+        },
+        (kind == 1u32 || kind == 2u32) && (pw.bc[(kind - 1u32) as u64] as u64) < 32u64 -> {
+            let k: u64 = (kind - 1u32) as u64;
+            pw.bnds[k][pw.bc[k] as u64] = id;
+            pw.bc[k] = pw.bc[k] +| 1u32;
+        },
+        _ -> {}
+    };
+}
+
+public machine write_analytic_plate_step(
+    part: @StepPart,
+    out: @mutable [u8]
+) -> u64 {
+    let written: u64 = match !(part.width_um > 0 && part.depth_um > 0 && part.thickness_um > 0 && part.feature_count <= MAX_STEP_FEATURES) {
+        true -> 0u64,
+        false -> {
+            let pn: @[u8] = match part.name_len > 0u32 {
+                true -> @part.name[..min_u64(part.name_len as u64, 48u64)],
+                false -> "FabricaPart"
+            };
+            mutable w: StepWriter = StepWriter { bw: |zip32|::open(), next_id: 1u32 };
+            emit_preamble(@mutable w, out, pn);
+            let bw: i64 = part.width_um as i64;
+            let bd: i64 = part.depth_um as i64;
+            let bt: i64 = part.thickness_um as i64;
+            let mr: i64 = ((min_u64(part.width_um as u64, part.depth_um as u64) / 2u64) as i64) -| 100i64;
+            let r: i64 = match part.corner_fillet_um > 0 && mr > 0i64 {
+                true -> min_u64(part.corner_fillet_um as u64, mr as u64) as i64,
+                false -> 0i64
+            };
+            let fil: bool8 = r > 0i64;
+            let n: u64 = sel_u64(fil, 8u64, 4u64);
+            mutable pw: PlateWork = PlateWork {
+                xs: match fil {
+                    true -> [r, bw -| r, bw, bw, bw -| r, r, 0i64, 0i64],
+                    false -> [0i64, bw, bw, 0i64, 0i64, 0i64, 0i64, 0i64]
+                },
+                ys: match fil {
+                    true -> [0i64, 0i64, r, bd -| r, bd, bd, bd -| r, r],
+                    false -> [0i64, 0i64, bd, bd, 0i64, 0i64, 0i64, 0i64]
+                },
+                bw: bw,
+                bd: bd,
+                bt: bt,
+                r: r,
+                ..
+            };
+            init_v(@mutable w, out, @mutable pw, n, 0u64);
+            emit_segs(@mutable w, out, @mutable pw, n, 0u64);
+            push_p(@mutable pw, 1u32, emit_bound(@mutable w, out, @pw.bo[..n], true));
+            push_p(@mutable pw, 2u32, emit_bound(@mutable w, out, @pw.to[..n], true));
+            emit_feats(@mutable w, out, @mutable pw, part, bt, part.feature_count as u64, 0u64);
+
+            let pb: u32 = emit_ax(@mutable w, out, 14u32, 16u32, 17u32, true);
+            push_p(@mutable pw, 0u32, emit_face(@mutable w, out, @pw.bnds[0][..min_u64(pw.bc[0] as u64, 32u64)], pb, true));
+            let pt: u32 = emit_ax(@mutable w, out, emit_v3(@mutable w, out, false, 0i64, 0i64, bt *| 10i64), 15u32, 17u32, true);
+            push_p(@mutable pw, 0u32, emit_face(@mutable w, out, @pw.bnds[1][..min_u64(pw.bc[1] as u64, 32u64)], pt, true));
+            emit_trailer(@mutable w, out, pn, @pw.faces[..min_u64(pw.fc as u64, 128u64)]);
+            sel_u64(w.bw.overflow, 0u64, w.bw.pos)
+        }
+    };
+    written
+
+    machine one_b(
+        w: @mutable StepWriter,
+        out: @mutable [u8],
+        ec: u32,
+        s: bool8,
+        outer: bool8
+    ) -> u32 {
+        let oe: [u32; 1] = [emit_oe(w, out, ec, s)];
+        emit_bound(w, out, @oe[..], outer)
+    }
+
+    machine circ_e(
+        w: @mutable StepWriter,
+        out: @mutable [u8],
+        v0: u32,
+        v1: u32,
+        ax: u32,
+        r: i64
+    ) -> u32 {
+        let arr: [u32; 3] = [v0, v1, emit_rv(w, out, "=CIRCLE('',", ax, r *| 10i64)];
+        emit_e(w, out, "=EDGE_CURVE('',", @arr[..], ",.T.);\n")
+    }
+
+    machine init_v(
+        w: @mutable StepWriter,
+        out: @mutable [u8],
+        pw: @mutable PlateWork,
+        n: u64,
+        i: u64
+    )
+        requires n <= 8u64 && i <= n
+        terminates by n - i
+    {
+        match i < n {
+            true -> {
+                pw.pb[i] = emit_v3(w, out, false, pw.xs[i] *| 10i64, pw.ys[i] *| 10i64, 0i64);
+                pw.pt[i] = emit_v3(w, out, false, pw.xs[i] *| 10i64, pw.ys[i] *| 10i64, pw.bt *| 10i64);
+                pw.vb[i] = emit_r1(w, out, "=VERTEX_POINT('',", pw.pb[i], ");\n");
+                pw.vt[i] = emit_r1(w, out, "=VERTEX_POINT('',", pw.pt[i], ");\n");
+                pw.ev[i] = emit_line(w, out, pw.vb[i], pw.vt[i], pw.pb[i], 0.0, 0.0, 1.0, f64_i64(pw.bt) * 0.001);
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> init_v(w, out, pw, n, i + 1u64)
+        }
+    }
+
+    machine emit_segs(
+        w: @mutable StepWriter,
+        out: @mutable [u8],
+        pw: @mutable PlateWork,
+        n: u64,
+        i: u64
+    )
+        requires n > 0u64 && n <= 8u64 && i <= n
+        terminates by n - i
+    {
+        match i < n {
+            true -> {
+                let j: u64 = (i + 1u64) % n;
+                let res: [u32; 3] = match pw.r > 0i64 && (i % 2u64) == 1u64 {
+                    true -> {
+                        let ci: u64 = min_u64(i / 2u64, 3u64);
+                        let cxs: [i64; 4] = [pw.bw -| pw.r, pw.bw -| pw.r, pw.r, pw.r];
+                        let cys: [i64; 4] = [pw.r, pw.bd -| pw.r, pw.bd -| pw.r, pw.r];
+                        let axb: u32 = emit_ax(w, out, emit_v3(w, out, false, cxs[ci] *| 10i64, cys[ci] *| 10i64, 0i64), 15u32, 17u32, false);
+                        let axt: u32 = emit_ax(w, out, emit_v3(w, out, false, cxs[ci] *| 10i64, cys[ci] *| 10i64, pw.bt *| 10i64), 15u32, 17u32, false);
+                        let e0: u32 = circ_e(w, out, pw.vb[i], pw.vb[j], axb, pw.r);
+                        let e1: u32 = circ_e(w, out, pw.vt[i], pw.vt[j], axt, pw.r);
+                        let cs: u32 = emit_rv(w, out, "=CYLINDRICAL_SURFACE('',", axb, pw.r *| 10i64);
+                        [e0, e1, cs]
+                    },
+                    false -> {
+                        let dx: f64 = f64_i64(pw.xs[j] -| pw.xs[i]) * 0.001;
+                        let dy: f64 = f64_i64(pw.ys[j] -| pw.ys[i]) * 0.001;
+                        let ln: f64 = |math|::sqrt_f64(dx * dx + dy * dy);
+                        let iv: f64 = 1.0 / |math|::max_f64(ln, 0.0001);
+                        let eb: u32 = emit_line(w, out, pw.vb[i], pw.vb[j], pw.pb[i], dx * iv, dy * iv, 0.0, ln);
+                        let et: u32 = emit_line(w, out, pw.vt[i], pw.vt[j], pw.pt[i], dx * iv, dy * iv, 0.0, ln);
+                        let zd: u32 = emit_v3(w, out, true, round_i64(dy * iv * 10000.0), round_i64((0.0 - dx * iv) * 10000.0), 0i64);
+                        let xd: u32 = emit_v3(w, out, true, round_i64(dx * iv * 10000.0), round_i64(dy * iv * 10000.0), 0i64);
+                        [eb, et, emit_ax(w, out, pw.pb[i], zd, xd, true)]
+                    }
+                };
+                let o0: u32 = emit_oe(w, out, res[0], true);
+                let o1: u32 = emit_oe(w, out, pw.ev[j], true);
+                let o2: u32 = emit_oe(w, out, res[1], false);
+                let o3: u32 = emit_oe(w, out, pw.ev[i], false);
+                let oes: [u32; 4] = [o0, o1, o2, o3];
+                let bs: [u32; 1] = [emit_bound(w, out, @oes[..], true)];
+                push_p(pw, 0u32, emit_face(w, out, @bs[..], res[2], true));
+                pw.bo[(n - 1u64) - i] = emit_oe(w, out, res[0], false);
+                pw.to[i] = emit_oe(w, out, res[1], true);
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> emit_segs(w, out, pw, n, i + 1u64)
+        }
+    }
+
+    machine cyl_wall(
+        w: @mutable StepWriter,
+        out: @mutable [u8],
+        pw: @mutable PlateWork,
+        cx: i64,
+        cy: i64,
+        r: i64,
+        z0: i64,
+        z1: i64,
+        outw: bool8
+    ) -> [u32; 2] {
+        let axb: u32 = emit_ax(w, out, emit_v3(w, out, false, cx *| 10i64, cy *| 10i64, z0 *| 10i64), 15u32, 17u32, false);
+        let axt: u32 = emit_ax(w, out, emit_v3(w, out, false, cx *| 10i64, cy *| 10i64, z1 *| 10i64), 15u32, 17u32, false);
+        let vb: u32 = emit_r1(w, out, "=VERTEX_POINT('',", emit_v3(w, out, false, (cx +| r) *| 10i64, cy *| 10i64, z0 *| 10i64), ");\n");
+        let vt: u32 = emit_r1(w, out, "=VERTEX_POINT('',", emit_v3(w, out, false, (cx +| r) *| 10i64, cy *| 10i64, z1 *| 10i64), ");\n");
+        let ecb: u32 = circ_e(w, out, vb, vb, axb, r);
+        let ect: u32 = circ_e(w, out, vt, vt, axt, r);
+        let b0: u32 = one_b(w, out, ecb, outw, true);
+        let b1: u32 = one_b(w, out, ect, !outw, false);
+        let bs: [u32; 2] = [b0, b1];
+        push_p(pw, 0u32, emit_face(w, out, @bs[..], emit_rv(w, out, "=CYLINDRICAL_SURFACE('',", axb, r *| 10i64), outw));
+        [ecb, ect]
+    }
+
+    machine emit_feats(
+        w: @mutable StepWriter,
+        out: @mutable [u8],
+        pw: @mutable PlateWork,
+        part: @StepPart,
+        bt: i64,
+        cnt: u64,
+        i: u64
+    )
+        requires cnt <= 16u64 && i <= cnt
+        terminates by cnt - i
+    {
+        match !w.bw.overflow && i < cnt {
+            true -> {
+                let f: StepFeature = part.features[i];
+                let cx: i64 = f.cx_um as i64;
+                let cy: i64 = f.cy_um as i64;
+                let r: i64 = (f.dia_um as i64) / 2i64;
+                match {
+                    f.kind == STEP_FEAT_BORE -> {
+                        let ecs: [u32; 2] = cyl_wall(w, out, pw, cx, cy, r, 0i64, bt, false);
+                        push_p(pw, 1u32, one_b(w, out, ecs[0], true, false));
+                        push_p(pw, 2u32, one_b(w, out, ecs[1], false, false));
+                    },
+                    f.kind == STEP_FEAT_BOSS -> {
+                        let zt: i64 = bt +| (f.height_um as i64);
+                        let ecs: [u32; 2] = cyl_wall(w, out, pw, cx, cy, r, bt, zt, true);
+                        push_p(pw, 2u32, one_b(w, out, ecs[0], false, false));
+                        let plt: u32 = emit_ax(w, out, emit_v3(w, out, false, cx *| 10i64, cy *| 10i64, zt *| 10i64), 15u32, 17u32, true);
+                        mutable cbs: [u32; 2] = [one_b(w, out, ecs[1], true, true), 0u32];
+                        let cc: u64 = match f.inner_dia_um > 0 {
+                            true -> {
+                                let iecs: [u32; 2] = cyl_wall(w, out, pw, cx, cy, (f.inner_dia_um as i64) / 2i64, bt, zt, false);
+                                cbs[1] = one_b(w, out, iecs[1], false, false);
+                                let fbs: [u32; 1] = [one_b(w, out, iecs[0], true, true)];
+                                let plb: u32 = emit_ax(w, out, emit_v3(w, out, false, cx *| 10i64, cy *| 10i64, bt *| 10i64), 15u32, 17u32, true);
+                                push_p(pw, 0u32, emit_face(w, out, @fbs[..], plb, true));
+                                2u64
+                            },
+                            false -> 1u64
+                        };
+                        push_p(pw, 0u32, emit_face(w, out, @cbs[..cc], plt, true));
+                    },
+                    _ -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == cnt || w.bw.overflow {
+            true -> {},
+            false -> emit_feats(w, out, pw, part, bt, cnt, i + 1u64)
+        }
+    }
+}
+
+// --- Deliverable 2B: General Closed TriMesh -> STEP AP214 MANIFOLD_SOLID_BREP ---
+
+public machine write_trimesh_step_ap214(
+    mesh: @|mesh|::TriMesh,
+    part_name: @[u8],
+    out: @mutable [u8]
+) -> u64 {
+    let written: u64 = match !(!mesh.overflow && mesh.vcount >= 3u32 && mesh.tcount >= 1u32 && (mesh.vcount as u64) <= MAX_VERTS_U64 && (mesh.tcount as u64) <= MAX_TRIS_U64) {
+        true -> 0u64,
+        false -> {
+            let pn: @[u8] = match part_name.length > 0u64 {
+                true -> part_name,
+                false -> "FabricaPart"
+            };
+            mutable w: StepWriter = StepWriter { bw: |zip32|::open(), next_id: 1u32 };
+            emit_preamble(@mutable w, out, pn);
+            mutable ctx: MeshCtx = MeshCtx { .. };
+            merge_v(@mutable w, out, mesh, @mutable ctx, mesh.vcount as u64, 0u64);
+            let fc: u64 = emit_faces(@mutable w, out, mesh, @mutable ctx, mesh.tcount as u64, 0u64, 0u64);
+            match fc > 0u64 && !w.bw.overflow {
+                true -> {
+                    emit_trailer(@mutable w, out, pn, @ctx.faces[..fc]);
+                    sel_u64(w.bw.overflow, 0u64, w.bw.pos)
+                },
+                false -> 0u64
+            }
+        }
+    };
+    written
+
+    machine find_v(
+        m: @|mesh|::TriMesh,
+        ctx: @MeshCtx,
+        v: |mesh|::Vec3Um,
+        uc: u64,
+        k: u64
+    ) -> u64
+        requires uc <= MAX_VERTS_U64 && k <= uc
+        ensures result <= uc
+        terminates by uc - k
+    {
+        let hit: bool8 = match k < uc {
+            true -> {
+                let p: |mesh|::Vec3Um = m.verts[min_u64(ctx.uniq_src[k] as u64, 511u64)];
+                p.x == v.x && p.y == v.y && p.z == v.z
+            },
+            false -> false
+        };
+        transition {
+            hit -> k,
+            k == uc -> uc,
+            _ -> find_v(m, ctx, v, uc, k + 1u64)
+        }
+    }
+
+    machine merge_v(
+        w: @mutable StepWriter,
+        out: @mutable [u8],
+        m: @|mesh|::TriMesh,
+        ctx: @mutable MeshCtx,
+        vc: u64,
+        i: u64
+    )
+        requires vc <= MAX_VERTS_U64 && i <= vc
+        terminates by vc - i
+    {
+        match !w.bw.overflow && i < vc {
+            true -> {
+                let v: |mesh|::Vec3Um = m.verts[i];
+                let uc: u64 = min_u64(ctx.uniq_count as u64, MAX_VERTS_U64);
+                let fd: u64 = find_v(m, ctx, v, uc, 0u64);
+                match fd == uc && uc < MAX_VERTS_U64 {
+                    true -> {
+                        let pid: u32 = emit_v3(w, out, false, (v.x as i64) *| 10i64, (v.y as i64) *| 10i64, (v.z as i64) *| 10i64);
+                        ctx.uniq_src[uc] = i as u32;
+                        ctx.pt_ids[uc] = pid;
+                        ctx.vp_ids[uc] = emit_r1(w, out, "=VERTEX_POINT('',", pid, ");\n");
+                        ctx.uniq_count = (uc + 1u64) as u32;
+                    },
+                    false -> {}
+                };
+                ctx.remap[i] = fd as u32;
+            },
+            false -> {}
+        };
+        transition i == vc || w.bw.overflow {
+            true -> {},
+            false -> merge_v(w, out, m, ctx, vc, i + 1u64)
+        }
+    }
+
+    machine get_oe(
+        w: @mutable StepWriter,
+        out: @mutable [u8],
+        m: @|mesh|::TriMesh,
+        ctx: @mutable MeshCtx,
+        a: u32,
+        b: u32
+    ) -> u32 {
+        let key: u32 = (((sel_u32(a < b, a, b) & 0xffffu32) +| 1u32) *| 65536u32) | (((sel_u32(a < b, b, a) & 0xffffu32) +| 1u32) & 0xffffu32);
+        emit_oe(w, out, probe_e(w, out, m, ctx, key, (((key as u64) *| 2654435761u64) >> 4u64) % EDGE_HASH_SIZE, 0u64), a < b)
+    }
+
+    machine probe_e(
+        w: @mutable StepWriter,
+        out: @mutable [u8],
+        m: @|mesh|::TriMesh,
+        ctx: @mutable MeshCtx,
+        key: u32,
+        slot: u64,
+        steps: u64
+    ) -> u32
+        requires slot < EDGE_HASH_SIZE && steps <= EDGE_HASH_SIZE
+        terminates by EDGE_HASH_SIZE - steps
+    {
+        let full: bool8 = steps == EDGE_HASH_SIZE;
+        let cur: u32 = match full {
+            true -> 0u32,
+            false -> ctx.ekeys[slot]
+        };
+        let eid: u32 = match !full && cur == 0u32 {
+            true -> {
+                let u0: u64 = min_u64(((key >> 16u32) -| 1u32) as u64, 511u64);
+                let u1: u64 = min_u64(((key & 0xffffu32) -| 1u32) as u64, 511u64);
+                let p0: |mesh|::Vec3Um = m.verts[min_u64(ctx.uniq_src[u0] as u64, 511u64)];
+                let p1: |mesh|::Vec3Um = m.verts[min_u64(ctx.uniq_src[u1] as u64, 511u64)];
+                let dx: f64 = f64_i64((p1.x as i64) -| (p0.x as i64)) * 0.001;
+                let dy: f64 = f64_i64((p1.y as i64) -| (p0.y as i64)) * 0.001;
+                let dz: f64 = f64_i64((p1.z as i64) -| (p0.z as i64)) * 0.001;
+                let ln: f64 = |math|::sqrt_f64(dx * dx + dy * dy + dz * dz);
+                let sl: f64 = |math|::max_f64(ln, 0.0000001);
+                let id: u32 = emit_line(w, out, ctx.vp_ids[u0], ctx.vp_ids[u1], ctx.pt_ids[u0], dx / sl, dy / sl, dz / sl, sl);
+                ctx.ekeys[slot] = key;
+                ctx.ec_ids[slot] = id;
+                id
+            },
+            false -> sel_u32(!full && cur == key, ctx.ec_ids[slot], 0u32)
+        };
+        transition {
+            !full && (cur == 0u32 || cur == key) -> eid,
+            full -> 0u32,
+            _ -> probe_e(w, out, m, ctx, key, (slot + 1u64) % EDGE_HASH_SIZE, steps + 1u64)
+        }
+    }
+
+    machine emit_faces(
+        w: @mutable StepWriter,
+        out: @mutable [u8],
+        m: @|mesh|::TriMesh,
+        ctx: @mutable MeshCtx,
+        tc: u64,
+        i: u64,
+        fc: u64
+    ) -> u64
+        requires tc <= MAX_TRIS_U64 && i <= tc && fc <= i
+        ensures result <= MAX_TRIS_U64
+        terminates by tc - i
+    {
+        let vc: u64 = min_u64(m.vcount as u64, MAX_VERTS_U64);
+        let nf: u64 = match !w.bw.overflow && i < tc && (m.tris[i].v0 as u64) < vc && (m.tris[i].v1 as u64) < vc && (m.tris[i].v2 as u64) < vc {
+            true -> {
+                let t: |mesh|::Tri = m.tris[i];
+                let u0: u32 = ctx.remap[t.v0 as u64];
+                let u1: u32 = ctx.remap[t.v1 as u64];
+                let u2: u32 = ctx.remap[t.v2 as u64];
+                let a: |mesh|::Vec3Um = m.verts[t.v0 as u64];
+                let b: |mesh|::Vec3Um = m.verts[t.v1 as u64];
+                let c: |mesh|::Vec3Um = m.verts[t.v2 as u64];
+                let e1x: f64 = f64_i64((b.x as i64) -| (a.x as i64));
+                let e1y: f64 = f64_i64((b.y as i64) -| (a.y as i64));
+                let e1z: f64 = f64_i64((b.z as i64) -| (a.z as i64));
+                let e2x: f64 = f64_i64((c.x as i64) -| (a.x as i64));
+                let e2y: f64 = f64_i64((c.y as i64) -| (a.y as i64));
+                let e2z: f64 = f64_i64((c.z as i64) -| (a.z as i64));
+                let nx: f64 = e1y * e2z - e1z * e2y;
+                let ny: f64 = e1z * e2x - e1x * e2z;
+                let nz: f64 = e1x * e2y - e1y * e2x;
+                let nl: f64 = |math|::sqrt_f64(nx * nx + ny * ny + nz * nz);
+                let el: f64 = |math|::sqrt_f64(e1x * e1x + e1y * e1y + e1z * e1z);
+                match u0 != u1 && u1 != u2 && u2 != u0 && (u0 as u64) < MAX_VERTS_U64 && nl > 0.0001 && el > 0.0001 {
+                    true -> {
+                        let zd: u32 = emit_v3(w, out, true, round_i64(nx / nl * 10000.0), round_i64(ny / nl * 10000.0), round_i64(nz / nl * 10000.0));
+                        let xd: u32 = emit_v3(w, out, true, round_i64(e1x / el * 10000.0), round_i64(e1y / el * 10000.0), round_i64(e1z / el * 10000.0));
+                        let pl: u32 = emit_ax(w, out, ctx.pt_ids[u0 as u64], zd, xd, true);
+                        let o0: u32 = get_oe(w, out, m, ctx, u0, u1);
+                        let o1: u32 = get_oe(w, out, m, ctx, u1, u2);
+                        let o2: u32 = get_oe(w, out, m, ctx, u2, u0);
+                        let oes: [u32; 3] = [o0, o1, o2];
+                        let bs: [u32; 1] = [emit_bound(w, out, @oes[..], true)];
+                        ctx.faces[fc] = emit_face(w, out, @bs[..], pl, true);
+                        fc + 1u64
+                    },
+                    false -> fc
+                }
+            },
+            false -> fc
+        };
+        transition i == tc || w.bw.overflow {
+            true -> nf,
+            false -> emit_faces(w, out, m, ctx, tc, i + 1u64, nf)
+        }
+    }
+}
+
+// --- Deliverable 2C: Pure-Omega Two-Pass STEP AP214 Structural Validator ---
+
+machine find_sub(
+    hay: @[u8],
+    needle: @[u8],
+    pos: u64
+) -> u64
+    requires pos <= hay.length
+    ensures result <= hay.length
+    terminates by hay.length - pos
+{
+    let hit: bool8 = match needle.length > 0u64 && needle.length <= hay.length - pos {
+        true -> |slice|::bytes_equal(@hay[pos..(pos + needle.length)], needle),
+        false -> false
+    };
+    transition {
+        hit -> pos,
+        pos == hay.length -> hay.length,
+        _ -> find_sub(hay, needle, pos + 1u64)
+    }
+}
+
+machine skip_while(
+    buf: @[u8],
+    pos: u64,
+    is_id: bool8
+) -> u64
+    requires pos <= buf.length
+    ensures result >= pos && result <= buf.length
+    terminates by buf.length - pos
+{
+    transition pos < buf.length && ((is_id && ((buf[pos] >= 65u8 && buf[pos] <= 90u8) || (buf[pos] >= 97u8 && buf[pos] <= 122u8) || (buf[pos] >= 48u8
+            && buf[pos] <= 57u8) || buf[pos] == 95u8)) || (!is_id && (buf[pos] == 32u8 || buf[pos] == 9u8 || buf[pos] == 10u8 || buf[pos] == 13u8))) {
+        true -> skip_while(buf, pos + 1u64, is_id),
+        false -> pos
+    }
+}
+
+machine parse_u32_at(
+    buf: @[u8],
+    pos: u64,
+    acc: u64
+) -> [u64; 2]
+    requires pos <= buf.length
+    terminates by buf.length - pos
+{
+    transition pos < buf.length && buf[pos] >= 48u8 && buf[pos] <= 57u8 {
+        true -> parse_u32_at(buf, pos + 1u64, (acc *| 10u64) +| ((buf[pos] -| 48u8) as u64)),
+        false -> [acc, pos]
+    }
+}
+
+public machine verify_step_ap214(
+    step_bytes: @[u8]
+) -> StepAuditReport {
+    mutable rep: StepAuditReport = StepAuditReport { .. };
+    let n: u64 = step_bytes.length;
+    let p0: u64 = skip_while(step_bytes, 0u64, false);
+    rep.has_iso_header = find_sub(step_bytes, "ISO-10303-21;", p0) == p0 && p0 < n;
+    let ph: u64 = find_sub(step_bytes, "HEADER;", 0u64);
+    let pe1: u64 = find_sub(step_bytes, "ENDSEC;", ph);
+    rep.has_header_sec = ph < pe1 && pe1 < n;
+    rep.has_file_desc = rep.has_header_sec && find_sub(step_bytes, "FILE_DESCRIPTION", ph) < pe1;
+    rep.has_file_name = rep.has_header_sec && find_sub(step_bytes, "FILE_NAME", ph) < pe1;
+    let pfs: u64 = find_sub(step_bytes, "FILE_SCHEMA", ph);
+    rep.has_ap214_schema = rep.has_header_sec && pfs < pe1 && find_sub(step_bytes, "AUTOMOTIVE_DESIGN", pfs) < pe1;
+    let pd: u64 = find_sub(step_bytes, "DATA;", pe1);
+    let ds0: u64 = min_u64(pd +| 5u64, n);
+    let pe2: u64 = find_sub(step_bytes, "ENDSEC;", ds0);
+    rep.has_data_sec = pd < ds0 && ds0 <= pe2 && pe2 < n;
+    let ptrl: u64 = find_sub(step_bytes, "END-ISO-10303-21;", pe2);
+    rep.has_iso_trailer = ptrl < n && n - ptrl >= 17u64 && skip_while(step_bytes, ptrl + 17u64, false) == n;
+
+    match rep.has_data_sec && ds0 <= pe2 && pe2 <= n {
+        true -> {
+            mutable defined: [u64; 1024];
+            scan_data(@step_bytes[ds0..pe2], @mutable defined, @mutable rep, 0u64, false, false, false);
+            scan_data(@step_bytes[ds0..pe2], @mutable defined, @mutable rep, 0u64, true, false, false);
+        },
+        false -> {}
+    };
+    rep.valid = rep.has_iso_header && rep.has_iso_trailer && rep.has_header_sec && rep.has_file_desc && rep.has_file_name && rep.has_ap214_schema
+        && rep.has_data_sec && rep.entity_count > 0u32 && rep.dangling_ref_count == 0u32 && rep.duplicate_id_count == 0u32 && rep.manifold_solid_count > 0u32
+        && rep.closed_shell_count > 0u32 && rep.advanced_face_count > 0u32 && rep.cartesian_point_count > 0u32 && rep.si_unit_count > 0u32;
+    rep
+
+    machine bitset_op(
+        bits: @mutable [u64; 1024],
+        id: u32,
+        wr: bool8
+    ) -> bool8 {
+        let r: bool8 = match id < MAX_AUDIT_ID {
+            true -> {
+                let w: u64 = (id >> 6u32) as u64;
+                let m: u64 = 1u64 << ((id & 63u32) as u64);
+                let had: bool8 = (bits[w] & m) != 0u64;
+                bits[w] = bits[w] | sel_u64(wr, m, 0u64);
+                had
+            },
+            false -> false
+        };
+        r
+    }
+
+    machine scan_data(
+        buf: @[u8],
+        defined: @mutable [u64; 1024],
+        rep: @mutable StepAuditReport,
+        pos: u64,
+        pass2: bool8,
+        in_str: bool8,
+        in_rhs: bool8
+    )
+        requires pos <= buf.length
+        terminates by buf.length - pos
+    {
+        let end: bool8 = pos == buf.length;
+        let c: u8 = match end {
+            true -> 0u8,
+            false -> buf[pos]
+        };
+        let nstr: bool8 = in_str != (!end && c == 39u8);
+        let nrhs: bool8 = (!in_str && !end && c == 61u8) || (in_rhs && (end || in_str || c != 59u8));
+        let ni: u64 = pos +| 1u64;
+        let hnum: bool8 = match !end && !in_str && c == 35u8 && ni < buf.length {
+            true -> buf[ni] >= 48u8 && buf[ni] <= 57u8,
+            false -> false
+        };
+        let nxt: u64 = match {
+            end -> pos,
+            !pass2 && !in_rhs && hnum -> {
+                let pr: [u64; 2] = parse_u32_at(buf, ni, 0u64);
+                let an: u64 = min_u64(pr[1], buf.length);
+                let aw: u64 = skip_while(buf, an, false);
+                match aw < buf.length && buf[aw] == 61u8 && pr[0] < (MAX_AUDIT_ID as u64) {
+                    true -> {
+                        let id: u32 = pr[0] as u32;
+                        let dup: bool8 = bitset_op(defined, id, true);
+                        rep.duplicate_id_count = rep.duplicate_id_count +| b2u(dup);
+                        rep.entity_count = rep.entity_count +| b2u(!dup);
+                        rep.max_entity_id = sel_u32(!dup && id > rep.max_entity_id, id, rep.max_entity_id);
+                    },
+                    false -> {}
+                };
+                sel_u64(an > pos, an, ni)
+            },
+            !pass2 && in_rhs && !in_str && ((c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)) -> {
+                let e: u64 = skip_while(buf, pos, true);
+                let tok: @[u8] = @buf[pos..e];
+                rep.manifold_solid_count = rep.manifold_solid_count +| b2u(|slice|::bytes_equal(tok, "MANIFOLD_SOLID_BREP"));
+                rep.closed_shell_count = rep.closed_shell_count +| b2u(|slice|::bytes_equal(tok, "CLOSED_SHELL"));
+                rep.advanced_face_count = rep.advanced_face_count +| b2u(|slice|::bytes_equal(tok, "ADVANCED_FACE"));
+                rep.cartesian_point_count = rep.cartesian_point_count +| b2u(|slice|::bytes_equal(tok, "CARTESIAN_POINT"));
+                rep.cylindrical_surface_count = rep.cylindrical_surface_count +| b2u(|slice|::bytes_equal(tok, "CYLINDRICAL_SURFACE"));
+                rep.plane_count = rep.plane_count +| b2u(|slice|::bytes_equal(tok, "PLANE"));
+                rep.si_unit_count = rep.si_unit_count +| b2u(|slice|::bytes_equal(tok, "SI_UNIT"));
+                sel_u64(e > pos, e, ni)
+            },
+            pass2 && in_rhs && hnum -> {
+                let pr: [u64; 2] = parse_u32_at(buf, ni, 0u64);
+                rep.ref_count = rep.ref_count +| 1u32;
+                rep.dangling_ref_count = rep.dangling_ref_count +| b2u(pr[0] >= (MAX_AUDIT_ID as u64) || !bitset_op(defined, pr[0] as u32, false));
+                sel_u64(pr[1] <= buf.length && pr[1] > pos, pr[1], ni)
+            },
+            _ -> ni
+        };
+        transition end || nxt <= pos || nxt > buf.length {
+            true -> {},
+            false -> scan_data(buf, defined, rep, nxt, pass2, nstr, nrhs)
+        }
+    }
+}
