@@ -1,0 +1,1047 @@
+// Pure-Omega Connector-Driven Enclosure Wall Aperture Puncher & Verifier.
+//
+// Punches real open through-cutouts (rectangular or 45-deg corner-chamfered)
+// with inner tunnel walls and optional chamfered bezel collars into 100%
+// watertight, closed 2-manifold enclosure walls on any of the 6 orthogonal
+// wall planes, plus hard mechanical connector-to-aperture verification.
+use {omega}/language/core/math/math.omg;
+use mesh.omg;
+use loft_core.omg as core;
+use sculpt.omg;
+
+public const WALL_FRONT: u32 = 0u32;
+public const WALL_BACK: u32 = 1u32;
+public const WALL_LEFT: u32 = 2u32;
+public const WALL_RIGHT: u32 = 3u32;
+public const WALL_TOP: u32 = 4u32;
+public const WALL_BOTTOM: u32 = 5u32;
+
+public const PORT_GENERIC: u32 = 0u32;
+public const PORT_XLR: u32 = 1u32;
+public const PORT_TRS: u32 = 2u32;
+public const PORT_MIDI: u32 = 3u32;
+public const PORT_USB: u32 = 4u32;
+public const PORT_HDMI: u32 = 5u32;
+public const PORT_IEC_C14: u32 = 6u32;
+public const PORT_DC_BARREL: u32 = 7u32;
+public const PORT_DISPLAY: u32 = 8u32;
+
+public const MAX_WALL_CUTOUTS: u32 = 32u32;
+public const MAX_CENTER_ALIGN_MM: f64 = 0.5;
+
+const MAX_TICKS: u64 = 66u64;
+const MAX_GRID_VERTS: u64 = 4356u64;
+const MAX_GRID_CELLS: u64 = 4225u64;
+
+const CELL_SOLID: u8 = 0u8;
+const CELL_OPEN: u8 = 1u8;
+const CELL_CORNER_BL: u8 = 2u8;
+const CELL_CORNER_BR: u8 = 3u8;
+const CELL_CORNER_TR: u8 = 4u8;
+const CELL_CORNER_TL: u8 = 5u8;
+
+public data ApertureRect [copy] {
+    u0: f64;
+    u1: f64;
+    v0: f64;
+    v1: f64;
+}
+
+public data PortCutout [copy] {
+    wall: u32;
+    u_center: f64;
+    v_center: f64;
+    width: f64;
+    height: f64;
+    corner_r: f64;
+    recess_depth: f64;
+    kind: u32;
+}
+
+public data ApertureSpec [copy] {
+    wall: u32;
+    u0: f64;
+    u1: f64;
+    v0: f64;
+    v1: f64;
+    w_outer: f64;
+    thickness: f64;
+    cutout_count: u32;
+    cutouts: [PortCutout; 32];
+}
+
+public data BoardConnector [copy] {
+    wall: u32;
+    u_center: f64;
+    v_center: f64;
+    width: f64;
+    height: f64;
+    kind: u32;
+}
+
+public data ApertureCheckReport [copy] {
+    passed: bool8;
+    matched_count: u32;
+    missing_count: u32;
+    misaligned_count: u32;
+    clearance_fail_count: u32;
+    overlap_count: u32;
+    oob_count: u32;
+    worst_center_err_mm: f64;
+    min_observed_clearance_mm: f64;
+}
+
+data Ticks66 [copy] {
+    vals: [i32; 66];
+    count: u64;
+}
+
+data WallFrame [copy] {
+    wall: u32;
+    u0_um: i32;
+    u1_um: i32;
+    v0_um: i32;
+    v1_um: i32;
+    w_lo_um: i32;
+    w_hi_um: i32;
+    out_pos: bool8;
+}
+
+data GridDim [copy] {
+    nu: u64;
+    nv: u64;
+    stride: u64;
+    total: u64;
+}
+
+data MatchRes [copy] {
+    found: bool8;
+    idx: u64;
+    err_mm: f64;
+}
+
+// --- Core Helpers ---
+
+public machine cutout_rect(
+    c: PortCutout
+) -> ApertureRect {
+    let hw: f64 = |math|::max_f64(c.width, 0.0) * 0.5;
+    let hh: f64 = |math|::max_f64(c.height, 0.0) * 0.5;
+    ApertureRect {
+        u0: c.u_center - hw,
+        u1: c.u_center + hw,
+        v0: c.v_center - hh,
+        v1: c.v_center + hh
+    }
+}
+
+machine cutout_bounds_um(
+    wf: WallFrame,
+    c: PortCutout
+) -> [i32; 4] {
+    let r: ApertureRect = cutout_rect(c);
+    [
+        |core|::clamp_i32(|sculpt|::mm_to_um(r.u0), wf.u0_um, wf.u1_um),
+        |core|::clamp_i32(|sculpt|::mm_to_um(r.u1), wf.u0_um, wf.u1_um),
+        |core|::clamp_i32(|sculpt|::mm_to_um(r.v0), wf.v0_um, wf.v1_um),
+        |core|::clamp_i32(|sculpt|::mm_to_um(r.v1), wf.v0_um, wf.v1_um)
+    ]
+}
+
+machine make_wall_frame(
+    wall: ApertureSpec
+) -> WallFrame {
+    let out_pos: bool8 = wall.wall == WALL_FRONT || wall.wall == WALL_RIGHT || wall.wall == WALL_TOP;
+    let w_out: i32 = |sculpt|::mm_to_um(wall.w_outer);
+    let thick: i32 = |sculpt|::mm_to_um(wall.thickness);
+    let u0: i32 = |sculpt|::mm_to_um(wall.u0);
+    let u1: i32 = |sculpt|::mm_to_um(wall.u1);
+    let v0: i32 = |sculpt|::mm_to_um(wall.v0);
+    let v1: i32 = |sculpt|::mm_to_um(wall.v1);
+    transition out_pos {
+        true -> WallFrame {
+                wall: wall.wall,
+                u0_um: u0,
+                u1_um: u1,
+                v0_um: v0,
+                v1_um: v1,
+                w_lo_um: w_out -| thick,
+                w_hi_um: w_out,
+                out_pos: true
+            },
+        false -> WallFrame {
+                wall: wall.wall,
+                u0_um: u0,
+                u1_um: u1,
+                v0_um: v0,
+                v1_um: v1,
+                w_lo_um: w_out,
+                w_hi_um: w_out +| thick,
+                out_pos: false
+            }
+    }
+}
+
+machine push_wall_vert(
+    wall: u32,
+    u_um: i32,
+    v_um: i32,
+    w_um: i32,
+    out: @mutable |mesh|::TriMesh
+) -> u32 {
+    let p: |mesh|::Vec3Um = match wall {
+        2u32 -> |mesh|::Vec3Um { x: w_um, y: u_um, z: v_um },
+        3u32 -> |mesh|::Vec3Um { x: w_um, y: u_um, z: v_um },
+        4u32 -> |mesh|::Vec3Um { x: v_um, y: w_um, z: u_um },
+        5u32 -> |mesh|::Vec3Um { x: v_um, y: w_um, z: u_um },
+        _ -> |mesh|::Vec3Um { x: u_um, y: v_um, z: w_um }
+    };
+    |mesh|::push_vert(out, p.x, p.y, p.z)
+}
+
+machine insert_tick66(
+    t: @mutable Ticks66,
+    val: i32
+) {
+    let c: u64 = t.count;
+    match c < MAX_TICKS {
+        true -> ins_loop(t, val, c, 0u64),
+        false -> {}
+    };
+
+    machine ins_loop(
+        t: @mutable Ticks66,
+        val: i32,
+        c: u64,
+        i: u64
+    )
+        requires c < MAX_TICKS && i <= c
+        terminates by c - i
+    {
+        let at_end: bool8 = i == c;
+        let cur: i32 = match at_end {
+            true -> 0,
+            false -> t.vals[i]
+        };
+        match {
+            at_end -> {
+                t.vals[c] = val;
+                t.count = c + 1u64;
+            },
+            cur == val -> {},
+            cur > val -> {
+                shift_r(t, i, c);
+                t.vals[i] = val;
+                t.count = c + 1u64;
+            },
+            _ -> {}
+        };
+        transition at_end || cur >= val {
+            true -> {},
+            false -> ins_loop(t, val, c, i + 1u64)
+        }
+    }
+
+    machine shift_r(
+        t: @mutable Ticks66,
+        pos: u64,
+        k: u64
+    )
+        requires k < MAX_TICKS && pos <= k
+        terminates by k - pos
+    {
+        match k > pos {
+            true -> {
+                t.vals[k] = t.vals[k - 1u64];
+            },
+            false -> {}
+        };
+        transition k == pos {
+            true -> {},
+            false -> shift_r(t, pos, k - 1u64)
+        }
+    }
+}
+
+machine find_tick(
+    t: @Ticks66,
+    val: i32,
+    i: u64
+) -> u64
+    requires t.count <= MAX_TICKS && i <= t.count
+    terminates by t.count - i
+{
+    transition {
+        i == t.count -> MAX_TICKS,
+        t.vals[i] == val -> i,
+        _ -> find_tick(t, val, i + 1u64)
+    }
+}
+
+machine fills_side(
+    k: u8,
+    side: u32
+) -> bool8 {
+    transition side {
+        0u32 -> k == CELL_SOLID || k == CELL_CORNER_BL || k == CELL_CORNER_TL,
+        1u32 -> k == CELL_SOLID || k == CELL_CORNER_BR || k == CELL_CORNER_TR,
+        2u32 -> k == CELL_SOLID || k == CELL_CORNER_BL || k == CELL_CORNER_BR,
+        _ -> k == CELL_SOLID || k == CELL_CORNER_TL || k == CELL_CORNER_TR
+    }
+}
+
+machine push_quad(
+    out: @mutable |mesh|::TriMesh,
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32
+) {
+    _ = |mesh|::push_tri(out, a, b, c);
+    _ = |mesh|::push_tri(out, a, c, d);
+}
+
+// ============================================================================
+// 1. Watertight Punched Wall Generator (`build_punched_wall`)
+// ============================================================================
+
+machine emit_bezel_collar(
+    wf: WallFrame,
+    b: @[i32; 4],
+    recess_depth_mm: f64,
+    out: @mutable |mesh|::TriMesh
+) {
+    let bh_mm: f64 = |core|::clamp_range(recess_depth_mm, 0.4, 2.5);
+    let bw: i32 = |sculpt|::mm_to_um(|core|::clamp_range(bh_mm * 0.9, 0.5, 2.5));
+    let bwt: i32 = |sculpt|::mm_to_um(|core|::clamp_range(bh_mm * 0.4, 0.25, 1.2));
+    let bh: i32 = |sculpt|::mm_to_um(bh_mm);
+    let wp: [i32; 4] = match wf.out_pos {
+        true -> [wf.w_hi_um, wf.w_hi_um +| bh, bw, bwt],
+        false -> [wf.w_lo_um -| bh, wf.w_lo_um, bwt, bw]
+    };
+    let lo_o: [u32; 4] = push_r(wf.wall, b[0] -| wp[2], b[1] +| wp[2], b[2] -| wp[2], b[3] +| wp[2], wp[0], out);
+    let lo_i: [u32; 4] = push_r(wf.wall, b[0], b[1], b[2], b[3], wp[0], out);
+    let hi_o: [u32; 4] = push_r(wf.wall, b[0] -| wp[3], b[1] +| wp[3], b[2] -| wp[3], b[3] +| wp[3], wp[1], out);
+    let hi_i: [u32; 4] = push_r(wf.wall, b[0], b[1], b[2], b[3], wp[1], out);
+    emit_ring4(@lo_o, @lo_i, @hi_o, @hi_i, out, 0u64);
+
+    machine push_r(
+        wall: u32,
+        u0: i32,
+        u1: i32,
+        v0: i32,
+        v1: i32,
+        w: i32,
+        out: @mutable |mesh|::TriMesh
+    ) -> [u32; 4] {
+        [
+            push_wall_vert(wall, u0, v0, w, out),
+            push_wall_vert(wall, u1, v0, w, out),
+            push_wall_vert(wall, u1, v1, w, out),
+            push_wall_vert(wall, u0, v1, w, out)
+        ]
+    }
+
+    machine emit_ring4(
+        lo_o: @[u32; 4],
+        lo_i: @[u32; 4],
+        hi_o: @[u32; 4],
+        hi_i: @[u32; 4],
+        out: @mutable |mesh|::TriMesh,
+        k: u64
+    )
+        requires k <= 4u64
+        terminates by 4u64 - k
+    {
+        match k < 4u64 {
+            true -> {
+                let n: u64 = (k + 1u64) % 4u64;
+                push_quad(out, hi_o[k], hi_o[n], hi_i[n], hi_i[k]);
+                push_quad(out, lo_o[k], lo_i[k], lo_i[n], lo_o[n]);
+                push_quad(out, lo_o[k], lo_o[n], hi_o[n], hi_o[k]);
+                push_quad(out, lo_i[n], lo_i[k], hi_i[k], hi_i[n]);
+            },
+            false -> {}
+        };
+        transition k == 4u64 {
+            true -> {},
+            false -> emit_ring4(lo_o, lo_i, hi_o, hi_i, out, k + 1u64)
+        }
+    }
+}
+
+public machine build_punched_wall(
+    wall: ApertureSpec,
+    cutouts: @[PortCutout],
+    cutout_count: u32,
+    out_mesh: @mutable |mesh|::TriMesh
+) -> bool8 {
+    let cnt: u64 = cutout_count as u64;
+    let wf: WallFrame = make_wall_frame(wall);
+    let valid: bool8 = !out_mesh.overflow && wall.wall <= WALL_BOTTOM && wf.u1_um > wf.u0_um && wf.v1_um > wf.v0_um && wall.thickness > 0.05 && cnt <= cutouts.length
+        && cnt <= (MAX_WALL_CUTOUTS as u64);
+    match valid {
+        true -> {
+            mutable ut: Ticks66 = Ticks66 { .. };
+            mutable vt: Ticks66 = Ticks66 { .. };
+            insert_tick66(@mutable ut, wf.u0_um);
+            insert_tick66(@mutable ut, wf.u1_um);
+            insert_tick66(@mutable vt, wf.v0_um);
+            insert_tick66(@mutable vt, wf.v1_um);
+            collect_ticks(wf, cutouts, cnt, false, @mutable ut, @mutable vt, 0u64);
+            collect_ticks(wf, cutouts, cnt, true, @mutable ut, @mutable vt, 0u64);
+            let nu: u64 = match ut.count > 0u64 {
+                true -> ut.count - 1u64,
+                false -> 0u64
+            };
+            let nv: u64 = match vt.count > 0u64 {
+                true -> vt.count - 1u64,
+                false -> 0u64
+            };
+            let stride: u64 = ut.count;
+            let total: u64 = nu *| nv;
+            match ut.count <= MAX_TICKS && vt.count <= MAX_TICKS && nu > 0u64 && nu <= 65u64 && nu < ut.count && nv > 0u64 && nv <= 65u64 && nv < vt.count
+                    && total <= MAX_GRID_CELLS && (stride *| vt.count) <= MAX_GRID_VERTS {
+                true -> {
+                    let gd: GridDim = GridDim { nu: nu, nv: nv, stride: stride, total: total };
+                    mutable cells: [u8; 4225];
+                    mutable v_lo: [u32; 4356];
+                    mutable v_hi: [u32; 4356];
+                    classify_cells(@ut, @vt, gd, cutouts, cnt, @mutable cells, 0u64);
+                    apply_chamfers(wf, @ut, @vt, gd, cutouts, cnt, @mutable cells, 0u64);
+                    emit_cells(wf, @ut, @vt, gd, @cells, @mutable v_lo, @mutable v_hi, out_mesh, 0u64);
+                    emit_collars(wf, cutouts, cnt, out_mesh, 0u64);
+                },
+                false -> {
+                    out_mesh.overflow = true;
+                }
+            };
+        },
+        false -> {}
+    };
+    valid && !out_mesh.overflow
+
+    machine collect_ticks(
+        wf: WallFrame,
+        cutouts: @[PortCutout],
+        cnt: u64,
+        corners: bool8,
+        ut: @mutable Ticks66,
+        vt: @mutable Ticks66,
+        i: u64
+    )
+        requires cnt <= cutouts.length && i <= cnt
+        terminates by cnt - i
+    {
+        match i < cnt {
+            true -> {
+                let c: PortCutout = cutouts[i];
+                let b: [i32; 4] = cutout_bounds_um(wf, c);
+                match !corners {
+                    true ->
+                        match b[1] > b[0] && b[3] > b[2] {
+                            true -> {
+                                insert_tick66(ut, b[0]);
+                                insert_tick66(ut, b[1]);
+                                insert_tick66(vt, b[2]);
+                                insert_tick66(vt, b[3]);
+                            },
+                            false -> {}
+                        },
+                    false -> {
+                        let cr: i32 = |sculpt|::mm_to_um(|core|::clamp_range(c.corner_r, 0.0, |math|::min_f64(c.width, c.height) * 0.35));
+                        let fits: bool8 = ((ut.count +| 2u64) *| (vt.count +| 2u64)) <= 160u64;
+                        match cr >= 200 && fits && (b[1] -| b[0]) >(cr *| 2) && (b[3] -| b[2]) >(cr *| 2) {
+                            true -> {
+                                insert_tick66(ut, b[0] +| cr);
+                                insert_tick66(ut, b[1] -| cr);
+                                insert_tick66(vt, b[2] +| cr);
+                                insert_tick66(vt, b[3] -| cr);
+                            },
+                            false -> {}
+                        };
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition i == cnt {
+            true -> {},
+            false -> collect_ticks(wf, cutouts, cnt, corners, ut, vt, i + 1u64)
+        }
+    }
+
+    machine in_cutout(
+        mu2: i64,
+        mv2: i64,
+        cutouts: @[PortCutout],
+        cnt: u64,
+        i: u64
+    ) -> bool8
+        requires cnt <= cutouts.length && i <= cnt
+        terminates by cnt - i
+    {
+        let hit: bool8 = match i < cnt {
+            true -> {
+                let r: ApertureRect = cutout_rect(cutouts[i]);
+                let cu0: i64 = (|sculpt|::mm_to_um(r.u0) as i64) *| 2i64;
+                let cu1: i64 = (|sculpt|::mm_to_um(r.u1) as i64) *| 2i64;
+                let cv0: i64 = (|sculpt|::mm_to_um(r.v0) as i64) *| 2i64;
+                let cv1: i64 = (|sculpt|::mm_to_um(r.v1) as i64) *| 2i64;
+                cu1 > cu0 && cv1 > cv0 && mu2 >= cu0 && mu2 <= cu1 && mv2 >= cv0 && mv2 <= cv1
+            },
+            false -> false
+        };
+        transition {
+            hit -> true,
+            i == cnt -> false,
+            _ -> in_cutout(mu2, mv2, cutouts, cnt, i + 1u64)
+        }
+    }
+
+    machine classify_cells(
+        ut: @Ticks66,
+        vt: @Ticks66,
+        gd: GridDim,
+        cutouts: @[PortCutout],
+        cnt: u64,
+        cells: @mutable [u8; 4225],
+        cell: u64
+    )
+        requires ut.count <= MAX_TICKS
+            && vt.count <= MAX_TICKS
+            && gd.nu > 0u64
+            && gd.nu < ut.count
+            && gd.nv > 0u64
+            && gd.nv < vt.count
+            && gd.total <= MAX_GRID_CELLS
+            && cnt <= cutouts.length
+            && cell <= gd.total
+        terminates by gd.total - cell
+    {
+        match cell < gd.total {
+            true -> {
+                let iu: u64 = cell % gd.nu;
+                let iv: u64 = cell / gd.nu;
+                match iu < 65u64 && iv < 65u64 && iu < gd.nu && iv < gd.nv {
+                    true -> {
+                        let mu2: i64 = (ut.vals[iu] as i64) +| (ut.vals[iu + 1u64] as i64);
+                        let mv2: i64 = (vt.vals[iv] as i64) +| (vt.vals[iv + 1u64] as i64);
+                        cells[cell] = match in_cutout(mu2, mv2, cutouts, cnt, 0u64) {
+                            true -> CELL_OPEN,
+                            false -> CELL_SOLID
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition cell == gd.total {
+            true -> {},
+            false -> classify_cells(ut, vt, gd, cutouts, cnt, cells, cell + 1u64)
+        }
+    }
+
+    machine cell_at(
+        cells: @[u8; 4225],
+        gd: GridDim,
+        iu: u64,
+        iv: u64
+    ) -> u8 {
+        let idx: u64 = iv *| gd.nu +| iu;
+        transition iu < gd.nu && iv < gd.nv && idx < MAX_GRID_CELLS {
+            true -> cells[idx],
+            false -> CELL_SOLID
+        }
+    }
+
+    machine try_corner(
+        cells: @mutable [u8; 4225],
+        gd: GridDim,
+        iu: u64,
+        iv: u64,
+        in_u: u64,
+        in_v: u64,
+        ou: u64,
+        ov: u64,
+        kind: u8
+    ) {
+        let idx: u64 = iv *| gd.nu +| iu;
+        let i_inu: u64 = iv *| gd.nu +| in_u;
+        let i_inv: u64 = in_v *| gd.nu +| iu;
+        let i_ou: u64 = iv *| gd.nu +| ou;
+        let i_ov: u64 = ov *| gd.nu +| iu;
+        match iu < gd.nu && iv < gd.nv && idx < MAX_GRID_CELLS {
+            true -> {
+                let c_iu: u8 = match in_u < gd.nu && i_inu < MAX_GRID_CELLS {
+                    true -> cells[i_inu],
+                    false -> CELL_SOLID
+                };
+                let c_iv: u8 = match in_v < gd.nv && i_inv < MAX_GRID_CELLS {
+                    true -> cells[i_inv],
+                    false -> CELL_SOLID
+                };
+                let c_ou: u8 = match ou < gd.nu && i_ou < MAX_GRID_CELLS {
+                    true -> cells[i_ou],
+                    false -> CELL_SOLID
+                };
+                let c_ov: u8 = match ov < gd.nv && i_ov < MAX_GRID_CELLS {
+                    true -> cells[i_ov],
+                    false -> CELL_SOLID
+                };
+                match cells[idx] == CELL_OPEN && c_iu == CELL_OPEN && c_iv == CELL_OPEN && c_ou == CELL_SOLID && c_ov == CELL_SOLID {
+                    true -> {
+                        cells[idx] = kind;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+    }
+
+    machine apply_chamfers(
+        wf: WallFrame,
+        ut: @Ticks66,
+        vt: @Ticks66,
+        gd: GridDim,
+        cutouts: @[PortCutout],
+        cnt: u64,
+        cells: @mutable [u8; 4225],
+        i: u64
+    )
+        requires ut.count <= MAX_TICKS && vt.count <= MAX_TICKS && cnt <= cutouts.length && i <= cnt
+        terminates by cnt - i
+    {
+        match i < cnt {
+            true -> {
+                let c: PortCutout = cutouts[i];
+                let cr: i32 = |sculpt|::mm_to_um(|core|::clamp_range(c.corner_r, 0.0, |math|::min_f64(c.width, c.height) * 0.35));
+                let b: [i32; 4] = cutout_bounds_um(wf, c);
+                match cr >= 200 && (b[1] -| b[0]) >(cr *| 2) && (b[3] -| b[2]) >(cr *| 2) {
+                    true -> {
+                        let iu0: u64 = find_tick(ut, b[0], 0u64);
+                        let iu0r: u64 = find_tick(ut, b[0] +| cr, 0u64);
+                        let iu1r: u64 = find_tick(ut, b[1] -| cr, 0u64);
+                        let iu1: u64 = find_tick(ut, b[1], 0u64);
+                        let iv0: u64 = find_tick(vt, b[2], 0u64);
+                        let iv0r: u64 = find_tick(vt, b[2] +| cr, 0u64);
+                        let iv1r: u64 = find_tick(vt, b[3] -| cr, 0u64);
+                        let iv1: u64 = find_tick(vt, b[3], 0u64);
+                        let ou_l: u64 = match iu0 == 0u64 {
+                            true -> gd.nu,
+                            false -> iu0 -| 1u64
+                        };
+                        let ov_b: u64 = match iv0 == 0u64 {
+                            true -> gd.nv,
+                            false -> iv0 -| 1u64
+                        };
+                        match iu0r == iu0 +| 1u64 && iv0r == iv0 +| 1u64 {
+                            true -> try_corner(cells, gd, iu0, iv0, iu0 +| 1u64, iv0 +| 1u64, ou_l, ov_b, CELL_CORNER_BL),
+                            false -> {}
+                        };
+                        match iu1 == iu1r +| 1u64 && iv0r == iv0 +| 1u64 && iu1r > 0u64 {
+                            true -> try_corner(cells, gd, iu1r, iv0, iu1r -| 1u64, iv0 +| 1u64, iu1r +| 1u64, ov_b, CELL_CORNER_BR),
+                            false -> {}
+                        };
+                        match iu1 == iu1r +| 1u64 && iv1 == iv1r +| 1u64 && iu1r > 0u64 && iv1r > 0u64 {
+                            true -> try_corner(cells, gd, iu1r, iv1r, iu1r -| 1u64, iv1r -| 1u64, iu1r +| 1u64, iv1r +| 1u64, CELL_CORNER_TR),
+                            false -> {}
+                        };
+                        match iu0r == iu0 +| 1u64 && iv1 == iv1r +| 1u64 && iv1r > 0u64 {
+                            true -> try_corner(cells, gd, iu0, iv1r, iu0 +| 1u64, iv1r -| 1u64, ou_l, iv1r +| 1u64, CELL_CORNER_TL),
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == cnt {
+            true -> {},
+            false -> apply_chamfers(wf, ut, vt, gd, cutouts, cnt, cells, i + 1u64)
+        }
+    }
+
+    machine get_gv(
+        wall: u32,
+        ut: @Ticks66,
+        vt: @Ticks66,
+        stride: u64,
+        iu: u64,
+        iv: u64,
+        w_um: i32,
+        vtab: @mutable [u32; 4356],
+        out: @mutable |mesh|::TriMesh
+    ) -> u32 {
+        let slot: u64 = iv *| stride +| iu;
+        let ok: bool8 = iu < ut.count && iv < vt.count && ut.count <= MAX_TICKS && vt.count <= MAX_TICKS && slot < MAX_GRID_VERTS;
+        let res: u32 = match !ok {
+            true -> 0u32,
+            false -> {
+                let cur: u32 = vtab[slot];
+                match cur > 0u32 {
+                    true -> cur -| 1u32,
+                    false -> {
+                        let idx: u32 = push_wall_vert(wall, ut.vals[iu], vt.vals[iv], w_um, out);
+                        vtab[slot] = idx +| 1u32;
+                        idx
+                    }
+                }
+            }
+        };
+        res
+    }
+
+    machine emit_cells(
+        wf: WallFrame,
+        ut: @Ticks66,
+        vt: @Ticks66,
+        gd: GridDim,
+        cells: @[u8; 4225],
+        v_lo: @mutable [u32; 4356],
+        v_hi: @mutable [u32; 4356],
+        out: @mutable |mesh|::TriMesh,
+        cell: u64
+    )
+        requires gd.nu > 0u64 && gd.nv > 0u64 && gd.total <= MAX_GRID_CELLS && cell <= gd.total
+        terminates by gd.total - cell
+    {
+        match cell < gd.total {
+            true -> {
+                let iu: u64 = cell % gd.nu;
+                let iv: u64 = cell / gd.nu;
+                let ck: u8 = cells[cell];
+                match ck != CELL_OPEN {
+                    true -> {
+                        let lo00: u32 = get_gv(wf.wall, ut, vt, gd.stride, iu, iv, wf.w_lo_um, v_lo, out);
+                        let lo10: u32 = get_gv(wf.wall, ut, vt, gd.stride, iu +| 1u64, iv, wf.w_lo_um, v_lo, out);
+                        let lo11: u32 = get_gv(wf.wall, ut, vt, gd.stride, iu +| 1u64, iv +| 1u64, wf.w_lo_um, v_lo, out);
+                        let lo01: u32 = get_gv(wf.wall, ut, vt, gd.stride, iu, iv +| 1u64, wf.w_lo_um, v_lo, out);
+                        let hi00: u32 = get_gv(wf.wall, ut, vt, gd.stride, iu, iv, wf.w_hi_um, v_hi, out);
+                        let hi10: u32 = get_gv(wf.wall, ut, vt, gd.stride, iu +| 1u64, iv, wf.w_hi_um, v_hi, out);
+                        let hi11: u32 = get_gv(wf.wall, ut, vt, gd.stride, iu +| 1u64, iv +| 1u64, wf.w_hi_um, v_hi, out);
+                        let hi01: u32 = get_gv(wf.wall, ut, vt, gd.stride, iu, iv +| 1u64, wf.w_hi_um, v_hi, out);
+                        match ck {
+                            0u8 -> {
+                                push_quad(out, hi00, hi10, hi11, hi01);
+                                push_quad(out, lo00, lo01, lo11, lo10);
+                            },
+                            2u8 -> {
+                                _ = |mesh|::push_tri(out, hi00, hi10, hi01);
+                                _ = |mesh|::push_tri(out, lo00, lo01, lo10);
+                                push_quad(out, lo10, lo01, hi01, hi10);
+                            },
+                            3u8 -> {
+                                _ = |mesh|::push_tri(out, hi00, hi10, hi11);
+                                _ = |mesh|::push_tri(out, lo00, lo11, lo10);
+                                push_quad(out, lo11, lo00, hi00, hi11);
+                            },
+                            4u8 -> {
+                                _ = |mesh|::push_tri(out, hi10, hi11, hi01);
+                                _ = |mesh|::push_tri(out, lo10, lo01, lo11);
+                                push_quad(out, lo01, lo10, hi10, hi01);
+                            },
+                            _ -> {
+                                _ = |mesh|::push_tri(out, hi00, hi11, hi01);
+                                _ = |mesh|::push_tri(out, lo00, lo01, lo11);
+                                push_quad(out, lo00, lo11, hi11, hi00);
+                            }
+                        };
+                        match fills_side(ck, 0u32) && (iu == 0u64 || !fills_side(cell_at(cells, gd, iu -| 1u64, iv), 1u32)) {
+                            true -> push_quad(out, lo01, lo00, hi00, hi01),
+                            false -> {}
+                        };
+                        match fills_side(ck, 1u32) && (iu +| 1u64 >= gd.nu || !fills_side(cell_at(cells, gd, iu +| 1u64, iv), 0u32)) {
+                            true -> push_quad(out, lo10, lo11, hi11, hi10),
+                            false -> {}
+                        };
+                        match fills_side(ck, 2u32) && (iv == 0u64 || !fills_side(cell_at(cells, gd, iu, iv -| 1u64), 3u32)) {
+                            true -> push_quad(out, lo00, lo10, hi10, hi00),
+                            false -> {}
+                        };
+                        match fills_side(ck, 3u32) && (iv +| 1u64 >= gd.nv || !fills_side(cell_at(cells, gd, iu, iv +| 1u64), 2u32)) {
+                            true -> push_quad(out, lo11, lo01, hi01, hi11),
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition cell == gd.total {
+            true -> {},
+            false -> emit_cells(wf, ut, vt, gd, cells, v_lo, v_hi, out, cell + 1u64)
+        }
+    }
+
+    machine emit_collars(
+        wf: WallFrame,
+        cutouts: @[PortCutout],
+        cnt: u64,
+        out: @mutable |mesh|::TriMesh,
+        i: u64
+    )
+        requires cnt <= cutouts.length && i <= cnt
+        terminates by cnt - i
+    {
+        match i < cnt {
+            true -> {
+                let c: PortCutout = cutouts[i];
+                let b: [i32; 4] = cutout_bounds_um(wf, c);
+                match c.recess_depth > 0.05 && b[1] > b[0] && b[3] > b[2] {
+                    true -> emit_bezel_collar(wf, @b, c.recess_depth, out),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == cnt {
+            true -> {},
+            false -> emit_collars(wf, cutouts, cnt, out, i + 1u64)
+        }
+    }
+}
+
+public machine build_punched_wall_spec(
+    spec: @ApertureSpec,
+    out_mesh: @mutable |mesh|::TriMesh
+) -> bool8 {
+    build_punched_wall($spec, @spec.cutouts[..], spec.cutout_count, out_mesh)
+}
+
+public machine cutout_tunnel_is_clear(
+    m: @|mesh|::TriMesh,
+    wall: u32,
+    cutout: PortCutout,
+    margin_mm: f64
+) -> bool8 {
+    let r: ApertureRect = cutout_rect(cutout);
+    let m_um: i32 = |sculpt|::mm_to_um(|math|::max_f64(margin_mm, 0.05));
+    let u0: i32 = |sculpt|::mm_to_um(r.u0) +| m_um;
+    let u1: i32 = |sculpt|::mm_to_um(r.u1) -| m_um;
+    let v0: i32 = |sculpt|::mm_to_um(r.v0) +| m_um;
+    let v1: i32 = |sculpt|::mm_to_um(r.v1) -| m_um;
+    let ok: bool8 = !m.overflow && m.vcount <= |mesh|::MAX_MESH_VERTS && u1 > u0 && v1 > v0;
+    transition !ok {
+        true -> false,
+        false -> scan_v(m, wall, u0, u1, v0, v1, m.vcount as u64, 0u64)
+    }
+
+    machine scan_v(
+        m: @|mesh|::TriMesh,
+        wall: u32,
+        u0: i32,
+        u1: i32,
+        v0: i32,
+        v1: i32,
+        vc: u64,
+        i: u64
+    ) -> bool8
+        requires vc <= 512u64 && i <= vc
+        terminates by vc - i
+    {
+        let hit: bool8 = match i < vc {
+            true -> {
+                let p: |mesh|::Vec3Um = m.verts[i];
+                let uv: [i32; 2] = match wall {
+                    2u32 -> [p.y, p.z],
+                    3u32 -> [p.y, p.z],
+                    4u32 -> [p.z, p.x],
+                    5u32 -> [p.z, p.x],
+                    _ -> [p.x, p.y]
+                };
+                uv[0] > u0 && uv[0] < u1 && uv[1] > v0 && uv[1] < v1
+            },
+            false -> false
+        };
+        transition {
+            hit -> false,
+            i == vc -> true,
+            _ -> scan_v(m, wall, u0, u1, v0, v1, vc, i + 1u64)
+        }
+    }
+}
+
+// ============================================================================
+// 2. Hard Mechanical Connector-to-Aperture Verifier
+// ============================================================================
+
+public machine verify_connector_apertures(
+    wall_spec: @ApertureSpec,
+    connectors: @[BoardConnector],
+    conn_count: u32,
+    cutouts: @[PortCutout],
+    cutout_count: u32,
+    min_clearance_mm: f64
+) -> ApertureCheckReport {
+    let n_conn: u64 = conn_count as u64;
+    let n_cut: u64 = cutout_count as u64;
+    let ok_in: bool8 = n_conn <= connectors.length && n_cut <= cutouts.length && wall_spec.u1 > wall_spec.u0 && wall_spec.v1 > wall_spec.v0 && min_clearance_mm >= 0.0;
+    mutable rep: ApertureCheckReport = ApertureCheckReport { min_observed_clearance_mm: 999999.0, .. };
+    match ok_in {
+        true -> {
+            scan_cutouts(wall_spec, cutouts, n_cut, @mutable rep, 0u64);
+            check_conns(connectors, n_conn, cutouts, n_cut, min_clearance_mm, @mutable rep, 0u64);
+            match rep.matched_count == 0u32 {
+                true -> {
+                    rep.min_observed_clearance_mm = 0.0;
+                },
+                false -> {}
+            };
+            rep.passed = rep.missing_count == 0u32 && rep.misaligned_count == 0u32 && rep.clearance_fail_count == 0u32 && rep.overlap_count == 0u32
+                && rep.oob_count == 0u32 && (rep.matched_count as u64) == n_conn;
+        },
+        false -> {
+            rep.min_observed_clearance_mm = 0.0;
+        }
+    };
+    rep
+
+    machine scan_ov_j(
+        a: PortCutout,
+        ra: ApertureRect,
+        cutouts: @[PortCutout],
+        n_cut: u64,
+        rep: @mutable ApertureCheckReport,
+        j: u64
+    )
+        requires n_cut <= cutouts.length && j <= n_cut
+        terminates by n_cut - j
+    {
+        match j < n_cut {
+            true -> {
+                let b: PortCutout = cutouts[j];
+                let rb: ApertureRect = cutout_rect(b);
+                let ov: bool8 = a.wall == b.wall && ra.u0 < rb.u1 - 0.001 && rb.u0 < ra.u1 - 0.001 && ra.v0 < rb.v1 - 0.001 && rb.v0 < ra.v1 - 0.001;
+                rep.overlap_count = rep.overlap_count +| (
+                    match ov {
+                        true -> 1u32,
+                        false -> 0u32
+                    }
+                );
+            },
+            false -> {}
+        };
+        transition j == n_cut {
+            true -> {},
+            false -> scan_ov_j(a, ra, cutouts, n_cut, rep, j + 1u64)
+        }
+    }
+
+    machine scan_cutouts(
+        ws: @ApertureSpec,
+        cutouts: @[PortCutout],
+        n_cut: u64,
+        rep: @mutable ApertureCheckReport,
+        i: u64
+    )
+        requires n_cut <= cutouts.length && i <= n_cut
+        terminates by n_cut - i
+    {
+        match i < n_cut {
+            true -> {
+                let c: PortCutout = cutouts[i];
+                let r: ApertureRect = cutout_rect(c);
+                let oob: bool8 = c.width <= 0.0 || c.height <= 0.0 || r.u0 < ws.u0 + 0.001 || r.u1 > ws.u1 - 0.001 || r.v0 < ws.v0 + 0.001 || r.v1 > ws.v1 - 0.001;
+                rep.oob_count = rep.oob_count +| (
+                    match oob {
+                        true -> 1u32,
+                        false -> 0u32
+                    }
+                );
+                scan_ov_j(c, r, cutouts, n_cut, rep, i + 1u64);
+            },
+            false -> {}
+        };
+        transition i == n_cut {
+            true -> {},
+            false -> scan_cutouts(ws, cutouts, n_cut, rep, i + 1u64)
+        }
+    }
+
+    machine find_best(
+        conn: BoardConnector,
+        cutouts: @[PortCutout],
+        n_cut: u64,
+        j: u64,
+        best: MatchRes
+    ) -> MatchRes
+        requires n_cut <= cutouts.length && j <= n_cut
+        terminates by n_cut - j
+    {
+        let next: MatchRes = match j < n_cut {
+            true -> {
+                let cut: PortCutout = cutouts[j];
+                let du: f64 = |core|::abs_f64(conn.u_center - cut.u_center);
+                let dv: f64 = |core|::abs_f64(conn.v_center - cut.v_center);
+                let err: f64 = |math|::sqrt_f64(du * du + dv * dv);
+                let kind_ok: bool8 = conn.kind == PORT_GENERIC || cut.kind == PORT_GENERIC || cut.kind == conn.kind;
+                let cand: bool8 = cut.wall == conn.wall && kind_ok && du <= (conn.width + cut.width) * 0.5 + 2.0 && dv <= (conn.height + cut.height) * 0.5 + 2.0;
+                match cand && (!best.found || err < best.err_mm) {
+                    true -> MatchRes { found: true, idx: j, err_mm: err },
+                    false -> best
+                }
+            },
+            false -> best
+        };
+        transition j == n_cut {
+            true -> best,
+            false -> find_best(conn, cutouts, n_cut, j + 1u64, next)
+        }
+    }
+
+    machine check_conns(
+        connectors: @[BoardConnector],
+        n_conn: u64,
+        cutouts: @[PortCutout],
+        n_cut: u64,
+        min_cl: f64,
+        rep: @mutable ApertureCheckReport,
+        i: u64
+    )
+        requires n_conn <= connectors.length && n_cut <= cutouts.length && i <= n_conn
+        terminates by n_conn - i
+    {
+        match i < n_conn {
+            true -> {
+                let c: BoardConnector = connectors[i];
+                let m: MatchRes = find_best(c, cutouts, n_cut, 0u64, MatchRes { found: false, idx: 0u64, err_mm: 999999.0 });
+                match !m.found || m.idx >= n_cut {
+                    true -> {
+                        rep.missing_count = rep.missing_count +| 1u32;
+                    },
+                    false -> {
+                        let rc: ApertureRect = cutout_rect(cutouts[m.idx]);
+                        let cl_u: f64 = |math|::min_f64((c.u_center - c.width * 0.5) - rc.u0, rc.u1 - (c.u_center + c.width * 0.5));
+                        let cl_v: f64 = |math|::min_f64((c.v_center - c.height * 0.5) - rc.v0, rc.v1 - (c.v_center + c.height * 0.5));
+                        let smin: f64 = |math|::min_f64(cl_u, cl_v);
+                        rep.matched_count = rep.matched_count +| 1u32;
+                        rep.worst_center_err_mm = |math|::max_f64(rep.worst_center_err_mm, m.err_mm);
+                        rep.min_observed_clearance_mm = |math|::min_f64(rep.min_observed_clearance_mm, smin);
+                        rep.misaligned_count = rep.misaligned_count +| (
+                            match m.err_mm > MAX_CENTER_ALIGN_MM + 0.0001 {
+                                true -> 1u32,
+                                false -> 0u32
+                            }
+                        );
+                        rep.clearance_fail_count = rep.clearance_fail_count +| (
+                            match smin < min_cl - 0.0001 {
+                                true -> 1u32,
+                                false -> 0u32
+                            }
+                        );
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition i == n_conn {
+            true -> {},
+            false -> check_conns(connectors, n_conn, cutouts, n_cut, min_cl, rep, i + 1u64)
+        }
+    }
+}
