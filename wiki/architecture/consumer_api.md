@@ -12,11 +12,12 @@ Every core Fabrica library package is pure Omega with **zero heap allocation**, 
 
 | Package (`build.omg` name) | Path | Primary Entry Points | Responsibilities | `wasm32_freestanding` & `reaches none` |
 | :--- | :--- | :--- | :--- | :--- |
-| `geometry` | `source/geometry/` | `profiles.omg`, `loft.omg`, `hinge.omg`, `normals.omg`, `dfm_print.omg`, `sketch.omg`, `solid.omg`, `fit.omg`, `turning.omg`, `structural.omg`, `statics.omg` | Cubic Bézier 2D contours, multi-cutout lofted shells, barrel-hinge knuckles, crease-aware normals, FDM/SLA print DFM, DIN 8996 concert piano keys, structural steel box tubes, CNC trunnion yokes, brass pedals, and 3D CoG/anti-tipping statics. | Yes (`reaches none`, zero alloc) |
+| `geometry` | `source/geometry/` | `sculpt.omg`, `aperture.omg`, `profiles.omg`, `loft.omg`, `hinge.omg`, `normals.omg`, `dfm_print.omg`, `sketch.omg`, `solid.omg`, `fit.omg`, `turning.omg`, `structural.omg`, `statics.omg` | Multi-station sculpted lofts, true 12-edge/8-corner 3D filleted slabs, contoured piano keys, parting seams, cooling louvers, watertight connector-punched shell walls + aperture clearance verifier, cubic Bézier 2D contours, barrel-hinge knuckles, crease-aware normals, FDM/SLA print DFM, DIN 8996 keys, structural steel/trunnions, and 3D CoG/anti-tipping statics. | Yes (`reaches none`, zero alloc) |
+| `fabrica_design` | `source/design/` | `device_audit.omg`, `assembly.omg`, `constraints.omg`, `socket.omg` | Unified 7-gate hardware release audit (`netlist_bind`, DRC, connectivity, cross-board interconnect, 3D PCBA parity, connector↔shell aperture clearance, FDM/SLA DFM) plus mechanical mate/socket clearance checks. | Yes (`reaches none`, zero alloc) |
 | `fabrica_manufacturing` | `source/manufacturing/` | `plate_3mf.omg`, `three_mf.omg`, `stl.omg`, `obj.omg`, `fab_pack.omg`, `zip32.omg`, `crc32.omg` | Multi-part auto-nested `.3mf` build plates, IEEE-754 binary `.stl` (+ `verify_binary_stl`), Wavefront `.obj`, and 11-file (2L) / 13-file (4L) JLCPCB/PCBWay `gerbers.zip` streaming packager. | Yes (`reaches none`, zero alloc) |
-| `fabrica_pcb` | `source/pcb/` | `board.omg`, `packages.omg`, `router.omg`, `interconnect.omg`, `drc.omg`, `connectivity.omg`, `gerber.omg`, `gerber_verify.omg`, `kicad.omg`, `silk_font.omg`, `layouts.omg`, `concert_boards.omg` | 2-layer & 4-layer PCB model (`In1.Cu`/`In2.Cu` `CopperZone` planes), 26 JEDEC/IPC-7351 packages, MST + Lee auto-router, cross-board connector verifier, DRC, connectivity, Gerber X2 / Excellon emitter + self-verifier, KiCad 8 codec, handheld & concert reference PCBs. | Yes (`reaches none`, zero alloc) |
+| `fabrica_pcb` | `source/pcb/` | `netlist_bind.omg`, `board.omg`, `packages.omg`, `router.omg`, `interconnect.omg`, `drc.omg`, `connectivity.omg`, `gerber.omg`, `gerber_verify.omg`, `kicad.omg`, `silk_font.omg`, `layouts.omg`, `concert_boards.omg` | `.fab` / `circuit::Circuit` → `pcb::Board` netlist compiler & 6-category verifier, 2L/4L PCB model (`In1.Cu`/`In2.Cu` `CopperZone` planes), 26 JEDEC/IPC-7351 packages, MST + Lee auto-router, cross-board connector verifier, DRC, connectivity, Gerber X2 / Excellon emitter + self-verifier, KiCad 8 codec, handheld & concert reference PCBs. | Yes (`reaches none`, zero alloc) |
 | `electrical` | `source/electrical/` | `power_tree.omg`, `concert_power.omg`, `dc_solver.omg`, `network.omg`, `contacts.omg` | Multi-rail DC/DC & LDO power tree solver (`SRC_AA_2X`/`4X`, `SRC_LIION_1S`, `SRC_USB_5V`, `SRC_STUDIO_24V`; `TOPO_BUCK`/`BOOST`/`INVERTING`/`LDO`/`LED_DRIVER`) with junction thermal estimation ($T_j$), runtime, brownout flags, and 6-rail isolated studio/OLED power model. | Yes (`reaches none`, zero alloc) |
-| `fabrica_rendering` | `source/rendering/` | `mesh_packet.omg`, `kinematics.omg`, `mesh_scene.omg`, `mesh_render.omg`, `pcb_texture.omg`, `primitives.omg`, `math3d.omg` | Binary GPU PBR contract (`MeshVertex` 40 B, `PartMatrix[128]` 10,240 B, `MeshUniforms` 320 B), depth-8 cycle-safe 128-part parent-child `mat4` kinematics, CPU depth-buffered PBR + ray-mesh picker, `MAT_WOOD_SATIN` procedural wood grain, live RGBA8 3D PCB baker. | Yes (`reaches none`, zero alloc) |
+| `fabrica_rendering` | `source/rendering/` | `pcba_mesh.omg`, `parts_3d.omg`, `parts_connectors_3d.omg`, `mesh_packet.omg`, `kinematics.omg`, `mesh_scene.omg`, `mesh_render.omg`, `pcb_texture.omg`, `primitives.omg`, `math3d.omg` | Procedural `pcb::Board` → 3D populated PCBA generator (`emit_pcba_from_board`), standardized 3D IC/passive/connector parts library (QFP/BGA/DIP/SOIC, electrolytics, TO-220 heatsinks, Neutrik XLR, 1/4" & 3.5 mm TRS, MIDI DIN5, USB-B/C, HDMI, DP, TOSLINK, IEC C14 + mains rocker, RCA, Multi-Out, 7-pin Nintendo ports, DC barrel, cart slots), binary GPU PBR contract (`MeshVertex` 40 B w/ crevice AO bits `24..31`, `PartMatrix[128]` 10,240 B, `MeshUniforms` 320 B, `480×270` 16:9 display support), 128-part `mat4` kinematics, micro-grain ABS / brushed metal / satin wood / anti-glare OLED shaders, live RGBA8 3D PCB baker. | Yes (`reaches none`, zero alloc) |
 | `fabrica_rendering_gpu` | `source/rendering/gpu/` | `mesh_pass.omg`, `mesh_shader.omg` | Native Metal 2-pass renderer over `CathedralOS/Gpu`: Pass 1 `1024×1024` shadow map (`render_shadow_pass`, `PartMatrix[128]`), Pass 2 `4× MSAA` Retina resolve, scale-adaptive PCF 3×3 contact shadows, Display Optics (`IPS`/`AGB`/`DMG`/`OLED`), 2D UI overlay. | Native macOS Metal (`ForeignCodeExecution`) |
 | `fabrica_headless` | `source/platform/headless/` | `studio_cli.omg`, `commands.omg`, `devices.omg`, `json.omg`, `png.omg`, `report.omg`, `snapshot.omg`, `verify_outputs.omg` | Library helpers (`png.omg`, `json.omg`, `report.omg`, `snapshot.omg` are `reaches none`) + standalone `fabrica-headless` CLI binary (`studio_build.omg`) for CI inspection, DFM, auto-routing, interconnect, STL/OBJ, PCB textures, and fab-pack verification. | Library: Yes (`reaches none`); CLI binary: Native host |
 | `fabrica_inspector` | `source/distribution/desktop/` | `chrome.omg`, `pcb_view.omg`, `cart_bus_view.omg`, `fit_view.omg`, `trace_view.omg`, `wasm.html.in`, `studio_host.omg` | Reusable workbench UI chrome, 2D PCB viewer, cartridge bus inspector, turning/clamshell fit view, logic waveform analyzer, desktop Metal host scaffold (`studio_host.omg`), and zero-dependency WebGPU / WebGL 2 / Canvas browser template (`wasm.html.in`). | UI views: Yes (`reaches none`); `studio_host.omg`: Native host |
@@ -35,7 +36,7 @@ All binary structs in `{fabrica_rendering}/mesh_packet.omg` are naturally 4-byte
 | `12..23` | `3..5` | `nx, ny, nz` | `3 × f32` | Unit surface normal. |
 | `24..31` | `6..7` | `u, v` | `2 × f32` | Texture coordinates (`[0, 1]`, top-left `(0, 0)` for LCD & PCB textures). |
 | `32..35` | `8` | `color_rgba` | `u32` | Little-endian RGBA8 (`R \| G<<8 \| B<<16 \| A<<24`); for opaque meshes `A` carries baked vertex AO. |
-| `36..39` | `9` | `meta` | `u32` | Packed `part_id:8 \| (mat_flags:16 << 8) \| (group_id:8 << 24)`. |
+| `36..39` | `9` | `meta` | `u32` | Packed `part_id:8 \| (mat_flags:16 << 8) \| (ao_or_group:8 << 24)`. Values `0..15` decode to `ao = 1.0` (backward-compatible with legacy `group_id`); values `16..255` (written by `meta_with_ao` / `mesh_scene::apply_box_crevice_ao`) decode to per-vertex crevice ambient occlusion `ao = byte / 255.0` across Metal, WebGPU, WebGL 2, and CPU. |
 
 Material flags (`{fabrica_rendering}/primitives.omg`): `MAT_MATTE / MAT_WOOD_SATIN (1)`, `MAT_METAL (2)`, `MAT_PCB_MASK (4)`, `MAT_COPPER (8)`, `MAT_GLASS (16)`, `MAT_EMISSIVE (32)`, `MAT_SCREEN (64)`, `MAT_CUTAWAY (128)`, `MAT_XRAY (256)`, `MAT_ABS_PLASTIC (512)`, `MAT_GLACIER_SHELL (1024)`, `MAT_RUBBER (2048)`, `MAT_GOLD_ENIG (4096)`, `MAT_EPOXY_IC (8192)`, `MAT_BRUSHED_METAL (16384)`, `MAT_PCB_TEXTURED (32768)`. When `MAT_WOOD_SATIN (1u32)` is set without metal/glass/ABS/PCB/IC/rubber bits, Metal, WebGPU, WebGL 2, and CPU shaders evaluate 3D world-space procedural satin wood grain (roughness `0.42`) with a soft clearcoat specular lobe.
 
@@ -250,6 +251,38 @@ build/fabrica-headless interconnect-check
 build/fabrica-headless stl flashlight build/headless_out/flashlight.stl
 build/fabrica-headless pcb-tex ags_sp build/headless_out/ags_sp_pcb_tex.png
 build/fabrica-headless fab-pack ags_sp build/headless_out/ags_sp_gerbers.zip
+```
+
+### Recipe 6: Single-Source-of-Truth Pipeline (`.fab` → `pcb::Board` → 3D PCBA → Punched Shell → 7-Gate Audit)
+
+New and updated consumer hardware twins should **never** hand-stack placeholder boxes for ICs/connectors or invent unbacked PCB nets. Always wire the full pipeline:
+
+```omega
+use {fabrica_pcb}/netlist_bind.omg as nb;
+use {geometry}/sculpt.omg as sc;
+use {geometry}/aperture.omg as ap;
+use {fabrica_rendering}/pcba_mesh.omg as pcba;
+use {fabrica_rendering}/mesh_scene.omg as ms;
+use {fabrica_design}/device_audit.omg as audit;
+
+// 1. Bind & verify pcb::Board strictly against its .fab / SchematicSpec (0 missing ICs/pins, 0 phantom nets).
+let nb_rep: |nb|::NetlistBindReport = |nb|::verify_board_against_spec(@board, @spec);
+
+// 2. Procedurally emit FR-4 textured substrate + EVERY footprint (QFP/BGA/DIP, electrolytics, heatsinks,
+//    XLR/TRS/MIDI/USB/HDMI/IEC/RCA/Multi-Out/7-pin/cart slots) directly from pcb::Board!
+mutable pcba_rep: |pcba|::PcbaEmitReport = |pcba|::empty_emit_report();
+|pcba|::emit_pcba_from_board(@mutable scene, @mutable verts[..], @mutable idx[..], @board, place, @mutable pcba_rep);
+
+// 3. Build sculpted industrial shells (sculpt::loft_multi_station / add_filleted_slab / add_louver_bank),
+//    punch real watertight port tunnels from board-edge connector coordinates (aperture::build_punched_wall),
+//    and bake crevice AO along seams/keybeds (ms::apply_box_crevice_ao).
+let wall_ok: bool8 = |ap|::build_punched_wall(wall, @cutouts[..], cutout_count, @mutable wall_mesh);
+let ap_rep: |ap|::ApertureCheckReport = |ap|::verify_connector_apertures(@conns[..], conn_count, @cutouts[..], cutout_count, 0.4);
+|ms|::apply_box_crevice_ao(@mutable scene, @mutable verts[..], v_start, v_end, y_floor, 1.8, 128u32);
+
+// 4. Enforce all 7 release gates (netlist, DRC, connectivity, interconnect, 3D PCBA parity, apertures, DFM).
+let dev_rep: |audit|::DeviceAuditReport = |audit|::run_linked_device_audit(@board_a, @board_b, @link, @spec, @bodies[..], body_n, @edge_conns[..], edge_n, @apertures[..], ap_n, @shell_verts[..], sv_n, @shell_idx[..], si_n);
+// Gate: |audit|::device_audit_passed(@dev_rep) == true
 ```
 
 ---
