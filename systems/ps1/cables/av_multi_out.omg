@@ -1,0 +1,569 @@
+// Literal 12-Pin Sony PlayStation AV Multi-Out Connector (CN501),
+// Analog RGB + Stereo Audio DAC Cable Model, and External Capture Device.
+//
+// Authentic Sony 12-Pin AV Multi-Out Pinout:
+//   Pin  1: Audio GND
+//   Pin  2: Audio Right (analog DAC level from CXD2925Q SPU)
+//   Pin  3: Video GND
+//   Pin  4: Audio Left  (analog DAC level from CXD2925Q SPU)
+//   Pin  5: Y / S-Video Luminance (reference GND for RGB cables)
+//   Pin  6: Composite Video (CVBS)
+//   Pin  7: RGB Red   (0..700 mV analog from CXD8561BQ GPU DAC)
+//   Pin  8: RGB Green (0..700 mV analog from CXD8561BQ GPU DAC)
+//   Pin  9: RGB Blue  (0..700 mV analog from CXD8561BQ GPU DAC)
+//   Pin 10: +5V Rail  (sourced from PU-8 PSU via fuse PS604)
+//   Pin 11: C-Sync    (Composite Sync from GPU timing generator)
+//   Pin 12: C / S-Video Chrominance
+//
+// The `ExternalCaptureDevice` ONLY observes electrical voltages on the 12 cable
+// pins. Unplugging the cable drops all pins to open-circuit zero and loses sync
+// lock cleanly while the PlayStation 1 motherboard continues executing.
+
+use board/power_rails.omg as power;
+use silicon/gpu.omg;
+use silicon/spu.omg;
+
+public const AV_MULTI_OUT_PIN_COUNT: u32 = 12u32;
+public const RGB_FULL_SCALE_MV: u32 = 700u32;
+
+public data CableContactState [copy] {
+    case Seated;
+    case LooseContact;
+    case Unplugged;
+}
+
+public data AvMultiOutPins [copy] {
+    pin1_audio_gnd_mv: u32;
+    pin2_audio_right_pcm: i16;
+    pin3_video_gnd_mv: u32;
+    pin4_audio_left_pcm: i16;
+    pin5_luma_y_mv: u32;
+    pin6_composite_cvbs_mv: u32;
+    pin7_rgb_red_mv: u32;
+    pin8_rgb_green_mv: u32;
+    pin9_rgb_blue_mv: u32;
+    pin10_vcc_5v_mv: u32;
+    pin11_csync_active: bool8;
+    pin12_chroma_c_mv: u32;
+}
+
+public data AvMultiOutCable [copy] {
+    contact_state: CableContactState;
+    last_pins: AvMultiOutPins;
+}
+
+public data ExternalCaptureDevice [copy] {
+    capture_width: u32;
+    capture_height: u32;
+    sync_locked: bool8;
+    vcc_5v_detected: bool8;
+    frames_captured: u64;
+    no_signal_frames: u64;
+    non_black_pixels: u64;
+    audio_samples_captured: u64;
+    peak_audio_abs: u32;
+}
+
+public machine zero_av_pins(
+) -> AvMultiOutPins
+    reaches none
+{
+    AvMultiOutPins {
+        pin1_audio_gnd_mv: 0u32,
+        pin2_audio_right_pcm: 0i16,
+        pin3_video_gnd_mv: 0u32,
+        pin4_audio_left_pcm: 0i16,
+        pin5_luma_y_mv: 0u32,
+        pin6_composite_cvbs_mv: 0u32,
+        pin7_rgb_red_mv: 0u32,
+        pin8_rgb_green_mv: 0u32,
+        pin9_rgb_blue_mv: 0u32,
+        pin10_vcc_5v_mv: 0u32,
+        pin11_csync_active: false,
+        pin12_chroma_c_mv: 0u32
+    }
+}
+
+public machine create_av_cable(
+    initial_contact: CableContactState
+) -> AvMultiOutCable
+    reaches none
+{
+    AvMultiOutCable { contact_state: initial_contact, last_pins: zero_av_pins() }
+}
+
+public machine create_external_capture_device(
+    width: u32,
+    height: u32
+) -> ExternalCaptureDevice
+    reaches none
+{
+    ExternalCaptureDevice {
+        capture_width: width,
+        capture_height: height,
+        sync_locked: false,
+        vcc_5v_detected: false,
+        frames_captured: 0u64,
+        no_signal_frames: 0u64,
+        non_black_pixels: 0u64,
+        audio_samples_captured: 0u64,
+        peak_audio_abs: 0u32
+    }
+}
+
+// Convert 5-bit BGR555 channel (0..31) to analog 0..700 mV DAC voltage.
+machine channel5_to_mv(
+    channel5: u32
+) -> u32
+    reaches none
+{
+    ((channel5 & 0x1Fu32) *% RGB_FULL_SCALE_MV) / 31u32
+}
+
+// Digitize analog 0..700 mV RGB pin voltage back to 8-bit RGB888 sample at the capture ADC.
+machine mv_to_rgb8(
+    voltage_mv: u32
+) -> u8
+    reaches none
+{
+    let clamped: u32 = match voltage_mv > RGB_FULL_SCALE_MV {
+        true -> RGB_FULL_SCALE_MV,
+        false -> voltage_mv
+    };
+    ((clamped *% 255u32) / RGB_FULL_SCALE_MV) as u8
+}
+
+// Drive the 12 pins of CN501 for a single pixel position + audio sample,
+// filtered physically by the cable contact state and PU-8 power rails.
+public machine sample_av_multi_out_pins(
+    cable: @mutable AvMultiOutCable,
+    rails: @|power|::Pu8PowerRails,
+    gpu_state: @|gpu|::GpuState,
+    vram: @[u16],
+    audio_sample: |spu|::StereoSample,
+    pixel_x: u32,
+    pixel_y: u32
+) -> AvMultiOutPins
+    reaches none
+{
+    transition cable.contact_state {
+        CableContactState::Unplugged -> emit_open_circuit(cable),
+        CableContactState::LooseContact -> emit_loose_contact(cable, rails, gpu_state, vram, audio_sample, pixel_x, pixel_y),
+        CableContactState::Seated -> emit_seated_pins(cable, rails, gpu_state, vram, audio_sample, pixel_x, pixel_y)
+    }
+
+    machine emit_open_circuit(
+        cable: @mutable AvMultiOutCable
+    ) -> AvMultiOutPins
+        reaches none
+    {
+        let open_pins: AvMultiOutPins = zero_av_pins();
+        cable.last_pins = open_pins;
+        open_pins
+    }
+
+    machine emit_loose_contact(
+        cable: @mutable AvMultiOutCable,
+        rails: @|power|::Pu8PowerRails,
+        gpu_state: @|gpu|::GpuState,
+        vram: @[u16],
+        audio_sample: |spu|::StereoSample,
+        pixel_x: u32,
+        pixel_y: u32
+    ) -> AvMultiOutPins
+        reaches none
+    {
+        // Loose contact attenuates RGB by half and drops C-Sync intermittently.
+        let full: AvMultiOutPins = compute_console_dac_pins(rails, gpu_state, vram, audio_sample, pixel_x, pixel_y);
+        let degraded: AvMultiOutPins = AvMultiOutPins {
+            pin1_audio_gnd_mv: 0u32,
+            pin2_audio_right_pcm: (full.pin2_audio_right_pcm as i32 / 2i32) as i16,
+            pin3_video_gnd_mv: 0u32,
+            pin4_audio_left_pcm: (full.pin4_audio_left_pcm as i32 / 2i32) as i16,
+            pin5_luma_y_mv: full.pin5_luma_y_mv / 2u32,
+            pin6_composite_cvbs_mv: full.pin6_composite_cvbs_mv / 2u32,
+            pin7_rgb_red_mv: full.pin7_rgb_red_mv / 2u32,
+            pin8_rgb_green_mv: full.pin8_rgb_green_mv / 2u32,
+            pin9_rgb_blue_mv: full.pin9_rgb_blue_mv / 2u32,
+            pin10_vcc_5v_mv: full.pin10_vcc_5v_mv,
+            pin11_csync_active: false,
+            pin12_chroma_c_mv: 0u32
+        };
+        cable.last_pins = degraded;
+        degraded
+    }
+
+    machine emit_seated_pins(
+        cable: @mutable AvMultiOutCable,
+        rails: @|power|::Pu8PowerRails,
+        gpu_state: @|gpu|::GpuState,
+        vram: @[u16],
+        audio_sample: |spu|::StereoSample,
+        pixel_x: u32,
+        pixel_y: u32
+    ) -> AvMultiOutPins
+        reaches none
+    {
+        let seated: AvMultiOutPins = compute_console_dac_pins(rails, gpu_state, vram, audio_sample, pixel_x, pixel_y);
+        cable.last_pins = seated;
+        seated
+    }
+
+    machine compute_console_dac_pins(
+        rails: @|power|::Pu8PowerRails,
+        gpu_state: @|gpu|::GpuState,
+        vram: @[u16],
+        audio_sample: |spu|::StereoSample,
+        pixel_x: u32,
+        pixel_y: u32
+    ) -> AvMultiOutPins
+        reaches none
+    {
+        let video_active: bool8 = rails.silicon_power_good && rails.av_5v_power_good && !gpu_state.display_disabled;
+        let bgr555: u16 = match video_active {
+            true -> |gpu|::vram_read_pixel(gpu_state, vram, gpu_state.display_vram_x +% pixel_x, gpu_state.display_vram_y +% pixel_y),
+            false -> 0u16
+        };
+        let r_mv: u32 = channel5_to_mv((bgr555 as u32) & 0x1Fu32);
+        let g_mv: u32 = channel5_to_mv(((bgr555 as u32) >>% 5u32) & 0x1Fu32);
+        let b_mv: u32 = channel5_to_mv(((bgr555 as u32) >>% 10u32) & 0x1Fu32);
+        let luma_mv: u32 = ((r_mv *% 30u32) +% (g_mv *% 59u32) +% (b_mv *% 11u32)) / 100u32;
+        let audio_ok: bool8 = rails.silicon_power_good && rails.av_5v_power_good;
+        let audio_l: i16 = match audio_ok {
+            true -> audio_sample.left,
+            false -> 0i16
+        };
+        let audio_r: i16 = match audio_ok {
+            true -> audio_sample.right,
+            false -> 0i16
+        };
+        AvMultiOutPins {
+            pin1_audio_gnd_mv: 0u32,
+            pin2_audio_right_pcm: audio_r,
+            pin3_video_gnd_mv: 0u32,
+            pin4_audio_left_pcm: audio_l,
+            pin5_luma_y_mv: luma_mv,
+            pin6_composite_cvbs_mv: luma_mv,
+            pin7_rgb_red_mv: r_mv,
+            pin8_rgb_green_mv: g_mv,
+            pin9_rgb_blue_mv: b_mv,
+            pin10_vcc_5v_mv: rails.av_io_5v_rail_mv,
+            pin11_csync_active: video_active,
+            pin12_chroma_c_mv: (r_mv +% b_mv) / 2u32
+        }
+    }
+}
+
+machine abs_i16_to_u32(
+    sample: i16
+) -> u32
+    reaches none
+{
+    let wide: i32 = sample as i32;
+    transition wide < 0i32 {
+        true -> (0i32 -% wide) as u32,
+        false -> wide as u32
+    }
+}
+
+// Capture a complete NTSC 240p RGB888 frame + stereo PCM audio burst exclusively
+// through the 12-pin Sony AV Multi-Out cable.
+public machine capture_av_frame_and_audio(
+    capture: @mutable ExternalCaptureDevice,
+    cable: @mutable AvMultiOutCable,
+    rails: @|power|::Pu8PowerRails,
+    gpu_state: @|gpu|::GpuState,
+    spu_state: @mutable |spu|::SpuState,
+    vram: @[u16],
+    rgb888_out: @mutable [u8],
+    audio_pcm_out: @mutable [i16],
+    audio_frame_count: u32
+)
+    reaches none
+{
+    // Probe pin 10 (+5V) and pin 11 (C-Sync) first to determine external sync lock.
+    let probe_audio: |spu|::StereoSample = spu_state.last_sample;
+    let probe_pins: AvMultiOutPins = sample_av_multi_out_pins(cable, rails, gpu_state, vram, probe_audio, 0u32, 0u32);
+    capture.vcc_5v_detected = probe_pins.pin10_vcc_5v_mv >= |power|::MIN_DIGITAL_5V_MV;
+    capture.sync_locked = capture.vcc_5v_detected && probe_pins.pin11_csync_active;
+
+    // Capture stereo audio samples off Pins 4 (Left) and 2 (Right).
+    capture.peak_audio_abs = 0u32;
+    capture_audio_loop(capture, cable, rails, gpu_state, spu_state, vram, audio_pcm_out, 0u32, audio_frame_count);
+
+    // Scan out RGB888 frame off Pins 7 (R), 8 (G), 9 (B).
+    capture.non_black_pixels = 0u64;
+    transition capture.sync_locked {
+        false -> handle_no_signal(capture, rgb888_out),
+        true -> scan_synced_frame(capture, cable, rails, gpu_state, spu_state.last_sample, vram, rgb888_out)
+    }
+
+    machine capture_audio_loop(
+        capture: @mutable ExternalCaptureDevice,
+        cable: @mutable AvMultiOutCable,
+        rails: @|power|::Pu8PowerRails,
+        gpu_state: @|gpu|::GpuState,
+        spu_state: @mutable |spu|::SpuState,
+        vram: @[u16],
+        audio_pcm_out: @mutable [i16],
+        sample_index: u32,
+        total_samples: u32
+    )
+        requires sample_index <= total_samples
+        terminates by total_samples - sample_index
+        reaches none
+    {
+        transition sample_index == total_samples {
+            true -> {},
+            false -> capture_one_audio_frame(capture, cable, rails, gpu_state, spu_state, vram, audio_pcm_out, sample_index, total_samples)
+        }
+    }
+
+    machine capture_one_audio_frame(
+        capture: @mutable ExternalCaptureDevice,
+        cable: @mutable AvMultiOutCable,
+        rails: @|power|::Pu8PowerRails,
+        gpu_state: @|gpu|::GpuState,
+        spu_state: @mutable |spu|::SpuState,
+        vram: @[u16],
+        audio_pcm_out: @mutable [i16],
+        sample_index: u32,
+        total_samples: u32
+    )
+        requires sample_index < total_samples
+        terminates by total_samples - sample_index
+        reaches none
+    {
+        let raw_sample: |spu|::StereoSample = |spu|::spu_synthesize_sample(spu_state);
+        let pins: AvMultiOutPins = sample_av_multi_out_pins(cable, rails, gpu_state, vram, raw_sample, 0u32, 0u32);
+        let base_idx: u64 = (sample_index as u64) *% 2u64;
+        write_stereo_pair(audio_pcm_out, base_idx, pins.pin4_audio_left_pcm, pins.pin2_audio_right_pcm);
+
+        let left_abs: u32 = abs_i16_to_u32(pins.pin4_audio_left_pcm);
+        let right_abs: u32 = abs_i16_to_u32(pins.pin2_audio_right_pcm);
+        let pair_peak: u32 = match left_abs > right_abs {
+            true -> left_abs,
+            false -> right_abs
+        };
+        match pair_peak > capture.peak_audio_abs {
+            true -> {
+                capture.peak_audio_abs = pair_peak;
+            },
+            false -> {}
+        };
+        capture.audio_samples_captured = capture.audio_samples_captured +% 1u64;
+        capture_audio_loop(capture, cable, rails, gpu_state, spu_state, vram, audio_pcm_out, sample_index + 1u32, total_samples);
+    }
+
+    machine write_stereo_pair(
+        audio_pcm_out: @mutable [i16],
+        base_idx: u64,
+        left_sample: i16,
+        right_sample: i16
+    )
+        reaches none
+    {
+        transition (audio_pcm_out.length >= 2u64) && (base_idx <= audio_pcm_out.length - 2u64) {
+            false -> {},
+            true -> store_pair(audio_pcm_out, base_idx, left_sample, right_sample)
+        }
+    }
+
+    machine store_pair(
+        audio_pcm_out: @mutable [i16],
+        base_idx: u64,
+        left_sample: i16,
+        right_sample: i16
+    )
+        requires audio_pcm_out.length >= 2u64 && base_idx <= audio_pcm_out.length - 2u64
+        reaches none
+    {
+        audio_pcm_out[base_idx] = left_sample;
+        audio_pcm_out[base_idx + 1u64] = right_sample;
+    }
+
+    machine handle_no_signal(
+        capture: @mutable ExternalCaptureDevice,
+        rgb888_out: @mutable [u8]
+    )
+        reaches none
+    {
+        // Clear first scanline / full buffer to black (no-signal blanking) when unplugged.
+        let clear_bytes: u64 = match rgb888_out.length > 230_400u64 {
+            true -> 230_400u64,
+            false -> rgb888_out.length
+        };
+        clear_rgb_loop(rgb888_out, 0u64, clear_bytes);
+        capture.no_signal_frames = capture.no_signal_frames +% 1u64;
+    }
+
+    machine clear_rgb_loop(
+        rgb888_out: @mutable [u8],
+        byte_index: u64,
+        limit: u64
+    )
+        requires byte_index <= limit && limit <= rgb888_out.length
+        terminates by limit - byte_index
+        reaches none
+    {
+        transition byte_index == limit {
+            true -> {},
+            false -> clear_one_byte(rgb888_out, byte_index, limit)
+        }
+    }
+
+    machine clear_one_byte(
+        rgb888_out: @mutable [u8],
+        byte_index: u64,
+        limit: u64
+    )
+        requires byte_index < limit && limit <= rgb888_out.length
+        terminates by limit - byte_index
+        reaches none
+    {
+        rgb888_out[byte_index] = 0u8;
+        clear_rgb_loop(rgb888_out, byte_index + 1u64, limit);
+    }
+
+    machine scan_synced_frame(
+        capture: @mutable ExternalCaptureDevice,
+        cable: @mutable AvMultiOutCable,
+        rails: @|power|::Pu8PowerRails,
+        gpu_state: @|gpu|::GpuState,
+        audio_sample: |spu|::StereoSample,
+        vram: @[u16],
+        rgb888_out: @mutable [u8]
+    )
+        reaches none
+    {
+        let width: u32 = capture.capture_width;
+        let height: u32 = capture.capture_height;
+        scan_rows(capture, cable, rails, gpu_state, audio_sample, vram, rgb888_out, 0u32, width, height);
+        capture.frames_captured = capture.frames_captured +% 1u64;
+    }
+
+    machine scan_rows(
+        capture: @mutable ExternalCaptureDevice,
+        cable: @mutable AvMultiOutCable,
+        rails: @|power|::Pu8PowerRails,
+        gpu_state: @|gpu|::GpuState,
+        audio_sample: |spu|::StereoSample,
+        vram: @[u16],
+        rgb888_out: @mutable [u8],
+        row_y: u32,
+        width: u32,
+        height: u32
+    )
+        requires row_y <= height
+        terminates by height - row_y
+        reaches none
+    {
+        transition row_y == height {
+            true -> {},
+            false -> scan_one_row(capture, cable, rails, gpu_state, audio_sample, vram, rgb888_out, row_y, width, height)
+        }
+    }
+
+    machine scan_one_row(
+        capture: @mutable ExternalCaptureDevice,
+        cable: @mutable AvMultiOutCable,
+        rails: @|power|::Pu8PowerRails,
+        gpu_state: @|gpu|::GpuState,
+        audio_sample: |spu|::StereoSample,
+        vram: @[u16],
+        rgb888_out: @mutable [u8],
+        row_y: u32,
+        width: u32,
+        height: u32
+    )
+        requires row_y < height
+        terminates by height - row_y
+        reaches none
+    {
+        scan_cols(capture, cable, rails, gpu_state, audio_sample, vram, rgb888_out, 0u32, row_y, width);
+        scan_rows(capture, cable, rails, gpu_state, audio_sample, vram, rgb888_out, row_y + 1u32, width, height);
+    }
+
+    machine scan_cols(
+        capture: @mutable ExternalCaptureDevice,
+        cable: @mutable AvMultiOutCable,
+        rails: @|power|::Pu8PowerRails,
+        gpu_state: @|gpu|::GpuState,
+        audio_sample: |spu|::StereoSample,
+        vram: @[u16],
+        rgb888_out: @mutable [u8],
+        col_x: u32,
+        row_y: u32,
+        width: u32
+    )
+        requires col_x <= width
+        terminates by width - col_x
+        reaches none
+    {
+        transition col_x == width {
+            true -> {},
+            false -> capture_one_pixel(capture, cable, rails, gpu_state, audio_sample, vram, rgb888_out, col_x, row_y, width)
+        }
+    }
+
+    machine capture_one_pixel(
+        capture: @mutable ExternalCaptureDevice,
+        cable: @mutable AvMultiOutCable,
+        rails: @|power|::Pu8PowerRails,
+        gpu_state: @|gpu|::GpuState,
+        audio_sample: |spu|::StereoSample,
+        vram: @[u16],
+        rgb888_out: @mutable [u8],
+        col_x: u32,
+        row_y: u32,
+        width: u32
+    )
+        requires col_x < width
+        terminates by width - col_x
+        reaches none
+    {
+        let pins: AvMultiOutPins = sample_av_multi_out_pins(cable, rails, gpu_state, vram, audio_sample, col_x, row_y);
+        let red8: u8 = mv_to_rgb8(pins.pin7_rgb_red_mv);
+        let green8: u8 = mv_to_rgb8(pins.pin8_rgb_green_mv);
+        let blue8: u8 = mv_to_rgb8(pins.pin9_rgb_blue_mv);
+        match (red8 != 0u8) || (green8 != 0u8) || (blue8 != 0u8) {
+            true -> {
+                capture.non_black_pixels = capture.non_black_pixels +% 1u64;
+            },
+            false -> {}
+        };
+        let pixel_base: u64 = (((row_y as u64) *% (width as u64)) +% (col_x as u64)) *% 3u64;
+        write_rgb888_pixel(rgb888_out, pixel_base, red8, green8, blue8);
+        scan_cols(capture, cable, rails, gpu_state, audio_sample, vram, rgb888_out, col_x + 1u32, row_y, width);
+    }
+
+    machine write_rgb888_pixel(
+        rgb888_out: @mutable [u8],
+        pixel_base: u64,
+        red8: u8,
+        green8: u8,
+        blue8: u8
+    )
+        reaches none
+    {
+        transition (rgb888_out.length >= 3u64) && (pixel_base <= rgb888_out.length - 3u64) {
+            false -> {},
+            true -> store_rgb(rgb888_out, pixel_base, red8, green8, blue8)
+        }
+    }
+
+    machine store_rgb(
+        rgb888_out: @mutable [u8],
+        pixel_base: u64,
+        red8: u8,
+        green8: u8,
+        blue8: u8
+    )
+        requires rgb888_out.length >= 3u64 && pixel_base <= rgb888_out.length - 3u64
+        reaches none
+    {
+        rgb888_out[pixel_base] = red8;
+        rgb888_out[pixel_base + 1u64] = green8;
+        rgb888_out[pixel_base + 2u64] = blue8;
+    }
+}
