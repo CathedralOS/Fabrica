@@ -1,0 +1,609 @@
+// Sony PlayStation 1 CD-ROM Controller (IC703: CXD2510Q / HC05 Sub-CPU).
+//
+// Maps authentic PS1 I/O ports 0x1F80_1800..0x1F80_1803 (indexed bank 0..3) and
+// directly commands the physical `KSM-440ACM` optical drive (`CdSpinnerState`):
+//   - 0x01 GetStat  : reports live motor/shell-open/seek/read bits
+//   - 0x02 SetLoc   : programs BCD MSF seek target onto physical sled
+//   - 0x06 ReadN    : spins up physical disc, verifies sync/EDC, loads 2048-byte
+//                     Mode 2 Form 1 user sector into Data FIFO for CPU or DMA3
+//   - 0x09 Pause    : halts active sector streaming
+//   - 0x0A Init     : resets controller to 1x CLV speed
+//   - 0x0E SetMode  : bit 7 selects physical CLV 2x vs 1x spindle speed
+//   - 0x1A GetID    : returns SCEA disc identification bytes (or INT5 if lid open)
+
+use mechanics/cd_spinner.omg as spinner;
+
+// CD-ROM Interrupt Flag (INT1..INT5) values.
+public const CD_INT_NONE: u8 = 0u8;
+public const CD_INT_DATA_READY: u8 = 1u8;
+public const CD_INT_COMPLETE: u8 = 2u8;
+public const CD_INT_ACK: u8 = 3u8;
+public const CD_INT_ERROR: u8 = 5u8;
+
+// CD-ROM Command Opcodes.
+public const CD_CMD_GETSTAT: u8 = 0x01u8;
+public const CD_CMD_SETLOC: u8 = 0x02u8;
+public const CD_CMD_READN: u8 = 0x06u8;
+public const CD_CMD_PAUSE: u8 = 0x09u8;
+public const CD_CMD_INIT: u8 = 0x0Au8;
+public const CD_CMD_SETMODE: u8 = 0x0Eu8;
+public const CD_CMD_GETID: u8 = 0x1Au8;
+
+public data CdromCtrlState [copy] {
+    index_reg: u8;
+    interrupt_enable: u8;
+    interrupt_flag: u8;
+    request_reg: u8;
+    mode_reg: u8;
+    // Parameter FIFO (16 bytes).
+    param_fifo: [u8; 16];
+    param_count: u32;
+    // Response FIFO (16 bytes).
+    response_fifo: [u8; 16];
+    response_read: u32;
+    response_count: u32;
+    // 2048-byte Mode 2 Form 1 Data FIFO for CPU reads or DMA3 bursts.
+    data_fifo: [u8; 2048];
+    data_read_cursor: u32;
+    data_valid_bytes: u32;
+    // Pending MSF target programmed via SetLoc.
+    pending_minute_bcd: u8;
+    pending_second_bcd: u8;
+    pending_frame_bcd: u8;
+    has_pending_loc: bool8;
+    // Interrupt edge flag raised toward PS1 I_STAT bit 2 (IRQ_CDROM).
+    irq_pulse_pending: bool8;
+    commands_processed: u64;
+}
+
+public machine create_cdrom_ctrl(
+) -> CdromCtrlState
+    reaches none
+{
+    CdromCtrlState {
+        index_reg: 0u8,
+        interrupt_enable: 0x1Fu8,
+        interrupt_flag: 0u8,
+        request_reg: 0u8,
+        mode_reg: 0u8,
+        param_count: 0u32,
+        response_read: 0u32,
+        response_count: 0u32,
+        data_read_cursor: 0u32,
+        data_valid_bytes: 0u32,
+        pending_minute_bcd: 0x00u8,
+        pending_second_bcd: 0x02u8,
+        pending_frame_bcd: 0x00u8,
+        has_pending_loc: false,
+        irq_pulse_pending: false,
+        commands_processed: 0u64,
+        ..
+    }
+}
+
+public machine build_drive_stat_byte(
+    cd_drive: @|spinner|::CdSpinnerState
+) -> u8
+    reaches none
+{
+    let motor_bit: u8 = match cd_drive.spindle_rpm_x10 > 0u32 {
+        true -> 0x02u8,
+        false -> 0x00u8
+    };
+    let shell_open_bit: u8 = match cd_drive.lid_open {
+        true -> 0x10u8,
+        false -> 0x00u8
+    };
+    let read_bit: u8 = match cd_drive.reading_active {
+        true -> 0x20u8,
+        false -> 0x00u8
+    };
+    let seek_bit: u8 = match cd_drive.seeking_active {
+        true -> 0x40u8,
+        false -> 0x00u8
+    };
+    motor_bit | shell_open_bit | read_bit | seek_bit
+}
+
+machine push_response(
+    ctrl: @mutable CdromCtrlState,
+    byte_value: u8
+)
+    reaches none
+{
+    transition ctrl.response_count < 16u32 {
+        false -> {},
+        true -> store_resp(ctrl, ctrl.response_count as u64, byte_value)
+    }
+
+    machine store_resp(
+        ctrl: @mutable CdromCtrlState,
+        slot: u64,
+        byte_value: u8
+    )
+        requires slot < 16u64
+        reaches none
+    {
+        ctrl.response_fifo[slot] = byte_value;
+        ctrl.response_count = ctrl.response_count +% 1u32;
+    }
+}
+
+machine clear_responses(
+    ctrl: @mutable CdromCtrlState
+)
+    reaches none
+{
+    ctrl.response_read = 0u32;
+    ctrl.response_count = 0u32;
+}
+
+machine raise_cd_interrupt(
+    ctrl: @mutable CdromCtrlState,
+    int_code: u8
+)
+    reaches none
+{
+    ctrl.interrupt_flag = int_code & 0x07u8;
+    match (ctrl.interrupt_enable & ctrl.interrupt_flag) != 0u8 {
+        true -> {
+            ctrl.irq_pulse_pending = true;
+        },
+        false -> {}
+    };
+}
+
+public machine cdrom_read_u8(
+    ctrl: @mutable CdromCtrlState,
+    port_offset: u32
+) -> u8
+    reaches none
+{
+    let reg_port: u32 = port_offset & 3u32;
+    transition reg_port {
+        0u32 -> read_status(ctrl),
+        1u32 -> pop_response(ctrl),
+        2u32 -> pop_data_byte(ctrl),
+        _ -> read_port3(ctrl)
+    }
+
+    machine read_status(
+        ctrl: @CdromCtrlState
+    ) -> u8
+        reaches none
+    {
+        let prm_empty: u8 = match ctrl.param_count == 0u32 {
+            true -> 0x08u8,
+            false -> 0x00u8
+        };
+        let prm_wrdy: u8 = match ctrl.param_count < 16u32 {
+            true -> 0x10u8,
+            false -> 0x00u8
+        };
+        let rsl_rdy: u8 = match ctrl.response_read < ctrl.response_count {
+            true -> 0x20u8,
+            false -> 0x00u8
+        };
+        let drq_rdy: u8 = match ctrl.data_read_cursor < ctrl.data_valid_bytes {
+            true -> 0x40u8,
+            false -> 0x00u8
+        };
+        (ctrl.index_reg & 3u8) | prm_empty | prm_wrdy | rsl_rdy | drq_rdy
+    }
+
+    machine pop_response(
+        ctrl: @mutable CdromCtrlState
+    ) -> u8
+        reaches none
+    {
+        transition (ctrl.response_read < ctrl.response_count) && (ctrl.response_read < 16u32) {
+            false -> 0u8,
+            true -> take_resp(ctrl, ctrl.response_read as u64)
+        }
+    }
+
+    machine take_resp(
+        ctrl: @mutable CdromCtrlState,
+        slot: u64
+    ) -> u8
+        requires slot < 16u64
+        reaches none
+    {
+        let out_byte: u8 = ctrl.response_fifo[slot];
+        ctrl.response_read = ctrl.response_read +% 1u32;
+        out_byte
+    }
+
+    machine pop_data_byte(
+        ctrl: @mutable CdromCtrlState
+    ) -> u8
+        reaches none
+    {
+        transition (ctrl.data_read_cursor < ctrl.data_valid_bytes) && (ctrl.data_read_cursor < 2_048u32) {
+            false -> 0u8,
+            true -> take_data(ctrl, ctrl.data_read_cursor as u64)
+        }
+    }
+
+    machine take_data(
+        ctrl: @mutable CdromCtrlState,
+        slot: u64
+    ) -> u8
+        requires slot < 2_048u64
+        reaches none
+    {
+        let out_byte: u8 = ctrl.data_fifo[slot];
+        ctrl.data_read_cursor = ctrl.data_read_cursor +% 1u32;
+        out_byte
+    }
+
+    machine read_port3(
+        ctrl: @CdromCtrlState
+    ) -> u8
+        reaches none
+    {
+        let bank_low_bit: u8 = ctrl.index_reg & 1u8;
+        transition bank_low_bit == 0u8 {
+            true -> 0xE0u8 | (ctrl.interrupt_enable & 0x1Fu8),
+            false -> 0xE0u8 | (ctrl.interrupt_flag & 0x1Fu8)
+        }
+    }
+}
+
+public machine cdrom_read_dma_u32(
+    ctrl: @mutable CdromCtrlState
+) -> u32
+    reaches none
+{
+    let b0: u32 = cdrom_read_u8(ctrl, 2u32) as u32;
+    let b1: u32 = (cdrom_read_u8(ctrl, 2u32) as u32) <<% 8u32;
+    let b2: u32 = (cdrom_read_u8(ctrl, 2u32) as u32) <<% 16u32;
+    let b3: u32 = (cdrom_read_u8(ctrl, 2u32) as u32) <<% 24u32;
+    b0 | b1 | b2 | b3
+}
+
+public machine cdrom_write_u8(
+    ctrl: @mutable CdromCtrlState,
+    cd_drive: @mutable |spinner|::CdSpinnerState,
+    disc_image: @[u8],
+    port_offset: u32,
+    value: u8
+)
+    reaches none
+{
+    let reg_port: u32 = port_offset & 3u32;
+    transition reg_port {
+        0u32 -> set_index(ctrl, value),
+        1u32 -> write_port1(ctrl, cd_drive, disc_image, value),
+        2u32 -> write_port2(ctrl, value),
+        _ -> write_port3(ctrl, value)
+    }
+
+    machine set_index(
+        ctrl: @mutable CdromCtrlState,
+        value: u8
+    )
+        reaches none
+    {
+        ctrl.index_reg = value & 3u8;
+    }
+
+    machine write_port1(
+        ctrl: @mutable CdromCtrlState,
+        cd_drive: @mutable |spinner|::CdSpinnerState,
+        disc_image: @[u8],
+        value: u8
+    )
+        reaches none
+    {
+        transition ctrl.index_reg == 0u8 {
+            true -> dispatch_command(ctrl, cd_drive, disc_image, value),
+            false -> {}
+        }
+    }
+
+    machine write_port2(
+        ctrl: @mutable CdromCtrlState,
+        value: u8
+    )
+        reaches none
+    {
+        transition ctrl.index_reg {
+            0u8 -> push_param(ctrl, value),
+            1u8 -> set_ie(ctrl, value),
+            _ -> {}
+        }
+    }
+
+    machine push_param(
+        ctrl: @mutable CdromCtrlState,
+        value: u8
+    )
+        reaches none
+    {
+        transition ctrl.param_count < 16u32 {
+            false -> {},
+            true -> store_param(ctrl, ctrl.param_count as u64, value)
+        }
+    }
+
+    machine store_param(
+        ctrl: @mutable CdromCtrlState,
+        slot: u64,
+        value: u8
+    )
+        requires slot < 16u64
+        reaches none
+    {
+        ctrl.param_fifo[slot] = value;
+        ctrl.param_count = ctrl.param_count +% 1u32;
+    }
+
+    machine set_ie(
+        ctrl: @mutable CdromCtrlState,
+        value: u8
+    )
+        reaches none
+    {
+        ctrl.interrupt_enable = value & 0x1Fu8;
+    }
+
+    machine write_port3(
+        ctrl: @mutable CdromCtrlState,
+        value: u8
+    )
+        reaches none
+    {
+        transition ctrl.index_reg {
+            0u8 -> set_request(ctrl, value),
+            1u8 -> ack_interrupt(ctrl, value),
+            _ -> {}
+        }
+    }
+
+    machine set_request(
+        ctrl: @mutable CdromCtrlState,
+        value: u8
+    )
+        reaches none
+    {
+        ctrl.request_reg = value;
+        match (value & 0x80u8) != 0u8 {
+            true -> {
+                ctrl.data_read_cursor = 0u32;
+            },
+            false -> {}
+        };
+    }
+
+    machine ack_interrupt(
+        ctrl: @mutable CdromCtrlState,
+        value: u8
+    )
+        reaches none
+    {
+        let clear_mask: u8 = (value & 0x1Fu8) ^ 0xFFu8;
+        ctrl.interrupt_flag = ctrl.interrupt_flag & clear_mask;
+        match (value & 0x40u8) != 0u8 {
+            true -> {
+                ctrl.param_count = 0u32;
+            },
+            false -> {}
+        };
+    }
+}
+
+machine dispatch_command(
+    ctrl: @mutable CdromCtrlState,
+    cd_drive: @mutable |spinner|::CdSpinnerState,
+    disc_image: @[u8],
+    command: u8
+)
+    reaches none
+{
+    ctrl.commands_processed = ctrl.commands_processed +% 1u64;
+    clear_responses(ctrl);
+    transition {
+        command == CD_CMD_GETSTAT -> exec_getstat(ctrl, cd_drive),
+        command == CD_CMD_SETLOC -> exec_setloc(ctrl, cd_drive),
+        command == CD_CMD_READN -> exec_readn(ctrl, cd_drive, disc_image),
+        command == CD_CMD_PAUSE -> exec_pause(ctrl, cd_drive),
+        command == CD_CMD_INIT -> exec_init(ctrl, cd_drive),
+        command == CD_CMD_SETMODE -> exec_setmode(ctrl, cd_drive),
+        command == CD_CMD_GETID -> exec_getid(ctrl, cd_drive),
+        _ -> exec_unknown(ctrl, cd_drive)
+    }
+
+    machine exec_getstat(
+        ctrl: @mutable CdromCtrlState,
+        cd_drive: @|spinner|::CdSpinnerState
+    )
+        reaches none
+    {
+        push_response(ctrl, build_drive_stat_byte(cd_drive));
+        ctrl.param_count = 0u32;
+        raise_cd_interrupt(ctrl, CD_INT_ACK);
+    }
+
+    machine exec_setloc(
+        ctrl: @mutable CdromCtrlState,
+        cd_drive: @mutable |spinner|::CdSpinnerState
+    )
+        reaches none
+    {
+        ctrl.pending_minute_bcd = ctrl.param_fifo[0u64];
+        ctrl.pending_second_bcd = ctrl.param_fifo[1u64];
+        ctrl.pending_frame_bcd = ctrl.param_fifo[2u64];
+        ctrl.has_pending_loc = true;
+        ctrl.param_count = 0u32;
+        _ = |spinner|::command_seek_msf(cd_drive, ctrl.pending_minute_bcd, ctrl.pending_second_bcd, ctrl.pending_frame_bcd);
+        push_response(ctrl, build_drive_stat_byte(cd_drive));
+        raise_cd_interrupt(ctrl, CD_INT_ACK);
+    }
+
+    machine exec_readn(
+        ctrl: @mutable CdromCtrlState,
+        cd_drive: @mutable |spinner|::CdSpinnerState,
+        disc_image: @[u8]
+    )
+        reaches none
+    {
+        ctrl.param_count = 0u32;
+        let blocked: bool8 = cd_drive.lid_open || !cd_drive.motor_rail_powered || !cd_drive.disc_inserted;
+        transition blocked {
+            true -> fail_read_error(ctrl, cd_drive),
+            false -> spin_and_read_sector(ctrl, cd_drive, disc_image)
+        }
+    }
+
+    machine fail_read_error(
+        ctrl: @mutable CdromCtrlState,
+        cd_drive: @mutable |spinner|::CdSpinnerState
+    )
+        reaches none
+    {
+        cd_drive.reading_active = false;
+        push_response(ctrl, build_drive_stat_byte(cd_drive) | 0x01u8);
+        push_response(ctrl, 0x80u8);
+        raise_cd_interrupt(ctrl, CD_INT_ERROR);
+    }
+
+    machine spin_and_read_sector(
+        ctrl: @mutable CdromCtrlState,
+        cd_drive: @mutable |spinner|::CdSpinnerState,
+        disc_image: @[u8]
+    )
+        reaches none
+    {
+        match ctrl.has_pending_loc {
+            true -> {
+                _ = |spinner|::command_seek_msf(cd_drive, ctrl.pending_minute_bcd, ctrl.pending_second_bcd, ctrl.pending_frame_bcd);
+                ctrl.has_pending_loc = false;
+            },
+            false -> {
+                cd_drive.motor_commanded_on = true;
+            }
+        };
+        cd_drive.reading_active = true;
+        // Advance physical KSM-440ACM spindle & sled until servo locks onto target track.
+        |spinner|::step_spinner_mechanics(cd_drive, 24u32);
+        let read_result: |spinner|::SectorReadStatus = |spinner|::read_physical_sector_mode2_form1(
+            cd_drive,
+            disc_image,
+            cd_drive.current_lba as u64,
+            @mutable ctrl.data_fifo[..]
+        );
+        transition read_result {
+            |spinner|::SectorReadStatus::Ok { user_bytes_copied } -> finish_sector_read(ctrl, cd_drive, user_bytes_copied),
+            _ -> fail_read_error(ctrl, cd_drive)
+        }
+    }
+
+    machine finish_sector_read(
+        ctrl: @mutable CdromCtrlState,
+        cd_drive: @mutable |spinner|::CdSpinnerState,
+        user_bytes_copied: u64
+    )
+        reaches none
+    {
+        ctrl.data_read_cursor = 0u32;
+        ctrl.data_valid_bytes = (user_bytes_copied & 0xFFFFu64) as u32;
+        cd_drive.current_lba = cd_drive.current_lba +% 1u32;
+        push_response(ctrl, build_drive_stat_byte(cd_drive));
+        raise_cd_interrupt(ctrl, CD_INT_DATA_READY);
+    }
+
+    machine exec_pause(
+        ctrl: @mutable CdromCtrlState,
+        cd_drive: @mutable |spinner|::CdSpinnerState
+    )
+        reaches none
+    {
+        ctrl.param_count = 0u32;
+        cd_drive.reading_active = false;
+        push_response(ctrl, build_drive_stat_byte(cd_drive));
+        raise_cd_interrupt(ctrl, CD_INT_COMPLETE);
+    }
+
+    machine exec_init(
+        ctrl: @mutable CdromCtrlState,
+        cd_drive: @mutable |spinner|::CdSpinnerState
+    )
+        reaches none
+    {
+        ctrl.param_count = 0u32;
+        ctrl.mode_reg = 0u8;
+        cd_drive.reading_active = false;
+        |spinner|::set_speed_mode(cd_drive, false);
+        push_response(ctrl, build_drive_stat_byte(cd_drive));
+        raise_cd_interrupt(ctrl, CD_INT_COMPLETE);
+    }
+
+    machine exec_setmode(
+        ctrl: @mutable CdromCtrlState,
+        cd_drive: @mutable |spinner|::CdSpinnerState
+    )
+        reaches none
+    {
+        let mode_byte: u8 = ctrl.param_fifo[0u64];
+        ctrl.mode_reg = mode_byte;
+        ctrl.param_count = 0u32;
+        // Bit 7 selects 2x CLV speed (150 sectors/sec) vs 1x (75 sectors/sec).
+        |spinner|::set_speed_mode(cd_drive, (mode_byte & 0x80u8) != 0u8);
+        push_response(ctrl, build_drive_stat_byte(cd_drive));
+        raise_cd_interrupt(ctrl, CD_INT_ACK);
+    }
+
+    machine exec_getid(
+        ctrl: @mutable CdromCtrlState,
+        cd_drive: @|spinner|::CdSpinnerState
+    )
+        reaches none
+    {
+        ctrl.param_count = 0u32;
+        transition cd_drive.lid_open || !cd_drive.disc_inserted {
+            true -> getid_error(ctrl, cd_drive),
+            false -> getid_scea(ctrl)
+        }
+    }
+
+    machine getid_error(
+        ctrl: @mutable CdromCtrlState,
+        cd_drive: @|spinner|::CdSpinnerState
+    )
+        reaches none
+    {
+        push_response(ctrl, build_drive_stat_byte(cd_drive) | 0x01u8);
+        push_response(ctrl, 0x80u8);
+        raise_cd_interrupt(ctrl, CD_INT_ERROR);
+    }
+
+    machine getid_scea(
+        ctrl: @mutable CdromCtrlState
+    )
+        reaches none
+    {
+        // Authentic SCEA (SCPH-1001 North America) licensed disc ID response.
+        push_response(ctrl, 0x02u8);
+        push_response(ctrl, 0x00u8);
+        push_response(ctrl, 0x20u8);
+        push_response(ctrl, 0x00u8);
+        push_response(ctrl, 0x53u8);
+        push_response(ctrl, 0x43u8);
+        push_response(ctrl, 0x45u8);
+        push_response(ctrl, 0x41u8);
+        raise_cd_interrupt(ctrl, CD_INT_COMPLETE);
+    }
+
+    machine exec_unknown(
+        ctrl: @mutable CdromCtrlState,
+        cd_drive: @|spinner|::CdSpinnerState
+    )
+        reaches none
+    {
+        ctrl.param_count = 0u32;
+        push_response(ctrl, build_drive_stat_byte(cd_drive) | 0x01u8);
+        push_response(ctrl, 0x40u8);
+        raise_cd_interrupt(ctrl, CD_INT_ERROR);
+    }
+}

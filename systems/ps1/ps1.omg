@@ -1,0 +1,178 @@
+// Top-Level Physical PlayStation 1 (SCPH-1001 / Motherboard PU-8) System Entry Point.
+//
+// Connects the four physical domains of an authentic SCPH-1001 console:
+//   1. `board/`     : PU-8 PCB geometry, IC placement netlist, dual crystals, PSU + ICP fuses
+//   2. `mechanics/` : KSM-440ACM optical drive spinner, sled, laser servo, physical lid interlock
+//   3. `silicon/`   : CXD8530CQ (R3000A), CXD8561BQ (GPU), CXD2925Q (SPU), CXD2510Q (CD-ROM),
+//                     DMA0..6, I_STAT/I_MASK IRQ controller, Root Counters Timer0..2, 32-bit bus
+//   4. `cables/`    : Literal 12-pin Sony AV Multi-Out connector -> ExternalCaptureDevice
+
+use {silicon_core}/fault.omg;
+use board/board.omg as pu8;
+use board/power_rails.omg as power;
+use mechanics/mechanics.omg as mech;
+use silicon/silicon.omg as chip;
+use cables/cables.omg as cable_mod;
+use cables/av_multi_out.omg as av;
+
+public data Ps1System [copy] {
+    board: |pu8|::Pu8BoardState;
+    mechanics: |mech|::Ps1MechanicsState;
+    silicon: |chip|::Ps1SiliconState;
+    cables: |cable_mod|::Ps1CableHarness;
+    instructions_executed: u64;
+}
+
+public machine create_ps1_system(
+    vram_stride: u32,
+    vram_height: u32,
+    av_contact: |av|::CableContactState,
+    fault_policy: |fault|::FaultPolicy
+) -> Ps1System
+    reaches none
+{
+    Ps1System {
+        board: |pu8|::create_pu8_board(),
+        mechanics: |mech|::create_ps1_mechanics(),
+        silicon: |chip|::create_ps1_silicon(vram_stride, vram_height, fault_policy),
+        cables: |cable_mod|::create_ps1_cables(av_contact),
+        instructions_executed: 0u64
+    }
+}
+
+public machine sync_rail_consumers(
+    ps1: @mutable Ps1System
+)
+    reaches none
+{
+    |mech|::sync_mechanics_power(@mutable ps1.mechanics, ps1.board.rails.cd_motor_power_good);
+}
+
+public machine power_on_ps1(
+    ps1: @mutable Ps1System
+)
+    reaches none
+{
+    |pu8|::power_on_board(@mutable ps1.board);
+    sync_rail_consumers(ps1);
+    |chip|::reset_ps1_silicon(@mutable ps1.silicon);
+}
+
+public machine power_off_ps1(
+    ps1: @mutable Ps1System
+)
+    reaches none
+{
+    |pu8|::power_off_board(@mutable ps1.board);
+    sync_rail_consumers(ps1);
+}
+
+public machine blow_ps1_fuse(
+    ps1: @mutable Ps1System,
+    fuse_id: |power|::Pu8FuseId
+)
+    reaches none
+{
+    |pu8|::blow_board_fuse(@mutable ps1.board, fuse_id);
+    sync_rail_consumers(ps1);
+}
+
+public machine set_ps1_lid_open(
+    ps1: @mutable Ps1System,
+    open: bool8
+)
+    reaches none
+{
+    |mech|::set_console_lid_open(@mutable ps1.mechanics, open);
+}
+
+public machine set_ps1_av_cable_contact(
+    ps1: @mutable Ps1System,
+    contact: |av|::CableContactState
+)
+    reaches none
+{
+    |cable_mod|::set_av_cable_contact(@mutable ps1.cables, contact);
+}
+
+// Execute `instruction_budget` R3000A cycles on the powered PU-8 board, advancing
+// dual-crystal clocks (33.8688 MHz CPU + 53.203425 MHz GPU + 44.1 kHz SPU).
+// If the +3.5V logic rail is down (power off, PS602 blown, or brownout), silicon
+// cleanly stays halted with zero execution.
+public machine step_ps1_instructions(
+    ps1: @mutable Ps1System,
+    main_ram: @mutable [u8],
+    bios_rom: @[u8],
+    vram: @mutable [u16],
+    disc_image: @[u8],
+    instruction_budget: u64
+) -> |fault|::StepDisposition
+    terminates by instruction_budget
+    reaches none
+{
+    sync_rail_consumers(ps1);
+    transition {
+        !ps1.board.rails.silicon_power_good -> |fault|::StepDisposition::GuestHalted,
+        instruction_budget == 0u64 -> |fault|::StepDisposition::Completed,
+        _ -> run_one_instruction(ps1, main_ram, bios_rom, vram, disc_image, instruction_budget)
+    }
+
+    machine run_one_instruction(
+        ps1: @mutable Ps1System,
+        main_ram: @mutable [u8],
+        bios_rom: @[u8],
+        vram: @mutable [u16],
+        disc_image: @[u8],
+        instruction_budget: u64
+    ) -> |fault|::StepDisposition
+        requires instruction_budget > 0u64
+        terminates by instruction_budget
+        reaches none
+    {
+        let before_cycles: u64 = ps1.silicon.cpu.total_cycles;
+        let outcome: |fault|::StepDisposition = |chip|::step_ps1_silicon_instruction(
+            @mutable ps1.silicon,
+            @mutable ps1.mechanics.cd_drive,
+            main_ram,
+            bios_rom,
+            vram,
+            disc_image
+        );
+        let cycle_delta: u64 = ps1.silicon.cpu.total_cycles -% before_cycles;
+        let safe_delta: u64 = match cycle_delta == 0u64 {
+            true -> 1u64,
+            false -> cycle_delta
+        };
+        _ = |pu8|::step_board_clocks(@mutable ps1.board, safe_delta);
+        ps1.instructions_executed = ps1.instructions_executed +% 1u64;
+
+        transition outcome {
+            |fault|::StepDisposition::Completed -> step_ps1_instructions(ps1, main_ram, bios_rom, vram, disc_image, instruction_budget - 1u64),
+            _ -> outcome
+        }
+    }
+}
+
+// Sample the external 12-pin AV Multi-Out harness into `ExternalCaptureDevice`.
+public machine sample_external_av_capture(
+    ps1: @mutable Ps1System,
+    capture: @mutable |av|::ExternalCaptureDevice,
+    vram: @[u16],
+    rgb888_out: @mutable [u8],
+    audio_pcm_out: @mutable [i16],
+    audio_frame_count: u32
+)
+    reaches none
+{
+    |av|::capture_av_frame_and_audio(
+        capture,
+        @mutable ps1.cables.av_multi_out,
+        @ps1.board.rails,
+        @ps1.silicon.gpu,
+        @mutable ps1.silicon.spu,
+        vram,
+        rgb888_out,
+        audio_pcm_out,
+        audio_frame_count
+    );
+}
