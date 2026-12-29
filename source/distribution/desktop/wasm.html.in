@@ -982,6 +982,61 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 `;
 
+const WEBGPU_TIMEOUT_MS = 2500;
+
+function withTimeout(promise, ms = WEBGPU_TIMEOUT_MS, label = 'WebGPU operation') {
+  let timer = 0;
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    })
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+async function isSoftwareWebGPUAdapter(adapter) {
+  if (!adapter) return true;
+  if (adapter.isFallbackAdapter === true) return true;
+  try {
+    let info = adapter.info || null;
+    if (!info && typeof adapter.requestAdapterInfo === 'function') {
+      info = await withTimeout(adapter.requestAdapterInfo(), 500, 'requestAdapterInfo').catch(() => null);
+    }
+    if (info) {
+      if (info.isFallbackAdapter === true) return true;
+      const desc = [info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(' ');
+      if (/\b(swiftshader|llvmpipe|softpipe|lavapipe|warp|cpu)\b|basic render|software rasterizer|subzero/i.test(desc)) {
+        return true;
+      }
+    }
+  } catch (_) {}
+  return false;
+}
+
+function pushGpuErrorScopes(device) {
+  if (!device || typeof device.pushErrorScope !== 'function') return 0;
+  let count = 0;
+  for (const filter of ['validation', 'internal', 'out-of-memory']) {
+    try {
+      device.pushErrorScope(filter);
+      count++;
+    } catch (_) {}
+  }
+  return count;
+}
+
+async function popGpuErrorScopes(device, count, ms = WEBGPU_TIMEOUT_MS) {
+  if (!device || !count || typeof device.popErrorScope !== 'function') return null;
+  const pops = [];
+  for (let i = 0; i < count; i++) {
+    pops.push(device.popErrorScope().catch(e => e));
+  }
+  const errs = await withTimeout(Promise.all(pops), ms, 'popErrorScope');
+  return errs.find(Boolean) || null;
+}
+
 async function initWebGPUMesh(canvas, uiW, uiH, physW, physH, onLost) {
   if (!navigator.gpu) return null;
   const MESH_WGSL = /* wgsl */ `
@@ -1488,16 +1543,55 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
   return vec4<f32>(rgb, eff_a);
 }
 `;
+  let device = null;
+  let ctx = null;
+  let disposed = false;
+  let gpuFailed = false;
+  let readyForRuntime = false;
+  let lostDuringInit = false;
+  function cleanupOnAbort() {
+    disposed = true;
+    if (ctx) { try { ctx.unconfigure(); } catch (_) {} }
+    if (device) { try { device.destroy(); } catch (_) {} }
+  }
   try {
-    const adapter = await navigator.gpu.requestAdapter();
+    const adapter = await withTimeout(navigator.gpu.requestAdapter(), WEBGPU_TIMEOUT_MS, 'requestAdapter');
     if (!adapter) return null;
-    const device = await adapter.requestDevice();
+    if (await isSoftwareWebGPUAdapter(adapter)) {
+      console.warn('Fabrica Mesh WebGPU software/fallback adapter detected, trying WebGL2');
+      return null;
+    }
+    let timedOutDevice = false;
+    const devicePromise = adapter.requestDevice();
+    devicePromise.then(d => { if (timedOutDevice && d && typeof d.destroy === 'function') d.destroy(); }).catch(() => {});
+    try {
+      device = await withTimeout(devicePromise, WEBGPU_TIMEOUT_MS, 'requestDevice');
+    } catch (err) {
+      timedOutDevice = true;
+      throw err;
+    }
+    if (!device) return null;
+    function triggerLost(reason) {
+      if (disposed || gpuFailed) return;
+      gpuFailed = true;
+      if (reason) console.warn('Fabrica Mesh WebGPU runtime fallback:', reason);
+      if (onLost) onLost();
+    }
+    device.lost.then(info => {
+      lostDuringInit = true;
+      if (readyForRuntime) {
+        triggerLost(info && info.message ? `device lost: ${info.message}` : 'device lost');
+      }
+    }).catch(() => {});
+
+    const initScopes = pushGpuErrorScopes(device);
     const format = navigator.gpu.getPreferredCanvasFormat();
     const module = device.createShaderModule({ code: MESH_WGSL });
     if (typeof module.getCompilationInfo === 'function') {
-      const info = await module.getCompilationInfo();
-      if (info.messages.some(m => m.type === 'error')) {
+      const info = await withTimeout(module.getCompilationInfo(), WEBGPU_TIMEOUT_MS, 'getCompilationInfo');
+      if (info && info.messages && info.messages.some(m => m.type === 'error')) {
         console.error('Fabrica Mesh WebGPU shader compile failed:', info.messages.map(m => `${m.lineNum}:${m.linePos} ${m.message}`).join(' | '));
+        cleanupOnAbort();
         return null;
       }
     }
@@ -1526,47 +1620,63 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
       color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
       alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' }
     };
-    const shadowPipeline = await device.createRenderPipelineAsync({
-      layout: shadowLayout,
-      vertex: { module, entryPoint: 'vs_shadow' },
-      depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less-equal' },
-      primitive: { topology: 'triangle-list', cullMode: 'none' }
-    });
-    const bgPipeline = await device.createRenderPipelineAsync({
-      layout,
-      vertex: { module, entryPoint: 'vs_fullscreen' },
-      fragment: { module, entryPoint: 'fs_bg', targets: [{ format }] },
-      depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
-      primitive: { topology: 'triangle-list' },
-      multisample: { count: 4 }
-    });
-    const opaquePipeline = await device.createRenderPipelineAsync({
-      layout,
-      vertex: { module, entryPoint: 'vs_mesh' },
-      fragment: { module, entryPoint: 'fs_opaque', targets: [{ format }] },
-      depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less-equal' },
-      primitive: { topology: 'triangle-list', cullMode: 'none' },
-      multisample: { count: 4 }
-    });
-    const transPipeline = await device.createRenderPipelineAsync({
-      layout,
-      vertex: { module, entryPoint: 'vs_mesh' },
-      fragment: { module, entryPoint: 'fs_translucent', targets: [{ format, blend: blendState }] },
-      depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
-      primitive: { topology: 'triangle-list', cullMode: 'none' },
-      multisample: { count: 4 }
-    });
-    const uiPipeline = await device.createRenderPipelineAsync({
-      layout,
-      vertex: { module, entryPoint: 'vs_fullscreen' },
-      fragment: { module, entryPoint: 'fs_ui', targets: [{ format, blend: blendState }] },
-      depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
-      primitive: { topology: 'triangle-list' },
-      multisample: { count: 4 }
-    });
-    const ctx = canvas.getContext('webgpu');
-    if (!ctx) return null;
+    const [shadowPipeline, bgPipeline, opaquePipeline, transPipeline, uiPipeline] = await withTimeout(
+      Promise.all([
+        device.createRenderPipelineAsync({
+          layout: shadowLayout,
+          vertex: { module, entryPoint: 'vs_shadow' },
+          depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less-equal' },
+          primitive: { topology: 'triangle-list', cullMode: 'none' }
+        }),
+        device.createRenderPipelineAsync({
+          layout,
+          vertex: { module, entryPoint: 'vs_fullscreen' },
+          fragment: { module, entryPoint: 'fs_bg', targets: [{ format }] },
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
+          primitive: { topology: 'triangle-list' },
+          multisample: { count: 4 }
+        }),
+        device.createRenderPipelineAsync({
+          layout,
+          vertex: { module, entryPoint: 'vs_mesh' },
+          fragment: { module, entryPoint: 'fs_opaque', targets: [{ format }] },
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less-equal' },
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
+          multisample: { count: 4 }
+        }),
+        device.createRenderPipelineAsync({
+          layout,
+          vertex: { module, entryPoint: 'vs_mesh' },
+          fragment: { module, entryPoint: 'fs_translucent', targets: [{ format, blend: blendState }] },
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
+          multisample: { count: 4 }
+        }),
+        device.createRenderPipelineAsync({
+          layout,
+          vertex: { module, entryPoint: 'vs_fullscreen' },
+          fragment: { module, entryPoint: 'fs_ui', targets: [{ format, blend: blendState }] },
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
+          primitive: { topology: 'triangle-list' },
+          multisample: { count: 4 }
+        })
+      ]),
+      WEBGPU_TIMEOUT_MS,
+      'createRenderPipelineAsync'
+    );
+    ctx = canvas.getContext('webgpu');
+    if (!ctx) {
+      cleanupOnAbort();
+      return null;
+    }
     ctx.configure({ device, format, alphaMode: 'opaque' });
+    const probeTex = ctx.getCurrentTexture();
+    if (!probeTex || probeTex.width <= 0 || probeTex.height <= 0) {
+      console.warn('Fabrica Mesh WebGPU swapchain texture unavailable, trying WebGL2');
+      cleanupOnAbort();
+      return null;
+    }
+    const maxDim = (device.limits && device.limits.maxTextureDimension2D) || 8192;
     const uniformBuf = device.createBuffer({ size: 320, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const partsBuf = device.createBuffer({ size: 10240, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     let vertCap = 4096;
@@ -1575,10 +1685,15 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
     let idxBuf = device.createBuffer({ size: idxCap, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
     let screenCap = 480 * 270 * 2;
     let screenBuf = device.createBuffer({ size: screenCap, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    let texW = uiW;
-    let texH = uiH;
-    let rtW = physW;
-    let rtH = physH;
+    let texW = Math.max(1, uiW);
+    let texH = Math.max(1, uiH);
+    let rtW = Math.max(1, probeTex.width || physW);
+    let rtH = Math.max(1, probeTex.height || physH);
+    if (texW > maxDim || texH > maxDim || rtW > maxDim || rtH > maxDim || maxDim < 1024) {
+      console.warn('Fabrica Mesh WebGPU texture size exceeds device limit, trying WebGL2');
+      cleanupOnAbort();
+      return null;
+    }
     let uiTex = device.createTexture({ size: [texW, texH], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
     let pcbW = 1;
     let pcbH = 1;
@@ -1611,6 +1726,38 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
     });
     let shadowBindGroup = makeShadowBG();
     let bindGroup = makeBG();
+    const probeEnc = device.createCommandEncoder();
+    const probePass = probeEnc.beginRenderPass({
+      colorAttachments: [{
+        view: msaaTex.createView(),
+        resolveTarget: probeTex.createView(),
+        loadOp: 'clear',
+        clearValue: { r: 0.07, g: 0.08, b: 0.11, a: 1 },
+        storeOp: 'discard'
+      }],
+      depthStencilAttachment: {
+        view: depthTex.createView(),
+        depthClearValue: 1.0,
+        depthLoadOp: 'clear',
+        depthStoreOp: 'discard'
+      }
+    });
+    probePass.end();
+    device.queue.submit([probeEnc.finish()]);
+    const initErr = await popGpuErrorScopes(device, initScopes);
+    if (initErr || lostDuringInit) {
+      console.warn('Fabrica Mesh WebGPU init validation/device error, trying WebGL2:', initErr && initErr.message ? initErr.message : 'device lost');
+      cleanupOnAbort();
+      return null;
+    }
+    if (typeof device.queue.onSubmittedWorkDone === 'function') {
+      await withTimeout(device.queue.onSubmittedWorkDone(), WEBGPU_TIMEOUT_MS, 'init onSubmittedWorkDone');
+    }
+    if (lostDuringInit) {
+      console.warn('Fabrica Mesh WebGPU device lost during startup, trying WebGL2');
+      cleanupOnAbort();
+      return null;
+    }
     let lastGen = -1;
     let lastPcbGen = -1;
     let pcbUploadedOnce = false;
@@ -1618,190 +1765,230 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
     let cachedXr = 0;
     let cachedTr = 0;
     let uiUploadedOnce = false;
-    let gpuFailed = false;
+    let firstFrameChecked = false;
     device.addEventListener('uncapturederror', ev => {
-      console.error('Fabrica Mesh WebGPU uncapturederror:', ev.error && ev.error.message ? ev.error.message : String(ev));
-      if (!gpuFailed) { gpuFailed = true; if (onLost) onLost(); }
+      const msg = ev.error && ev.error.message ? ev.error.message : String(ev);
+      console.error('Fabrica Mesh WebGPU uncapturederror:', msg);
+      triggerLost(msg);
     });
-    device.lost.then(() => { if (onLost) onLost(); });
+    readyForRuntime = true;
     return {
       backendCode: 1,
-      resize(nextUiW, nextUiH, nextPhysW, nextPhysH) {
-        const pW = nextPhysW || nextUiW;
-        const pH = nextPhysH || nextUiH;
-        if (nextUiW === texW && nextUiH === texH && pW === rtW && pH === rtH) return;
-        texW = nextUiW;
-        texH = nextUiH;
-        rtW = pW;
-        rtH = pH;
-        uiTex.destroy();
-        msaaTex.destroy();
-        depthTex.destroy();
-        uiTex = device.createTexture({ size: [texW, texH], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-        msaaTex = device.createTexture({ size: [rtW, rtH], sampleCount: 4, format, usage: GPUTextureUsage.RENDER_ATTACHMENT });
-        depthTex = device.createTexture({ size: [rtW, rtH], sampleCount: 4, format: 'depth24plus', usage: GPUTextureUsage.RENDER_ATTACHMENT });
-        uiUploadedOnce = false;
-        bindGroup = makeBG();
+      destroy() {
+        cleanupOnAbort();
       },
-      render(app, state, pixels, byteLen, curW, curH, dirtyMask, curPhysW, curPhysH) {
-        const pW = curPhysW || curW;
-        const pH = curPhysH || curH;
-        if (curW !== texW || curH !== texH || pW !== rtW || pH !== rtH) this.resize(curW, curH, pW, pH);
-        const mem = app.memory.buffer;
-        if (!uiUploadedOnce || ((dirtyMask & 2) !== 0)) {
-          device.queue.writeTexture(
-            { texture: uiTex },
-            new Uint8Array(mem, pixels, byteLen),
-            { bytesPerRow: curW * 4, rowsPerImage: curH },
-            { width: curW, height: curH }
-          );
-          uiUploadedOnce = true;
-        }
-        const uPtr = Number(app.mesh_uniforms_ptr(state));
-        const pPtr = Number(app.mesh_parts_ptr(state));
-        const uView = new Uint32Array(mem, uPtr, 80);
-        const meshActive = uView[0] === 0x464d5348;
-        device.queue.writeBuffer(uniformBuf, 0, new Uint8Array(mem, uPtr, 320));
-        device.queue.writeBuffer(partsBuf, 0, new Uint8Array(mem, pPtr, 10240));
-        const gen = typeof app.mesh_generation === 'function' ? Number(app.mesh_generation(state)) : 0;
-        let bgDirty = false;
-        if (meshActive && gen !== lastGen) {
-          const vCount = Number(app.mesh_verts_count(state));
-          const vBytes = Math.max(40, vCount * 40);
-          if (vBytes > vertCap) {
-            vertBuf.destroy();
-            vertCap = Math.max(vBytes, vertCap * 2);
-            vertBuf = device.createBuffer({ size: vertCap, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-            bgDirty = true;
-          }
-          if (vCount > 0) {
-            device.queue.writeBuffer(vertBuf, 0, new Uint8Array(mem, Number(app.mesh_verts_ptr(state)), vCount * 40));
-          }
-          cachedOp = Number(app.mesh_opaque_count(state));
-          cachedXr = Number(app.mesh_xray_count(state));
-          cachedTr = Number(app.mesh_trans_count(state));
-          const totalIdx = cachedOp + cachedXr + cachedTr;
-          const iBytes = Math.max(4, totalIdx * 4);
-          if (iBytes > idxCap) {
-            idxBuf.destroy();
-            idxCap = Math.max(iBytes, idxCap * 2);
-            idxBuf = device.createBuffer({ size: idxCap, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
-          }
-          if (totalIdx > 0) {
-            device.queue.writeBuffer(idxBuf, 0, new Uint8Array(mem, Number(app.mesh_indices_ptr(state)), totalIdx * 4));
-          }
-          lastGen = gen;
-        }
-        if (meshActive && typeof app.mesh_pcb_tex_ptr === 'function' && typeof app.mesh_pcb_tex_w === 'function' && typeof app.mesh_pcb_tex_h === 'function') {
-          const pw = Number(app.mesh_pcb_tex_w(state));
-          const ph = Number(app.mesh_pcb_tex_h(state));
-          const pGen = typeof app.mesh_pcb_tex_gen === 'function' ? Number(app.mesh_pcb_tex_gen(state)) : lastGen;
-          if (pw > 0 && ph > 0 && (!pcbUploadedOnce || pGen !== lastPcbGen || ((dirtyMask & 4) !== 0))) {
-            if (pw !== pcbW || ph !== pcbH) {
-              pcbTex.destroy();
-              pcbW = pw;
-              pcbH = ph;
-              pcbTex = device.createTexture({ size: [pcbW, pcbH], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-              bgDirty = true;
-            }
-            const pcbPtr = Number(app.mesh_pcb_tex_ptr(state));
-            device.queue.writeTexture(
-              { texture: pcbTex },
-              new Uint8Array(mem, pcbPtr, pcbW * pcbH * 4),
-              { bytesPerRow: pcbW * 4, rowsPerImage: pcbH },
-              { width: pcbW, height: pcbH }
-            );
-            lastPcbGen = pGen;
-            pcbUploadedOnce = true;
-          }
-        }
-        if (typeof app.gpu_screen_ptr === 'function' && typeof app.gpu_screen_len === 'function') {
-          const rawLen = Number(app.gpu_screen_len(state));
-          if (rawLen > 0) {
-            const sw = uView[40] || 0;
-            const sh = uView[41] || 0;
-            const pixCount = sw * sh;
-            const uploadBytes = (pixCount > 0 && rawLen === pixCount) ? (pixCount * 2) : rawLen;
-            const aligned = (uploadBytes + 3) & ~3;
-            if (aligned > screenCap) {
-              screenBuf.destroy();
-              screenCap = aligned;
-              screenBuf = device.createBuffer({ size: screenCap, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-              bgDirty = true;
-            }
-            const scrPtr = Number(app.gpu_screen_ptr(state));
-            if ((uploadBytes & 3) === 0) {
-              device.queue.writeBuffer(screenBuf, 0, new Uint8Array(mem, scrPtr, uploadBytes));
-            } else {
-              const pad = new Uint8Array(aligned);
-              pad.set(new Uint8Array(mem, scrPtr, uploadBytes));
-              device.queue.writeBuffer(screenBuf, 0, pad);
-            }
-          }
-        }
-        if (bgDirty) {
-          shadowBindGroup = makeShadowBG();
+      resize(nextUiW, nextUiH, nextPhysW, nextPhysH) {
+        if (disposed || gpuFailed) return;
+        const uW = Math.max(1, nextUiW);
+        const uH = Math.max(1, nextUiH);
+        const pW = Math.max(1, nextPhysW || uW);
+        const pH = Math.max(1, nextPhysH || uH);
+        if (uW === texW && uH === texH && pW === rtW && pH === rtH) return;
+        if (uW !== texW || uH !== texH) {
+          texW = uW;
+          texH = uH;
+          uiTex.destroy();
+          uiTex = device.createTexture({ size: [texW, texH], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+          uiUploadedOnce = false;
           bindGroup = makeBG();
         }
-        const encoder = device.createCommandEncoder();
-        const xrayOn = (uView[2] & 2) !== 0;
-        const shadowsOn = (uView[2] & 32) !== 0;
-        const opDraw = xrayOn ? cachedOp : (cachedOp + cachedXr);
-        const trFirst = opDraw;
-        const trDraw = xrayOn ? (cachedXr + cachedTr) : cachedTr;
-        if (meshActive && shadowsOn && opDraw > 0) {
-          const spass = encoder.beginRenderPass({
-            colorAttachments: [],
+        if (pW !== rtW || pH !== rtH) {
+          rtW = pW;
+          rtH = pH;
+          msaaTex.destroy();
+          depthTex.destroy();
+          msaaTex = device.createTexture({ size: [rtW, rtH], sampleCount: 4, format, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+          depthTex = device.createTexture({ size: [rtW, rtH], sampleCount: 4, format: 'depth24plus', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+        }
+      },
+      render(app, state, pixels, byteLen, curW, curH, dirtyMask, curPhysW, curPhysH) {
+        if (disposed || gpuFailed) return;
+        const validateFrame = !firstFrameChecked;
+        if (validateFrame) firstFrameChecked = true;
+        const frameScopes = validateFrame ? pushGpuErrorScopes(device) : 0;
+        let submitted = false;
+        try {
+          const swapTex = ctx.getCurrentTexture();
+          if (!swapTex || swapTex.width <= 0 || swapTex.height <= 0) {
+            throw new Error('WebGPU swapchain texture unavailable');
+          }
+          const pW = swapTex.width;
+          const pH = swapTex.height;
+          if (curW !== texW || curH !== texH || pW !== rtW || pH !== rtH) this.resize(curW, curH, pW, pH);
+          const mem = app.memory.buffer;
+          if (!uiUploadedOnce || ((dirtyMask & 2) !== 0)) {
+            device.queue.writeTexture(
+              { texture: uiTex },
+              new Uint8Array(mem, pixels, byteLen),
+              { bytesPerRow: curW * 4, rowsPerImage: curH },
+              { width: curW, height: curH }
+            );
+            uiUploadedOnce = true;
+          }
+          const uPtr = Number(app.mesh_uniforms_ptr(state));
+          const pPtr = Number(app.mesh_parts_ptr(state));
+          const uView = new Uint32Array(mem, uPtr, 80);
+          const meshActive = uView[0] === 0x464d5348;
+          device.queue.writeBuffer(uniformBuf, 0, new Uint8Array(mem, uPtr, 320));
+          device.queue.writeBuffer(partsBuf, 0, new Uint8Array(mem, pPtr, 10240));
+          const gen = typeof app.mesh_generation === 'function' ? Number(app.mesh_generation(state)) : 0;
+          let bgDirty = false;
+          if (meshActive && gen !== lastGen) {
+            const vCount = Number(app.mesh_verts_count(state));
+            const vBytes = Math.max(40, vCount * 40);
+            if (vBytes > vertCap) {
+              vertBuf.destroy();
+              vertCap = Math.max(vBytes, vertCap * 2);
+              vertBuf = device.createBuffer({ size: vertCap, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+              bgDirty = true;
+            }
+            if (vCount > 0) {
+              device.queue.writeBuffer(vertBuf, 0, new Uint8Array(mem, Number(app.mesh_verts_ptr(state)), vCount * 40));
+            }
+            cachedOp = Number(app.mesh_opaque_count(state));
+            cachedXr = Number(app.mesh_xray_count(state));
+            cachedTr = Number(app.mesh_trans_count(state));
+            const totalIdx = cachedOp + cachedXr + cachedTr;
+            const iBytes = Math.max(4, totalIdx * 4);
+            if (iBytes > idxCap) {
+              idxBuf.destroy();
+              idxCap = Math.max(iBytes, idxCap * 2);
+              idxBuf = device.createBuffer({ size: idxCap, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+            }
+            if (totalIdx > 0) {
+              device.queue.writeBuffer(idxBuf, 0, new Uint8Array(mem, Number(app.mesh_indices_ptr(state)), totalIdx * 4));
+            }
+            lastGen = gen;
+          }
+          if (meshActive && typeof app.mesh_pcb_tex_ptr === 'function' && typeof app.mesh_pcb_tex_w === 'function' && typeof app.mesh_pcb_tex_h === 'function') {
+            const pw = Number(app.mesh_pcb_tex_w(state));
+            const ph = Number(app.mesh_pcb_tex_h(state));
+            const pGen = typeof app.mesh_pcb_tex_gen === 'function' ? Number(app.mesh_pcb_tex_gen(state)) : lastGen;
+            if (pw > 0 && ph > 0 && (!pcbUploadedOnce || pGen !== lastPcbGen || ((dirtyMask & 4) !== 0))) {
+              if (pw !== pcbW || ph !== pcbH) {
+                pcbTex.destroy();
+                pcbW = pw;
+                pcbH = ph;
+                pcbTex = device.createTexture({ size: [pcbW, pcbH], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+                bgDirty = true;
+              }
+              const pcbPtr = Number(app.mesh_pcb_tex_ptr(state));
+              device.queue.writeTexture(
+                { texture: pcbTex },
+                new Uint8Array(mem, pcbPtr, pcbW * pcbH * 4),
+                { bytesPerRow: pcbW * 4, rowsPerImage: pcbH },
+                { width: pcbW, height: pcbH }
+              );
+              lastPcbGen = pGen;
+              pcbUploadedOnce = true;
+            }
+          }
+          if (typeof app.gpu_screen_ptr === 'function' && typeof app.gpu_screen_len === 'function') {
+            const rawLen = Number(app.gpu_screen_len(state));
+            if (rawLen > 0) {
+              const sw = uView[40] || 0;
+              const sh = uView[41] || 0;
+              const pixCount = sw * sh;
+              const uploadBytes = (pixCount > 0 && rawLen === pixCount) ? (pixCount * 2) : rawLen;
+              const aligned = (uploadBytes + 3) & ~3;
+              if (aligned > screenCap) {
+                screenBuf.destroy();
+                screenCap = aligned;
+                screenBuf = device.createBuffer({ size: screenCap, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+                bgDirty = true;
+              }
+              const scrPtr = Number(app.gpu_screen_ptr(state));
+              if ((uploadBytes & 3) === 0) {
+                device.queue.writeBuffer(screenBuf, 0, new Uint8Array(mem, scrPtr, uploadBytes));
+              } else {
+                const pad = new Uint8Array(aligned);
+                pad.set(new Uint8Array(mem, scrPtr, uploadBytes));
+                device.queue.writeBuffer(screenBuf, 0, pad);
+              }
+            }
+          }
+          if (bgDirty) {
+            shadowBindGroup = makeShadowBG();
+            bindGroup = makeBG();
+          }
+          const encoder = device.createCommandEncoder();
+          const xrayOn = (uView[2] & 2) !== 0;
+          const shadowsOn = (uView[2] & 32) !== 0;
+          const opDraw = xrayOn ? cachedOp : (cachedOp + cachedXr);
+          const trFirst = opDraw;
+          const trDraw = xrayOn ? (cachedXr + cachedTr) : cachedTr;
+          if (meshActive && shadowsOn && opDraw > 0) {
+            const spass = encoder.beginRenderPass({
+              colorAttachments: [],
+              depthStencilAttachment: {
+                view: shadowTex.createView(),
+                depthClearValue: 1.0,
+                depthLoadOp: 'clear',
+                depthStoreOp: 'store'
+              }
+            });
+            spass.setPipeline(shadowPipeline);
+            spass.setBindGroup(0, shadowBindGroup);
+            spass.setIndexBuffer(idxBuf, 'uint32');
+            spass.drawIndexed(opDraw, 1, 0, 0, 0);
+            spass.end();
+          }
+          const pass = encoder.beginRenderPass({
+            colorAttachments: [{
+              view: msaaTex.createView(),
+              resolveTarget: swapTex.createView(),
+              loadOp: 'clear',
+              clearValue: { r: 0.07, g: 0.08, b: 0.11, a: 1 },
+              storeOp: 'discard'
+            }],
             depthStencilAttachment: {
-              view: shadowTex.createView(),
+              view: depthTex.createView(),
               depthClearValue: 1.0,
               depthLoadOp: 'clear',
-              depthStoreOp: 'store'
+              depthStoreOp: 'discard'
             }
           });
-          spass.setPipeline(shadowPipeline);
-          spass.setBindGroup(0, shadowBindGroup);
-          spass.setIndexBuffer(idxBuf, 'uint32');
-          spass.drawIndexed(opDraw, 1, 0, 0, 0);
-          spass.end();
-        }
-        const pass = encoder.beginRenderPass({
-          colorAttachments: [{
-            view: msaaTex.createView(),
-            resolveTarget: ctx.getCurrentTexture().createView(),
-            loadOp: 'clear',
-            clearValue: { r: 0.07, g: 0.08, b: 0.11, a: 1 },
-            storeOp: 'discard'
-          }],
-          depthStencilAttachment: {
-            view: depthTex.createView(),
-            depthClearValue: 1.0,
-            depthLoadOp: 'clear',
-            depthStoreOp: 'discard'
+          pass.setBindGroup(0, bindGroup);
+          if (meshActive && (cachedOp + cachedXr + cachedTr) > 0) {
+            pass.setPipeline(bgPipeline);
+            pass.draw(3);
+            pass.setIndexBuffer(idxBuf, 'uint32');
+            if (opDraw > 0) {
+              pass.setPipeline(opaquePipeline);
+              pass.drawIndexed(opDraw, 1, 0, 0, 0);
+            }
+            if (trDraw > 0) {
+              pass.setPipeline(transPipeline);
+              pass.drawIndexed(trDraw, 1, trFirst, 0, 0);
+            }
           }
-        });
-        pass.setBindGroup(0, bindGroup);
-        if (meshActive && (cachedOp + cachedXr + cachedTr) > 0) {
-          pass.setPipeline(bgPipeline);
+          pass.setPipeline(uiPipeline);
           pass.draw(3);
-          pass.setIndexBuffer(idxBuf, 'uint32');
-          if (opDraw > 0) {
-            pass.setPipeline(opaquePipeline);
-            pass.drawIndexed(opDraw, 1, 0, 0, 0);
-          }
-          if (trDraw > 0) {
-            pass.setPipeline(transPipeline);
-            pass.drawIndexed(trDraw, 1, trFirst, 0, 0);
+          pass.end();
+          device.queue.submit([encoder.finish()]);
+          submitted = true;
+        } finally {
+          if (validateFrame && frameScopes > 0) {
+            const scopeCheck = popGpuErrorScopes(device, frameScopes);
+            if (submitted) {
+              const workCheck = typeof device.queue.onSubmittedWorkDone === 'function'
+                ? withTimeout(device.queue.onSubmittedWorkDone(), WEBGPU_TIMEOUT_MS, 'WebGPU first frame')
+                : Promise.resolve();
+              Promise.all([scopeCheck, workCheck]).then(([err]) => {
+                if (err) triggerLost(err.message || String(err));
+              }).catch(err => {
+                triggerLost(err && err.message ? err.message : String(err));
+              });
+            } else {
+              scopeCheck.catch(() => {});
+            }
           }
         }
-        pass.setPipeline(uiPipeline);
-        pass.draw(3);
-        pass.end();
-        device.queue.submit([encoder.finish()]);
       }
     };
   } catch (err) {
     console.warn('Fabrica Mesh WebGPU unavailable, trying WebGL2:', err);
+    cleanupOnAbort();
     return null;
   }
 }
@@ -1812,7 +1999,7 @@ function initWebGL2Mesh(canvas, uiW, uiH, physW, physH, onLost) {
     // WebGL 2 (GLES 3.0 §4.3.2) so our explicit 4x RGBA8 msaaFbo can resolve cleanly
     // via gl.blitFramebuffer without triggering GL_INVALID_OPERATION (1282).
     const gl = canvas.getContext('webgl2', { antialias: false, alpha: true, premultipliedAlpha: false, depth: true, preserveDrawingBuffer: false, powerPreference: 'high-performance' });
-    if (!gl) return null;
+    if (!gl || gl.isContextLost()) return null;
 
     const UNIFORMS_GLSL = `
 layout(std140) uniform UniformsUBO {
@@ -2670,28 +2857,80 @@ void main() {
 
 async function initWebGPU(canvas, width, height, onLost) {
   if (!navigator.gpu) return null;
+  let device = null;
+  let ctx = null;
+  let disposed = false;
+  let gpuFailed = false;
+  let readyForRuntime = false;
+  let lostDuringInit = false;
+  function cleanupOnAbort() {
+    disposed = true;
+    if (ctx) { try { ctx.unconfigure(); } catch (_) {} }
+    if (device) { try { device.destroy(); } catch (_) {} }
+  }
   try {
-    const adapter = await navigator.gpu.requestAdapter();
+    const adapter = await withTimeout(navigator.gpu.requestAdapter(), WEBGPU_TIMEOUT_MS, 'requestAdapter');
     if (!adapter) return null;
-    const device = await adapter.requestDevice();
+    if (await isSoftwareWebGPUAdapter(adapter)) {
+      console.warn('Fabrica WebGPU software/fallback adapter detected, using software renderer');
+      return null;
+    }
+    let timedOutDevice = false;
+    const devicePromise = adapter.requestDevice();
+    devicePromise.then(d => { if (timedOutDevice && d && typeof d.destroy === 'function') d.destroy(); }).catch(() => {});
+    try {
+      device = await withTimeout(devicePromise, WEBGPU_TIMEOUT_MS, 'requestDevice');
+    } catch (err) {
+      timedOutDevice = true;
+      throw err;
+    }
+    if (!device) return null;
+    function triggerLost(reason) {
+      if (disposed || gpuFailed) return;
+      gpuFailed = true;
+      if (reason) console.warn('Fabrica WebGPU runtime fallback:', reason);
+      if (onLost) onLost();
+    }
+    device.lost.then(info => {
+      lostDuringInit = true;
+      if (readyForRuntime) {
+        triggerLost(info && info.message ? `device lost: ${info.message}` : 'device lost');
+      }
+    }).catch(() => {});
+
+    const initScopes = pushGpuErrorScopes(device);
     const format = navigator.gpu.getPreferredCanvasFormat();
     const module = device.createShaderModule({ code: WGSL });
     if (typeof module.getCompilationInfo === 'function') {
-      const info = await module.getCompilationInfo();
-      if (info.messages.some(m => m.type === 'error')) {
+      const info = await withTimeout(module.getCompilationInfo(), WEBGPU_TIMEOUT_MS, 'getCompilationInfo');
+      if (info && info.messages && info.messages.some(m => m.type === 'error')) {
         console.warn('Fabrica WebGPU shader compile failed:', info.messages);
+        cleanupOnAbort();
         return null;
       }
     }
-    const pipeline = await device.createRenderPipelineAsync({
-      layout: 'auto',
-      vertex: { module, entryPoint: 'vs_main' },
-      fragment: { module, entryPoint: 'fs_main', targets: [{ format }] },
-      primitive: { topology: 'triangle-list' }
-    });
-    const ctx = canvas.getContext('webgpu');
-    if (!ctx) return null;
+    const pipeline = await withTimeout(
+      device.createRenderPipelineAsync({
+        layout: 'auto',
+        vertex: { module, entryPoint: 'vs_main' },
+        fragment: { module, entryPoint: 'fs_main', targets: [{ format }] },
+        primitive: { topology: 'triangle-list' }
+      }),
+      WEBGPU_TIMEOUT_MS,
+      'createRenderPipelineAsync'
+    );
+    ctx = canvas.getContext('webgpu');
+    if (!ctx) {
+      cleanupOnAbort();
+      return null;
+    }
     ctx.configure({ device, format, alphaMode: 'opaque' });
+    const probeTex = ctx.getCurrentTexture();
+    if (!probeTex || probeTex.width <= 0 || probeTex.height <= 0) {
+      console.warn('Fabrica WebGPU swapchain texture unavailable, using software renderer');
+      cleanupOnAbort();
+      return null;
+    }
     const packetBuf = device.createBuffer({
       size: PACKET_BYTES,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
@@ -2701,8 +2940,8 @@ async function initWebGPU(canvas, width, height, onLost) {
       size: screenCap,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
     });
-    let texW = width;
-    let texH = height;
+    let texW = Math.max(1, width);
+    let texH = Math.max(1, height);
     let uiTex = device.createTexture({
       size: [texW, texH],
       format: 'rgba8unorm',
@@ -2717,12 +2956,50 @@ async function initWebGPU(canvas, width, height, onLost) {
       ]
     });
     let bindGroup = makeBindGroup();
-    device.lost.then(() => { if (onLost) onLost(); });
+    const probeEnc = device.createCommandEncoder();
+    const probePass = probeEnc.beginRenderPass({
+      colorAttachments: [{
+        view: probeTex.createView(),
+        loadOp: 'clear',
+        clearValue: { r: 0.07, g: 0.08, b: 0.11, a: 1 },
+        storeOp: 'store'
+      }]
+    });
+    probePass.end();
+    device.queue.submit([probeEnc.finish()]);
+    const initErr = await popGpuErrorScopes(device, initScopes);
+    if (initErr || lostDuringInit) {
+      console.warn('Fabrica WebGPU init validation/device error, using software renderer:', initErr && initErr.message ? initErr.message : 'device lost');
+      cleanupOnAbort();
+      return null;
+    }
+    if (typeof device.queue.onSubmittedWorkDone === 'function') {
+      await withTimeout(device.queue.onSubmittedWorkDone(), WEBGPU_TIMEOUT_MS, 'init onSubmittedWorkDone');
+    }
+    if (lostDuringInit) {
+      console.warn('Fabrica WebGPU device lost during startup, using software renderer');
+      cleanupOnAbort();
+      return null;
+    }
+    let firstFrameChecked = false;
+    device.addEventListener('uncapturederror', ev => {
+      const msg = ev.error && ev.error.message ? ev.error.message : String(ev);
+      console.error('Fabrica WebGPU uncapturederror:', msg);
+      triggerLost(msg);
+    });
+    readyForRuntime = true;
     return {
+      backendCode: 1,
+      destroy() {
+        cleanupOnAbort();
+      },
       resize(nextW, nextH) {
-        if (nextW === texW && nextH === texH) return;
-        texW = nextW;
-        texH = nextH;
+        if (disposed || gpuFailed) return;
+        const uW = Math.max(1, nextW);
+        const uH = Math.max(1, nextH);
+        if (uW === texW && uH === texH) return;
+        texW = uW;
+        texH = uH;
         uiTex.destroy();
         uiTex = device.createTexture({
           size: [texW, texH],
@@ -2732,66 +3009,95 @@ async function initWebGPU(canvas, width, height, onLost) {
         bindGroup = makeBindGroup();
       },
       render(app, state, pixels, byteLen, curW, curH) {
-        if (curW !== texW || curH !== texH) this.resize(curW, curH);
-        const mem = app.memory.buffer;
-        device.queue.writeTexture(
-          { texture: uiTex },
-          new Uint8Array(mem, pixels, byteLen),
-          { bytesPerRow: curW * 4, rowsPerImage: curH },
-          { width: curW, height: curH }
-        );
-        const pktPtr = Number(app.gpu_packet_ptr(state));
-        const pktLen = Math.min(Number(app.gpu_packet_len(state)), PACKET_BYTES);
-        if (pktLen >= 128) {
-          device.queue.writeBuffer(packetBuf, 0, new Uint8Array(mem, pktPtr, pktLen));
-        }
-        if (typeof app.gpu_screen_ptr === 'function' && typeof app.gpu_screen_len === 'function') {
-          const rawLen = Number(app.gpu_screen_len(state));
-          if (rawLen > 0) {
-            const scrPtr = Number(app.gpu_screen_ptr(state));
-            let uploadBytes = rawLen;
-            if (pktLen >= 64) {
-              const scfg = new Uint32Array(mem, pktPtr + 48, 2);
-              const expected = scfg[0] * scfg[1] * 2;
-              if (expected > 0 && rawLen === scfg[0] * scfg[1]) uploadBytes = expected;
+        if (disposed || gpuFailed) return;
+        const validateFrame = !firstFrameChecked;
+        if (validateFrame) firstFrameChecked = true;
+        const frameScopes = validateFrame ? pushGpuErrorScopes(device) : 0;
+        let submitted = false;
+        try {
+          const swapTex = ctx.getCurrentTexture();
+          if (!swapTex || swapTex.width <= 0 || swapTex.height <= 0) {
+            throw new Error('WebGPU swapchain texture unavailable');
+          }
+          if (curW !== texW || curH !== texH) this.resize(curW, curH);
+          const mem = app.memory.buffer;
+          device.queue.writeTexture(
+            { texture: uiTex },
+            new Uint8Array(mem, pixels, byteLen),
+            { bytesPerRow: curW * 4, rowsPerImage: curH },
+            { width: curW, height: curH }
+          );
+          const pktPtr = Number(app.gpu_packet_ptr(state));
+          const pktLen = Math.min(Number(app.gpu_packet_len(state)), PACKET_BYTES);
+          if (pktLen >= 128) {
+            device.queue.writeBuffer(packetBuf, 0, new Uint8Array(mem, pktPtr, pktLen));
+          }
+          if (typeof app.gpu_screen_ptr === 'function' && typeof app.gpu_screen_len === 'function') {
+            const rawLen = Number(app.gpu_screen_len(state));
+            if (rawLen > 0) {
+              const scrPtr = Number(app.gpu_screen_ptr(state));
+              let uploadBytes = rawLen;
+              if (pktLen >= 64) {
+                const scfg = new Uint32Array(mem, pktPtr + 48, 2);
+                const expected = scfg[0] * scfg[1] * 2;
+                if (expected > 0 && rawLen === scfg[0] * scfg[1]) uploadBytes = expected;
+              }
+              const aligned = (uploadBytes + 3) & ~3;
+              if (aligned > screenCap) {
+                screenBuf.destroy();
+                screenCap = aligned;
+                screenBuf = device.createBuffer({
+                  size: screenCap,
+                  usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+                });
+                bindGroup = makeBindGroup();
+              }
+              if ((uploadBytes & 3) === 0) {
+                device.queue.writeBuffer(screenBuf, 0, new Uint8Array(mem, scrPtr, uploadBytes));
+              } else {
+                const pad = new Uint8Array(aligned);
+                pad.set(new Uint8Array(mem, scrPtr, uploadBytes));
+                device.queue.writeBuffer(screenBuf, 0, pad);
+              }
             }
-            const aligned = (uploadBytes + 3) & ~3;
-            if (aligned > screenCap) {
-              screenBuf.destroy();
-              screenCap = aligned;
-              screenBuf = device.createBuffer({
-                size: screenCap,
-                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+          }
+          const encoder = device.createCommandEncoder();
+          const pass = encoder.beginRenderPass({
+            colorAttachments: [{
+              view: swapTex.createView(),
+              loadOp: 'clear',
+              clearValue: { r: 0.07, g: 0.08, b: 0.11, a: 1 },
+              storeOp: 'store'
+            }]
+          });
+          pass.setPipeline(pipeline);
+          pass.setBindGroup(0, bindGroup);
+          pass.draw(3);
+          pass.end();
+          device.queue.submit([encoder.finish()]);
+          submitted = true;
+        } finally {
+          if (validateFrame && frameScopes > 0) {
+            const scopeCheck = popGpuErrorScopes(device, frameScopes);
+            if (submitted) {
+              const workCheck = typeof device.queue.onSubmittedWorkDone === 'function'
+                ? withTimeout(device.queue.onSubmittedWorkDone(), WEBGPU_TIMEOUT_MS, 'WebGPU first frame')
+                : Promise.resolve();
+              Promise.all([scopeCheck, workCheck]).then(([err]) => {
+                if (err) triggerLost(err.message || String(err));
+              }).catch(err => {
+                triggerLost(err && err.message ? err.message : String(err));
               });
-              bindGroup = makeBindGroup();
-            }
-            if ((uploadBytes & 3) === 0) {
-              device.queue.writeBuffer(screenBuf, 0, new Uint8Array(mem, scrPtr, uploadBytes));
             } else {
-              const pad = new Uint8Array(aligned);
-              pad.set(new Uint8Array(mem, scrPtr, uploadBytes));
-              device.queue.writeBuffer(screenBuf, 0, pad);
+              scopeCheck.catch(() => {});
             }
           }
         }
-        const encoder = device.createCommandEncoder();
-        const pass = encoder.beginRenderPass({
-          colorAttachments: [{
-            view: ctx.getCurrentTexture().createView(),
-            loadOp: 'clear',
-            clearValue: { r: 0.07, g: 0.08, b: 0.11, a: 1 },
-            storeOp: 'store'
-          }]
-        });
-        pass.setPipeline(pipeline);
-        pass.setBindGroup(0, bindGroup);
-        pass.draw(3);
-        pass.end();
-        device.queue.submit([encoder.finish()]);
       }
     };
   } catch (err) {
     console.warn('Fabrica WebGPU unavailable, using software renderer:', err);
+    cleanupOnAbort();
     return null;
   }
 }
@@ -2835,10 +3141,14 @@ async function host() {
   const hasRomLoader = typeof app.rom_buf_ptr === 'function'
     && typeof app.rom_buf_cap === 'function'
     && typeof app.load_rom === 'function';
+  const gpuPref = new URLSearchParams(window.location.search).get('gpu') || '';
   let display = null;
   let frame = null;
   let gpu = null;
   let pending = false;
+  let forcePresent = false;
+  let webgl2Tried = false;
+  let fallingBack = false;
 
   function requestRepaint() {
     if (!hasTick && !pending) { pending = true; requestAnimationFrame(present); }
@@ -2888,31 +3198,89 @@ async function host() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     if (typeof app.export_clear === 'function') app.export_clear(state);
   }
-  function fallbackTo2d() {
-    if (!gpu && display) return;
-    gpu = null;
-    if (hasGpu) app.gpu_set_active(state, 0);
+  function replaceCanvas(w, h) {
     const fresh = document.createElement('canvas');
-    fresh.width = width;
-    fresh.height = height;
+    fresh.width = w;
+    fresh.height = h;
     canvas.replaceWith(fresh);
     canvas = fresh;
     bindCanvas(canvas);
+    return fresh;
+  }
+  function fallbackTo2d() {
+    if (!gpu && display) return;
+    if (gpu && typeof gpu.destroy === 'function') {
+      try { gpu.destroy(); } catch (_) {}
+    }
+    gpu = null;
+    if (hasGpu) app.gpu_set_active(state, 0);
+    physWidth = width;
+    physHeight = height;
+    replaceCanvas(width, height);
     display = canvas.getContext('2d', { alpha: false });
+    forcePresent = true;
     requestRepaint();
+  }
+  function fallbackToWebGL2Or2d() {
+    if (fallingBack) return false;
+    fallingBack = true;
+    try {
+      const prevGpu = gpu;
+      const wasWebGL2 = !!(prevGpu && prevGpu.backendCode === 3);
+      if (prevGpu && typeof prevGpu.destroy === 'function') {
+        try { prevGpu.destroy(); } catch (_) {}
+      }
+      gpu = null;
+      if (hasMeshGpu && gpuPref !== 'cpu' && !wasWebGL2 && !webgl2Tried) {
+        webgl2Tried = true;
+        physWidth = Math.min(4096, Math.round(width * getDpr()));
+        physHeight = Math.min(4096, Math.round(height * getDpr()));
+        replaceCanvas(physWidth, physHeight);
+        const glGpu = initWebGL2Mesh(canvas, width, height, physWidth, physHeight, fallbackTo2d);
+        if (glGpu) {
+          gpu = glGpu;
+          display = null;
+          app.gpu_set_active(state, 0);
+          app.gpu_set_active(state, gpu.backendCode || 3);
+          forcePresent = true;
+          requestRepaint();
+          return true;
+        }
+      }
+      fallbackTo2d();
+      return true;
+    } finally {
+      fallingBack = false;
+    }
   }
   function present() {
     pending = false;
     if (hasTick) app.tick(state);
     const dirty = app.paint(state, pixels);
-    if (dirty) {
+    const force = forcePresent;
+    forcePresent = false;
+    if (dirty || force) {
       if (gpu) {
         try {
-          gpu.render(app, state, pixels, length, width, height, dirty, physWidth, physHeight);
+          gpu.render(app, state, pixels, length, width, height, dirty || 7, physWidth, physHeight);
         } catch (err) {
-          console.warn('Fabrica WebGPU frame error, falling back to software:', err);
-          fallbackTo2d();
-          if (app.paint(state, pixels) && display) display.putImageData(getFrame(), 0, 0);
+          console.warn('Fabrica GPU frame error, falling back:', err);
+          fallbackToWebGL2Or2d();
+          const retryDirty = app.paint(state, pixels);
+          if (gpu) {
+            try {
+              gpu.render(app, state, pixels, length, width, height, retryDirty || 7, physWidth, physHeight);
+              forcePresent = false;
+            } catch (err2) {
+              console.warn('Fabrica WebGL2 fallback frame error, falling back to software:', err2);
+              fallbackTo2d();
+              app.paint(state, pixels);
+              if (display) { display.putImageData(getFrame(), 0, 0); forcePresent = false; }
+            }
+          } else if (display) {
+            display.putImageData(getFrame(), 0, 0);
+            forcePresent = false;
+          }
         }
       } else if (display) {
         display.putImageData(getFrame(), 0, 0);
@@ -3004,25 +3372,23 @@ async function host() {
   };
   app.boot(state);
   if (hasResize) app.resize(state, width, height);
-  const gpuPref = new URLSearchParams(window.location.search).get('gpu') || '';
   if (hasMeshGpu) {
     physWidth = Math.min(4096, Math.round(width * getDpr()));
     physHeight = Math.min(4096, Math.round(height * getDpr()));
     canvas.width = physWidth;
     canvas.height = physHeight;
+    let triedWebGpu = false;
     if (gpuPref !== 'webgl2' && gpuPref !== 'cpu') {
-      gpu = await initWebGPUMesh(canvas, width, height, physWidth, physHeight, fallbackTo2d);
+      triedWebGpu = true;
+      gpu = await initWebGPUMesh(canvas, width, height, physWidth, physHeight, fallbackToWebGL2Or2d);
     }
     if (!gpu && gpuPref !== 'cpu') {
-      const fresh = document.createElement('canvas');
-      fresh.width = physWidth;
-      fresh.height = physHeight;
-      canvas.replaceWith(fresh);
-      canvas = fresh;
-      bindCanvas(canvas);
+      webgl2Tried = true;
+      if (triedWebGpu) replaceCanvas(physWidth, physHeight);
       gpu = initWebGL2Mesh(canvas, width, height, physWidth, physHeight, fallbackTo2d);
     }
     if (!gpu) {
+      if (triedWebGpu || webgl2Tried) replaceCanvas(width, height);
       physWidth = width;
       physHeight = height;
       canvas.width = width;
@@ -3030,6 +3396,7 @@ async function host() {
     }
   } else if (hasGpu && gpuPref !== 'cpu') {
     gpu = await initWebGPU(canvas, width, height, fallbackTo2d);
+    if (!gpu) replaceCanvas(width, height);
   }
   if (gpu) {
     app.gpu_set_active(state, gpu.backendCode || 1);
