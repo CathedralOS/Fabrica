@@ -267,7 +267,18 @@ test-concert-piano: concert-piano-export
 	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir $(CONCERT_PIANO_OUT)/view_check $(CONCERT_PIANO)/view_check_build.omg
 	$(CONCERT_PIANO_OUT)/view_check/omega-program
 
-.PHONY: test-gpu fabrica-headless test-headless fabrica-mcp test-mcp
+.PHONY: test-gpu fabrica-headless test-headless fabrica-mcp test-mcp fabrica-bundle-html test-bundle-html
+
+fabrica-bundle-html:
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/bundle_html_cli source/distribution/desktop/bundle_html_build.omg
+	rm -f build/fabrica-bundle-html && cp build/bundle_html_cli/omega-program build/fabrica-bundle-html
+
+test-bundle-html: fabrica-bundle-html
+	mkdir -p build/bundle_html_test
+	printf '\000asm\001\000\000\000' > build/bundle_html_test/synthetic.wasm
+	build/fabrica-bundle-html source/distribution/desktop/wasm.html.in build/bundle_html_test/synthetic.wasm build/test_bundle.html "Fabrica Test Workbench"
+	grep -Fq '<title>Fabrica Test Workbench</title>' build/test_bundle.html
+	grep -Fq 'AGFzbQEAAAA=' build/test_bundle.html
 
 test-gpu:
 	mkdir -p build/gpu_test

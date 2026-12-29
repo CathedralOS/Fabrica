@@ -1,0 +1,584 @@
+// Shared Pure-Omega Metal / Wasm Workbench Host Helpers (`workbench_host.omg`).
+//
+// Hoists the device-agnostic viewport, HiDPI scaling, GPU backend selection,
+// orbit/pan pointer drag state machine, wheel zoom, camera preset hotkeys,
+// mesh/PCB texture generation upload guards, USB/Wasm input mappings, and
+// in-memory export download metadata shared across all CathedralOS/Nostalgia
+// desktop (`desktop_main.omg`) and browser (`wasm_main.omg`) workbenches.
+//
+// Strictly `reaches none`, zero heap allocation, `wasm32_freestanding`-compatible.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use chrome.omg;
+
+// Active GPU backend identifiers (aligned with `wasm.html.in` & native Metal hosts).
+public const HOST_GPU_CPU: u32 = 0u32;
+public const HOST_GPU_WEBGPU: u32 = 1u32;
+public const HOST_GPU_METAL: u32 = 2u32;
+public const HOST_GPU_WEBGL2: u32 = 3u32;
+
+// Viewport dimension defaults & bounds.
+public const HOST_DEFAULT_WIDTH: u32 = 1120u32;
+public const HOST_DEFAULT_HEIGHT: u32 = 700u32;
+public const HOST_MIN_WIDTH: u32 = 640u32;
+public const HOST_MIN_HEIGHT: u32 = 480u32;
+public const HOST_MAX_WIDTH: u32 = 2560u32;
+public const HOST_MAX_HEIGHT: u32 = 1440u32;
+public const HOST_MAX_PHYS_DIM: u32 = 4096u32;
+
+// Pointer button identifiers.
+public const HOST_BTN_NONE: u32 = 0u32;
+public const HOST_BTN_LEFT: u32 = 1u32;
+public const HOST_BTN_RIGHT: u32 = 2u32;
+public const HOST_BTN_MIDDLE: u32 = 3u32;
+
+// Pointer drag modes & tuning constants.
+public const HOST_DRAG_NONE: u32 = 0u32;
+public const HOST_DRAG_ORBIT: u32 = 1u32;
+public const HOST_DRAG_PAN: u32 = 2u32;
+public const HOST_CLICK_THRESHOLD_PX: f64 = 4.0;
+public const HOST_ORBIT_MDEG_PER_PX: i32 = 450;
+
+public const HOST_EXPORT_NAME_CAP: u64 = 64u64;
+
+public data ExportSlot [copy] {
+    active: bool8;
+    name: [u8; 64];
+    name_len: u64;
+    data_len: u64;
+}
+
+public data DragDelta [copy] {
+    orbit_dyaw_mdeg: i32;
+    orbit_dpitch_mdeg: i32;
+    pan_dx: f32;
+    pan_dy: f32;
+    is_click: bool8;
+}
+
+public data HostDragState [copy] {
+    active: bool8;
+    mode: u32;
+    button: u32;
+    shift: bool8;
+    moved: bool8;
+    start_x: f64;
+    start_y: f64;
+    last_x: f64;
+    last_y: f64;
+    total_dist_px: f64;
+}
+
+public data HostViewportState [copy] {
+    logical_w: u32;
+    logical_h: u32;
+    physical_w: u32;
+    physical_h: u32;
+    scale_milli: u32;
+    gpu_backend: u32;
+    gpu_active: bool8;
+    active_preset: i32;
+    drag: HostDragState;
+    mesh_gen: u32;
+    uploaded_mesh_gen: u32;
+    pcb_tex_gen: u32;
+    uploaded_pcb_tex_gen: u32;
+    dirty: bool8;
+    ui_dirty: bool8;
+    export_slot: ExportSlot;
+}
+
+machine f32_of(
+    v: f64
+) -> f32
+    reaches none
+{
+    |floats|::F32::from_f64(v)
+}
+
+machine f64_of(
+    v: f32
+) -> f64
+    reaches none
+{
+    |floats|::F64::from_f32(v)
+}
+
+machine round_i32(
+    v: f64
+) -> i32
+    reaches none
+{
+    let biased: f64 = match v >= 0.0 {
+        true -> v + 0.5,
+        false -> v - 0.5
+    };
+    let sat: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(biased);
+    let n: i64 = sat as - |numeric_policy|::Saturating;
+    |cv|::narrow_i64_to_i32_saturating(n)
+}
+
+machine clamp_u32(
+    v: u32,
+    lo: u32,
+    hi: u32
+) -> u32
+    reaches none
+{
+    transition {
+        v < lo -> lo,
+        v > hi -> hi,
+        _ -> v
+    }
+}
+
+machine scale_dim(
+    logical: u32,
+    scale_milli: u32
+) -> u32
+    reaches none
+{
+    let scaled: u64 = ((logical as u64) *| (scale_milli as u64) +| 500u64) / 1000u64;
+    let clamped: u64 = match {
+        scaled < 1u64 -> 1u64,
+        scaled >(HOST_MAX_PHYS_DIM as u64) -> HOST_MAX_PHYS_DIM as u64,
+        _ -> scaled
+    };
+    clamped as u32
+}
+
+machine zero_drag_state(
+) -> HostDragState
+    reaches none
+{
+    HostDragState {
+        active: false,
+        mode: HOST_DRAG_NONE,
+        button: HOST_BTN_NONE,
+        shift: false,
+        moved: false,
+        start_x: 0.0,
+        start_y: 0.0,
+        last_x: 0.0,
+        last_y: 0.0,
+        total_dist_px: 0.0
+    }
+}
+
+machine zero_drag_delta(
+) -> DragDelta
+    reaches none
+{
+    DragDelta {
+        orbit_dyaw_mdeg: 0,
+        orbit_dpitch_mdeg: 0,
+        pan_dx: f32_of(0.0),
+        pan_dy: f32_of(0.0),
+        is_click: false
+    }
+}
+
+// --- Viewport Lifecycle & GPU Backend State ---
+
+public machine host_init_viewport(
+    w: u32,
+    h: u32
+) -> HostViewportState
+    reaches none
+{
+    let cw: u32 = match w == 0u32 {
+        true -> HOST_DEFAULT_WIDTH,
+        false -> clamp_u32(w, HOST_MIN_WIDTH, HOST_MAX_WIDTH)
+    };
+    let ch: u32 = match h == 0u32 {
+        true -> HOST_DEFAULT_HEIGHT,
+        false -> clamp_u32(h, HOST_MIN_HEIGHT, HOST_MAX_HEIGHT)
+    };
+    mutable empty_export: ExportSlot;
+    HostViewportState {
+        logical_w: cw,
+        logical_h: ch,
+        physical_w: cw,
+        physical_h: ch,
+        scale_milli: 1000u32,
+        gpu_backend: HOST_GPU_CPU,
+        gpu_active: false,
+        active_preset: |chrome|::CAM_PRESET_ISO as i32,
+        drag: zero_drag_state(),
+        mesh_gen: 1u32,
+        uploaded_mesh_gen: 0u32,
+        pcb_tex_gen: 1u32,
+        uploaded_pcb_tex_gen: 0u32,
+        dirty: true,
+        ui_dirty: true,
+        export_slot: empty_export
+    }
+}
+
+public machine host_resize_viewport(
+    st: @mutable HostViewportState,
+    logical_w: u32,
+    logical_h: u32,
+    scale_milli: u32
+)
+    reaches none
+{
+    let cw: u32 = match logical_w == 0u32 {
+        true -> HOST_DEFAULT_WIDTH,
+        false -> clamp_u32(logical_w, HOST_MIN_WIDTH, HOST_MAX_WIDTH)
+    };
+    let ch: u32 = match logical_h == 0u32 {
+        true -> HOST_DEFAULT_HEIGHT,
+        false -> clamp_u32(logical_h, HOST_MIN_HEIGHT, HOST_MAX_HEIGHT)
+    };
+    let cs: u32 = match scale_milli == 0u32 {
+        true -> 1000u32,
+        false -> clamp_u32(scale_milli, 500u32, 4000u32)
+    };
+    st.logical_w = cw;
+    st.logical_h = ch;
+    st.scale_milli = cs;
+    st.physical_w = scale_dim(cw, cs);
+    st.physical_h = scale_dim(ch, cs);
+    st.dirty = true;
+    st.ui_dirty = true;
+}
+
+public machine host_set_gpu_backend(
+    st: @mutable HostViewportState,
+    backend: u32
+)
+    reaches none
+{
+    let norm: u32 = match backend {
+        0u32 -> HOST_GPU_CPU,
+        2u32 -> HOST_GPU_METAL,
+        3u32 -> HOST_GPU_WEBGL2,
+        _ -> HOST_GPU_WEBGPU
+    };
+    st.gpu_backend = norm;
+    st.gpu_active = norm != HOST_GPU_CPU;
+    st.dirty = true;
+    st.ui_dirty = true;
+}
+
+// --- Pointer Drag State Machine (Orbit Left-Drag, Pan Right/Shift-Drag, Click Threshold) ---
+
+public machine host_begin_drag(
+    st: @mutable HostViewportState,
+    button: u32,
+    shift: bool8,
+    x: f64,
+    y: f64
+)
+    reaches none
+{
+    let mode: u32 = match {
+        button == HOST_BTN_RIGHT || button == HOST_BTN_MIDDLE || (button == HOST_BTN_LEFT && shift) -> HOST_DRAG_PAN,
+        button == HOST_BTN_LEFT -> HOST_DRAG_ORBIT,
+        _ -> HOST_DRAG_NONE
+    };
+    st.drag = HostDragState {
+        active: mode != HOST_DRAG_NONE,
+        mode: mode,
+        button: button,
+        shift: shift,
+        moved: false,
+        start_x: x,
+        start_y: y,
+        last_x: x,
+        last_y: y,
+        total_dist_px: 0.0
+    };
+}
+
+public machine host_update_drag(
+    st: @mutable HostViewportState,
+    x: f64,
+    y: f64
+) -> DragDelta
+    reaches none
+{
+    let res: DragDelta = match st.drag.active {
+        false -> zero_drag_delta(),
+        true -> {
+            let dx: f64 = x - st.drag.last_x;
+            let dy: f64 = y - st.drag.last_y;
+            let step_dist: f64 = |math|::sqrt_f64(dx * dx + dy * dy);
+            let sx: f64 = x - st.drag.start_x;
+            let sy: f64 = y - st.drag.start_y;
+            let start_dist: f64 = |math|::sqrt_f64(sx * sx + sy * sy);
+
+            st.drag.total_dist_px = st.drag.total_dist_px + step_dist;
+            st.drag.last_x = x;
+            st.drag.last_y = y;
+            match st.drag.total_dist_px >= HOST_CLICK_THRESHOLD_PX || start_dist >= HOST_CLICK_THRESHOLD_PX {
+                true -> {
+                    st.drag.moved = true;
+                },
+                false -> {}
+            };
+
+            let delta: DragDelta = match {
+                st.drag.mode == HOST_DRAG_ORBIT -> {
+                    let scale: f64 = |floats|::F64::from_i32(HOST_ORBIT_MDEG_PER_PX);
+                    let dyaw: i32 = round_i32((0.0 - dx) * scale);
+                    let dpitch: i32 = round_i32(dy * scale);
+                    match dyaw != 0 || dpitch != 0 {
+                        true -> {
+                            st.active_preset = -1;
+                            st.dirty = true;
+                        },
+                        false -> {}
+                    };
+                    DragDelta {
+                        orbit_dyaw_mdeg: dyaw,
+                        orbit_dpitch_mdeg: dpitch,
+                        pan_dx: f32_of(0.0),
+                        pan_dy: f32_of(0.0),
+                        is_click: false
+                    }
+                },
+                st.drag.mode == HOST_DRAG_PAN -> {
+                    match dx != 0.0 || dy != 0.0 {
+                        true -> {
+                            st.active_preset = -1;
+                            st.dirty = true;
+                        },
+                        false -> {}
+                    };
+                    DragDelta {
+                        orbit_dyaw_mdeg: 0,
+                        orbit_dpitch_mdeg: 0,
+                        pan_dx: f32_of(dx),
+                        pan_dy: f32_of(dy),
+                        is_click: false
+                    }
+                },
+                _ -> zero_drag_delta()
+            };
+            delta
+        }
+    };
+    res
+}
+
+public machine host_end_drag(
+    st: @mutable HostViewportState,
+    x: f64,
+    y: f64
+) -> DragDelta
+    reaches none
+{
+    let sx: f64 = x - st.drag.start_x;
+    let sy: f64 = y - st.drag.start_y;
+    let end_dist: f64 = |math|::sqrt_f64(sx * sx + sy * sy);
+    let was_click: bool8 = st.drag.active && st.drag.button == HOST_BTN_LEFT && !st.drag.shift && !st.drag.moved && end_dist < HOST_CLICK_THRESHOLD_PX;
+    st.drag = zero_drag_state();
+    DragDelta {
+        orbit_dyaw_mdeg: 0,
+        orbit_dpitch_mdeg: 0,
+        pan_dx: f32_of(0.0),
+        pan_dy: f32_of(0.0),
+        is_click: was_click
+    }
+}
+
+public machine host_cancel_drag(
+    st: @mutable HostViewportState
+)
+    reaches none
+{
+    st.drag = zero_drag_state();
+}
+
+// --- Wheel Zoom & Input / Camera Preset Mappings ---
+
+public machine host_apply_wheel_zoom(
+    dist_mm: f32,
+    delta_y: f64,
+    min_mm: f32,
+    max_mm: f32
+) -> f32
+    reaches none
+{
+    let raw_lo: f64 = f64_of(min_mm);
+    let raw_hi: f64 = f64_of(max_mm);
+    let lo: f64 = match raw_lo <= raw_hi {
+        true -> raw_lo,
+        false -> raw_hi
+    };
+    let hi: f64 = match raw_lo <= raw_hi {
+        true -> raw_hi,
+        false -> raw_lo
+    };
+    let cur: f64 = f64_of(dist_mm);
+    let clamped_w: f64 = |math|::clamp_f64(delta_y, -240.0, 240.0);
+    let factor: f64 = |math|::clamp_f64(1.0 + clamped_w * 0.002, 0.65, 1.5);
+    let scaled: f64 = cur * factor;
+    let clamped: f64 = match lo <= hi {
+        true -> |math|::clamp_f64(scaled, lo, hi),
+        false -> scaled
+    };
+    f32_of(clamped)
+}
+
+public machine host_key_to_camera_preset(
+    keycode: u32
+) -> i32
+    reaches none
+{
+    transition keycode {
+        49u32 -> |chrome|::CAM_PRESET_ISO as i32,
+        50u32 -> |chrome|::CAM_PRESET_FRONT as i32,
+        51u32 -> |chrome|::CAM_PRESET_BACK as i32,
+        52u32 -> |chrome|::CAM_PRESET_TOP as i32,
+        53u32 -> |chrome|::CAM_PRESET_BOTTOM as i32,
+        54u32 -> |chrome|::CAM_PRESET_PCB as i32,
+        _ -> -1
+    }
+}
+
+public machine host_usb_to_key(
+    physical: u32
+) -> u32
+    reaches none
+{
+    let letter: bool8 = physical >= 4u32 && physical <= 29u32;
+    let digit: bool8 = physical >= 30u32 && physical <= 38u32;
+    transition {
+        letter -> 65u32 +| (physical -| 4u32),
+        digit -> 49u32 +| (physical -| 30u32),
+        physical == 39u32 -> 48u32,
+        physical == 40u32 -> 13u32,
+        physical == 41u32 -> 27u32,
+        physical == 42u32 -> 8u32,
+        physical == 43u32 -> 9u32,
+        physical == 44u32 -> 32u32,
+        physical == 79u32 -> 39u32,
+        physical == 80u32 -> 37u32,
+        physical == 81u32 -> 40u32,
+        physical == 82u32 -> 38u32,
+        _ -> 0u32
+    }
+}
+
+public machine host_wasm_button_to_host(
+    js_button: u32
+) -> u32
+    reaches none
+{
+    transition js_button {
+        0u32 -> HOST_BTN_LEFT,
+        1u32 -> HOST_BTN_MIDDLE,
+        2u32 -> HOST_BTN_RIGHT,
+        _ -> HOST_BTN_NONE
+    }
+}
+
+// --- In-Memory Export Download Slot Metadata ---
+
+public machine host_clear_export(
+    slot: @mutable ExportSlot
+)
+    reaches none
+{
+    slot.active = false;
+    slot.name_len = 0u64;
+    slot.data_len = 0u64;
+}
+
+public machine host_pack_export_meta(
+    slot: @mutable ExportSlot,
+    name: @[u8],
+    data_len: u64
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = name.length > 0u64 && data_len > 0u64;
+    match valid {
+        false -> host_clear_export(slot),
+        true -> {
+            let n: u64 = match name.length <= HOST_EXPORT_NAME_CAP {
+                true -> name.length,
+                false -> HOST_EXPORT_NAME_CAP
+            };
+            _ = |slice|::copy_range::<u8>(name, @mutable slot.name[..], 0u64, 0u64, n);
+            zero_tail(@mutable slot.name[..], n);
+            slot.name_len = n;
+            slot.data_len = data_len;
+            slot.active = true;
+        }
+    };
+    valid
+
+    machine zero_tail(
+        buf: @mutable [u8],
+        i: u64
+    )
+        requires i <= buf.length
+        terminates by buf.length - i
+        reaches none
+    {
+        let active: bool8 = i < buf.length;
+        match active {
+            true -> {
+                buf[i] = 0u8;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> zero_tail(buf, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+// --- Mesh & PCB Texture Upload Generation Guards ---
+
+public machine host_should_upload_mesh(
+    last_gen: u32,
+    cur_gen: u32
+) -> bool8
+    reaches none
+{
+    cur_gen != 0u32 && last_gen != cur_gen
+}
+
+public machine host_should_upload_pcb_tex(
+    last_gen: u32,
+    cur_gen: u32
+) -> bool8
+    reaches none
+{
+    cur_gen != 0u32 && last_gen != cur_gen
+}
+
+public machine host_bump_mesh_gen(
+    st: @mutable HostViewportState
+)
+    reaches none
+{
+    let next: u32 = st.mesh_gen +% 1u32;
+    st.mesh_gen = match next == 0u32 {
+        true -> 1u32,
+        false -> next
+    };
+    st.dirty = true;
+}
+
+public machine host_bump_pcb_tex_gen(
+    st: @mutable HostViewportState
+)
+    reaches none
+{
+    let next: u32 = st.pcb_tex_gen +% 1u32;
+    st.pcb_tex_gen = match next == 0u32 {
+        true -> 1u32,
+        false -> next
+    };
+    st.dirty = true;
+}
