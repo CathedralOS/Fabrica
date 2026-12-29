@@ -1,0 +1,92 @@
+# AGENTS.md — Coding Agent Quick-Start for CathedralOS/Fabrica
+
+`Fabrica` is CathedralOS's pure-Omega hardware CAD, PCB, power/thermal, 3D PBR rendering, and manufacturing verification library. See [wiki/architecture/consumer_api.md](wiki/architecture/consumer_api.md) for the full API reference.
+
+## 1. Hard Engineering Constraints
+- **Zero Python**: Never write Python scripts, helpers, or tests. Author all CAD, verification, CLI, and MCP logic in pure Omega (`.omg`).
+- **Pure Core**: Library packages (`geometry`, `fabrica_design`, `fabrica_manufacturing`, `fabrica_pcb`, `electrical`, `fabrica_rendering`) must stay zero-heap-allocation, `reaches none`, and `wasm32_freestanding`-compatible.
+- **File Size & Style**: Keep every `.omg` file **< 1,200 lines** and format before checking in:
+  ```sh
+  export OMEGA=/Users/zcanann/Documents/Projects/Omega/target/release/omega
+  export OMEGA_LIBRARY_ROOT=/Users/zcanann/Documents/Projects/Omega/source/library
+  "$OMEGA" source format <paths...>
+  ```
+- **Single Source of Truth**: Derive 3D PCBAs from `pcb::Board` (`pcba_mesh::emit_pcba_from_board`), derive enclosure bosses from board holes (`enclosure_mates::extract_board_mounts` + `emit_pcb_driven_bosses`), and verify every export (`verify_step_ap214`, `verify_svg_blueprint`, `verify_binary_stl`).
+
+## 2. `fabrica-mcp` JSON-RPC 2.0 Server Setup
+Build the native stdio MCP binary once:
+```sh
+make OMEGA="$OMEGA" fabrica-mcp   # -> build/fabrica-mcp
+make OMEGA="$OMEGA" test-mcp      # verifies all 4 tools end-to-end
+```
+Register in any MCP client (`stdio`, newline-delimited JSON-RPC 2.0, protocol `2024-11-05`):
+```json
+{
+  "mcpServers": {
+    "fabrica": {
+      "command": "/Users/zcanann/Documents/Projects/Fabrica/build/fabrica-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+### The 4 MCP Tools (Persistent Transactional `part_dsl::DslScene`)
+| Tool | Arguments | Behavior & Output |
+| :--- | :--- | :--- |
+| `eval` | `{ "code": string, "strict"?: bool }` | Evaluates `Fabrica-Pipe` script lines in the persistent session. Auto-rolls back on any error/DFM violation and returns a `< 600 B` observation with `; fix:` remediation hints. |
+| `inspect` | `{ "target"?: string }` | Returns compact geometry, bore-fit, and pairwise contact lint (`CONTACTS ...`). Omit `target` for live scene, pass a part name, or pass `flashlight\|handheld\|ags_sp\|concert_piano`. |
+| `render` | `{ "out": string, "part"?: string, "section_z_mm"?: number }` | Writes a self-verified (`verify_svg_blueprint`) 4-quadrant orthographic + Z-section `.svg` blueprint and returns verified byte count and bbox. |
+| `export` | `{ "out": string, "format": "step"\|"3mf"\|"stl"\|"obj"\|"svg"\|"coupon", "part"?: string }` | Exports and self-verifies (`verify_step_ap214` 0 dangling refs, `verify_binary_stl`, `verify_svg_blueprint`, ZIP magic) to disk. For `"coupon"`, `part` selects `fdm\|sla\|mjf`. |
+
+## 3. Compact `Fabrica-Pipe` Reference (`source/geometry/part_dsl.omg`)
+All dimensions are in millimetres (`mm`). Comments start with `#`. Never use OpenSCAD `cube()` or dot-method syntax — use pipe `|` chaining:
+```text
+process("fdm")                                  # fdm | sla | mjf | cnc | injection
+w = 80; d = 50; h = 24                          # scalar vars (+, -, *, /)
+base  = box(w, d, 4) | fillet(1.5) | move(0, 0, 2) | select(top)
+slab  = fillet_slab(30, 20, 6, 1.5) | mirror(x) # mirror preserves outward winding
+pin   = cyl(r=3, h=12) | at(10, 0, 4)           # cyl(r, h) or cyl(d=6, h=12)
+boss1 = boss(M3, heatset, h=8, ribs=4) | at(-30, -18, 4)   # M1_6..M6; heatset|self_tap|close|free|press|sliding
+cb    = cbore(M3, depth=8, axis=vert) | select(hole)       # axis=vert|horiz (FDM teardrop)
+cs    = csk(M3, depth=6, axis=vert) | select(top_rim)
+wall  = punched_wall(back, w=w, h=h, t=2.5, port=(0, h/2, 16, 10))
+lip   = parting_lip(w, d, z=20, wall=2.4, h=2.0, lower)    # lower | upper
+snap  = snap_fit(len=14, t=1.6, w=6, barb=1.2) | at(0, 25, 16) # optional: across, mat=abs|petg|pla|pa12
+coup  = calib_coupon()                          # 72x28x6 mm Go/No-Go coupon
+checkpoint                                      # O(1) snapshot of parts, vars & process
+rollback                                        # restore latest checkpoint
+```
+Semantic selectors for `| select(...)`: `top`, `bottom`, `front`, `back`, `left`, `right`, `vertical`, `bevel`, `hole`, `top_rim`.
+
+## 4. Headless CLI Quick Reference (`fabrica-headless`)
+Build with `make OMEGA="$OMEGA" fabrica-headless`:
+```sh
+build/fabrica-headless lint   <flashlight|handheld|ags_sp|concert_piano|part.fpart>
+build/fabrica-headless draw   <flashlight|handheld|ags_sp|concert_piano|part.fpart> <out.svg>
+build/fabrica-headless step   <flashlight|handheld|ags_sp|concert_piano|part.fpart> <out.step>
+build/fabrica-headless coupon [fdm|sla|mjf] <out.3mf>
+build/fabrica-headless fab-pack <flashlight|handheld|cartridge|ags_sp> <out.zip>
+build/fabrica-headless dfm-check <flashlight|handheld|ags_sp>
+build/fabrica-headless auto-route ags_sp <out.kicad_pcb>
+build/fabrica-headless interconnect-check
+```
+
+## 5. 9-Gate Hardware Release Audit Checklist (`device_audit::run_9gate_device_audit`)
+Every shippable hardware assembly must pass `device_audit::device_audit_9gate_passed(rep) == true`:
+1. **`audit_netlist_ok`** — `.fab` / `SchematicSpec` → `pcb::Board` parity (0 missing ICs/pins, 0 phantom nets).
+2. **`audit_drc_ok`** — Exact integer-geometry PCB DRC (0 clearance/trace/drill violations).
+3. **`audit_connectivity_ok`** — Exact copper continuity (0 opens, 0 shorts across all layers/planes).
+4. **`audit_interconnect_ok`** — Cross-board connector pin mating & voltage-domain compatibility.
+5. **`audit_pcba_parity_ok`** — 1:1 PCB footprint ↔ 3D placed IC body parity (≤ 250 µm, 0 phantom bodies).
+6. **`audit_apertures_ok`** — Board-edge connector ↔ shell aperture alignment (≤ 500 µm offset, ≥ 400 µm clearance).
+7. **`audit_dfm_ok`** — Watertight 2-manifold shell, build-plate fit, min wall thickness, and overhang DFM.
+8. **`audit_bore_fits_ok`** — Independent post-mesh boss bore ID & wall measurement (`fit_verify::verify_boss_fits`) + PCB-driven boss/keep-out/Z-clearance mates (`enclosure_mates::emit_pcb_driven_bosses`).
+9. **`audit_assembly_ok`** — Zero unintended pairwise 3D assembly interference across operating sweeps (`fit_verify::check_assembly_contacts`) + feasible straight/tilted insertion path (`fit_verify::verify_insertion_path`).
+
+## 6. Key Verification Targets
+```sh
+make OMEGA="$OMEGA" test-concert-piano concert-piano-html concert-piano-desktop
+make OMEGA="$OMEGA" test-headless test-mcp
+make OMEGA="$OMEGA" check-format
+```

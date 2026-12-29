@@ -5,15 +5,23 @@
 //   - Exact DIN 8996 88-keybed (1,227.2 mm) & 1:1 width-matched 55.5" 16:9 OLED TV (1,227.2 x 690.3 mm)
 //   - Flush screen-meets-keys geometry (y_bezel_bot = 746 mm, y_screen_bot = 753 mm) + zero-collision 0..20 deg rear tilt
 //   - 12-body mass distribution (96.0 kg total) & UL-1678 / IEC-62368 stability solver (SF >= 2.7x across 0..20 deg)
-//   - Unified 7-gate hardware release audit (`device_audit::run_linked_device_audit`) across `.fab` netlist,
-//     DRC, connectivity, cross-board interconnect, 3D PCBA parity, shell apertures, and watertight DFM
+//   - Unified 9-gate hardware release audit (`device_audit::run_9gate_device_audit`) across `.fab` netlist,
+//     DRC, connectivity, cross-board interconnect, 3D PCBA parity, shell apertures, watertight DFM,
+//     PCB-driven M3 heat-set bosses + interlocking parting lip (`enclosure_mates` + `fasteners_cad` + `fit_verify`),
+//     and zero-interference 0..20 deg TV tilt sweep + DSP PCBA insertion-path clearance
 //   - 6-rail isolated studio audio + 55.5" OLED TV power & thermal solver
 // Pure Omega, zero heap allocation.
 use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_policy.omg;
 use {geometry}/dfm_print.omg as dfm;
+use {geometry}/enclosure_mates.omg as mates;
+use {geometry}/fasteners_cad.omg as fast;
+use {geometry}/fits.omg;
 use {geometry}/loft.omg;
 use {geometry}/mesh.omg;
 use {geometry}/sculpt.omg;
+use {geometry}/solid.omg;
 use {geometry}/statics.omg;
 use {geometry}/structural.omg;
 use {fabrica_pcb}/board.omg as pcb;
@@ -23,6 +31,7 @@ use {fabrica_pcb}/drc.omg;
 use {fabrica_pcb}/interconnect.omg as ic;
 use {fabrica_pcb}/netlist_bind.omg as nb;
 use {fabrica_design}/device_audit.omg as da;
+use {fabrica_design}/fit_verify.omg as fv;
 use {electrical}/concert_power.omg as cpwr;
 use {electrical}/power_tree.omg as pt;
 
@@ -54,7 +63,39 @@ public const SUPPORT_MAX_Z_MM: f64 = 300.0;
 
 public const TOTAL_MASS_G: i32 = 96000; // 96.0 kg concert flagship assembly
 
+// DSP electronics bay enclosure dimensions (micrometres) concentric with `piano_dsp_mainboard()` (220 x 120 mm).
+public const DSP_SHELL_W_UM: i32 = 244000; // 244.0 mm outer width
+public const DSP_SHELL_D_UM: i32 = 142000; // 142.0 mm outer depth
+public const DSP_SHELL_H_UM: i32 = 40000; // 40.0 mm interior height
+public const DSP_PCB_OX_UM: i32 = 12000; // 12.0 mm left/right margin
+public const DSP_PCB_OY_UM: i32 = 11000; // 11.0 mm front/rear margin
+public const DSP_PCB_Z_BOT_UM: i32 = 8000; // 8.0 mm M3 heat-set brass insert standoffs
+public const DSP_PARTING_Z_UM: i32 = 22000; // 22.0 mm tongue-and-groove parting seam
+
 const DEG_TO_RAD: f64 = 0.017453292519943295;
+
+// Summary verification report for PCB-driven M3 heat-set bosses + interlocking parting lip.
+public data DspEnclosureMates [copy] {
+    mount_count: u32;
+    mate_report: |mates|::EnclosureMateReport;
+    lower_lip: |fast|::LipMateSpec;
+    upper_lip: |fast|::LipMateSpec;
+    bore_report: |fv|::BoreAuditReport;
+    lower_watertight: bool8;
+    upper_watertight: bool8;
+    passed: bool8;
+}
+
+// Summary verification report across the full 0..20 deg TV tilt pairwise contact sweep.
+public data TiltSweepContactReport [copy] {
+    steps_checked: u32;
+    part_count: u32;
+    total_unintended_interferences: u32;
+    min_clearance_um: i32;
+    worst_overlap_um: i32;
+    worst_angle_deg: u32;
+    passed: bool8;
+}
 
 // Summary verification report across all 3 PCBs, `.fab` netlist binding, and interconnects.
 public data ConcertBoardsAudit [copy] {
@@ -325,9 +366,394 @@ machine audit_concert_boards_with_spec(
     }
 }
 
-// Unified 7-gate Hardware Release Audit (`device_audit::run_linked_device_audit`)
+// ============================================================================
+// Pillar 1-2: Auto PCB-Driven M3 Heat-Set Bosses, Interlocking Parting Lip,
+// 0..20 deg TV Tilt Sweep Pairwise Contact Graph & PCB Insertion Clearance
+// ============================================================================
+
+machine round_i32_um(
+    v: f64
+) -> i32 {
+    let sh: f64 = match v >= 0.0 {
+        true -> v + 0.5,
+        false -> v - 0.5
+    };
+    let sat: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(sh);
+    let raw: i64 = sat as - |numeric_policy|::Saturating;
+    transition {
+        raw > 2147483647i64 -> 2147483647,
+        raw < -2147483648i64 -> -2147483648,
+        _ -> raw as i32
+    }
+}
+
+machine min_i32(
+    a: i32,
+    b: i32
+) -> i32 {
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine max_i32(
+    a: i32,
+    b: i32
+) -> i32 {
+    transition a > b {
+        true -> a,
+        false -> b
+    }
+}
+
+// Extract concentric mounting holes from `piano_dsp_mainboard()`, emit reinforced M3 heat-set
+// brass insert bosses in `lower_mesh` + matching upper counterbores in `upper_mesh`, add the
+// interlocking tongue-and-groove enclosure parting lip, and independently audit all 4 bores!
+public machine build_dsp_enclosure_mates(
+    dsp: @|pcb|::Board,
+    lower_mesh: @mutable |mesh|::TriMesh,
+    upper_mesh: @mutable |mesh|::TriMesh,
+    bosses_out: @mutable [|fast|::BossSpec; 4]
+) -> DspEnclosureMates {
+    let prof: |fits|::ProcessProfile = |fits|::fdm_profile();
+    let plan: |mates|::BoardMountPlan = |mates|::extract_board_mounts(dsp, DSP_PCB_OX_UM, DSP_PCB_OY_UM, DSP_PCB_Z_BOT_UM);
+    $lower_mesh = |mesh|::empty_mesh();
+    $upper_mesh = |mesh|::empty_mesh();
+
+    let mate_rep: |mates|::EnclosureMateReport = |mates|::emit_pcb_driven_bosses(
+        @plan,
+        0,
+        DSP_SHELL_H_UM,
+        |fast|::M3,
+        |fits|::FIT_HEATSET,
+        prof,
+        lower_mesh,
+        upper_mesh
+    );
+
+    let bcnt: u32 = match plan.mount_count > 4u32 {
+        true -> 4u32,
+        false -> plan.mount_count
+    };
+    fill_bosses(@plan, @mate_rep, bosses_out, bcnt as u64, 0u64);
+
+    let lower_lip: |fast|::LipMateSpec = |fast|::add_shell_parting_lip(
+        0,
+        0,
+        DSP_SHELL_W_UM,
+        DSP_SHELL_D_UM,
+        DSP_PARTING_Z_UM,
+        2400,
+        2000,
+        false,
+        prof,
+        lower_mesh
+    );
+    let upper_lip: |fast|::LipMateSpec = |fast|::add_shell_parting_lip(
+        0,
+        0,
+        DSP_SHELL_W_UM,
+        DSP_SHELL_D_UM,
+        DSP_PARTING_Z_UM,
+        2400,
+        2000,
+        true,
+        prof,
+        upper_mesh
+    );
+
+    let bore_rep: |fv|::BoreAuditReport = |fv|::verify_boss_fits(lower_mesh, @bosses_out[..], bcnt, prof);
+    let l_wt: bool8 = !lower_mesh.overflow && |mesh|::mesh_is_manifold_closed(lower_mesh);
+    let u_wt: bool8 = !upper_mesh.overflow && |mesh|::mesh_is_manifold_closed(upper_mesh);
+    let ok: bool8 = bcnt == 4u32 && mate_rep.passed && mate_rep.boss_component_collisions == 0u32 && mate_rep.lid_clearance_violations == 0u32
+        && mate_rep.floor_clearance_violations == 0u32 && lower_lip.ok && upper_lip.ok && bore_rep.passed && l_wt && u_wt;
+
+    DspEnclosureMates {
+        mount_count: bcnt,
+        mate_report: mate_rep,
+        lower_lip: lower_lip,
+        upper_lip: upper_lip,
+        bore_report: bore_rep,
+        lower_watertight: l_wt,
+        upper_watertight: u_wt,
+        passed: ok
+    }
+
+    machine fill_bosses(
+        plan: @|mates|::BoardMountPlan,
+        mrep: @|mates|::EnclosureMateReport,
+        dst: @mutable [|fast|::BossSpec; 4],
+        cnt: u64,
+        i: u64
+    )
+        requires cnt <= 4u64 && i <= cnt
+        terminates by cnt - i
+    {
+        match i < cnt {
+            true -> {
+                let mp: |mates|::MountPoint = plan.mounts[i];
+                dst[i] = |fast|::BossSpec {
+                    cx_um: mp.cx_um,
+                    cy_um: mp.cy_um,
+                    z_base_um: 0,
+                    height_um: DSP_PCB_Z_BOT_UM,
+                    size_id: |fast|::M3,
+                    fit_intent: |fits|::FIT_HEATSET,
+                    bore_dia_um: mrep.boss_bore_dia_um,
+                    outer_dia_um: mrep.boss_outer_dia_um,
+                    ok: true,
+                    ..
+                };
+            },
+            false -> {}
+        };
+        transition i == cnt {
+            true -> {},
+            false -> fill_bosses(plan, mrep, dst, cnt, i + 1u64)
+        }
+    }
+}
+
+// Rotate an upright YZ rectangle around the rear CNC TV tilt pivot (748 mm, -115 mm)
+// by backward tilt angle `tilt_deg` (0..20 deg) and return its exact world-space AABB!
+machine tilted_tv_part(
+    x0_um: i32,
+    x1_um: i32,
+    y0_um: i32,
+    y1_um: i32,
+    z0_um: i32,
+    z1_um: i32,
+    tilt_deg: f64,
+    label: @[u8],
+    group_bit: u32
+) -> |fv|::AssemblyPart {
+    let rad: f64 = tilt_deg_to_rad(tilt_deg);
+    let c: f64 = |math|::cos(rad);
+    let s: f64 = |math|::sin(rad);
+    let py: f64 = TV_PIVOT_Y_MM * 1000.0;
+    let pz: f64 = TV_PIVOT_Z_MM * 1000.0;
+
+    let ys: [f64; 4] = [
+        |floats|::F64::from_i32(y0_um),
+        |floats|::F64::from_i32(y0_um),
+        |floats|::F64::from_i32(y1_um),
+        |floats|::F64::from_i32(y1_um)
+    ];
+    let zs: [f64; 4] = [
+        |floats|::F64::from_i32(z0_um),
+        |floats|::F64::from_i32(z1_um),
+        |floats|::F64::from_i32(z0_um),
+        |floats|::F64::from_i32(z1_um)
+    ];
+
+    let ry0: i32 = rot_y(ys[0], zs[0], py, pz, c, s);
+    let rz0: i32 = rot_z(ys[0], zs[0], py, pz, c, s);
+    let ry1: i32 = rot_y(ys[1], zs[1], py, pz, c, s);
+    let rz1: i32 = rot_z(ys[1], zs[1], py, pz, c, s);
+    let ry2: i32 = rot_y(ys[2], zs[2], py, pz, c, s);
+    let rz2: i32 = rot_z(ys[2], zs[2], py, pz, c, s);
+    let ry3: i32 = rot_y(ys[3], zs[3], py, pz, c, s);
+    let rz3: i32 = rot_z(ys[3], zs[3], py, pz, c, s);
+
+    let min_y: i32 = min_i32(min_i32(ry0, ry1), min_i32(ry2, ry3));
+    let max_y: i32 = max_i32(max_i32(ry0, ry1), max_i32(ry2, ry3));
+    let min_z: i32 = min_i32(min_i32(rz0, rz1), min_i32(rz2, rz3));
+    let max_z: i32 = max_i32(max_i32(rz0, rz1), max_i32(rz2, rz3));
+    |fv|::part_from_bounds(x0_um, min_y, min_z, x1_um, max_y, max_z, label, group_bit, 0u32)
+
+    machine rot_y(
+        y: f64,
+        z: f64,
+        py: f64,
+        pz: f64,
+        c: f64,
+        s: f64
+    ) -> i32 {
+        round_i32_um(py + (y - py) * c + (z - pz) * s)
+    }
+
+    machine rot_z(
+        y: f64,
+        z: f64,
+        py: f64,
+        pz: f64,
+        c: f64,
+        s: f64
+    ) -> i32 {
+        round_i32_um(pz - (y - py) * s + (z - pz) * c)
+    }
+}
+
+// Populate the 10 key Concert Piano mechanical sub-assemblies at TV tilt angle `tilt_deg` (0..20 deg)
+// for pairwise contact & interference auditing (zero allow_contact_mask exceptions!).
+public machine build_piano_assembly_parts(
+    tilt_deg: f64,
+    out_parts: @mutable [|fv|::AssemblyPart; 10]
+) -> u32 {
+    // 0. 88-Key DIN 8996 graded hammer-action keybed
+    out_parts[0] = |fv|::part_from_bounds(-613600, 709000, -35000, 613600, 749000, 116000, "keybed", 1u32, 0u32);
+    // 1. 55.5" OLED TV lower brushed-titanium bezel (swept 0..20 deg around rear CNC pivot)
+    out_parts[1] = tilted_tv_part(-621000, 621000, 746000, 780000, -66000, -45000, tilt_deg, "tv_bezel_lower", 2u32);
+    // 2. 55.5" OLED TV upper blade & screen panel (swept 0..20 deg around rear CNC pivot)
+    out_parts[2] = tilted_tv_part(-621000, 621000, 815000, 1450300, -66000, -45000, tilt_deg, "tv_panel_upper", 4u32);
+    // 3-4. Left & right CNC billet-aluminum rear tilting trunnion yokes (x = +/-360 mm)
+    out_parts[3] = |fv|::part_from_bounds(-376000, 686000, -148000, -344000, 810000, -82000, "trunnion_l", 8u32, 0u32);
+    out_parts[4] = |fv|::part_from_bounds(344000, 686000, -148000, 376000, 810000, -82000, "trunnion_r", 16u32, 0u32);
+    // 5-6. Left & right sculpted satin walnut cheek blocks (1.0 mm architectural reveal from TV bezel!)
+    out_parts[5] = |fv|::part_from_bounds(-672000, 656000, -218000, -622000, 766000, 134000, "walnut_cheek_l", 32u32, 0u32);
+    out_parts[6] = |fv|::part_from_bounds(622000, 656000, -218000, 672000, 766000, 134000, "walnut_cheek_r", 64u32, 0u32);
+    // 7. Populated 4-layer PIANO-DSP-MAIN PCBA inside rear audio bay (standing on 8 mm M3 bosses)
+    out_parts[7] = |fv|::part_from_bounds(-110000, 690000, -195000, 110000, 707600, -75000, "dsp_pcba", 128u32, 0u32);
+    // 8. DSP chassis lower floor rail plate
+    out_parts[8] = |fv|::part_from_bounds(-122000, 678000, -206000, 122000, 682000, -64000, "dsp_chassis_floor", 256u32, 0u32);
+    // 9. Rear pro-audio punched aluminum I/O wall
+    out_parts[9] = |fv|::part_from_bounds(-122000, 682000, -215000, 122000, 742000, -211000, "dsp_chassis_rear", 512u32, 0u32);
+    10u32
+}
+
+// Sweep pairwise assembly contacts across 0, 2, 4, ..., 20 deg TV tilt (11 steps)
+// proving zero unintended interference across TV frame, keybed, trunnions, walnut cheeks, and DSP bay!
+public machine sweep_piano_tilt_contacts(
+) -> TiltSweepContactReport {
+    mutable rep: TiltSweepContactReport = TiltSweepContactReport {
+        steps_checked: 11u32,
+        part_count: 10u32,
+        min_clearance_um: 2147483647,
+        ..
+    };
+    sweep_step(@mutable rep, 0u32);
+    rep.passed = rep.total_unintended_interferences == 0u32 && rep.min_clearance_um > 0;
+    rep
+
+    machine sweep_step(
+        rep: @mutable TiltSweepContactReport,
+        step: u32
+    )
+        requires step <= 11u32
+        terminates by 11u32 - step
+    {
+        match step < 11u32 {
+            true -> {
+                let ang_deg: u32 = step *| 2u32;
+                mutable parts: [|fv|::AssemblyPart; 10];
+                let n: u32 = build_piano_assembly_parts(|floats|::F64::from_u32(ang_deg), @mutable parts);
+                let cr: |fv|::AssemblyContactReport = |fv|::check_assembly_contacts(@parts[..], n, 50);
+                rep.total_unintended_interferences = rep.total_unintended_interferences +| cr.unintended_interferences;
+                match cr.min_clearance_um < rep.min_clearance_um {
+                    true -> {
+                        rep.min_clearance_um = cr.min_clearance_um;
+                        rep.worst_angle_deg = ang_deg;
+                    },
+                    false -> {}
+                };
+                match cr.worst_overlap_um < rep.worst_overlap_um {
+                    true -> {
+                        rep.worst_overlap_um = cr.worst_overlap_um;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition step == 11u32 {
+            true -> {},
+            false -> sweep_step(rep, step + 1u32)
+        }
+    }
+}
+
+// Verify straight vertical drop-in OR tilted port-first insertion of the DSP PCBA into the lower bay.
+public machine verify_dsp_pcba_insertion(
+    with_rear_port_overhang: bool8
+) -> |fv|::InsertionPathReport {
+    let pcb_box: |solid|::Bounds = match with_rear_port_overhang {
+        false ->
+            |solid|::Bounds {
+                min_x: DSP_PCB_OX_UM,
+                min_y: DSP_PCB_OY_UM,
+                min_z: DSP_PCB_Z_BOT_UM,
+                max_x: DSP_PCB_OX_UM +| 220000,
+                max_y: DSP_PCB_OY_UM +| 120000,
+                max_z: DSP_PCB_Z_BOT_UM +| 17600
+            },
+        true ->
+            |solid|::Bounds {
+                min_x: DSP_PCB_OX_UM,
+                min_y: DSP_PCB_OY_UM,
+                min_z: DSP_PCB_Z_BOT_UM,
+                max_x: DSP_PCB_OX_UM +| 220000,
+                max_y: DSP_PCB_OY_UM +| 120000,
+                max_z: DSP_PCB_Z_BOT_UM +| 4000
+            }
+    };
+    let obs: [|solid|::Bounds; 6] = [
+        // 0. Chassis floor plate (below 8 mm standoffs)
+        |solid|::Bounds {
+            min_x: 0,
+            min_y: 0,
+            min_z: -4000,
+            max_x: DSP_SHELL_W_UM,
+            max_y: DSP_SHELL_D_UM,
+            max_z: 0
+        },
+        // 1. Left enclosure wall (2.4 mm)
+        |solid|::Bounds {
+            min_x: 0,
+            min_y: 0,
+            min_z: 0,
+            max_x: 2400,
+            max_y: DSP_SHELL_D_UM,
+            max_z: DSP_PARTING_Z_UM
+        },
+        // 2. Right enclosure wall (2.4 mm)
+        |solid|::Bounds {
+            min_x: DSP_SHELL_W_UM -| 2400,
+            min_y: 0,
+            min_z: 0,
+            max_x: DSP_SHELL_W_UM,
+            max_y: DSP_SHELL_D_UM,
+            max_z: DSP_PARTING_Z_UM
+        },
+        // 3. Front enclosure wall (2.4 mm)
+        |solid|::Bounds {
+            min_x: 0,
+            min_y: 0,
+            min_z: 0,
+            max_x: DSP_SHELL_W_UM,
+            max_y: 2400,
+            max_z: DSP_PARTING_Z_UM
+        },
+        // 4. Rear I/O wall (2.4 mm)
+        |solid|::Bounds {
+            min_x: 0,
+            min_y: DSP_SHELL_D_UM -| 2400,
+            min_z: 0,
+            max_x: DSP_SHELL_W_UM,
+            max_y: DSP_SHELL_D_UM,
+            max_z: DSP_PARTING_Z_UM
+        },
+        // 5. Optional rear pro-audio bezel overhang lip (2.5 mm over PCB rear edge -> requires tilted port-first entry!)
+        |solid|::Bounds {
+            min_x: 0,
+            min_y: DSP_PCB_OY_UM +| 117500,
+            min_z: DSP_PCB_Z_BOT_UM +| 6000,
+            max_x: DSP_SHELL_W_UM,
+            max_y: DSP_SHELL_D_UM,
+            max_z: DSP_PARTING_Z_UM
+        }
+    ];
+    let obs_cnt: u32 = match with_rear_port_overhang {
+        true -> 6u32,
+        false -> 5u32
+    };
+    |fv|::verify_insertion_path(pcb_box, 0, 0, 50000, 16u32, 15u32, @obs[..], obs_cnt)
+}
+
+// Unified 9-gate Hardware Release Audit (`device_audit::run_9gate_device_audit`)
 // verifying the flagship DSP mainboard + keyscan interconnect + 3D PCBA parity +
-// pro-audio rear/front shell apertures + sculpted watertight enclosure DFM!
+// pro-audio rear/front shell apertures + sculpted watertight enclosure DFM +
+// PCB-driven M3 heat-set bosses & interlocking parting lip + 0..20 deg tilt sweep & PCB insertion!
 public machine run_concert_device_audit(
     dsp: @|pcb|::Board,
     keyscan: @|pcb|::Board
@@ -439,9 +865,78 @@ machine run_concert_device_audit_with_spec(
     mutable cur: |loft|::MeshCursor;
     _ = |sculpt|::trimesh_to_loft(@pod_tm, @mutable lverts[..], @mutable lidx[..], @mutable cur);
 
-    |da|::run_linked_device_audit(
+    // Gate 8: PCB-driven concentric M3 heat-set bosses + upper counterbores + interlocking parting lip.
+    mutable lower_mesh: |mesh|::TriMesh = |mesh|::empty_mesh();
+    mutable upper_mesh: |mesh|::TriMesh = |mesh|::empty_mesh();
+    mutable bosses: [|fast|::BossSpec; 4];
+    let mates_res: DspEnclosureMates = build_dsp_enclosure_mates(dsp, @mutable lower_mesh, @mutable upper_mesh, @mutable bosses);
+
+    // Gate 9: Full 0..20 deg TV tilt pairwise contact sweep + straight DSP PCBA insertion path.
+    let tilt_sweep: TiltSweepContactReport = sweep_piano_tilt_contacts();
+    mutable parts_20: [|fv|::AssemblyPart; 10];
+    let p_cnt: u32 = build_piano_assembly_parts(MAX_TILT_DEG, @mutable parts_20);
+    let ins_spec: |da|::InsertionSpec = |da|::InsertionSpec {
+        part_box: |solid|::Bounds {
+            min_x: DSP_PCB_OX_UM,
+            min_y: DSP_PCB_OY_UM,
+            min_z: DSP_PCB_Z_BOT_UM,
+            max_x: DSP_PCB_OX_UM +| 220000,
+            max_y: DSP_PCB_OY_UM +| 120000,
+            max_z: DSP_PCB_Z_BOT_UM +| 17600
+        },
+        dx_um: 0,
+        dy_um: 0,
+        dz_um: 50000,
+        steps: 16u32,
+        max_tilt_deg: 15u32
+    };
+    let bay_obs: [|solid|::Bounds; 5] = [
+        |solid|::Bounds {
+            min_x: 0,
+            min_y: 0,
+            min_z: -4000,
+            max_x: DSP_SHELL_W_UM,
+            max_y: DSP_SHELL_D_UM,
+            max_z: 0
+        },
+        |solid|::Bounds {
+            min_x: 0,
+            min_y: 0,
+            min_z: 0,
+            max_x: 2400,
+            max_y: DSP_SHELL_D_UM,
+            max_z: DSP_PARTING_Z_UM
+        },
+        |solid|::Bounds {
+            min_x: DSP_SHELL_W_UM -| 2400,
+            min_y: 0,
+            min_z: 0,
+            max_x: DSP_SHELL_W_UM,
+            max_y: DSP_SHELL_D_UM,
+            max_z: DSP_PARTING_Z_UM
+        },
+        |solid|::Bounds {
+            min_x: 0,
+            min_y: 0,
+            min_z: 0,
+            max_x: DSP_SHELL_W_UM,
+            max_y: 2400,
+            max_z: DSP_PARTING_Z_UM
+        },
+        |solid|::Bounds {
+            min_x: 0,
+            min_y: DSP_SHELL_D_UM -| 2400,
+            min_z: 0,
+            max_x: DSP_SHELL_W_UM,
+            max_y: DSP_SHELL_D_UM,
+            max_z: DSP_PARTING_Z_UM
+        }
+    ];
+
+    mutable rep: |da|::DeviceAuditReport = |da|::run_9gate_device_audit(
         dsp,
         spec,
+        true,
         keyscan,
         @link,
         @bodies[..b_len],
@@ -451,8 +946,22 @@ machine run_concert_device_audit_with_spec(
         cur.vcount,
         @lidx[..],
         cur.icount,
-        |dfm|::fdm_rules()
-    )
+        |dfm|::fdm_rules(),
+        @lower_mesh,
+        @bosses[..],
+        mates_res.mount_count,
+        |fits|::fdm_profile(),
+        mates_res.mate_report,
+        @parts_20[..],
+        p_cnt,
+        50,
+        ins_spec,
+        @bay_obs[..],
+        5u32
+    );
+    rep.audit_bore_fits_ok = rep.audit_bore_fits_ok && mates_res.passed;
+    rep.audit_assembly_ok = rep.audit_assembly_ok && tilt_sweep.passed;
+    rep
 
     machine edge_conn(
         name: @[u8],
