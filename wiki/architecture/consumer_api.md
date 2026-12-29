@@ -422,6 +422,24 @@ External desktop and browser workbenches (`CathedralOS/Nostalgia`, `CathedralOS/
   build/fabrica-bundle-html source/distribution/desktop/wasm.html.in my_app.wasm build/my_app.html "My Hardware Workbench"
   ```
 
+### Recipe 12: Scan-Driven Reference Extraction (`ref_extract.omg`, `ref_diff.omg`), `contour_shell.omg`, Molded Relief PBR & Shared `studio_crt`
+
+Consumers building real physical hardware twins (`CathedralOS/Nostalgia` 12-console fleet) drive shells directly from 1:1 OEM `.stl`/`.3mf`/`.obj` laser scans (up to 512 MiB) and prove geometric + visual fidelity objectively before merging:
+
+- **Headless Scan Extraction & Geometric Proof (`build/fabrica-headless`)**:
+  ```sh
+  # Extract dense multi-station perimeter loops & 64-sector angular hull tables from real scans:
+  build/fabrica-headless ref-contours scan.obj z 24 --omega
+  # Measure bidirectional surface distance (med/p95/max mm) + 3-axis 192x192 silhouette IoU (Gate 12):
+  build/fabrica-headless ref-diff generated.stl reference_scan.obj --align-axes
+  # Compose pure-Omega [BEFORE | AFTER | REAL STUDIO PHOTO] PNG visual audit sheet:
+  build/fabrica-headless compare-sheet before.png after.png real_ref.png compare.png "DEVICE AUDIT"
+  ```
+- **Scan-Driven Contour Clamshells (`source/geometry/contour_shell.omg`)**: `emit_contour_loft_solid`, `emit_contour_clamshell_half`, `emit_tapered_recessed_bezel`, and `emit_carved_molded_louvers` construct smooth watertight shells directly from extracted contour loops. When authoring custom CW-perimeter lofts rising along `+Z`, ALWAYS compute outward normals as **`tv × tu`** so WebGPU/WebGL2 Fresnel rim lighting renders solid opaque ABS plastic (never inverted/frosted).
+- **Self-Colored Molded Relief & Shared Studio CRT (`source/rendering/`)**:
+  - `decal_mesh.omg`: `emit_molded_etch_text_3d`, `emit_molded_oval_badge_3d`, and `emit_molded_button_glyph_3d` emit true 45°-beveled self-colored injection-molded relief shaded consistently with satin ABS clearcoat and quadratic crevice AO across CPU (`mesh_render.omg`), Metal (`mesh_shader.omg`), WebGPU WGSL, and WebGL2 GLSL (`wasm.html.in`).
+  - `studio_crt.omg`: `emit_studio_pvm_crt_cm` and `emit_studio_bench_cm` provide a unified grounded `STUDIO PVM-14` broadcast CRT + matte bench for home console workbenches.
+
 ---
 
 ## 5. Architectural Note: OS & Display-Sink Integration (`MAT_SCREEN`)
