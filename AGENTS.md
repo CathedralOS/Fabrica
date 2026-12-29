@@ -59,27 +59,33 @@ rollback                                        # restore latest checkpoint
 ```
 Semantic selectors for `| select(...)`: `top`, `bottom`, `front`, `back`, `left`, `right`, `vertical`, `bevel`, `hole`, `top_rim`.
 
-## 4. Smooth Geometry, STEP AP214 & Shared Workbench Host APIs
-- **Smooth Streaming Solids (`source/geometry/`)**: `tessellate.omg` (`chordal_circle_segments` ≥ 36 sides, `emit_smooth_cylinder`/`tube`/`filleted_box`/`torus_ring`), `subd.omg` (creased Catmull-Clark `subd_eval_to_loft`, 1–3 levels), `sdf_solid.omg` (polynomial C2 smooth CSG + 2-slice watertight Surface Nets `extract_sdf_to_loft`), and smooth `sculpt.omg` (`loft_multi_station_smooth`, `emit_filleted_slab_smooth`).
+## 4. Scan-Driven CAD, Molded Relief PBR, STEP AP214 & Shared Workbench Host APIs
+- **Reference Scan Extraction & Proof (`source/geometry/ref_extract.omg`, `ref_diff.omg`, `contour_shell.omg`)**: Parse binary/ASCII `.stl`, `.3mf` (ZIP/DEFLATE), and Wavefront `.obj` laser scans up to 512 MiB (`ref-stl`, `ref-contours`, `ref-diff`), and build multi-station watertight clamshells, tapered recessed bezels, and carved molded louvers directly from extracted cross-section loops (`emit_contour_loft_solid`, `emit_contour_clamshell_half`, `emit_tapered_recessed_bezel`, `emit_carved_molded_louvers`).
+- **CW-Perimeter Outward Normal Rule**: When lofting any shell or controller whose 2D perimeter parameter `u` walks clockwise in XY and `v` rises along `+Z`, ALWAYS orient vertex normals outward via **`tv × tu`** (never `tu × tv`, which points inward and turns WebGPU/WebGL2 Fresnel shading frosted/translucent!).
+- **Smooth Streaming Solids & Molded PBR (`source/geometry/`, `source/rendering/`)**: `tessellate.omg` (`chordal_circle_segments` ≥ 36 sides), `subd.omg` (creased Catmull-Clark), `sdf_solid.omg` (C2 smooth CSG + watertight Surface Nets), `decal_mesh.omg` (true self-colored 45°-beveled injection-molded relief `emit_molded_etch_text_3d`, `emit_molded_oval_badge_3d`, `emit_molded_button_glyph_3d`), satin-molded ABS clearcoat PBR + quadratic crevice AO across CPU/Metal/WebGPU/WebGL2, and shared grounded `studio_crt::emit_studio_pvm_crt_cm` + `emit_studio_bench_cm`.
 - **Smooth Connectors & Analytic STEP**: `parts_connectors_3d.omg` renders 36–48 side smooth circular collars (48-side Neutrik XLR, 40-side 1/4" & 3.5 mm TRS / MIDI DIN5, 36-side RCA / DC barrel); `step_ap214.omg` supports analytic `TOROIDAL_SURFACE` fillet rings (`add_fillet_ring`, `toroidal_surface_count`).
-- **Shared Workbench Hosting (`source/distribution/desktop/`)**: `workbench_host.omg` (viewport/HiDPI/GPU backend, orbit/pan drag, zoom, camera presets, export slot & texture upload guards) + `bundle_html_lib.omg` & `build/fabrica-bundle-html` (pure-Omega offline HTML+Base64 Wasm bundler for `CathedralOS/Nostalgia`, `Atlantis`, and samples).
+- **Shared Workbench Hosting (`source/distribution/desktop/`)**: `workbench_host.omg` (3-tab `3D / PCB / Power` Studio Chrome, viewport/HiDPI/GPU backend, orbit/pan/zoom, camera presets, export slot & texture upload guards) + `bundle_html_lib.omg` & `build/fabrica-bundle-html` (pure-Omega offline HTML+Base64 Wasm bundler for `CathedralOS/Nostalgia` and samples).
 
 ## 5. Headless CLI Quick Reference (`fabrica-headless` & `fabrica-bundle-html`)
 Build with `make OMEGA="$OMEGA" fabrica-headless fabrica-bundle-html`:
 ```sh
-build/fabrica-headless lint   <flashlight|handheld|ags_sp|concert_piano|part.fpart>  # includes VISUAL ...
-build/fabrica-headless draw   <flashlight|handheld|ags_sp|concert_piano|part.fpart> <out.svg>
-build/fabrica-headless step   <flashlight|handheld|ags_sp|concert_piano|part.fpart> <out.step>
-build/fabrica-headless coupon [fdm|sla|mjf] <out.3mf>
-build/fabrica-headless fab-pack <flashlight|handheld|cartridge|ags_sp> <out.zip>
-build/fabrica-headless dfm-check <flashlight|handheld|ags_sp>
-build/fabrica-headless auto-route ags_sp <out.kicad_pcb>
+build/fabrica-headless ref-stl       <scan.stl|3mf|obj>
+build/fabrica-headless ref-contours  <scan.stl|3mf|obj> [x|y|z] [n] [--omega]
+build/fabrica-headless ref-diff      <gen.stl|3mf> <ref.stl|obj> [--align-axes] [--ref-rot-x/y/z <deg>] [--target-w/d/h <mm>]
+build/fabrica-headless compare-sheet <before.png> <after.png> <ref.png> <out.png> [title]
+build/fabrica-headless lint          <flashlight|handheld|ags_sp|concert_piano|part.fpart>  # includes VISUAL ...
+build/fabrica-headless draw          <flashlight|handheld|ags_sp|concert_piano|part.fpart> <out.svg>
+build/fabrica-headless step          <flashlight|handheld|ags_sp|concert_piano|part.fpart> <out.step>
+build/fabrica-headless coupon        [fdm|sla|mjf] <out.3mf>
+build/fabrica-headless fab-pack      <flashlight|handheld|cartridge|ags_sp> <out.zip>
+build/fabrica-headless dfm-check     <flashlight|handheld|ags_sp>
+build/fabrica-headless auto-route    ags_sp <out.kicad_pcb>
 build/fabrica-headless interconnect-check
 build/fabrica-bundle-html source/distribution/desktop/wasm.html.in <app.wasm> <out.html> "<Title>"
 ```
 
-## 6. 10-Gate Hardware Release Audit Checklist (`device_audit::run_10gate_device_audit`)
-Every shippable hardware assembly must pass `device_audit::device_audit_10gate_passed(rep) == true`:
+## 6. 12-Gate Hardware Release Audit Checklist (`device_audit.omg` & `reference_spec.omg`)
+Every shippable hardware assembly must pass Gates 1–10 (`device_audit::run_10gate_device_audit`) plus Reference Envelope & Scan Parity (Gates 11–12):
 1. **`audit_netlist_ok`** — `.fab` / `SchematicSpec` → `pcb::Board` parity (0 missing ICs/pins, 0 phantom nets).
 2. **`audit_drc_ok`** — Exact integer-geometry PCB DRC (0 clearance/trace/drill violations).
 3. **`audit_connectivity_ok`** — Exact copper continuity (0 opens, 0 shorts across all layers/planes).
@@ -90,6 +96,8 @@ Every shippable hardware assembly must pass `device_audit::device_audit_10gate_p
 8. **`audit_bore_fits_ok`** — Independent post-mesh boss bore ID & wall measurement (`fit_verify::verify_boss_fits`) + PCB-driven boss/keep-out/Z-clearance mates (`enclosure_mates::emit_pcb_driven_bosses`).
 9. **`audit_assembly_ok`** — Zero unintended pairwise 3D assembly interference across operating sweeps (`fit_verify::check_assembly_contacts`) + feasible straight/tilted insertion path (`fit_verify::verify_insertion_path`).
 10. **`audit_visual_ok`** — Gate 10 `LintProfile::Visual` (`visual_lint::visual_profile_strict()`): 0 open boundary seam holes, 0 non-manifold edges, 0 faceted curve edges (≤ 12° curved dihedral step, ≥ 32–36+ effective cylinder sides; emits compact `VISUAL ...` summary).
+11. **`audit_reference_ok`** — Gate 11 `HardwareReferenceSpec` (`reference_spec.omg`): outer caliper envelope & key feature coordinate parity plus zero internal PCB/shield bleed-through.
+12. **`audit_ref_diff_ok`** — Gate 12 `ref-diff` (`ref_diff.omg`): bidirectional point-to-triangle surface distance (median / p95 / max mm) and 3-axis orthographic silhouette IoU against 1:1 OEM `.stl`/`.obj` scans, paired with mandatory `[BEFORE | AFTER | REAL]` visual audit via `compare-sheet`.
 
 ## 7. Key Verification Targets
 ```sh
