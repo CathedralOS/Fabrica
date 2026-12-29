@@ -1,0 +1,1127 @@
+// Gate 14: Full-Scene Smoothness, Polar-Pinch & Moving-Part/CRT Clearance Gate
+// (`source/design/scene_lint.omg`).
+//
+// Pure Omega (`reaches none`), zero heap allocation, `wasm32_freestanding`-compatible.
+// Operates on the entire assembled scene (`MeshVertex`, `opaque_idx`/`trans_idx`,
+// `PartMatrix`, part role tags, and `ClearanceRule`s):
+//   1. Full-scene curvature smoothness: welds split-normal edges per part at 1 um
+//      and enforces max curved dihedral step <= `max_curve_step_deg` (default 10.0 deg),
+//      catching low-poly 5-segment triggers/buttons/controllers while ignoring planar
+//      faces (<= 1.0 deg) and intentional creases (>= `crease_cutoff_deg`, default 45 deg).
+//   2. Polar-pinch & aspect-ratio detector: computes `longest_edge / shortest_altitude`
+//      (ignoring narrow louver/bevel strips < 1.5 mm wide) and flags high-aspect
+//      triangles (`aspect > 10.0`) with significant vertex-normal curl across the face.
+//   3. Pairwise part-vs-part & console-vs-CRT clearance: computes exact world-space
+//      per-part AABBs (after `PartMatrix`) and checks every `ClearanceRule`, reporting
+//      exact separation/overlap shortfall in mm.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use {fabrica_rendering}/mesh_packet.omg as mp;
+
+public const PART_ROLE_DEFAULT: u32 = 0u32;
+public const PART_ROLE_MOVING: u32 = 1u32;
+public const PART_ROLE_CRT: u32 = 2u32;
+public const PART_ROLE_DECAL: u32 = 3u32;
+public const PART_ROLE_IGNORE_SMOOTH: u32 = 4u32;
+
+public const MAX_CLEARANCE_VIOLATIONS: u64 = 16u64;
+const STACK_EDGE_CAP: u64 = 8192u64;
+const MAX_PROBE_STEPS: u64 = 128u64;
+
+const PI: f64 = 3.14159265358979324;
+const RAD_TO_MDEG: f64 = 57295.77951308232;
+const COPLANAR_CUTOFF_MDEG: i32 = 1000;
+const COPLANAR_DOT_FAST: f64 = 0.99996;
+const META_COUNT_SHIFT: u32 = 30u32;
+const META_THETA_MASK: u32 = 0x3fffffffu32;
+const POS_BIAS_UM: i64 = 1048576i64;
+const POS_MAX_UM: i64 = 2097151i64;
+const HUGE_F64: f64 = 1.0e30;
+
+public data SceneEdgeSlot [copy] {
+    lo: u64;
+    hi: u64;
+    part_id: u32;
+    meta: u32;
+    nx: f32;
+    ny: f32;
+    nz: f32;
+    pad: u32;
+}
+
+public data ClearanceRule [copy] {
+    part_a: u32;
+    part_b: u32;
+    min_clearance_mm: f32;
+}
+
+public data ClearanceViolation [copy] {
+    part_a: u32;
+    part_b: u32;
+    actual_mm: f32;
+    required_mm: f32;
+    shortfall_mm: f32;
+}
+
+public data PartAabb [copy] {
+    valid: bool8;
+    min_x: f32;
+    max_x: f32;
+    min_y: f32;
+    max_y: f32;
+    min_z: f32;
+    max_z: f32;
+}
+
+public data SceneLintProfile [copy] {
+    unit_to_mm: f32;
+    max_curve_step_deg: f32;
+    crease_cutoff_deg: f32;
+    max_aspect_ratio: f32;
+    min_strip_width_mm: f32;
+    pinch_normal_dot: f32;
+    max_pinch_tris: u32;
+    check_smoothness: bool8;
+    check_pinch: bool8;
+    check_clearance: bool8;
+}
+
+public data SceneLintReport [copy] {
+    passed: bool8;
+    smoothness_ok: bool8;
+    pinch_ok: bool8;
+    clearance_ok: bool8;
+    checked_tris: u32;
+    curved_edges: u32;
+    faceted_edges: u32;
+    max_curve_deg: f32;
+    worst_curve_part: u32;
+    pinch_tris: u32;
+    max_pinch_aspect: f32;
+    worst_pinch_part: u32;
+    clearance_rules_checked: u32;
+    clearance_violations: u32;
+    worst_clearance_shortfall_mm: f32;
+    violations: [ClearanceViolation; 16];
+    violation_count: u32;
+    edge_table_overflow: bool8;
+}
+
+data SmoothTally [copy] {
+    curved_edges: u32;
+    faceted_edges: u32;
+    max_step_mdeg: i32;
+    worst_part: u32;
+}
+
+public machine default_scene_lint_profile_cm(
+) -> SceneLintProfile
+    reaches none
+{
+    SceneLintProfile {
+        unit_to_mm: |floats|::F32::from_f64(10.0),
+        max_curve_step_deg: |floats|::F32::from_f64(10.0),
+        crease_cutoff_deg: |floats|::F32::from_f64(45.0),
+        max_aspect_ratio: |floats|::F32::from_f64(10.0),
+        min_strip_width_mm: |floats|::F32::from_f64(1.5),
+        pinch_normal_dot: |floats|::F32::from_f64(0.9659),
+        max_pinch_tris: 0u32,
+        check_smoothness: true,
+        check_pinch: true,
+        check_clearance: true
+    }
+}
+
+public machine default_scene_lint_profile_mm(
+) -> SceneLintProfile
+    reaches none
+{
+    SceneLintProfile {
+        unit_to_mm: |floats|::F32::from_f64(1.0),
+        max_curve_step_deg: |floats|::F32::from_f64(10.0),
+        crease_cutoff_deg: |floats|::F32::from_f64(45.0),
+        max_aspect_ratio: |floats|::F32::from_f64(10.0),
+        min_strip_width_mm: |floats|::F32::from_f64(1.5),
+        pinch_normal_dot: |floats|::F32::from_f64(0.9659),
+        max_pinch_tris: 0u32,
+        check_smoothness: true,
+        check_pinch: true,
+        check_clearance: true
+    }
+}
+
+machine f64_of(
+    v: f32
+) -> f64
+    reaches none
+{
+    |floats|::F64::from_f32(v)
+}
+
+machine f32_of(
+    v: f64
+) -> f32
+    reaches none
+{
+    |floats|::F32::from_f64(v)
+}
+
+machine clamp_f64(
+    v: f64,
+    lo: f64,
+    hi: f64
+) -> f64
+    reaches none
+{
+    transition {
+        v < lo -> lo,
+        v > hi -> hi,
+        _ -> v
+    }
+}
+
+machine round_i32_nonneg(
+    v: f64
+) -> i32
+    ensures result >= 0 && result <= 180000
+    reaches none
+{
+    let safe: f64 = match v > 0.0 {
+        true -> v + 0.5,
+        false -> 0.0
+    };
+    let sat: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(safe);
+    let raw: i64 = sat as - |numeric_policy|::Saturating;
+    transition {
+        raw > 180000i64 -> 180000,
+        raw < 0i64 -> 0,
+        _ -> raw as i32
+    }
+}
+
+machine fast_acos_f64(
+    x: f64
+) -> f64
+    reaches none
+{
+    let cx: f64 = clamp_f64(x, -1.0, 1.0);
+    let neg: bool8 = cx < 0.0;
+    let y: f64 = match neg {
+        true -> 0.0 - cx,
+        false -> cx
+    };
+    let p: f64 = 1.5707963050 + y * (-0.2145988016 + y * (0.0889789874 + y * (-0.0501743046 + y * (0.0308918810 + y * (-0.0170881256 + y * (0.0066700901 - 0.0012624911 * y))))));
+    let rem: f64 = match y < 1.0 {
+        true -> 1.0 - y,
+        false -> 0.0
+    };
+    let a: f64 = |math|::sqrt_f64(rem) * p;
+    transition neg {
+        true -> PI - a,
+        false -> a
+    }
+}
+
+machine dihedral_mdeg(
+    n0x: f32,
+    n0y: f32,
+    n0z: f32,
+    n1x: f64,
+    n1y: f64,
+    n1z: f64
+) -> i32
+    ensures result >= 0 && result <= 180000
+    reaches none
+{
+    let d: f64 = clamp_f64(f64_of(n0x) * n1x + f64_of(n0y) * n1y + f64_of(n0z) * n1z, -1.0, 1.0);
+    let res: i32 = match d >= COPLANAR_DOT_FAST {
+        true -> 0,
+        false -> round_i32_nonneg(fast_acos_f64(d) * RAD_TO_MDEG)
+    };
+    res
+}
+
+machine mm_to_axis_key(
+    v_mm: f64
+) -> u64
+    ensures result <= 2097151u64
+    reaches none
+{
+    let scaled: f64 = v_mm * 1000.0;
+    let biased: f64 = match scaled >= 0.0 {
+        true -> scaled + 0.5,
+        false -> scaled - 0.5
+    };
+    let sat: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(biased);
+    let um: i64 = sat as - |numeric_policy|::Saturating;
+    let shifted: i64 = um +| POS_BIAS_UM;
+    let clamped: i64 = match {
+        shifted < 0i64 -> 0i64,
+        shifted > POS_MAX_UM -> POS_MAX_UM,
+        _ -> shifted
+    };
+    clamped as u64
+}
+
+machine pack_mm_key(
+    x_mm: f64,
+    y_mm: f64,
+    z_mm: f64
+) -> u64
+    reaches none
+{
+    mm_to_axis_key(x_mm) | (mm_to_axis_key(y_mm) << 21u64) | (mm_to_axis_key(z_mm) << 42u64)
+}
+
+machine vert_finite(
+    v: |mp|::MeshVertex
+) -> bool8
+    reaches none
+{
+    |floats|::F32::is_finite(v.px) && |floats|::F32::is_finite(v.py) && |floats|::F32::is_finite(v.pz)
+}
+
+machine xform_pos_x(
+    v: |mp|::MeshVertex,
+    pm: @|mp|::PartMatrix,
+    has_mat: bool8,
+    scale: f64
+) -> f64
+    reaches none
+{
+    let lx: f64 = f64_of(v.px);
+    let ly: f64 = f64_of(v.py);
+    let lz: f64 = f64_of(v.pz);
+    let res: f64 = match has_mat {
+        true -> (f64_of(pm.model[0]) * lx + f64_of(pm.model[4]) * ly + f64_of(pm.model[8]) * lz + f64_of(pm.model[12])) * scale,
+        false -> lx * scale
+    };
+    res
+}
+
+machine xform_pos_y(
+    v: |mp|::MeshVertex,
+    pm: @|mp|::PartMatrix,
+    has_mat: bool8,
+    scale: f64
+) -> f64
+    reaches none
+{
+    let lx: f64 = f64_of(v.px);
+    let ly: f64 = f64_of(v.py);
+    let lz: f64 = f64_of(v.pz);
+    let res: f64 = match has_mat {
+        true -> (f64_of(pm.model[1]) * lx + f64_of(pm.model[5]) * ly + f64_of(pm.model[9]) * lz + f64_of(pm.model[13])) * scale,
+        false -> ly * scale
+    };
+    res
+}
+
+machine xform_pos_z(
+    v: |mp|::MeshVertex,
+    pm: @|mp|::PartMatrix,
+    has_mat: bool8,
+    scale: f64
+) -> f64
+    reaches none
+{
+    let lx: f64 = f64_of(v.px);
+    let ly: f64 = f64_of(v.py);
+    let lz: f64 = f64_of(v.pz);
+    let res: f64 = match has_mat {
+        true -> (f64_of(pm.model[2]) * lx + f64_of(pm.model[6]) * ly + f64_of(pm.model[10]) * lz + f64_of(pm.model[14])) * scale,
+        false -> lz * scale
+    };
+    res
+}
+
+machine xform_unit_normal(
+    v: |mp|::MeshVertex,
+    pm: @|mp|::PartMatrix,
+    has_mat: bool8,
+    fallback_x: f64,
+    fallback_y: f64,
+    fallback_z: f64,
+    out: @mutable [f64]
+)
+    requires out.length >= 3u64
+    reaches none
+{
+    let lx: f64 = f64_of(v.nx);
+    let ly: f64 = f64_of(v.ny);
+    let lz: f64 = f64_of(v.nz);
+    let wx: f64 = match has_mat {
+        true -> f64_of(pm.model[0]) * lx + f64_of(pm.model[4]) * ly + f64_of(pm.model[8]) * lz,
+        false -> lx
+    };
+    let wy: f64 = match has_mat {
+        true -> f64_of(pm.model[1]) * lx + f64_of(pm.model[5]) * ly + f64_of(pm.model[9]) * lz,
+        false -> ly
+    };
+    let wz: f64 = match has_mat {
+        true -> f64_of(pm.model[2]) * lx + f64_of(pm.model[6]) * ly + f64_of(pm.model[10]) * lz,
+        false -> lz
+    };
+    let l2: f64 = wx * wx + wy * wy + wz * wz;
+    match l2 > 1.0e-12 && |floats|::F64::is_finite(l2) {
+        true -> {
+            let inv: f64 = 1.0 / |math|::sqrt_f64(l2);
+            out[0] = wx * inv;
+            out[1] = wy * inv;
+            out[2] = wz * inv;
+        },
+        false -> {
+            out[0] = fallback_x;
+            out[1] = fallback_y;
+            out[2] = fallback_z;
+        }
+    };
+}
+
+machine part_role_of(
+    pid: u32,
+    part_roles: @[u32]
+) -> u32
+    reaches none
+{
+    transition (pid as u64) < part_roles.length {
+        true -> part_roles[pid as u64],
+        false -> PART_ROLE_DEFAULT
+    }
+}
+
+machine insert_part_edge(
+    pid: u32,
+    a: u64,
+    b: u64,
+    fnx: f64,
+    fny: f64,
+    fnz: f64,
+    tbl: @mutable [SceneEdgeSlot]
+) -> bool8
+    requires tbl.length > 0u64
+    reaches none
+{
+    transition a == b {
+        true -> true,
+        false -> do_insert(pid, a, b, fnx, fny, fnz, tbl)
+    }
+
+    machine do_insert(
+        pid: u32,
+        a: u64,
+        b: u64,
+        fnx: f64,
+        fny: f64,
+        fnz: f64,
+        tbl: @mutable [SceneEdgeSlot]
+    ) -> bool8
+        requires tbl.length > 0u64
+        reaches none
+    {
+        let lo: u64 = match a < b {
+            true -> a,
+            false -> b
+        };
+        let hi: u64 = match a < b {
+            true -> b,
+            false -> a
+        };
+        let h1: u64 = lo *% 11400714819323198485u64;
+        let h2: u64 = hi *% 14029467366897019727u64;
+        let h3: u64 = (pid as u64) *% 2654435761u64;
+        let start: u64 = (h1 ^ (h2 >> 17u64) ^ (h1 >> 31u64) ^ h3) % tbl.length;
+        let max_p: u64 = match tbl.length < MAX_PROBE_STEPS {
+            true -> tbl.length,
+            false -> MAX_PROBE_STEPS
+        };
+        probe(pid, lo, hi, fnx, fny, fnz, tbl, start, 0u64, max_p)
+    }
+
+    machine probe(
+        pid: u32,
+        lo: u64,
+        hi: u64,
+        fnx: f64,
+        fny: f64,
+        fnz: f64,
+        tbl: @mutable [SceneEdgeSlot],
+        slot: u64,
+        steps: u64,
+        max_p: u64
+    ) -> bool8
+        requires tbl.length > 0u64 && slot < tbl.length && steps <= max_p
+        terminates by max_p - steps
+        reaches none
+    {
+        let full: bool8 = steps == max_p;
+        let cur: SceneEdgeSlot = match full {
+            true -> SceneEdgeSlot { .. },
+            false -> tbl[slot]
+        };
+        let cnt: u32 = cur.meta >> META_COUNT_SHIFT;
+        let empty: bool8 = !full && cnt == 0u32;
+        let hit: bool8 = !full && cnt > 0u32 && cur.part_id == pid && cur.lo == lo && cur.hi == hi;
+        match empty {
+            true -> {
+                tbl[slot] = SceneEdgeSlot {
+                    lo: lo,
+                    hi: hi,
+                    part_id: pid,
+                    meta: 1u32 << META_COUNT_SHIFT,
+                    nx: f32_of(fnx),
+                    ny: f32_of(fny),
+                    nz: f32_of(fnz),
+                    pad: 0u32
+                };
+            },
+            false -> {}
+        };
+        match hit {
+            true -> {
+                let next_meta: u32 = match cnt == 1u32 {
+                    true -> {
+                        let th: i32 = dihedral_mdeg(cur.nx, cur.ny, cur.nz, fnx, fny, fnz);
+                        (2u32 << META_COUNT_SHIFT) | ((th as u32) & META_THETA_MASK)
+                    },
+                    false -> 3u32 << META_COUNT_SHIFT
+                };
+                tbl[slot] = SceneEdgeSlot {
+                    lo: cur.lo,
+                    hi: cur.hi,
+                    part_id: cur.part_id,
+                    meta: next_meta,
+                    nx: cur.nx,
+                    ny: cur.ny,
+                    nz: cur.nz,
+                    pad: 0u32
+                };
+            },
+            false -> {}
+        };
+        let next_slot: u64 = (slot + 1u64) % tbl.length;
+        transition {
+            empty || hit -> true,
+            full -> false,
+            _ -> probe(pid, lo, hi, fnx, fny, fnz, tbl, next_slot, steps + 1u64, max_p)
+        }
+    }
+}
+
+machine expand_part_aabb(
+    pid: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+    aabbs: @mutable [PartAabb]
+)
+    reaches none
+{
+    let pi: u64 = pid as u64;
+    match pi < aabbs.length {
+        false -> {},
+        true -> {
+            let cur: PartAabb = aabbs[pi];
+            let xf: f32 = f32_of(x);
+            let yf: f32 = f32_of(y);
+            let zf: f32 = f32_of(z);
+            aabbs[pi] = match cur.valid {
+                false -> PartAabb {
+                        valid: true,
+                        min_x: xf,
+                        max_x: xf,
+                        min_y: yf,
+                        max_y: yf,
+                        min_z: zf,
+                        max_z: zf
+                    },
+                true ->
+                    PartAabb {
+                        valid: true,
+                        min_x: f32_of(|math|::min_f64(f64_of(cur.min_x), x)),
+                        max_x: f32_of(|math|::max_f64(f64_of(cur.max_x), x)),
+                        min_y: f32_of(|math|::min_f64(f64_of(cur.min_y), y)),
+                        max_y: f32_of(|math|::max_f64(f64_of(cur.max_y), y)),
+                        min_z: f32_of(|math|::min_f64(f64_of(cur.min_z), z)),
+                        max_z: f32_of(|math|::max_f64(f64_of(cur.max_z), z))
+                    }
+            };
+        }
+    };
+}
+
+// Signed 3D AABB separation distance in mm: positive = separated Euclidean distance,
+// negative = penetration depth (along minimum-translation axis).
+public machine aabb_signed_clearance_mm(
+    a: @PartAabb,
+    b: @PartAabb
+) -> f64
+    reaches none
+{
+    let gx: f64 = |math|::max_f64(f64_of(a.min_x) - f64_of(b.max_x), f64_of(b.min_x) - f64_of(a.max_x));
+    let gy: f64 = |math|::max_f64(f64_of(a.min_y) - f64_of(b.max_y), f64_of(b.min_y) - f64_of(a.max_y));
+    let gz: f64 = |math|::max_f64(f64_of(a.min_z) - f64_of(b.max_z), f64_of(b.min_z) - f64_of(a.max_z));
+    let dist: f64 = match gx > 0.0 || gy > 0.0 || gz > 0.0 {
+        true -> {
+            let dx: f64 = |math|::max_f64(0.0, gx);
+            let dy: f64 = |math|::max_f64(0.0, gy);
+            let dz: f64 = |math|::max_f64(0.0, gz);
+            |math|::sqrt_f64(dx * dx + dy * dy + dz * dz)
+        },
+        false -> |math|::max_f64(gx, |math|::max_f64(gy, gz))
+    };
+    dist
+}
+
+// Standalone helper to compute world-space per-part AABBs in mm (up to 128 parts).
+public machine compute_part_aabbs(
+    verts: @[|mp|::MeshVertex],
+    vcount: u32,
+    idx: @[u32],
+    icount: u32,
+    part_mats: @[|mp|::PartMatrix],
+    unit_to_mm: f32,
+    out_aabbs: @mutable [PartAabb]
+)
+    reaches none
+{
+    let vc: u64 = vcount as u64;
+    let ic: u64 = icount as u64;
+    let scale: f64 = |math|::max_f64(1.0e-4, f64_of(unit_to_mm));
+    clear_aabbs(out_aabbs, 0u64);
+    walk_idx(verts, vc, idx, ic, part_mats, scale, out_aabbs, 0u64);
+
+    machine clear_aabbs(
+        ab: @mutable [PartAabb],
+        i: u64
+    )
+        requires i <= ab.length
+        terminates by ab.length - i
+        reaches none
+    {
+        match i < ab.length {
+            true -> {
+                ab[i] = PartAabb { .. };
+            },
+            false -> {}
+        };
+        transition i == ab.length {
+            true -> {},
+            false -> clear_aabbs(ab, i + 1u64)
+        }
+    }
+
+    machine walk_idx(
+        vs: @[|mp|::MeshVertex],
+        vc: u64,
+        ix: @[u32],
+        ic: u64,
+        pms: @[|mp|::PartMatrix],
+        scale: f64,
+        ab: @mutable [PartAabb],
+        k: u64
+    )
+        requires k <= ic
+        terminates by ic - k
+        reaches none
+    {
+        match k < ic && k < ix.length {
+            true -> {
+                let vi: u64 = ix[k] as u64;
+                match vi < vc && vi < vs.length {
+                    true -> {
+                        let v: |mp|::MeshVertex = vs[vi];
+                        let is_dec: bool8 = |mp|::meta_is_decal(v.meta);
+                        let pid: u32 = |mp|::meta_part_id(v.meta);
+                        let has_m: bool8 = (pid as u64) < pms.length;
+                        let pm: |mp|::PartMatrix = match has_m {
+                            true -> pms[pid as u64],
+                            false -> |mp|::identity_part_matrix()
+                        };
+                        let hid: bool8 = has_m && (pm.flags_pad[0] & |mp|::PART_STATE_HIDDEN) != 0u32;
+                        match !is_dec && !hid && vert_finite(v) {
+                            true -> {
+                                let wx: f64 = xform_pos_x(v, @pm, has_m, scale);
+                                let wy: f64 = xform_pos_y(v, @pm, has_m, scale);
+                                let wz: f64 = xform_pos_z(v, @pm, has_m, scale);
+                                expand_part_aabb(pid, wx, wy, wz, ab);
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition k == ic {
+            true -> {},
+            false -> walk_idx(vs, vc, ix, ic, pms, scale, ab, k + 1u64)
+        }
+    }
+}
+
+// Full caller-workspace Gate 14 entry point scaling cleanly to 60,000+ triangles.
+public machine check_scene_lint_buffers(
+    verts: @[|mp|::MeshVertex],
+    vcount: u32,
+    opaque_idx: @[u32],
+    opaque_icount: u32,
+    trans_idx: @[u32],
+    trans_icount: u32,
+    part_mats: @[|mp|::PartMatrix],
+    part_roles: @[u32],
+    rules: @[ClearanceRule],
+    prof: SceneLintProfile,
+    edge_tbl: @mutable [SceneEdgeSlot]
+) -> SceneLintReport
+    reaches none
+{
+    let n_op: u32 = opaque_icount / 3u32;
+    let n_tr: u32 = trans_icount / 3u32;
+    let total: u32 = n_op +| n_tr;
+    let vc: u64 = vcount as u64;
+    let ok_in: bool8 = vc <= verts.length && (!prof.check_smoothness || edge_tbl.length > 0u64);
+    transition !ok_in {
+        true -> SceneLintReport { passed: false, .. },
+        false -> run_all(verts, vc, opaque_idx, n_op, trans_idx, total, part_mats, part_roles, rules, prof, edge_tbl)
+    }
+
+    machine clear_edges(
+        tbl: @mutable [SceneEdgeSlot],
+        i: u64
+    )
+        requires i <= tbl.length
+        terminates by tbl.length - i
+        reaches none
+    {
+        match i < tbl.length {
+            true -> {
+                tbl[i] = SceneEdgeSlot { .. };
+            },
+            false -> {}
+        };
+        transition i == tbl.length {
+            true -> {},
+            false -> clear_edges(tbl, i + 1u64)
+        }
+    }
+
+    machine run_all(
+        verts: @[|mp|::MeshVertex],
+        vc: u64,
+        op_idx: @[u32],
+        n_op: u32,
+        tr_idx: @[u32],
+        total: u32,
+        part_mats: @[|mp|::PartMatrix],
+        part_roles: @[u32],
+        rules: @[ClearanceRule],
+        prof: SceneLintProfile,
+        edge_tbl: @mutable [SceneEdgeSlot]
+    ) -> SceneLintReport
+        reaches none
+    {
+        match prof.check_smoothness {
+            true -> clear_edges(edge_tbl, 0u64),
+            false -> {}
+        };
+        mutable aabbs: [PartAabb; 128];
+        mutable rep: SceneLintReport = SceneLintReport {
+            passed: true,
+            smoothness_ok: true,
+            pinch_ok: true,
+            clearance_ok: true,
+            ..
+        };
+        let scale: f64 = |math|::max_f64(1.0e-4, f64_of(prof.unit_to_mm));
+        process_tris(0u32, total, n_op, verts, vc, op_idx, tr_idx, part_mats, part_roles, scale, prof, edge_tbl, @mutable aabbs[..], @mutable rep);
+        match prof.check_smoothness && edge_tbl.length > 0u64 {
+            true -> {
+                // Allow tiny 0.05 deg float tolerance so exact 36-segment circles (360/36 = 10.0 deg) never flake.
+                let max_mdeg: i32 = round_i32_nonneg((f64_of(prof.max_curve_step_deg) + 0.05) * 1000.0);
+                let crease_mdeg: i32 = round_i32_nonneg(f64_of(prof.crease_cutoff_deg) * 1000.0);
+                let st: SmoothTally = tally_edges(@edge_tbl[..], max_mdeg, crease_mdeg, 0u64, SmoothTally { .. });
+                rep.curved_edges = st.curved_edges;
+                rep.faceted_edges = st.faceted_edges;
+                rep.max_curve_deg = f32_of(|floats|::F64::from_i32(st.max_step_mdeg) * 0.001);
+                rep.worst_curve_part = st.worst_part;
+                rep.smoothness_ok = st.faceted_edges == 0u32;
+            },
+            false -> {}
+        };
+        match prof.check_pinch {
+            true -> {
+                rep.pinch_ok = rep.pinch_tris <= prof.max_pinch_tris;
+            },
+            false -> {}
+        };
+        match prof.check_clearance {
+            true -> {
+                check_rules(rules, @aabbs[..], 0u64, @mutable rep);
+                rep.clearance_ok = rep.clearance_violations == 0u32;
+            },
+            false -> {}
+        };
+        rep.passed = rep.smoothness_ok && rep.pinch_ok && rep.clearance_ok;
+        rep
+    }
+
+    machine process_tris(
+        t: u32,
+        total: u32,
+        n_op: u32,
+        verts: @[|mp|::MeshVertex],
+        vc: u64,
+        op_idx: @[u32],
+        tr_idx: @[u32],
+        part_mats: @[|mp|::PartMatrix],
+        part_roles: @[u32],
+        scale: f64,
+        prof: SceneLintProfile,
+        edge_tbl: @mutable [SceneEdgeSlot],
+        aabbs: @mutable [PartAabb],
+        rep: @mutable SceneLintReport
+    )
+        requires t <= total
+        terminates by total - t
+        reaches none
+    {
+        match t < total {
+            true -> {
+                let in_op: bool8 = t < n_op;
+                let lt: u64 = match in_op {
+                    true -> t as u64,
+                    false -> (t -| n_op) as u64
+                };
+                let b0: u64 = lt *| 3u64;
+                let b1: u64 = b0 +| 1u64;
+                let b2: u64 = b0 +| 2u64;
+                let ok_i: bool8 = match in_op {
+                    true -> b0 < op_idx.length && b1 < op_idx.length && b2 < op_idx.length,
+                    false -> b0 < tr_idx.length && b1 < tr_idx.length && b2 < tr_idx.length
+                };
+                match ok_i {
+                    false -> {},
+                    true -> {
+                        let i0: u64 = match in_op {
+                            true -> op_idx[b0] as u64,
+                            false -> tr_idx[b0] as u64
+                        };
+                        let i1: u64 = match in_op {
+                            true -> op_idx[b1] as u64,
+                            false -> tr_idx[b1] as u64
+                        };
+                        let i2: u64 = match in_op {
+                            true -> op_idx[b2] as u64,
+                            false -> tr_idx[b2] as u64
+                        };
+                        match i0 < vc && i1 < vc && i2 < vc && vc <= verts.length {
+                            true -> eval_tri(verts[i0], verts[i1], verts[i2], part_mats, part_roles, scale, prof, edge_tbl, aabbs, rep),
+                            false -> {}
+                        };
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition t == total {
+            true -> {},
+            false -> process_tris(t + 1u32, total, n_op, verts, vc, op_idx, tr_idx, part_mats, part_roles, scale, prof, edge_tbl, aabbs, rep)
+        }
+    }
+
+    machine eval_tri(
+        v0: |mp|::MeshVertex,
+        v1: |mp|::MeshVertex,
+        v2: |mp|::MeshVertex,
+        part_mats: @[|mp|::PartMatrix],
+        part_roles: @[u32],
+        scale: f64,
+        prof: SceneLintProfile,
+        edge_tbl: @mutable [SceneEdgeSlot],
+        aabbs: @mutable [PartAabb],
+        rep: @mutable SceneLintReport
+    )
+        reaches none
+    {
+        let is_decal: bool8 = |mp|::meta_is_decal(v0.meta) || |mp|::meta_is_decal(v1.meta) || |mp|::meta_is_decal(v2.meta);
+        let pid: u32 = |mp|::meta_part_id(v0.meta);
+        let role: u32 = part_role_of(pid, part_roles);
+        let has_mat: bool8 = (pid as u64) < part_mats.length;
+        let pm: |mp|::PartMatrix = match has_mat {
+            true -> part_mats[pid as u64],
+            false -> |mp|::identity_part_matrix()
+        };
+        let hidden: bool8 = has_mat && (pm.flags_pad[0] & |mp|::PART_STATE_HIDDEN) != 0u32;
+        let skip: bool8 = is_decal || role == PART_ROLE_DECAL || hidden || !vert_finite(v0) || !vert_finite(v1) || !vert_finite(v2);
+        match skip {
+            true -> {},
+            false -> {
+                let p0x: f64 = xform_pos_x(v0, @pm, has_mat, scale);
+                let p0y: f64 = xform_pos_y(v0, @pm, has_mat, scale);
+                let p0z: f64 = xform_pos_z(v0, @pm, has_mat, scale);
+                let p1x: f64 = xform_pos_x(v1, @pm, has_mat, scale);
+                let p1y: f64 = xform_pos_y(v1, @pm, has_mat, scale);
+                let p1z: f64 = xform_pos_z(v1, @pm, has_mat, scale);
+                let p2x: f64 = xform_pos_x(v2, @pm, has_mat, scale);
+                let p2y: f64 = xform_pos_y(v2, @pm, has_mat, scale);
+                let p2z: f64 = xform_pos_z(v2, @pm, has_mat, scale);
+                expand_part_aabb(pid, p0x, p0y, p0z, aabbs);
+                expand_part_aabb(pid, p1x, p1y, p1z, aabbs);
+                expand_part_aabb(pid, p2x, p2y, p2z, aabbs);
+                let e01x: f64 = p1x - p0x;
+                let e01y: f64 = p1y - p0y;
+                let e01z: f64 = p1z - p0z;
+                let e02x: f64 = p2x - p0x;
+                let e02y: f64 = p2y - p0y;
+                let e02z: f64 = p2z - p0z;
+                let crx: f64 = e01y * e02z - e01z * e02y;
+                let cry: f64 = e01z * e02x - e01x * e02z;
+                let crz: f64 = e01x * e02y - e01y * e02x;
+                let l2: f64 = crx * crx + cry * cry + crz * crz;
+                match l2 < 4.0e-12 {
+                    true -> {},
+                    false -> {
+                        rep.checked_tris = rep.checked_tris +| 1u32;
+                        let clen: f64 = |math|::sqrt_f64(l2);
+                        let inv_l: f64 = 1.0 / clen;
+                        let fnx: f64 = crx * inv_l;
+                        let fny: f64 = cry * inv_l;
+                        let fnz: f64 = crz * inv_l;
+
+                        // 14A: Full-scene curvature smoothness (edge table per part).
+                        match prof.check_smoothness && role != PART_ROLE_IGNORE_SMOOTH && edge_tbl.length > 0u64 {
+                            true -> {
+                                let k0: u64 = pack_mm_key(p0x, p0y, p0z);
+                                let k1: u64 = pack_mm_key(p1x, p1y, p1z);
+                                let k2: u64 = pack_mm_key(p2x, p2y, p2z);
+                                let ok_e: bool8 = insert_part_edge(pid, k0, k1, fnx, fny, fnz, edge_tbl) && insert_part_edge(
+                                    pid,
+                                    k1,
+                                    k2,
+                                    fnx,
+                                    fny,
+                                    fnz,
+                                    edge_tbl
+                                ) && insert_part_edge(pid, k2, k0, fnx, fny, fnz, edge_tbl);
+                                match !ok_e {
+                                    true -> {
+                                        rep.edge_table_overflow = true;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+
+                        // 14B: Polar-pinch & aspect-ratio detector.
+                        match prof.check_pinch && role != PART_ROLE_IGNORE_SMOOTH {
+                            true -> {
+                                let e12x: f64 = p2x - p1x;
+                                let e12y: f64 = p2y - p1y;
+                                let e12z: f64 = p2z - p1z;
+                                let la: f64 = |math|::sqrt_f64(e01x * e01x + e01y * e01y + e01z * e01z);
+                                let lb: f64 = |math|::sqrt_f64(e12x * e12x + e12y * e12y + e12z * e12z);
+                                let lc: f64 = |math|::sqrt_f64(e02x * e02x + e02y * e02y + e02z * e02z);
+                                let longest: f64 = |math|::max_f64(la, |math|::max_f64(lb, lc));
+                                // clen = 2 * area => shortest_altitude = 2 * area / longest_edge = clen / longest.
+                                let short_alt: f64 = match longest > 1.0e-6 {
+                                    true -> clen / longest,
+                                    false -> 0.0
+                                };
+                                let min_strip: f64 = f64_of(prof.min_strip_width_mm);
+                                match short_alt >= min_strip && short_alt > 1.0e-6 {
+                                    false -> {},
+                                    true -> {
+                                        let aspect: f64 = longest / short_alt;
+                                        match aspect > f64_of(prof.max_aspect_ratio) {
+                                            false -> {},
+                                            true -> {
+                                                mutable wn0: [f64; 3];
+                                                mutable wn1: [f64; 3];
+                                                mutable wn2: [f64; 3];
+                                                xform_unit_normal(v0, @pm, has_mat, fnx, fny, fnz, @mutable wn0[..]);
+                                                xform_unit_normal(v1, @pm, has_mat, fnx, fny, fnz, @mutable wn1[..]);
+                                                xform_unit_normal(v2, @pm, has_mat, fnx, fny, fnz, @mutable wn2[..]);
+                                                let d01: f64 = wn0[0] * wn1[0] + wn0[1] * wn1[1] + wn0[2] * wn1[2];
+                                                let d12: f64 = wn1[0] * wn2[0] + wn1[1] * wn2[1] + wn1[2] * wn2[2];
+                                                let d20: f64 = wn2[0] * wn0[0] + wn2[1] * wn0[1] + wn2[2] * wn0[2];
+                                                let min_d: f64 = |math|::min_f64(d01, |math|::min_f64(d12, d20));
+                                                match min_d < f64_of(prof.pinch_normal_dot) {
+                                                    false -> {},
+                                                    true -> {
+                                                        rep.pinch_tris = rep.pinch_tris +| 1u32;
+                                                        match aspect > f64_of(rep.max_pinch_aspect) {
+                                                            true -> {
+                                                                rep.max_pinch_aspect = f32_of(aspect);
+                                                                rep.worst_pinch_part = pid;
+                                                            },
+                                                            false -> {}
+                                                        };
+                                                    }
+                                                };
+                                            }
+                                        };
+                                    }
+                                };
+                            },
+                            false -> {}
+                        };
+                    }
+                };
+            }
+        };
+    }
+
+    machine tally_edges(
+        tbl: @[SceneEdgeSlot],
+        max_mdeg: i32,
+        crease_mdeg: i32,
+        i: u64,
+        acc: SmoothTally
+    ) -> SmoothTally
+        requires i <= tbl.length
+        terminates by tbl.length - i
+        reaches none
+    {
+        let next: SmoothTally = match i < tbl.length {
+            false -> acc,
+            true -> {
+                let s: SceneEdgeSlot = tbl[i];
+                let cnt: u32 = s.meta >> META_COUNT_SHIFT;
+                match cnt == 2u32 {
+                    false -> acc,
+                    true -> {
+                        let th: i32 = (s.meta & META_THETA_MASK) as i32;
+                        let is_curved: bool8 = th > COPLANAR_CUTOFF_MDEG && th < crease_mdeg;
+                        let is_faceted: bool8 = is_curved && th > max_mdeg;
+                        let worse: bool8 = is_curved && th > acc.max_step_mdeg;
+                        SmoothTally {
+                            curved_edges: acc.curved_edges +| (
+                                match is_curved {
+                                    true -> 1u32,
+                                    false -> 0u32
+                                }
+                            ),
+                            faceted_edges: acc.faceted_edges +| (
+                                match is_faceted {
+                                    true -> 1u32,
+                                    false -> 0u32
+                                }
+                            ),
+                            max_step_mdeg: match worse {
+                                true -> th,
+                                false -> acc.max_step_mdeg
+                            },
+                            worst_part: match worse {
+                                true -> s.part_id,
+                                false -> acc.worst_part
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        transition i == tbl.length {
+            true -> acc,
+            false -> tally_edges(tbl, max_mdeg, crease_mdeg, i + 1u64, next)
+        }
+    }
+
+    machine check_rules(
+        rules: @[ClearanceRule],
+        aabbs: @[PartAabb],
+        i: u64,
+        rep: @mutable SceneLintReport
+    )
+        requires i <= rules.length
+        terminates by rules.length - i
+        reaches none
+    {
+        match i < rules.length {
+            true -> {
+                let r: ClearanceRule = rules[i];
+                let pa: u64 = r.part_a as u64;
+                let pb: u64 = r.part_b as u64;
+                match pa < aabbs.length && pb < aabbs.length && aabbs[pa].valid && aabbs[pb].valid {
+                    false -> {},
+                    true -> {
+                        rep.clearance_rules_checked = rep.clearance_rules_checked +| 1u32;
+                        let actual: f64 = aabb_signed_clearance_mm(@aabbs[pa], @aabbs[pb]);
+                        let req: f64 = f64_of(r.min_clearance_mm);
+                        let short: f64 = req - actual;
+                        match short > 1.0e-4 {
+                            false -> {},
+                            true -> {
+                                rep.clearance_violations = rep.clearance_violations +| 1u32;
+                                match short > f64_of(rep.worst_clearance_shortfall_mm) {
+                                    true -> {
+                                        rep.worst_clearance_shortfall_mm = f32_of(short);
+                                    },
+                                    false -> {}
+                                };
+                                let vc_u64: u64 = rep.violation_count as u64;
+                                match vc_u64 < MAX_CLEARANCE_VIOLATIONS {
+                                    true -> {
+                                        rep.violations[vc_u64] = ClearanceViolation {
+                                            part_a: r.part_a,
+                                            part_b: r.part_b,
+                                            actual_mm: f32_of(actual),
+                                            required_mm: r.min_clearance_mm,
+                                            shortfall_mm: f32_of(short)
+                                        };
+                                        rep.violation_count = rep.violation_count +| 1u32;
+                                    },
+                                    false -> {}
+                                };
+                            }
+                        };
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition i == rules.length {
+            true -> {},
+            false -> check_rules(rules, aabbs, i + 1u64, rep)
+        }
+    }
+}
+
+// Stack-workspace Gate 14 convenience wrapper for posed opaque + translucent scenes.
+public machine check_scene_lint_posed(
+    verts: @[|mp|::MeshVertex],
+    vcount: u32,
+    opaque_idx: @[u32],
+    opaque_icount: u32,
+    trans_idx: @[u32],
+    trans_icount: u32,
+    part_mats: @[|mp|::PartMatrix],
+    part_roles: @[u32],
+    rules: @[ClearanceRule],
+    prof: SceneLintProfile
+) -> SceneLintReport
+    reaches none
+{
+    mutable tbl: [SceneEdgeSlot; 8192];
+    check_scene_lint_buffers(verts, vcount, opaque_idx, opaque_icount, trans_idx, trans_icount, part_mats, part_roles, rules, prof, @mutable tbl[..])
+}
+
+// Primary Gate 14 single-buffer entry point.
+public machine check_scene_lint(
+    verts: @[|mp|::MeshVertex],
+    vcount: u32,
+    idx: @[u32],
+    icount: u32,
+    part_mats: @[|mp|::PartMatrix],
+    rules: @[ClearanceRule],
+    prof: SceneLintProfile
+) -> SceneLintReport
+    reaches none
+{
+    let empty_i: [u32; 1] = [0u32];
+    let empty_r: [u32; 1] = [0u32];
+    check_scene_lint_posed(verts, vcount, idx, icount, @empty_i[..0], 0u32, part_mats, @empty_r[..0], rules, prof)
+}

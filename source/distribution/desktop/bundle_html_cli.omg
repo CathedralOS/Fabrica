@@ -1,13 +1,14 @@
 // Pure-Omega Offline HTML Bundler CLI (`fabrica-bundle-html`).
 //
 // Usage:
-//   fabrica-bundle-html <template.html.in> <module.wasm> <out.html> ["<Page Title>"]
+//   fabrica-bundle-html <template.html.in> <module.wasm> <out.html> ["<Page Title>"] [--fmesh <slot>:<path.fmesh>]...
 //
-// Uses OS-page-backed streaming buffers (512 KiB template, 4 MiB Wasm, 8 MiB HTML)
-// and delegates RFC 4648 Base64 encoding and HTML substitution to `bundle_html_lib.omg`.
+// Uses OS-page-backed streaming buffers (512 KiB template, 4 MiB Wasm, 4 MiB FPAK assets,
+// 16 MiB HTML) and delegates RFC 4648 Base64 encoding and HTML substitution to `bundle_html_lib.omg`.
 use {omega}/language/core/authority/filesystem_authority.omg as files;
 use {omega}/language/core/authority/process_authority.omg as process;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/process/process_exit.omg as exit;
 use {system}/arguments/arguments.omg as argv;
 use {system}/console/console.omg;
@@ -16,16 +17,19 @@ use {system}/filesystem/filesystem.omg as fs;
 use {system}/filesystem/filesystem_host.omg as paths;
 use {system}/virtual_memory/pages.omg;
 use {system}/virtual_memory/virtual_memory.omg as vm;
+use {geometry}/fmesh.omg as fm;
 use bundle_html_lib.omg as lib;
 
 const TEMPLATE_CAP: u64 = 524288u64;
 const WASM_CAP: u64 = 4194304u64;
-const OUT_CAP: u64 = 8388608u64;
+const FPAK_CAP: u64 = 4194304u64;
+const FMESH_TMP_CAP: u64 = 1048576u64;
+const OUT_CAP: u64 = 16777216u64;
 
 machine print_usage()
     reaches |process|::StandardError
 {
-    |err|::ErrorConsole::write_line("usage: fabrica-bundle-html <template.html.in> <module.wasm> <out.html> [\"<Page Title>\"]");
+    |err|::ErrorConsole::write_line("usage: fabrica-bundle-html <template.html.in> <module.wasm> <out.html> [\"<Page Title>\"] [--fmesh <slot>:<path.fmesh>]...");
 }
 
 machine read_arg(
@@ -125,9 +129,162 @@ machine write_file_checked(
     ok
 }
 
+machine find_colon(
+    s: @[u8],
+    i: u64
+) -> u64
+    requires i <= s.length
+    ensures result <= s.length
+    terminates by s.length - i
+    reaches none
+{
+    let more: bool8 = i < s.length && s[i] != 58u8;
+    transition more {
+        true -> find_colon(s, i + 1u64),
+        false -> i
+    }
+}
+
+machine parse_u32_dec(
+    s: @[u8],
+    ok_out: @mutable bool8
+) -> u32
+    reaches none
+{
+    $ok_out = false;
+    step(s, 0u64, 0u64, false, ok_out)
+
+    machine step(
+        b: @[u8],
+        i: u64,
+        acc: u64,
+        any: bool8,
+        ok: @mutable bool8
+    ) -> u32
+        requires i <= b.length
+        terminates by b.length - i
+        reaches none
+    {
+        let dig: bool8 = i < b.length && b[i] >= 48u8 && b[i] <= 57u8;
+        let na: u64 = match dig {
+            true -> acc *| 10u64 +| ((b[i] - 48u8) as u64),
+            false -> acc
+        };
+        match !dig {
+            true -> {
+                $ok = any && i == b.length && acc <= 0xffffffffu64;
+            },
+            false -> {}
+        };
+        transition dig {
+            true -> step(b, i + 1u64, na, true, ok),
+            false -> (acc & 0xffffffffu64) as u32
+        }
+    }
+}
+
+machine load_fmesh_flags(
+    start_idx: u64,
+    fpak_buf: @mutable [u8],
+    tmp_buf: @mutable [u8],
+    fpak_len_out: @mutable u64,
+    slots_out: @mutable u32
+) -> bool8
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    $fpak_len_out = 0u64;
+    $slots_out = 0u32;
+    blocks? loop_args(start_idx, fpak_buf, tmp_buf, fpak_len_out, slots_out)
+
+    machine loop_args(
+        idx: u64,
+        fpak: @mutable [u8],
+        tmp: @mutable [u8],
+        flen: @mutable u64,
+        scnt: @mutable u32
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |process|::ProcessArguments + |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    {
+        mutable ab: [u8; 64];
+        mutable spec: [u8; 2048];
+        let al: u64 = match idx < 64u64 {
+            true -> read_arg(idx, @mutable ab[..]),
+            false -> 0u64
+        };
+        let done: bool8 = al == 0u64;
+        let is_fm: bool8 = !done && |slice|::bytes_equal(@ab[..al], "--fmesh");
+        let sl: u64 = match is_fm {
+            true -> read_arg(idx +| 1u64, @mutable spec[..]),
+            false -> 0u64
+        };
+        let ok_step: bool8 = match {
+            done -> true,
+            !is_fm -> true,
+            _ -> {
+                let col: u64 = find_colon(@spec[..sl], 0u64);
+                let has_col: bool8 = col > 0u64 && col < sl && col + 1u64 < sl;
+                mutable ok_id: bool8 = false;
+                let sid: u32 = match has_col {
+                    true -> parse_u32_dec(@spec[..col], @mutable ok_id),
+                    false -> 0u32
+                };
+                match !(has_col && ok_id) {
+                    true -> {
+                        |err|::ErrorConsole::write_line("fabrica-bundle-html: invalid --fmesh spec (expected <slot>:<path.fmesh>)");
+                        false
+                    },
+                    false -> {
+                        let fpath: @[u8] = @spec[(col + 1u64)..sl];
+                        let nread: u64 = blocks? read_file_checked(fpath, tmp);
+                        mutable hdr: |fm|::FmeshHeader;
+                        let valid_fm: bool8 = nread > 0u64 && nread <= tmp.length && |fm|::parse_fmesh_header(@tmp[..nread], @mutable hdr);
+                        match !valid_fm {
+                            true -> {
+                                |err|::ErrorConsole::write("fabrica-bundle-html: invalid or unreadable .fmesh: ");
+                                |err|::ErrorConsole::write_line(fpath);
+                                false
+                            },
+                            false -> {
+                                let nl: u64 = |fm|::fpak_encode_slot(fpak, $flen, sid, @tmp[..nread]);
+                                match nl == 0u64 {
+                                    true -> {
+                                        |err|::ErrorConsole::write_line("fabrica-bundle-html: FPAK container full (max 16 slots / 4 MiB)");
+                                        false
+                                    },
+                                    false -> {
+                                        $flen = nl;
+                                        $scnt = ($scnt) +| 1u32;
+                                        true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let step: u64 = match is_fm {
+            true -> 2u64,
+            false -> 1u64
+        };
+        transition {
+            !ok_step -> false,
+            done || idx +| step >= 64u64 -> true,
+            _ -> blocks? loop_args(idx + step, fpak, tmp, flen, scnt)
+        }
+    }
+}
+
 machine run_bundle(
     tpl_buf: @mutable [u8],
     wasm_buf: @mutable [u8],
+    fpak_buf: @mutable [u8],
+    tmp_buf: @mutable [u8],
+    stage_buf: @mutable [u8],
     out_buf: @mutable [u8]
 ) -> bool8
     blocks?
@@ -137,12 +294,21 @@ machine run_bundle(
     mutable a_tpl: [u8; 1024];
     mutable a_wasm: [u8; 1024];
     mutable a_out: [u8; 1024];
-    mutable a_title: [u8; 512];
+    mutable a_arg4: [u8; 512];
 
     let l_tpl: u64 = read_arg(1u64, @mutable a_tpl[..]);
     let l_wasm: u64 = read_arg(2u64, @mutable a_wasm[..]);
     let l_out: u64 = read_arg(3u64, @mutable a_out[..]);
-    let l_title: u64 = read_arg(4u64, @mutable a_title[..]);
+    let l_arg4: u64 = read_arg(4u64, @mutable a_arg4[..]);
+    let arg4_is_flag: bool8 = l_arg4 >= 2u64 && a_arg4[0u64] == 45u8 && a_arg4[1u64] == 45u8;
+    let title_len: u64 = match arg4_is_flag {
+        true -> 0u64,
+        false -> l_arg4
+    };
+    let flag_start: u64 = match arg4_is_flag {
+        true -> 4u64,
+        false -> 5u64
+    };
 
     let ok: bool8 = match l_tpl == 0u64 || l_wasm == 0u64 || l_out == 0u64 {
         true -> {
@@ -153,14 +319,21 @@ machine run_bundle(
             let tpl_path: @[u8] = @a_tpl[..l_tpl];
             let wasm_path: @[u8] = @a_wasm[..l_wasm];
             let out_path: @[u8] = @a_out[..l_out];
-            let title_str: @[u8] = @a_title[..l_title];
+            let title_str: @[u8] = @a_arg4[..title_len];
 
-            let tpl_len: u64 = blocks? read_file_checked(tpl_path, tpl_buf);
-            let wasm_len: u64 = match tpl_len > 0u64 {
+            mutable fpak_len: u64 = 0u64;
+            mutable fpak_slots: u32 = 0u32;
+            let flags_ok: bool8 = blocks? load_fmesh_flags(flag_start, fpak_buf, tmp_buf, @mutable fpak_len, @mutable fpak_slots);
+            let tpl_len: u64 = match flags_ok {
+                true -> blocks? read_file_checked(tpl_path, tpl_buf),
+                false -> 0u64
+            };
+            let wasm_len: u64 = match flags_ok && tpl_len > 0u64 {
                 true -> blocks? read_file_checked(wasm_path, wasm_buf),
                 false -> 0u64
             };
             match {
+                !flags_ok -> false,
                 tpl_len == 0u64 || tpl_len > tpl_buf.length -> {
                     |err|::ErrorConsole::write_line("fabrica-bundle-html: failed to read template (missing, empty, or > 512 KiB)");
                     false
@@ -170,14 +343,23 @@ machine run_bundle(
                     false
                 },
                 _ -> {
-                    let rep: |lib|::BundleReport = |lib|::bundle_wasm_into_html(@tpl_buf[..tpl_len], @wasm_buf[..wasm_len], title_str, out_buf);
-                    match rep.ok && rep.wasm_injected && rep.out_len > 0u64 && rep.out_len <= out_buf.length {
+                    let has_assets: bool8 = fpak_len > 0u64 && fpak_len <= fpak_buf.length;
+                    let rep: |lib|::BundleReport = match has_assets {
+                        false -> |lib|::bundle_wasm_into_html(@tpl_buf[..tpl_len], @wasm_buf[..wasm_len], title_str, out_buf),
+                        true -> |lib|::bundle_wasm_into_html(@tpl_buf[..tpl_len], @wasm_buf[..wasm_len], title_str, stage_buf)
+                    };
+                    let arep: |lib|::BundleReport = match has_assets && rep.ok && rep.out_len <= stage_buf.length {
+                        true -> |lib|::inject_assets_into_html(@stage_buf[..rep.out_len], @fpak_buf[..fpak_len], out_buf),
+                        false -> rep
+                    };
+                    let final_ok: bool8 = rep.ok && rep.wasm_injected && arep.ok && arep.out_len > 0u64 && arep.out_len <= out_buf.length;
+                    match final_ok {
                         false -> {
-                            |err|::ErrorConsole::write_line("fabrica-bundle-html: template substitution failed or output exceeded 8 MiB");
+                            |err|::ErrorConsole::write_line("fabrica-bundle-html: template substitution failed or output exceeded 16 MiB");
                             false
                         },
                         true ->
-                            match blocks? write_file_checked(out_path, @out_buf[..rep.out_len]) {
+                            match blocks? write_file_checked(out_path, @out_buf[..arep.out_len]) {
                                 false -> {
                                     |err|::ErrorConsole::write_line("fabrica-bundle-html: failed to write output HTML");
                                     false
@@ -186,11 +368,22 @@ machine run_bundle(
                                     |console|::Console::write("Bundled ");
                                     |console|::Console::write(out_path);
                                     |console|::Console::write(" (");
-                                    write_u64(rep.out_len);
+                                    write_u64(arep.out_len);
                                     |console|::Console::write(" B, wasm=");
                                     write_u64(wasm_len);
                                     |console|::Console::write(" B, b64=");
                                     write_u64(rep.b64_len);
+                                    match has_assets {
+                                        true -> {
+                                            |console|::Console::write(" B, fpak=");
+                                            write_u64(fpak_len);
+                                            |console|::Console::write(" B/");
+                                            write_u64(fpak_slots as u64);
+                                            |console|::Console::write(" slots, assets_b64=");
+                                            write_u64(arep.b64_len);
+                                        },
+                                        false -> {}
+                                    };
                                     |console|::Console::write_line(" B)");
                                     true
                                 }
@@ -216,16 +409,44 @@ public machine main()
                 |pages|::ZeroedAllocation::Failed -> false,
                 |pages|::ZeroedAllocation::Ready { storage as wbuf } -> {
                     mutable wstore: |pages|::PageBuffer<u8> = move wbuf;
-                    let r1: bool8 = match |pages|::allocate_zeroed::<u8>(OUT_CAP) {
+                    let r1: bool8 = match |pages|::allocate_zeroed::<u8>(FPAK_CAP) {
                         |pages|::ZeroedAllocation::Failed -> false,
-                        |pages|::ZeroedAllocation::Ready { storage as obuf } -> {
-                            mutable ostore: |pages|::PageBuffer<u8> = move obuf;
-                            let ts: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable tstore);
-                            let ws: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable wstore);
-                            let os: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable ostore);
-                            let done: bool8 = blocks? run_bundle(ts, ws, os);
-                            |pages|::release_plain::<u8>(move ostore);
-                            done
+                        |pages|::ZeroedAllocation::Ready { storage as fbuf } -> {
+                            mutable fstore: |pages|::PageBuffer<u8> = move fbuf;
+                            let r2: bool8 = match |pages|::allocate_zeroed::<u8>(FMESH_TMP_CAP) {
+                                |pages|::ZeroedAllocation::Failed -> false,
+                                |pages|::ZeroedAllocation::Ready { storage as mbuf } -> {
+                                    mutable mstore: |pages|::PageBuffer<u8> = move mbuf;
+                                    let r3: bool8 = match |pages|::allocate_zeroed::<u8>(OUT_CAP) {
+                                        |pages|::ZeroedAllocation::Failed -> false,
+                                        |pages|::ZeroedAllocation::Ready { storage as sbuf } -> {
+                                            mutable sstore: |pages|::PageBuffer<u8> = move sbuf;
+                                            let r4: bool8 = match |pages|::allocate_zeroed::<u8>(OUT_CAP) {
+                                                |pages|::ZeroedAllocation::Failed -> false,
+                                                |pages|::ZeroedAllocation::Ready { storage as obuf } -> {
+                                                    mutable ostore: |pages|::PageBuffer<u8> = move obuf;
+                                                    let done: bool8 = blocks? run_bundle(
+                                                        |pages|::as_mut_slice::<u8>(@mutable tstore),
+                                                        |pages|::as_mut_slice::<u8>(@mutable wstore),
+                                                        |pages|::as_mut_slice::<u8>(@mutable fstore),
+                                                        |pages|::as_mut_slice::<u8>(@mutable mstore),
+                                                        |pages|::as_mut_slice::<u8>(@mutable sstore),
+                                                        |pages|::as_mut_slice::<u8>(@mutable ostore)
+                                                    );
+                                                    |pages|::release_plain::<u8>(move ostore);
+                                                    done
+                                                }
+                                            };
+                                            |pages|::release_plain::<u8>(move sstore);
+                                            r4
+                                        }
+                                    };
+                                    |pages|::release_plain::<u8>(move mstore);
+                                    r3
+                                }
+                            };
+                            |pages|::release_plain::<u8>(move fstore);
+                            r2
                         }
                     };
                     |pages|::release_plain::<u8>(move wstore);

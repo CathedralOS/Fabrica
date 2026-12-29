@@ -1,0 +1,1187 @@
+// Pure-Omega Headless Scan-to-CAD `.fmesh` Importer (`fabrica-headless import-scan`).
+//
+// Usage:
+//   fabrica-headless import-scan <in.stl|obj|3mf> <out.fmesh>
+//     [--target-tris N] [--crease-deg D] [--smooth N]
+//     [--rot-x deg] [--rot-y deg] [--rot-z deg] [--scale s]
+//     [--center-xy] [--base-z0] [--patch-box x0,x1,y0,y1,z0,z1]
+//     [--stl-out preview.stl]
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use {system}/arguments/arguments.omg as argv;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg as err;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {geometry}/fmesh.omg as fm;
+use {geometry}/loft_core.omg as lc;
+use {geometry}/ref_diff.omg as refd;
+use {geometry}/ref_extract.omg as refx;
+use {geometry}/scan_remesh.omg as rm;
+use commands_cad.omg as cad;
+use ref_inspect.omg as refi;
+
+const OUT_VERTS_CAP: u64 = 65536u64;
+const FMESH_DST_CAP: u64 = 1048576u64;
+const VERIFY_SAMPLES: u64 = 2048u64;
+const VERIFY_GRID: u64 = 32768u64;
+const U32_POOL_LEN: u64 = 712704u64;
+const PTS_POOL_LEN: u64 = 36864u64;
+const NONE_U32: u32 = 0xffffffffu32;
+const HUGE_F64: f64 = 1.0e30;
+
+data GridBox [copy] {
+    ox: f64;
+    oy: f64;
+    oz: f64;
+    inv_h: f64;
+    pad: f64;
+}
+
+machine sel<T>(
+    c: bool8,
+    a: T,
+    b: T
+) -> T {
+    transition c {
+        true -> a,
+        false -> b
+    }
+}
+
+machine min_u64(
+    a: u64,
+    b: u64
+) -> u64
+    ensures result <= a && result <= b
+{
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine u32_round(
+    v: f64
+) -> u32 {
+    let s: u32 in |numeric_policy|::Saturating = |floats|::U32::from_f64(|math|::max_f64(0.0, v) + 0.5);
+    s as - |numeric_policy|::Saturating
+}
+
+machine read_arg(
+    idx: u64,
+    buf: @mutable [u8]
+) -> u64
+    ensures result <= buf.length
+    reaches |process|::ProcessArguments
+{
+    let rd: |argv|::ArgumentRead = |argv|::ProcessArgumentReader::read_argument(idx, buf);
+    transition rd {
+        |argv|::ArgumentRead::Ok { length } if length <= buf.length -> length,
+        _ -> 0u64
+    }
+}
+
+// === Bidirectional Surface Error Self-Verification (med, p95, p99, max mm) ===
+
+machine pt_tri_d2(
+    p: |rm|::V3,
+    a: |rm|::V3,
+    b: |rm|::V3,
+    c: |rm|::V3
+) -> f64 {
+    let ab: |rm|::V3 = |lc|::v3_sub(b, a);
+    let ac: |rm|::V3 = |lc|::v3_sub(c, a);
+    let ap: |rm|::V3 = |lc|::v3_sub(p, a);
+    let d1: f64 = |lc|::v3_dot(ab, ap);
+    let d2: f64 = |lc|::v3_dot(ac, ap);
+    let bp: |rm|::V3 = |lc|::v3_sub(p, b);
+    let d3: f64 = |lc|::v3_dot(ab, bp);
+    let d4: f64 = |lc|::v3_dot(ac, bp);
+    let cp: |rm|::V3 = |lc|::v3_sub(p, c);
+    let d5: f64 = |lc|::v3_dot(ab, cp);
+    let d6: f64 = |lc|::v3_dot(ac, cp);
+    let vc: f64 = d1 * d4 - d3 * d2;
+    let vb: f64 = d5 * d2 - d1 * d6;
+    let va: f64 = d3 * d6 - d5 * d4;
+    let q: |rm|::V3 = match {
+        d1 <= 0.0 && d2 <= 0.0 -> a,
+        d3 >= 0.0 && d4 <= d3 -> b,
+        vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 -> {
+            let v: f64 = d1 / (d1 - d3);
+            |rm|::V3 { x: a.x + ab.x * v, y: a.y + ab.y * v, z: a.z + ab.z * v }
+        },
+        d6 >= 0.0 && d5 <= d6 -> c,
+        vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 -> {
+            let w: f64 = d2 / (d2 - d6);
+            |rm|::V3 { x: a.x + ac.x * w, y: a.y + ac.y * w, z: a.z + ac.z * w }
+        },
+        va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 -> {
+            let w: f64 = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+            |rm|::V3 {
+                x: b.x + (c.x - b.x) * w,
+                y: b.y + (c.y - b.y) * w,
+                z: b.z + (c.z - b.z) * w
+            }
+        },
+        _ -> {
+            let den: f64 = 1.0 / (va + vb + vc);
+            let v: f64 = vb * den;
+            let w: f64 = vc * den;
+            |rm|::V3 {
+                x: a.x + ab.x * v + ac.x * w,
+                y: a.y + ab.y * v + ac.y * w,
+                z: a.z + ab.z * v + ac.z * w
+            }
+        }
+    };
+    let dp: |rm|::V3 = |lc|::v3_sub(p, q);
+    |lc|::v3_dot(dp, dp)
+}
+
+machine verify_surface_error(
+    raw_b: @[u8],
+    rep: @|rm|::RemeshReport,
+    cv: @[|fm|::LoftVertex],
+    ci: @[u32],
+    pa: @mutable [|refd|::Pt3],
+    pb: @mutable [|refd|::Pt3],
+    gh: @mutable [u32],
+    pn: @mutable [u32],
+    dists: @mutable [f64],
+    st_out: @mutable [f64]
+)
+    requires st_out.length >= 4u64
+{
+    let tc: u64 = rep.out_tris as u64;
+    let stp_c: u64 = match tc > VERIFY_SAMPLES {
+        true -> tc / VERIFY_SAMPLES,
+        false -> 1u64
+    };
+    let rt64: u64 = rep.raw_tris as u64;
+    let stp_r: u64 = match rt64 > VERIFY_SAMPLES {
+        true -> rt64 / VERIFY_SAMPLES,
+        false -> 1u64
+    };
+    let na: u64 = min_u64(samp_c(cv, ci, tc, stp_c, pa, 0u64, 0u64), pa.length);
+    let nb: u64 = min_u64(samp_r(raw_b, @rep.xf, stp_r, pb, 0u64, 0u64, 0u64), pb.length);
+    let da: u64 = min_u64(na, dists.length);
+    let nb_d: u64 = min_u64(nb, dists.length - da);
+    let db: u64 = da + nb_d;
+    let span: f64 = |math|::max_f64(
+        1.0,
+        |math|::max_f64(rep.bbox_mm[1u64] - rep.bbox_mm[0u64], |math|::max_f64(rep.bbox_mm[3u64] - rep.bbox_mm[2u64], rep.bbox_mm[5u64] - rep.bbox_mm[4u64])) * 1.04
+    );
+    let gb: GridBox = GridBox {
+        ox: 0.5 * (rep.bbox_mm[0u64] + rep.bbox_mm[1u64]) - 0.5 * span,
+        oy: 0.5 * (rep.bbox_mm[2u64] + rep.bbox_mm[3u64]) - 0.5 * span,
+        oz: 0.5 * (rep.bbox_mm[4u64] + rep.bbox_mm[5u64]) - 0.5 * span,
+        inv_h: 32.0 / span,
+        pad: (span / 32.0) * 1.6
+    };
+    init_d(dists, db, 0u64);
+    bgrid(@pa[..da], gb, gh, pn);
+    ref_raw(raw_b, @rep.xf, gb, @gh[..], @pn[..], @pa[..da], @mutable dists[..da], 0u64);
+    bgrid(@pb[..nb_d], gb, gh, pn);
+    ref_cln(cv, ci, tc, gb, @gh[..], @pn[..], @pb[..nb_d], @mutable dists[da..db], 0u64);
+    fallback(@pa[..da], @pb[..nb_d], @mutable dists[..da], 0u64);
+    fallback(@pb[..nb_d], @pa[..da], @mutable dists[da..db], 0u64);
+    finish(dists, db, 0u64);
+    sort_d(dists, db);
+    st_out[0u64] = f_at(@dists[..], db / 2u64);
+    st_out[1u64] = f_at(@dists[..], ((db -| 1u64) *| 95u64) / 100u64);
+    st_out[2u64] = f_at(@dists[..], ((db -| 1u64) *| 99u64) / 100u64);
+    st_out[3u64] = f_at(@dists[..], db -| 1u64);
+
+    machine f_at(
+        a: @[f64],
+        i: u64
+    ) -> f64 {
+        transition i < a.length {
+            true -> a[i],
+            false -> 0.0
+        }
+    }
+
+    machine lv3(
+        v: |fm|::LoftVertex
+    ) -> |rm|::V3 {
+        |rm|::V3 {
+            x: |lc|::f64_of(v.px),
+            y: |lc|::f64_of(v.py),
+            z: |lc|::f64_of(v.pz)
+        }
+    }
+
+    machine gc(
+        v: f64,
+        o: f64,
+        ih: f64
+    ) -> u32 {
+        let f: f64 = (v - o) * ih;
+        let q: u32 = sel::<u32>(f <= 0.0, 0u32, u32_round(f - 0.5));
+        sel::<u32>(q < 32u32, q, 31u32)
+    }
+
+    machine samp_c(
+        vs: @[|fm|::LoftVertex],
+        ix: @[u32],
+        tc: u64,
+        stp: u64,
+        out: @mutable [|refd|::Pt3],
+        t: u64,
+        cnt: u64
+    ) -> u64
+        requires stp > 0u64 && t <= tc
+        terminates by tc - t
+    {
+        let k: u64 = t *| 3u64;
+        let k1: u64 = k +| 1u64;
+        let k2: u64 = k +| 2u64;
+        let nc: u64 = match t < tc && cnt < VERIFY_SAMPLES && cnt < out.length && (t % stp) == 0u64 && k < ix.length && k1 < ix.length && k2 < ix.length {
+            false -> cnt,
+            true -> {
+                let i0: u64 = ix[k] as u64;
+                let i1: u64 = ix[k1] as u64;
+                let i2: u64 = ix[k2] as u64;
+                match i0 < vs.length && i1 < vs.length && i2 < vs.length {
+                    false -> cnt,
+                    true -> {
+                        let a: |rm|::V3 = lv3(vs[i0]);
+                        let b: |rm|::V3 = lv3(vs[i1]);
+                        let c: |rm|::V3 = lv3(vs[i2]);
+                        out[cnt] = |refd|::Pt3 {
+                            x: (a.x + b.x + c.x) / 3.0,
+                            y: (a.y + b.y + c.y) / 3.0,
+                            z: (a.z + b.z + c.z) / 3.0
+                        };
+                        cnt +| 1u64
+                    }
+                }
+            }
+        };
+        transition t == tc || nc >= VERIFY_SAMPLES {
+            true -> nc,
+            false -> samp_c(vs, ix, tc, stp, out, t + 1u64, nc)
+        }
+    }
+
+    machine samp_r(
+        b: @[u8],
+        xf: @|rm|::ScanXform,
+        stp: u64,
+        out: @mutable [|refd|::Pt3],
+        pos: u64,
+        idx: u64,
+        cnt: u64
+    ) -> u64
+        requires stp > 0u64
+        terminates by b.length -| pos
+    {
+        mutable tv: [|rm|::V3; 3];
+        let np: u64 = sel::<u64>(cnt >= VERIFY_SAMPLES, pos, |rm|::read_xf_tri(b, xf, pos, @mutable tv[..]));
+        let go: bool8 = cnt < VERIFY_SAMPLES && np > pos && pos < b.length;
+        let nc: u64 = match go && cnt < out.length && (idx % stp) == 0u64 {
+            true -> {
+                out[cnt] = |refd|::Pt3 {
+                    x: (tv[0u64].x + tv[1u64].x + tv[2u64].x) / 3.0,
+                    y: (tv[0u64].y + tv[1u64].y + tv[2u64].y) / 3.0,
+                    z: (tv[0u64].z + tv[1u64].z + tv[2u64].z) / 3.0
+                };
+                cnt +| 1u64
+            },
+            false -> cnt
+        };
+        transition go {
+            true -> samp_r(b, xf, stp, out, np, idx +| 1u64, nc),
+            false -> nc
+        }
+    }
+
+    machine bgrid(
+        pts: @[|refd|::Pt3],
+        gb: GridBox,
+        gh: @mutable [u32],
+        pn: @mutable [u32]
+    ) {
+        |rm|::fill_u32(gh, 0u64, VERIFY_GRID, NONE_U32, 0u64);
+        ins(pts, gb, gh, pn, 0u64);
+
+        machine ins(
+            pts: @[|refd|::Pt3],
+            gb: GridBox,
+            gh: @mutable [u32],
+            pn: @mutable [u32],
+            i: u64
+        )
+            requires i <= pts.length
+            terminates by pts.length - i
+        {
+            match i < pts.length && i < pn.length && i <= 0xffffffffu64 {
+                true -> {
+                    let cid: u64 = ((gc(pts[i].z, gb.oz, gb.inv_h) as u64) *| 1024u64) +| ((gc(pts[i].y, gb.oy, gb.inv_h) as u64) *| 32u64) +| (gc(
+                        pts[i].x,
+                        gb.ox,
+                        gb.inv_h
+                    ) as u64);
+                    match cid < gh.length {
+                        true -> {
+                            pn[i] = gh[cid];
+                            gh[cid] = i as u32;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition i == pts.length {
+                true -> {},
+                false -> ins(pts, gb, gh, pn, i + 1u64)
+            }
+        }
+    }
+
+    machine upd_tri(
+        a: |rm|::V3,
+        b: |rm|::V3,
+        c: |rm|::V3,
+        gb: GridBox,
+        gh: @[u32],
+        pn: @[u32],
+        pts: @[|refd|::Pt3],
+        d2: @mutable [f64]
+    ) {
+        let x0: u32 = gc(|math|::min_f64(a.x, |math|::min_f64(b.x, c.x)) - gb.pad, gb.ox, gb.inv_h);
+        let x1: u32 = gc(|math|::max_f64(a.x, |math|::max_f64(b.x, c.x)) + gb.pad, gb.ox, gb.inv_h);
+        let y0: u32 = gc(|math|::min_f64(a.y, |math|::min_f64(b.y, c.y)) - gb.pad, gb.oy, gb.inv_h);
+        let y1: u32 = gc(|math|::max_f64(a.y, |math|::max_f64(b.y, c.y)) + gb.pad, gb.oy, gb.inv_h);
+        let z0: u32 = gc(|math|::min_f64(a.z, |math|::min_f64(b.z, c.z)) - gb.pad, gb.oz, gb.inv_h);
+        let z1: u32 = gc(|math|::max_f64(a.z, |math|::max_f64(b.z, c.z)) + gb.pad, gb.oz, gb.inv_h);
+        let dx: u32 = (x1 -| x0) +| 1u32;
+        let dy: u32 = (y1 -| y0) +| 1u32;
+        let bp: [u32; 5] = [x0, y0, z0, dx, dy];
+        flat(a, b, c, gh, pn, pts, d2, @bp[..], dx *| dy *| ((z1 -| z0) +| 1u32), 0u32);
+
+        machine wcell(
+            a: |rm|::V3,
+            b: |rm|::V3,
+            c: |rm|::V3,
+            pn: @[u32],
+            pts: @[|refd|::Pt3],
+            d2: @mutable [f64],
+            cur: u32,
+            g: u32
+        )
+            requires g <= 256u32
+            terminates by 256u32 - g
+        {
+            let act: bool8 = g < 256u32 && cur != NONE_U32 && (cur as u64) < pts.length && (cur as u64) < d2.length && (cur as u64) < pn.length;
+            let nxt: u32 = match act {
+                false -> NONE_U32,
+                true -> {
+                    let i: u64 = cur as u64;
+                    let dd: f64 = pt_tri_d2(|rm|::V3 { x: pts[i].x, y: pts[i].y, z: pts[i].z }, a, b, c);
+                    match dd < d2[i] {
+                        true -> {
+                            d2[i] = dd;
+                        },
+                        false -> {}
+                    };
+                    pn[i]
+                }
+            };
+            transition act {
+                true -> wcell(a, b, c, pn, pts, d2, nxt, g + 1u32),
+                false -> {}
+            }
+        }
+
+        machine flat(
+            a: |rm|::V3,
+            b: |rm|::V3,
+            c: |rm|::V3,
+            gh: @[u32],
+            pn: @[u32],
+            pts: @[|refd|::Pt3],
+            d2: @mutable [f64],
+            bp: @[u32],
+            tot: u32,
+            k: u32
+        )
+            requires bp.length >= 5u64 && bp[3u64] > 0u32 && bp[4u64] > 0u32 && k <= tot
+            terminates by tot - k
+        {
+            match k < tot {
+                true -> {
+                    let x: u32 = bp[0u64] +| (k % bp[3u64]);
+                    let q: u32 = k / bp[3u64];
+                    let cid: u64 = (((bp[2u64] +| (q / bp[4u64])) as u64) *| 1024u64) +| (((bp[1u64] +| (q % bp[4u64])) as u64) *| 32u64) +| (x as u64);
+                    match cid < gh.length {
+                        true -> wcell(a, b, c, pn, pts, d2, gh[cid], 0u32),
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition k == tot {
+                true -> {},
+                false -> flat(a, b, c, gh, pn, pts, d2, bp, tot, k + 1u32)
+            }
+        }
+    }
+
+    machine ref_raw(
+        b: @[u8],
+        xf: @|rm|::ScanXform,
+        gb: GridBox,
+        gh: @[u32],
+        pn: @[u32],
+        pts: @[|refd|::Pt3],
+        d2: @mutable [f64],
+        pos: u64
+    )
+        terminates by b.length -| pos
+    {
+        mutable tv: [|rm|::V3; 3];
+        let np: u64 = |rm|::read_xf_tri(b, xf, pos, @mutable tv[..]);
+        let go: bool8 = np > pos && pos < b.length;
+        match go {
+            true -> upd_tri(tv[0u64], tv[1u64], tv[2u64], gb, gh, pn, pts, d2),
+            false -> {}
+        };
+        transition go {
+            true -> ref_raw(b, xf, gb, gh, pn, pts, d2, np),
+            false -> {}
+        }
+    }
+
+    machine ref_cln(
+        vs: @[|fm|::LoftVertex],
+        ix: @[u32],
+        tc: u64,
+        gb: GridBox,
+        gh: @[u32],
+        pn: @[u32],
+        pts: @[|refd|::Pt3],
+        d2: @mutable [f64],
+        t: u64
+    )
+        requires t <= tc
+        terminates by tc - t
+    {
+        let k: u64 = t *| 3u64;
+        let k1: u64 = k +| 1u64;
+        let k2: u64 = k +| 2u64;
+        match t < tc && k < ix.length && k1 < ix.length && k2 < ix.length {
+            true -> {
+                let i0: u64 = ix[k] as u64;
+                let i1: u64 = ix[k1] as u64;
+                let i2: u64 = ix[k2] as u64;
+                match i0 < vs.length && i1 < vs.length && i2 < vs.length {
+                    true -> upd_tri(lv3(vs[i0]), lv3(vs[i1]), lv3(vs[i2]), gb, gh, pn, pts, d2),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition t == tc {
+            true -> {},
+            false -> ref_cln(vs, ix, tc, gb, gh, pn, pts, d2, t + 1u64)
+        }
+    }
+
+    machine fallback(
+        q: @[|refd|::Pt3],
+        tgt: @[|refd|::Pt3],
+        d2: @mutable [f64],
+        i: u64
+    )
+        requires i <= q.length
+        terminates by q.length - i
+    {
+        match i < q.length && i < d2.length && d2[i] >= HUGE_F64 * 0.5 && tgt.length > 0u64 {
+            true -> {
+                d2[i] = min_pt(q[i], tgt, 0u64, HUGE_F64);
+            },
+            false -> {}
+        };
+        transition i == q.length {
+            true -> {},
+            false -> fallback(q, tgt, d2, i + 1u64)
+        }
+
+        machine min_pt(
+            p: |refd|::Pt3,
+            tgt: @[|refd|::Pt3],
+            j: u64,
+            best: f64
+        ) -> f64
+            requires j <= tgt.length
+            terminates by tgt.length - j
+        {
+            let nb: f64 = match j < tgt.length {
+                true -> {
+                    let dx: f64 = p.x - tgt[j].x;
+                    let dy: f64 = p.y - tgt[j].y;
+                    let dz: f64 = p.z - tgt[j].z;
+                    |math|::min_f64(best, dx * dx + dy * dy + dz * dz)
+                },
+                false -> best
+            };
+            transition j == tgt.length {
+                true -> best,
+                false -> min_pt(p, tgt, j + 1u64, nb)
+            }
+        }
+    }
+
+    machine init_d(
+        d: @mutable [f64],
+        n: u64,
+        i: u64
+    )
+        requires i <= n
+        terminates by n - i
+    {
+        match i < n && i < d.length {
+            true -> {
+                d[i] = HUGE_F64;
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> init_d(d, n, i + 1u64)
+        }
+    }
+
+    machine finish(
+        d: @mutable [f64],
+        n: u64,
+        i: u64
+    )
+        requires i <= n
+        terminates by n - i
+    {
+        match i < n && i < d.length {
+            true -> {
+                d[i] = |math|::sqrt_f64(|math|::max_f64(0.0, d[i]));
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> finish(d, n, i + 1u64)
+        }
+    }
+
+    machine sort_d(
+        a: @mutable [f64],
+        n: u64
+    ) {
+        let lim: u64 = min_u64(n, a.length);
+        match lim > 1u64 {
+            true -> pass(a, lim, lim, 256u32),
+            false -> {}
+        };
+
+        machine swp(
+            a: @mutable [f64],
+            lim: u64,
+            g: u64,
+            i: u64,
+            sw: bool8
+        ) -> bool8
+            requires lim <= a.length
+            terminates by lim -| i
+        {
+            let ig: u64 = i +| g;
+            let in_r: bool8 = g > 0u64 && i < lim && ig < lim;
+            let fl: bool8 = in_r && a[i] > a[ig];
+            match fl {
+                true -> {
+                    let t: f64 = a[i];
+                    a[i] = a[ig];
+                    a[ig] = t;
+                },
+                false -> {}
+            };
+            transition in_r {
+                true -> swp(a, lim, g, i + 1u64, sw || fl),
+                false -> sw
+            }
+        }
+
+        machine pass(
+            a: @mutable [f64],
+            lim: u64,
+            g: u64,
+            guard: u32
+        )
+            requires lim <= a.length
+            terminates by guard
+        {
+            let ng: u64 = sel::<u64>((g *| 10u64) / 13u64 < 1u64, 1u64, (g *| 10u64) / 13u64);
+            let sw: bool8 = swp(a, lim, ng, 0u64, false);
+            transition guard > 1u32 && (ng > 1u64 || sw) {
+                true -> pass(a, lim, ng, guard - 1u32),
+                false -> {}
+            }
+        }
+    }
+}
+
+// === CLI Argument Parsing & Execution ===
+
+machine parse_patch_box(
+    s: @[u8],
+    opts: @mutable |rm|::RemeshOptions
+) -> bool8 {
+    mutable vals: [f64; 6];
+    let ok: bool8 = parse_csv(s, 0u64, @mutable vals[..], 0u64);
+    match ok {
+        true -> {
+            opts.has_patch_box = true;
+            opts.patch = vals;
+        },
+        false -> {}
+    };
+    ok
+
+    machine find_comma(
+        b: @[u8],
+        p: u64
+    ) -> u64
+        requires p <= b.length
+        ensures result >= p && result <= b.length
+        terminates by b.length - p
+    {
+        transition p < b.length && b[p] != 44u8 {
+            true -> find_comma(b, p + 1u64),
+            false -> p
+        }
+    }
+
+    machine parse_csv(
+        b: @[u8],
+        pos: u64,
+        out: @mutable [f64],
+        k: u64
+    ) -> bool8
+        requires pos <= b.length && k <= 6u64 && out.length >= 6u64
+        terminates by 6u64 - k
+    {
+        let act: bool8 = k < 6u64;
+        let end: u64 = match act {
+            true -> find_comma(b, pos),
+            false -> pos
+        };
+        mutable ok_f: bool8 = false;
+        let v: f64 = match act && end > pos {
+            true -> |refx|::parse_f64_slice(@b[pos..end], @mutable ok_f),
+            false -> 0.0
+        };
+        match act && ok_f {
+            true -> {
+                out[k] = v;
+            },
+            false -> {}
+        };
+        let next_pos: u64 = match end < b.length {
+            true -> end + 1u64,
+            false -> b.length
+        };
+        transition {
+            k == 6u64 -> true,
+            !ok_f -> false,
+            _ -> parse_csv(b, next_pos, out, k + 1u64)
+        }
+    }
+}
+
+machine read_f64_arg(
+    idx: u64,
+    ok_out: @mutable bool8
+) -> f64
+    reaches |process|::ProcessArguments
+{
+    mutable vb: [u8; 64];
+    let vl: u64 = read_arg(idx, @mutable vb[..]);
+    |refx|::parse_f64_slice(@vb[..vl], ok_out)
+}
+
+machine read_u64_arg(
+    idx: u64,
+    ok_out: @mutable bool8
+) -> u64
+    reaches |process|::ProcessArguments
+{
+    mutable vb: [u8; 64];
+    let vl: u64 = read_arg(idx, @mutable vb[..]);
+    |refi|::parse_u64_dec(@vb[..vl], ok_out)
+}
+
+machine parse_flags(
+    idx: u64,
+    opts: @mutable |rm|::RemeshOptions,
+    stl_out_buf: @mutable [u8],
+    stl_out_len: @mutable u64
+)
+    terminates by 64u64 -| idx
+    reaches |process|::ProcessArguments
+{
+    mutable ab: [u8; 64];
+    let al: u64 = match idx < 64u64 {
+        true -> read_arg(idx, @mutable ab[..]),
+        false -> 0u64
+    };
+    let a: @[u8] = @ab[..al];
+    mutable ok: bool8 = false;
+    let step: u64 = match al == 0u64 {
+        true -> 0u64,
+        false ->
+            match {
+                |slice|::bytes_equal(a, "--center-xy") -> {
+                    opts.center_xy = true;
+                    1u64
+                },
+                |slice|::bytes_equal(a, "--base-z0") -> {
+                    opts.base_z0 = true;
+                    1u64
+                },
+                |slice|::bytes_equal(a, "--target-tris") -> {
+                    let n: u64 = read_u64_arg(idx +| 1u64, @mutable ok);
+                    match ok && n >= 12u64 && n <= 24000u64 {
+                        true -> {
+                            opts.target_tris = n as u32;
+                        },
+                        false -> {}
+                    };
+                    2u64
+                },
+                |slice|::bytes_equal(a, "--smooth") -> {
+                    let n: u64 = read_u64_arg(idx +| 1u64, @mutable ok);
+                    match ok && n <= 16u64 {
+                        true -> {
+                            opts.smooth_iters = n as u32;
+                        },
+                        false -> {}
+                    };
+                    2u64
+                },
+                |slice|::bytes_equal(a, "--crease-deg") -> {
+                    let v: f64 = read_f64_arg(idx +| 1u64, @mutable ok);
+                    match ok && v > 0.0 && v < 180.0 {
+                        true -> {
+                            opts.crease_deg = v;
+                        },
+                        false -> {}
+                    };
+                    2u64
+                },
+                |slice|::bytes_equal(a, "--rot-x") -> {
+                    let v: f64 = read_f64_arg(idx +| 1u64, @mutable ok);
+                    match ok {
+                        true -> {
+                            opts.rot_deg[0u64] = v;
+                        },
+                        false -> {}
+                    };
+                    2u64
+                },
+                |slice|::bytes_equal(a, "--rot-y") -> {
+                    let v: f64 = read_f64_arg(idx +| 1u64, @mutable ok);
+                    match ok {
+                        true -> {
+                            opts.rot_deg[1u64] = v;
+                        },
+                        false -> {}
+                    };
+                    2u64
+                },
+                |slice|::bytes_equal(a, "--rot-z") -> {
+                    let v: f64 = read_f64_arg(idx +| 1u64, @mutable ok);
+                    match ok {
+                        true -> {
+                            opts.rot_deg[2u64] = v;
+                        },
+                        false -> {}
+                    };
+                    2u64
+                },
+                |slice|::bytes_equal(a, "--scale") -> {
+                    let v: f64 = read_f64_arg(idx +| 1u64, @mutable ok);
+                    match ok && v > 1.0e-9 {
+                        true -> {
+                            opts.scale = v;
+                        },
+                        false -> {}
+                    };
+                    2u64
+                },
+                |slice|::bytes_equal(a, "--patch-box") -> {
+                    mutable vb: [u8; 256];
+                    let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                    _ = parse_patch_box(@vb[..vl], opts);
+                    2u64
+                },
+                |slice|::bytes_equal(a, "--stl-out") -> {
+                    $stl_out_len = read_arg(idx +| 1u64, stl_out_buf);
+                    2u64
+                },
+                _ -> 1u64
+            }
+    };
+    transition step > 0u64 && idx +| step < 64u64 {
+        true -> parse_flags(idx + step, opts, stl_out_buf, stl_out_len),
+        false -> {}
+    }
+}
+
+machine write_hex_u64(
+    v: u64
+)
+    reaches |process|::StandardOutput
+{
+    mutable buf: [u8; 16];
+    fill(@mutable buf[..], v, 16u64);
+    |console|::Console::write("0x");
+    |console|::Console::write(@buf[..]);
+
+    machine fill(
+        out: @mutable [u8],
+        v: u64,
+        pos: u64
+    )
+        requires pos <= out.length
+        terminates by pos
+    {
+        match pos > 0u64 {
+            true -> {
+                let d: u8 = (v & 15u64) as u8;
+                out[pos - 1u64] = sel::<u8>(d < 10u8, 48u8 +% d, 87u8 +% d);
+            },
+            false -> {}
+        };
+        transition pos == 0u64 {
+            true -> {},
+            false -> fill(out, v >> 4u64, pos - 1u64)
+        }
+    }
+}
+
+machine run_remesh_alloc(
+    raw_stl: @[u8],
+    opts: @|rm|::RemeshOptions,
+    out_path: @[u8],
+    stl_out_path: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let r0: i32 = match |pages|::allocate_zeroed::<u32>(U32_POOL_LEN) {
+        |pages|::ZeroedAllocation::Failed -> 2i32,
+        |pages|::ZeroedAllocation::Ready { storage as o_u } -> {
+            mutable p_u: |pages|::PageBuffer<u32> = move o_u;
+            let r1: i32 = match |pages|::allocate_zeroed::<|rm|::QuadricCell>(|rm|::REMESH_MAX_CELLS) {
+                |pages|::ZeroedAllocation::Failed -> 2i32,
+                |pages|::ZeroedAllocation::Ready { storage as o_cs } -> {
+                    mutable p_cs: |pages|::PageBuffer<|rm|::QuadricCell> = move o_cs;
+                    let r2: i32 = match |pages|::allocate_zeroed::<|rm|::TriRec>(|rm|::REMESH_MAX_TRIS) {
+                        |pages|::ZeroedAllocation::Failed -> 2i32,
+                        |pages|::ZeroedAllocation::Ready { storage as o_ts } -> {
+                            mutable p_ts: |pages|::PageBuffer<|rm|::TriRec> = move o_ts;
+                            let r3: i32 = match |pages|::allocate_zeroed::<|refd|::Pt3>(PTS_POOL_LEN) {
+                                |pages|::ZeroedAllocation::Failed -> 2i32,
+                                |pages|::ZeroedAllocation::Ready { storage as o_pts } -> {
+                                    mutable p_pts: |pages|::PageBuffer<|refd|::Pt3> = move o_pts;
+                                    let r4: i32 = match |pages|::allocate_zeroed::<|fm|::LoftVertex>(OUT_VERTS_CAP) {
+                                        |pages|::ZeroedAllocation::Failed -> 2i32,
+                                        |pages|::ZeroedAllocation::Ready { storage as o_ov } -> {
+                                            mutable p_ov: |pages|::PageBuffer<|fm|::LoftVertex> = move o_ov;
+                                            let r5: i32 = match |pages|::allocate_zeroed::<u8>(FMESH_DST_CAP) {
+                                                |pages|::ZeroedAllocation::Failed -> 2i32,
+                                                |pages|::ZeroedAllocation::Ready { storage as o_fd } -> {
+                                                    mutable p_fd: |pages|::PageBuffer<u8> = move o_fd;
+                                                    let r6: i32 = match |pages|::allocate_zeroed::<f64>(4096u64) {
+                                                        |pages|::ZeroedAllocation::Failed -> 2i32,
+                                                        |pages|::ZeroedAllocation::Ready { storage as o_ds } -> {
+                                                            mutable p_ds: |pages|::PageBuffer<f64> = move o_ds;
+                                                            let rc: i32 = blocks? run_remesh_exec(
+                                                                raw_stl,
+                                                                opts,
+                                                                out_path,
+                                                                stl_out_path,
+                                                                |pages|::as_mut_slice::<u32>(@mutable p_u),
+                                                                |pages|::as_mut_slice::<|rm|::QuadricCell>(@mutable p_cs),
+                                                                |pages|::as_mut_slice::<|rm|::TriRec>(@mutable p_ts),
+                                                                |pages|::as_mut_slice::<|refd|::Pt3>(@mutable p_pts),
+                                                                |pages|::as_mut_slice::<|fm|::LoftVertex>(@mutable p_ov),
+                                                                |pages|::as_mut_slice::<f64>(@mutable p_ds),
+                                                                |pages|::as_mut_slice::<u8>(@mutable p_fd)
+                                                            );
+                                                            |pages|::release_plain::<f64>(move p_ds);
+                                                            rc
+                                                        }
+                                                    };
+                                                    |pages|::release_plain::<u8>(move p_fd);
+                                                    r6
+                                                }
+                                            };
+                                            |pages|::release_plain::<|fm|::LoftVertex>(move p_ov);
+                                            r5
+                                        }
+                                    };
+                                    |pages|::release_plain::<|refd|::Pt3>(move p_pts);
+                                    r4
+                                }
+                            };
+                            |pages|::release_plain::<|rm|::TriRec>(move p_ts);
+                            r3
+                        }
+                    };
+                    |pages|::release_plain::<|rm|::QuadricCell>(move p_cs);
+                    r2
+                }
+            };
+            |pages|::release_plain::<u32>(move p_u);
+            r1
+        }
+    };
+    r0
+}
+
+machine run_remesh_exec(
+    raw_stl: @[u8],
+    opts: @|rm|::RemeshOptions,
+    out_path: @[u8],
+    stl_out_path: @[u8],
+    u_pool: @mutable [u32],
+    cells: @mutable [|rm|::QuadricCell],
+    tris: @mutable [|rm|::TriRec],
+    pts_all: @mutable [|refd|::Pt3],
+    out_verts: @mutable [|fm|::LoftVertex],
+    dists: @mutable [f64],
+    fmesh_dst: @mutable [u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let status: i32 = match u_pool.length < U32_POOL_LEN || pts_all.length < PTS_POOL_LEN {
+        true -> 2i32,
+        false -> {
+            let rep: |rm|::RemeshReport = |rm|::remesh_stl_to_loft(
+                raw_stl,
+                opts,
+                @mutable u_pool[0u64..491520u64],
+                cells,
+                tris,
+                @mutable pts_all[0u64..32768u64],
+                out_verts,
+                @mutable u_pool[491520u64..707520u64]
+            );
+            match !rep.ok || rep.out_verts == 0u32 || rep.out_tris == 0u32 {
+                true -> {
+                    |err|::ErrorConsole::write_line("fabrica-headless: import-scan remeshing failed");
+                    2i32
+                },
+                false -> {
+                    mutable err_st: [f64; 4];
+                    verify_surface_error(
+                        raw_stl,
+                        @rep,
+                        @out_verts[..],
+                        @u_pool[491520u64..707520u64],
+                        @mutable pts_all[32768u64..34816u64],
+                        @mutable pts_all[34816u64..36864u64],
+                        @mutable u_pool[0u64..65536u64],
+                        @mutable u_pool[707520u64..711616u64],
+                        dists,
+                        @mutable err_st[..]
+                    );
+                    let shash: u64 = |fm|::fnv1a_64(raw_stl);
+                    let cdeg: f64 = sel::<f64>(opts.crease_deg > 0.0 && opts.crease_deg < 180.0, opts.crease_deg, 35.0);
+                    let fbytes: u64 = |fm|::encode_fmesh(
+                        @out_verts[..],
+                        rep.out_verts,
+                        @u_pool[491520u64..707520u64],
+                        rep.out_tris *| 3u32,
+                        u32_round(cdeg * 10.0),
+                        u32_round(err_st[1u64] * 1000.0),
+                        u32_round(err_st[2u64] * 1000.0),
+                        shash,
+                        fmesh_dst
+                    );
+                    match fbytes == 0u64 || fbytes > fmesh_dst.length {
+                        true -> {
+                            |err|::ErrorConsole::write_line("fabrica-headless: .fmesh encoding failed");
+                            2i32
+                        },
+                        false -> blocks? write_and_report(@fmesh_dst[..fbytes], @rep, @err_st[..], shash, out_path, stl_out_path)
+                    }
+                }
+            }
+        }
+    };
+    status
+}
+
+machine write_and_report(
+    fslice: @[u8],
+    rep: @|rm|::RemeshReport,
+    err_st: @[f64],
+    shash: u64,
+    out_path: @[u8],
+    stl_out_path: @[u8]
+) -> i32
+    requires err_st.length >= 4u64
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let wrote: bool8 = blocks? |cad|::write_file_bytes(out_path, fslice);
+    let rc: i32 = match !wrote {
+        true -> {
+            |err|::ErrorConsole::write("fabrica-headless: failed to write .fmesh: ");
+            |err|::ErrorConsole::write_line(out_path);
+            2i32
+        },
+        false -> {
+            mutable hdr: |fm|::FmeshHeader;
+            let rt_ok: bool8 = |fm|::parse_fmesh_header(fslice, @mutable hdr);
+            let stl_ok: bool8 = match stl_out_path.length > 0u64 {
+                false -> true,
+                true ->
+                    match |pages|::allocate_zeroed::<u8>(|fm|::fmesh_stl_byte_size(rep.out_tris)) {
+                        |pages|::ZeroedAllocation::Failed -> false,
+                        |pages|::ZeroedAllocation::Ready { storage as o_s } -> {
+                            mutable p_s: |pages|::PageBuffer<u8> = move o_s;
+                            let sb: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable p_s);
+                            let n_stl: u64 = |fm|::fmesh_write_binary_stl(fslice, sb);
+                            let w_stl: bool8 = match n_stl > 0u64 && n_stl <= sb.length {
+                                true -> blocks? |cad|::write_file_bytes(stl_out_path, @sb[..n_stl]),
+                                false -> false
+                            };
+                            |pages|::release_plain::<u8>(move p_s);
+                            w_stl
+                        }
+                    }
+            };
+            |console|::Console::write("IMPORT-SCAN -> ");
+            |console|::Console::write_line(out_path);
+            |console|::Console::write("  raw_tris=");
+            |refi|::write_u64(rep.raw_tris as u64);
+            |console|::Console::write(" cell_mm=");
+            |refi|::write_f64_3(rep.cell_mm);
+            |console|::Console::write(" clustered=");
+            |refi|::write_u64(rep.cluster_verts as u64);
+            |console|::Console::write("v/");
+            |refi|::write_u64(rep.cluster_tris as u64);
+            |console|::Console::write_line("t");
+            |console|::Console::write("  fmesh=");
+            |refi|::write_u64(fslice.length);
+            |console|::Console::write("B verts=");
+            |refi|::write_u64(rep.out_verts as u64);
+            |console|::Console::write(" tris=");
+            |refi|::write_u64(rep.out_tris as u64);
+            |console|::Console::write(" header_rt=");
+            |console|::Console::write_line(sel::<@[u8]>(rt_ok && hdr.vcount == rep.out_verts && hdr.tcount == rep.out_tris, "OK", "FAIL"));
+            |console|::Console::write("  bbox_mm X=[");
+            |refi|::write_f64_2(rep.bbox_mm[0u64]);
+            |console|::Console::write("..");
+            |refi|::write_f64_2(rep.bbox_mm[1u64]);
+            |console|::Console::write("] Y=[");
+            |refi|::write_f64_2(rep.bbox_mm[2u64]);
+            |console|::Console::write("..");
+            |refi|::write_f64_2(rep.bbox_mm[3u64]);
+            |console|::Console::write("] Z=[");
+            |refi|::write_f64_2(rep.bbox_mm[4u64]);
+            |console|::Console::write("..");
+            |refi|::write_f64_2(rep.bbox_mm[5u64]);
+            |console|::Console::write_line("]");
+            |console|::Console::write("  err_mm med=");
+            |refi|::write_f64_3(err_st[0u64]);
+            |console|::Console::write(" p95=");
+            |refi|::write_f64_3(err_st[1u64]);
+            |console|::Console::write(" p99=");
+            |refi|::write_f64_3(err_st[2u64]);
+            |console|::Console::write(" max=");
+            |refi|::write_f64_3(err_st[3u64]);
+            |console|::Console::write(" hash=");
+            write_hex_u64(shash);
+            |console|::Console::write_line("");
+            match stl_out_path.length > 0u64 {
+                true -> {
+                    |console|::Console::write("  stl_out=");
+                    |console|::Console::write(stl_out_path);
+                    |console|::Console::write_line(sel::<@[u8]>(stl_ok, " OK", " FAIL"));
+                },
+                false -> {}
+            };
+            sel::<i32>(rt_ok && stl_ok, 0i32, 2i32)
+        }
+    };
+    rc
+}
+
+public machine run_import_scan(
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable in_buf: [u8; 2048];
+    mutable out_buf: [u8; 2048];
+    mutable stl_buf: [u8; 2048];
+    let in_len: u64 = read_arg(2u64, @mutable in_buf[..]);
+    let out_len: u64 = read_arg(3u64, @mutable out_buf[..]);
+    mutable opts: |rm|::RemeshOptions = |rm|::default_remesh_options();
+    mutable stl_len: u64 = 0u64;
+    parse_flags(4u64, @mutable opts, @mutable stl_buf[..], @mutable stl_len);
+    let safe_sl: u64 = min_u64(stl_len, stl_buf.length);
+    let in_path: @[u8] = @in_buf[..in_len];
+    let out_path: @[u8] = @out_buf[..out_len];
+    let stl_path: @[u8] = @stl_buf[..safe_sl];
+    let status: i32 = match in_len == 0u64 || out_len == 0u64 {
+        true -> {
+            |err|::ErrorConsole::write_line("usage: fabrica-headless import-scan <in.stl|obj|3mf> <out.fmesh> [--target-tris N] [--crease-deg D] [--smooth N] [--rot-x/y/z deg] [--scale s] [--center-xy] [--base-z0] [--patch-box x0,x1,y0,y1,z0,z1] [--stl-out preview.stl]");
+            1i32
+        },
+        false -> {
+            mutable dummy: [u8; 1];
+            let need: u64 = blocks? |refi|::load_or_probe_mesh(in_path, true, true, @mutable dummy[..]);
+            match need == 0u64 {
+                true -> {
+                    |err|::ErrorConsole::write("fabrica-headless: cannot read input scan: ");
+                    |err|::ErrorConsole::write_line(in_path);
+                    2i32
+                },
+                false ->
+                    match |pages|::allocate_zeroed::<u8>(need) {
+                        |pages|::ZeroedAllocation::Failed -> 2i32,
+                        |pages|::ZeroedAllocation::Ready { storage as own_in } -> {
+                            mutable pg_in: |pages|::PageBuffer<u8> = move own_in;
+                            let ib: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable pg_in);
+                            let got: u64 = blocks? |refi|::load_or_probe_mesh(in_path, true, false, ib);
+                            let rc: i32 = match got > 0u64 && got <= ib.length {
+                                true -> blocks? run_remesh_alloc(@ib[..got], @opts, out_path, stl_path),
+                                false -> {
+                                    |err|::ErrorConsole::write_line("fabrica-headless: failed to unpack input scan");
+                                    2i32
+                                }
+                            };
+                            |pages|::release_plain::<u8>(move pg_in);
+                            rc
+                        }
+                    }
+            }
+        }
+    };
+    status
+}
