@@ -1,0 +1,1191 @@
+// Pure-Omega Hard Geometric Surface-Distance & 3-Axis Silhouette IoU Proof Gate (`source/geometry/ref_diff.omg`).
+// Zero-heap, `reaches none`, `wasm32_freestanding`-compatible.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use ref_extract.omg as refx;
+
+public const REF_DIFF_MAX_SAMPLES: u32 = 4096u32;
+public const REF_DIFF_SIL_RES: u32 = 192u32;
+public const REF_DIFF_SIL_WORDS: u64 = 576u64;
+public const REF_DIFF_SIL_TOTAL_WORDS: u64 = 3456u64;
+const HUGE_F64: f64 = 1.0e30;
+const NONE_IDX: u32 = 0xffffffffu32;
+
+public data Pt3 [copy] {
+    x: f64;
+    y: f64;
+    z: f64;
+}
+
+public data RefDiffOptions [copy] {
+    has_target_dims: bool8;
+    target_w_mm: f64;
+    target_d_mm: f64;
+    target_h_mm: f64;
+    align_axes: bool8;
+    ref_rot_x_q: i32;
+    ref_rot_y_q: i32;
+    ref_rot_z_q: i32;
+    tol_med_mm: f64;
+    tol_p95_mm: f64;
+    tol_iou: f64;
+    sil_res: u32;
+}
+
+public data RefDiffReport [copy] {
+    ok: bool8;
+    passed: bool8;
+    gen_tris: u32;
+    ref_tris: u32;
+    samples_a: u32;
+    samples_b: u32;
+    gen_w_mm: f64;
+    gen_d_mm: f64;
+    gen_h_mm: f64;
+    ref_w_mm: f64;
+    ref_d_mm: f64;
+    ref_h_mm: f64;
+    dw_mm: f64;
+    dd_mm: f64;
+    dh_mm: f64;
+    max_bbox_err_mm: f64;
+    median_mm: f64;
+    p95_mm: f64;
+    max_mm: f64;
+    mean_mm: f64;
+    iou_xy: f64;
+    iou_xz: f64;
+    iou_yz: f64;
+    min_iou: f64;
+}
+
+data MeshSrc [copy] {
+    is_bin: bool8;
+    tc: u64;
+    m: [f64; 9];
+    c: [f64; 3];
+}
+data MeshMeta [copy] {
+    ok: bool8;
+    is_bin: bool8;
+    tris: u32;
+    b: [f64; 6];
+    area: f64;
+}
+data GridSpec [copy] {
+    g: u32;
+    cells: u64;
+    orig: f64;
+    h: f64;
+    inv_h: f64;
+}
+
+machine sel<T>(
+    c: bool8,
+    a: T,
+    b: T
+) -> T {
+    transition c {
+        true -> a,
+        false -> b
+    }
+}
+
+machine u32_sat(
+    v: f64
+) -> u32 {
+    let s: u32 in |numeric_policy|::Saturating = |floats|::U32::from_f64(v);
+    s as - |numeric_policy|::Saturating
+}
+
+machine ccoord(
+    v: f64,
+    gs: @GridSpec
+) -> u32 {
+    let f: f64 = (v - gs.orig) * gs.inv_h;
+    let r: u32 = sel::<u32>(f <= 0.0, 0u32, u32_sat(f));
+    sel::<u32>(r < gs.g, r, gs.g -| 1u32)
+}
+
+machine min_u64(
+    a: u64,
+    b: u64
+) -> u64
+    ensures result <= a && result <= b
+{
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine cap_u32(
+    len: u64,
+    lim: u32
+) -> u32 {
+    transition len >= (lim as u64) {
+        true -> lim,
+        false -> len as u32
+    }
+}
+
+machine f_at(
+    a: @[f64],
+    i: u64
+) -> f64 {
+    transition i < a.length {
+        true -> a[i],
+        false -> 0.0
+    }
+}
+
+machine fill_n<T>(
+    a: @mutable [T],
+    n: u64,
+    v: T,
+    i: u64
+)
+    terminates by n -| i
+{
+    let act: bool8 = i < n && i < a.length;
+    match act {
+        true -> {
+            a[i] = v;
+        },
+        false -> {}
+    };
+    transition act {
+        true -> fill_n::<T>(a, n, v, i + 1u64),
+        false -> {}
+    }
+}
+
+public machine default_ref_diff_options(
+) -> RefDiffOptions {
+    RefDiffOptions {
+        tol_med_mm: 0.75,
+        tol_p95_mm: 1.5,
+        tol_iou: 0.94,
+        sil_res: REF_DIFF_SIL_RES,
+        ..
+    }
+}
+
+// === Dense Multi-Station Contour Extractor ===
+
+public machine stl_extract_contours(
+    bytes: @[u8],
+    axis: u32,
+    n_req: u32,
+    sx_in: f64,
+    sy_in: f64,
+    sz_in: f64,
+    segs_scratch: @mutable [|refx|::SliceSeg2d],
+    out: @mutable [|refx|::ContourStation]
+) -> |refx|::StlContourReport {
+    mutable rep: |refx|::StlContourReport;
+    let sx: f64 = sel::<f64>(sx_in > 1.0e-9 && |math|::is_finite(sx_in), sx_in, 1.0);
+    let sy: f64 = sel::<f64>(sy_in > 1.0e-9 && |math|::is_finite(sy_in), sy_in, 1.0);
+    let sz: f64 = sel::<f64>(sz_in > 1.0e-9 && |math|::is_finite(sz_in), sz_in, 1.0);
+    mutable b: |refx|::StlBoundsReport = |refx|::stl_measure_bounds(bytes);
+    let cap: u32 = cap_u32(out.length, |refx|::CONTOUR_MAX_STATIONS);
+    let n: u32 = sel::<u32>(n_req == 0u32, sel::<u32>(24u32 <= cap, 24u32, cap), sel::<u32>(n_req <= cap, n_req, cap));
+    match b.ok && n > 0u32 {
+        true -> {
+            let p: [f64; 5] = [
+                sel::<f64>(axis == |refx|::AXIS_X, b.min_x, sel::<f64>(axis == |refx|::AXIS_Y, b.min_y, b.min_z)),
+                sel::<f64>(axis == |refx|::AXIS_X, b.width_mm, sel::<f64>(axis == |refx|::AXIS_Y, b.depth_mm, b.height_mm)),
+                sel::<f64>(axis == |refx|::AXIS_X, sx, sel::<f64>(axis == |refx|::AXIS_Y, sy, sz)),
+                sel::<f64>(axis == |refx|::AXIS_X, sy, sx),
+                sel::<f64>(axis == |refx|::AXIS_Z, sy, sz)
+            ];
+            b.min_x = b.min_x * sx;
+            b.max_x = b.max_x * sx;
+            b.width_mm = b.max_x - b.min_x;
+            b.min_y = b.min_y * sy;
+            b.max_y = b.max_y * sy;
+            b.depth_mm = b.max_y - b.min_y;
+            b.min_z = b.min_z * sz;
+            b.max_z = b.max_z * sz;
+            b.height_mm = b.max_z - b.min_z;
+            run_st(bytes, axis, @p[..], n, segs_scratch, out, 0u32);
+            rep = |refx|::StlContourReport {
+                ok: true,
+                is_binary: b.is_binary,
+                axis: axis,
+                tri_count: b.tri_count,
+                station_count: n,
+                bounds: b
+            };
+        },
+        false -> {}
+    };
+    rep
+
+    machine run_st(
+        bytes: @[u8],
+        axis: u32,
+        p: @[f64],
+        n: u32,
+        segs: @mutable [|refx|::SliceSeg2d],
+        out: @mutable [|refx|::ContourStation],
+        k: u32
+    )
+        requires p.length >= 5u64
+        terminates by n -| k
+    {
+        let act: bool8 = k < n && (k as u64) < out.length;
+        match act {
+            true -> {
+                let pv: f64 = p[0u64] + ((|floats|::F64::from_u32(k) + 0.5) / |floats|::F64::from_u32(n)) * p[1u64];
+                let sr: |refx|::StlSliceReport = |refx|::stl_slice_plane(bytes, axis, pv, segs, cap_u32(segs.length, 65535u32));
+                out[k as u64] = |refx|::slice_to_contour_station(@sr, p[2u64], p[3u64], p[4u64]);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> run_st(bytes, axis, p, n, segs, out, k + 1u32),
+            false -> {}
+        }
+    }
+}
+
+// === Linear Transform, Triangle Streamer, Bounds & Area-Weighted Sampler ===
+
+machine make_src(
+    is_bin: bool8,
+    tc: u64,
+    r: @[u32],
+    sc: @[f64]
+) -> MeshSrc
+    requires r.length >= 4u64 && sc.length >= 6u64
+{
+    let a: Pt3 = mb(1.0, 0.0, 0.0, r);
+    let b: Pt3 = mb(0.0, 1.0, 0.0, r);
+    let c: Pt3 = mb(0.0, 0.0, 1.0, r);
+    let x: f64 = sc[0u64];
+    let y: f64 = sc[1u64];
+    let z: f64 = sc[2u64];
+    MeshSrc {
+        is_bin: is_bin,
+        tc: tc,
+        m: [
+            a.x * x,
+            b.x * x,
+            c.x * x,
+            a.y * y,
+            b.y * y,
+            c.y * y,
+            a.z * z,
+            b.z * z,
+            c.z * z
+        ],
+        c: [sc[3u64], sc[4u64], sc[5u64]]
+    }
+
+    machine mb(
+        x: f64,
+        y: f64,
+        z: f64,
+        r: @[u32]
+    ) -> Pt3
+        requires r.length >= 4u64
+    {
+        let y1: f64 = sel::<f64>(r[0u64] == 1u32, 0.0 - z, sel::<f64>(r[0u64] == 2u32, 0.0 - y, sel::<f64>(r[0u64] == 3u32, z, y)));
+        let z1: f64 = sel::<f64>(r[0u64] == 1u32, y, sel::<f64>(r[0u64] == 2u32, 0.0 - z, sel::<f64>(r[0u64] == 3u32, 0.0 - y, z)));
+        let x2: f64 = sel::<f64>(r[1u64] == 1u32, z1, sel::<f64>(r[1u64] == 2u32, 0.0 - x, sel::<f64>(r[1u64] == 3u32, 0.0 - z1, x)));
+        let z2: f64 = sel::<f64>(r[1u64] == 1u32, 0.0 - x, sel::<f64>(r[1u64] == 2u32, 0.0 - z1, sel::<f64>(r[1u64] == 3u32, x, z1)));
+        let x3: f64 = sel::<f64>(r[2u64] == 1u32, 0.0 - y1, sel::<f64>(r[2u64] == 2u32, 0.0 - x2, sel::<f64>(r[2u64] == 3u32, y1, x2)));
+        let y3: f64 = sel::<f64>(r[2u64] == 1u32, x2, sel::<f64>(r[2u64] == 2u32, 0.0 - y1, sel::<f64>(r[2u64] == 3u32, 0.0 - x2, y1)));
+        let p: u32 = r[3u64];
+        Pt3 {
+            x: sel::<f64>(p <= 1u32, x3, sel::<f64>(p <= 3u32, y3, z2)),
+            y: sel::<f64>(p == 0u32 || p == 5u32, y3, sel::<f64>(p == 1u32 || p == 3u32, z2, x3)),
+            z: sel::<f64>(p == 0u32 || p == 2u32, z2, sel::<f64>(p == 1u32 || p == 4u32, y3, x3))
+        }
+    }
+}
+
+machine read_tri_xf(
+    bytes: @[u8],
+    s: @MeshSrc,
+    pos: u64,
+    out: @mutable [Pt3]
+) -> u64 {
+    let done: bool8 = pos >= bytes.length || (s.is_bin && pos >= s.tc) || out.length < 3u64;
+    let tr: |refx|::TriPts = match {
+        done -> |refx|::TriPts { .. },
+        s.is_bin -> |refx|::read_bin_tri(bytes, pos),
+        _ -> |refx|::scan_ascii_tri(bytes, pos)
+    };
+    let ok: bool8 = !done && tr.ok && tr.next_pos > pos;
+    match ok {
+        true -> {
+            out[0u64] = xp(s, @tr.p[..], 0u64);
+            out[1u64] = xp(s, @tr.p[..], 3u64);
+            out[2u64] = xp(s, @tr.p[..], 6u64);
+        },
+        false -> {}
+    };
+    sel::<u64>(ok, tr.next_pos, pos)
+
+    machine xp(
+        s: @MeshSrc,
+        p: @[f64],
+        o: u64
+    ) -> Pt3
+        requires p.length >= 9u64 && o <= 6u64
+    {
+        Pt3 {
+            x: s.m[0u64] * p[o] + s.m[1u64] * p[o + 1u64] + s.m[2u64] * p[o + 2u64] - s.c[0u64],
+            y: s.m[3u64] * p[o] + s.m[4u64] * p[o + 1u64] + s.m[5u64] * p[o + 2u64] - s.c[1u64],
+            z: s.m[6u64] * p[o] + s.m[7u64] * p[o + 1u64] + s.m[8u64] * p[o + 2u64] - s.c[2u64]
+        }
+    }
+}
+
+machine tri_area(
+    a: Pt3,
+    b: Pt3,
+    c: Pt3
+) -> f64 {
+    let cx: f64 = (b.y - a.y) * (c.z - a.z) - (b.z - a.z) * (c.y - a.y);
+    let cy: f64 = (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z);
+    let cz: f64 = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    0.5 * |math|::sqrt_f64(cx * cx + cy * cy + cz * cz)
+}
+
+machine scan_mesh_meta(
+    bytes: @[u8],
+    s_in: @MeshSrc
+) -> MeshMeta {
+    let hi: f64 = HUGE_F64;
+    let lo: f64 = 0.0 - hi;
+    mutable m: MeshMeta = MeshMeta { b: [hi, lo, hi, lo, hi, lo], .. };
+    mutable bn: u32 = 0u32;
+    let kind: u32 = |refx|::stl_detect(bytes, @mutable bn);
+    mutable s: MeshSrc = $s_in;
+    s.is_bin = kind == 2u32;
+    s.tc = bn as u64;
+    m.is_bin = s.is_bin;
+    m.tris = sel::<u32>(kind > 0u32, step(bytes, @s, 0u64, 0u32, @mutable m), 0u32);
+    m.ok = m.tris > 0u32;
+    m
+
+    machine step(
+        bytes: @[u8],
+        s: @MeshSrc,
+        pos: u64,
+        tris: u32,
+        m: @mutable MeshMeta
+    ) -> u32
+        terminates by bytes.length -| pos
+    {
+        mutable t: [Pt3; 3];
+        let np: u64 = read_tri_xf(bytes, s, pos, @mutable t[..]);
+        let go: bool8 = np > pos && pos < bytes.length;
+        match go {
+            true -> {
+                m.b[0u64] = |math|::min_f64(m.b[0u64], |math|::min_f64(t[0u64].x, |math|::min_f64(t[1u64].x, t[2u64].x)));
+                m.b[1u64] = |math|::max_f64(m.b[1u64], |math|::max_f64(t[0u64].x, |math|::max_f64(t[1u64].x, t[2u64].x)));
+                m.b[2u64] = |math|::min_f64(m.b[2u64], |math|::min_f64(t[0u64].y, |math|::min_f64(t[1u64].y, t[2u64].y)));
+                m.b[3u64] = |math|::max_f64(m.b[3u64], |math|::max_f64(t[0u64].y, |math|::max_f64(t[1u64].y, t[2u64].y)));
+                m.b[4u64] = |math|::min_f64(m.b[4u64], |math|::min_f64(t[0u64].z, |math|::min_f64(t[1u64].z, t[2u64].z)));
+                m.b[5u64] = |math|::max_f64(m.b[5u64], |math|::max_f64(t[0u64].z, |math|::max_f64(t[1u64].z, t[2u64].z)));
+                m.area = m.area + tri_area(t[0u64], t[1u64], t[2u64]);
+            },
+            false -> {}
+        };
+        transition go {
+            true -> step(bytes, s, np, tris +| 1u32, m),
+            false -> tris
+        }
+    }
+}
+
+machine sample_mesh_surface(
+    bytes: @[u8],
+    s: @MeshSrc,
+    area: f64,
+    out: @mutable [Pt3]
+) -> u32 {
+    let cap: u32 = cap_u32(out.length, REF_DIFF_MAX_SAMPLES);
+    let da: f64 = sel::<f64>(cap > 0u32 && area > 1.0e-12, area / |floats|::F64::from_u32(cap), 0.0);
+    mutable st: [f64; 3] = [da, 0.0, 0.5 * da];
+    mutable cnt: u32 = 0u32;
+    match da > 0.0 {
+        true -> walk(bytes, s, 0u64, cap, out, @mutable cnt, @mutable st[..]),
+        false -> {}
+    };
+    cnt
+
+    machine emit_tri(
+        t: @[Pt3],
+        end_a: f64,
+        cap: u32,
+        out: @mutable [Pt3],
+        cnt: @mutable u32,
+        st: @mutable [f64],
+        lim: u32
+    )
+        requires t.length >= 3u64 && st.length >= 3u64
+        terminates by lim
+    {
+        let act: bool8 = lim > 0u32 && $cnt < cap && ($cnt as u64) < out.length && end_a >= st[2u64];
+        match act {
+            true -> {
+                let kf: f64 = |floats|::F64::from_u32($cnt +| 1u32);
+                let u0: f64 = kf * 0.7548776662466927 - |floats|::F64::from_u32(u32_sat(kf * 0.7548776662466927));
+                let v0: f64 = kf * 0.5698402909980532 - |floats|::F64::from_u32(u32_sat(kf * 0.5698402909980532));
+                let u: f64 = sel::<f64>(u0 + v0 > 1.0, 1.0 - u0, u0);
+                let v: f64 = sel::<f64>(u0 + v0 > 1.0, 1.0 - v0, v0);
+                out[$cnt as u64] = Pt3 {
+                    x: t[0u64].x + u * (t[1u64].x - t[0u64].x) + v * (t[2u64].x - t[0u64].x),
+                    y: t[0u64].y + u * (t[1u64].y - t[0u64].y) + v * (t[2u64].y - t[0u64].y),
+                    z: t[0u64].z + u * (t[1u64].z - t[0u64].z) + v * (t[2u64].z - t[0u64].z)
+                };
+                $cnt = $cnt +| 1u32;
+                st[2u64] = st[2u64] + st[0u64];
+            },
+            false -> {}
+        };
+        transition act {
+            true -> emit_tri(t, end_a, cap, out, cnt, st, lim - 1u32),
+            false -> {}
+        }
+    }
+
+    machine walk(
+        bytes: @[u8],
+        s: @MeshSrc,
+        pos: u64,
+        cap: u32,
+        out: @mutable [Pt3],
+        cnt: @mutable u32,
+        st: @mutable [f64]
+    )
+        requires st.length >= 3u64
+        terminates by bytes.length -| pos
+    {
+        mutable t: [Pt3; 3];
+        let np: u64 = sel::<u64>($cnt < cap, read_tri_xf(bytes, s, pos, @mutable t[..]), pos);
+        let go: bool8 = np > pos && pos < bytes.length;
+        match go {
+            true -> {
+                let ar: f64 = tri_area(t[0u64], t[1u64], t[2u64]);
+                let end_a: f64 = st[1u64] + ar;
+                emit_tri(@t[..], end_a, cap, out, cnt, st, sel::<u32>(ar > 1.0e-12 && end_a >= st[2u64], cap -| $cnt, 0u32));
+                st[1u64] = end_a;
+            },
+            false -> {}
+        };
+        transition go {
+            true -> walk(bytes, s, np, cap, out, cnt, st),
+            false -> {}
+        }
+    }
+}
+
+// === Linked-List 3D Cubic Voxel Grid, Exact NN & Point-to-Triangle Surface Distance ===
+
+machine build_grid(
+    pts: @[Pt3],
+    gs: @GridSpec,
+    head: @mutable [u32],
+    nxt: @mutable [u32]
+) {
+    fill_n::<u32>(head, gs.cells, NONE_IDX, 0u64);
+    link_p(pts, gs, head, nxt, 0u64);
+
+    machine link_p(
+        pts: @[Pt3],
+        gs: @GridSpec,
+        h: @mutable [u32],
+        nxt: @mutable [u32],
+        i: u64
+    )
+        terminates by pts.length -| i
+    {
+        let act: bool8 = i < pts.length && i < nxt.length && i <= (REF_DIFF_MAX_SAMPLES as u64);
+        match act {
+            true -> {
+                let p: Pt3 = pts[i];
+                let g64: u64 = gs.g as u64;
+                let c: u64 = ((ccoord(p.z, gs) as u64) *| g64 +| (ccoord(p.y, gs) as u64)) *| g64 +| (ccoord(p.x, gs) as u64);
+                match c < h.length {
+                    true -> {
+                        nxt[i] = h[c];
+                        h[c] = i as u32;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> link_p(pts, gs, h, nxt, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine nearest_pt_in_grid(
+    q: Pt3,
+    gs: @GridSpec,
+    head: @[u32],
+    nxt: @[u32],
+    pts: @[Pt3]
+) -> f64 {
+    mutable u: [u32; 10];
+    u[0u64] = ccoord(q.x, gs);
+    u[1u64] = ccoord(q.y, gs);
+    u[2u64] = ccoord(q.z, gs);
+    ring(q, @mutable u[..], gs, head, nxt, pts, 0u32, HUGE_F64)
+
+    machine scan_l(
+        q: Pt3,
+        pts: @[Pt3],
+        nxt: @[u32],
+        k: u32,
+        rem: u32,
+        best: f64
+    ) -> f64
+        terminates by rem
+    {
+        let act: bool8 = rem > 0u32 && (k as u64) < pts.length && (k as u64) < nxt.length;
+        let nb: f64 = match act {
+            true -> {
+                let p: Pt3 = pts[k as u64];
+                let dx: f64 = q.x - p.x;
+                let dy: f64 = q.y - p.y;
+                let dz: f64 = q.z - p.z;
+                |math|::min_f64(best, dx * dx + dy * dy + dz * dz)
+            },
+            false -> best
+        };
+        transition act {
+            true -> scan_l(q, pts, nxt, nxt[k as u64], rem - 1u32, nb),
+            false -> nb
+        }
+    }
+
+    machine scan_r(
+        q: Pt3,
+        u: @[u32],
+        gs: @GridSpec,
+        head: @[u32],
+        nxt: @[u32],
+        pts: @[Pt3],
+        idx: u32,
+        tot: u32,
+        best: f64
+    ) -> f64
+        requires u.length >= 10u64
+        terminates by tot -| idx
+    {
+        let sx: u32 = u[7u64];
+        let sxy: u32 = u[8u64];
+        let nb: f64 = match idx < tot && sx > 0u32 && sxy > 0u32 {
+            true -> {
+                let iz: u32 = u[6u64] +| (idx / sxy);
+                let rem: u32 = idx % sxy;
+                let iy: u32 = u[5u64] +| (rem / sx);
+                let ix: u32 = u[4u64] +| (rem % sx);
+                let r: u32 = u[3u64];
+                let g64: u64 = gs.g as u64;
+                let on_s: bool8 = (iz +| r == u[2u64] || u[2u64] +| r == iz) || (iy +| r == u[1u64] || u[1u64] +| r == iy) || (ix +| r == u[0u64]
+                    || u[0u64] +| r == ix);
+                let c: u64 = ((iz as u64) *| g64 +| (iy as u64)) *| g64 +| (ix as u64);
+                match on_s && ix < gs.g && iy < gs.g && iz < gs.g && c < head.length && head[c] != NONE_IDX {
+                    true -> scan_l(q, pts, nxt, head[c], REF_DIFF_MAX_SAMPLES, best),
+                    false -> best
+                }
+            },
+            false -> best
+        };
+        transition idx < tot && sx > 0u32 && sxy > 0u32 {
+            true -> scan_r(q, u, gs, head, nxt, pts, idx + 1u32, tot, nb),
+            false -> nb
+        }
+    }
+
+    machine ring(
+        q: Pt3,
+        u: @mutable [u32],
+        gs: @GridSpec,
+        head: @[u32],
+        nxt: @[u32],
+        pts: @[Pt3],
+        r: u32,
+        best: f64
+    ) -> f64
+        requires u.length >= 10u64
+        terminates by gs.g -| r
+    {
+        u[3u64] = r;
+        u[4u64] = u[0u64] -| r;
+        u[5u64] = u[1u64] -| r;
+        u[6u64] = u[2u64] -| r;
+        let sx: u32 = (sel::<u32>(u[0u64] +| r < gs.g, u[0u64] +| r, gs.g -| 1u32) -| u[4u64]) +| 1u32;
+        let sy: u32 = (sel::<u32>(u[1u64] +| r < gs.g, u[1u64] +| r, gs.g -| 1u32) -| u[5u64]) +| 1u32;
+        let sz: u32 = (sel::<u32>(u[2u64] +| r < gs.g, u[2u64] +| r, gs.g -| 1u32) -| u[6u64]) +| 1u32;
+        u[7u64] = sx;
+        u[8u64] = sx *| sy;
+        let tot: u32 = u[8u64] *| sz;
+        let nb: f64 = scan_r(q, @u[..], gs, head, nxt, pts, 0u32, tot, best);
+        let lb: f64 = |floats|::F64::from_u32(r) * gs.h;
+        transition gs.g > 0u32 && r < gs.g - 1u32 && nb > lb * lb {
+            true -> ring(q, u, gs, head, nxt, pts, r + 1u32, nb),
+            false -> nb
+        }
+    }
+}
+
+machine pt_tri_dist2(
+    p: Pt3,
+    a: Pt3,
+    b: Pt3,
+    c: Pt3
+) -> f64 {
+    let abx: f64 = b.x - a.x;
+    let aby: f64 = b.y - a.y;
+    let abz: f64 = b.z - a.z;
+    let acx: f64 = c.x - a.x;
+    let acy: f64 = c.y - a.y;
+    let acz: f64 = c.z - a.z;
+    let d1: f64 = abx * (p.x - a.x) + aby * (p.y - a.y) + abz * (p.z - a.z);
+    let d2: f64 = acx * (p.x - a.x) + acy * (p.y - a.y) + acz * (p.z - a.z);
+    let d3: f64 = abx * (p.x - b.x) + aby * (p.y - b.y) + abz * (p.z - b.z);
+    let d4: f64 = acx * (p.x - b.x) + acy * (p.y - b.y) + acz * (p.z - b.z);
+    let d5: f64 = abx * (p.x - c.x) + aby * (p.y - c.y) + abz * (p.z - c.z);
+    let d6: f64 = acx * (p.x - c.x) + acy * (p.y - c.y) + acz * (p.z - c.z);
+    let vc: f64 = d1 * d4 - d3 * d2;
+    let vb: f64 = d5 * d2 - d1 * d6;
+    let va: f64 = d3 * d6 - d5 * d4;
+    let inv_s: f64 = sel::<f64>(|math|::abs_f64(va + vb + vc) > 1.0e-18, 1.0 / (va + vb + vc), 0.0);
+    let e_ab: f64 = sel::<f64>(|math|::abs_f64(d1 - d3) > 1.0e-18, d1 / (d1 - d3), 0.0);
+    let e_ac: f64 = sel::<f64>(|math|::abs_f64(d2 - d6) > 1.0e-18, d2 / (d2 - d6), 0.0);
+    let e_bc: f64 = sel::<f64>(|math|::abs_f64((d4 - d3) + (d5 - d6)) > 1.0e-18, (d4 - d3) / ((d4 - d3) + (d5 - d6)), 0.0);
+    let r_a: bool8 = d1 <= 0.0 && d2 <= 0.0;
+    let r_b: bool8 = !r_a && d3 >= 0.0 && d4 <= d3;
+    let r_ab: bool8 = !r_a && !r_b && vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0;
+    let r_c: bool8 = !r_a && !r_b && !r_ab && d6 >= 0.0 && d5 <= d6;
+    let r_ac: bool8 = !r_a && !r_b && !r_ab && !r_c && vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0;
+    let r_bc: bool8 = !r_a && !r_b && !r_ab && !r_c && !r_ac && va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0;
+    let v: f64 = sel::<f64>(r_a || r_c || r_ac, 0.0, sel::<f64>(r_b, 1.0, sel::<f64>(r_ab, e_ab, sel::<f64>(r_bc, 1.0 - e_bc, vb * inv_s))));
+    let w: f64 = sel::<f64>(r_a || r_b || r_ab, 0.0, sel::<f64>(r_c, 1.0, sel::<f64>(r_ac, e_ac, sel::<f64>(r_bc, e_bc, vc * inv_s))));
+    let dx: f64 = p.x - (a.x + abx * v + acx * w);
+    let dy: f64 = p.y - (a.y + aby * v + acy * w);
+    let dz: f64 = p.z - (a.z + abz * v + acz * w);
+    dx * dx + dy * dy + dz * dz
+}
+
+machine refine_with_tris(
+    bytes: @[u8],
+    s: @MeshSrc,
+    pos: u64,
+    gs: @GridSpec,
+    head: @[u32],
+    nxt: @[u32],
+    q_pts: @[Pt3],
+    d2: @mutable [f64]
+)
+    terminates by bytes.length -| pos
+{
+    mutable t: [Pt3; 3];
+    let np: u64 = read_tri_xf(bytes, s, pos, @mutable t[..]);
+    let go: bool8 = np > pos && pos < bytes.length;
+    match go {
+        true -> {
+            let pad: f64 = 0.25 * gs.h;
+            let x0: u32 = ccoord(|math|::min_f64(t[0u64].x, |math|::min_f64(t[1u64].x, t[2u64].x)) - pad, gs);
+            let y0: u32 = ccoord(|math|::min_f64(t[0u64].y, |math|::min_f64(t[1u64].y, t[2u64].y)) - pad, gs);
+            let z0: u32 = ccoord(|math|::min_f64(t[0u64].z, |math|::min_f64(t[1u64].z, t[2u64].z)) - pad, gs);
+            let sx: u32 = (ccoord(|math|::max_f64(t[0u64].x, |math|::max_f64(t[1u64].x, t[2u64].x)) + pad, gs) -| x0) +| 1u32;
+            let sxy: u32 = sx *| ((ccoord(|math|::max_f64(t[0u64].y, |math|::max_f64(t[1u64].y, t[2u64].y)) + pad, gs) -| y0) +| 1u32);
+            let cr: [u32; 5] = [x0, y0, z0, sx, sxy];
+            let tot: u32 = sxy *| ((ccoord(|math|::max_f64(t[0u64].z, |math|::max_f64(t[1u64].z, t[2u64].z)) + pad, gs) -| z0) +| 1u32);
+            scan_b(@t[..], @cr[..], gs, head, nxt, q_pts, d2, 0u32, tot);
+        },
+        false -> {}
+    };
+    transition go {
+        true -> refine_with_tris(bytes, s, np, gs, head, nxt, q_pts, d2),
+        false -> {}
+    }
+
+    machine chk_l(
+        t: @[Pt3],
+        q_pts: @[Pt3],
+        nxt: @[u32],
+        d2: @mutable [f64],
+        k: u32,
+        rem: u32
+    )
+        requires t.length >= 3u64
+        terminates by rem
+    {
+        let ku: u64 = k as u64;
+        let act: bool8 = rem > 0u32 && ku < q_pts.length && ku < nxt.length && ku < d2.length;
+        match act && d2[ku] > 1.0e-8 {
+            true -> {
+                d2[ku] = |math|::min_f64(d2[ku], pt_tri_dist2(q_pts[ku], t[0u64], t[1u64], t[2u64]));
+            },
+            false -> {}
+        };
+        transition act {
+            true -> chk_l(t, q_pts, nxt, d2, nxt[ku], rem - 1u32),
+            false -> {}
+        }
+    }
+
+    machine scan_b(
+        t: @[Pt3],
+        cr: @[u32],
+        gs: @GridSpec,
+        head: @[u32],
+        nxt: @[u32],
+        q_pts: @[Pt3],
+        d2: @mutable [f64],
+        idx: u32,
+        tot: u32
+    )
+        requires t.length >= 3u64 && cr.length >= 5u64
+        terminates by tot -| idx
+    {
+        let sx: u32 = cr[3u64];
+        let sxy: u32 = cr[4u64];
+        match idx < tot && sx > 0u32 && sxy > 0u32 {
+            true -> {
+                let iz: u32 = cr[2u64] +| (idx / sxy);
+                let rem: u32 = idx % sxy;
+                let iy: u32 = cr[1u64] +| (rem / sx);
+                let ix: u32 = cr[0u64] +| (rem % sx);
+                let g64: u64 = gs.g as u64;
+                let c: u64 = ((iz as u64) *| g64 +| (iy as u64)) *| g64 +| (ix as u64);
+                match ix < gs.g && iy < gs.g && iz < gs.g && c < head.length && head[c] != NONE_IDX {
+                    true -> chk_l(t, q_pts, nxt, d2, head[c], REF_DIFF_MAX_SAMPLES),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition idx < tot && sx > 0u32 && sxy > 0u32 {
+            true -> scan_b(t, cr, gs, head, nxt, q_pts, d2, idx + 1u32, tot),
+            false -> {}
+        }
+    }
+}
+
+// === Comb Sort & 3-Axis 192x192 Silhouette IoU ===
+
+machine sort_f64(
+    a: @mutable [f64],
+    n: u64
+) {
+    let lim: u64 = sel::<u64>(n <= a.length, n, a.length);
+    match lim > 1u64 {
+        true -> pass(a, lim, lim, 64u32),
+        false -> {}
+    };
+
+    machine sweep(
+        a: @mutable [f64],
+        lim: u64,
+        g: u64,
+        i: u64,
+        sw: bool8
+    ) -> bool8
+        terminates by lim -| i
+    {
+        let ig: u64 = i +| g;
+        let flip: bool8 = g > 0u64 && i < lim && i < a.length && ig < lim && ig < a.length && a[i] > a[ig];
+        match flip {
+            true -> {
+                let tmp: f64 = a[i];
+                a[i] = a[ig];
+                a[ig] = tmp;
+            },
+            false -> {}
+        };
+        transition g > 0u64 && i < lim && ig < lim && ig < a.length {
+            true -> sweep(a, lim, g, i + 1u64, sw || flip),
+            false -> sw
+        }
+    }
+
+    machine pass(
+        a: @mutable [f64],
+        lim: u64,
+        g: u64,
+        guard: u32
+    )
+        terminates by guard
+    {
+        let ng: u64 = sel::<u64>((g *| 10u64) / 13u64 < 1u64, 1u64, (g *| 10u64) / 13u64);
+        let sw: bool8 = sweep(a, lim, ng, 0u64, false);
+        transition guard > 1u32 && (ng > 1u64 || sw) {
+            true -> pass(a, lim, ng, guard - 1u32),
+            false -> {}
+        }
+    }
+}
+
+machine raster_mesh_silhouettes(
+    bytes: @[u8],
+    s: @MeshSrc,
+    pos: u64,
+    sc: @[f64],
+    res: u32,
+    bits: @mutable [u64],
+    bw: u64
+)
+    requires sc.length >= 3u64 && res > 0u32 && res <= REF_DIFF_SIL_RES
+    terminates by bytes.length -| pos
+{
+    mutable t: [Pt3; 3];
+    let np: u64 = read_tri_xf(bytes, s, pos, @mutable t[..]);
+    let go: bool8 = np > pos && pos < bytes.length;
+    match go {
+        true -> {
+            rtri(bits, bw, @t[..], sc[0u64], res, 0u32);
+            rtri(bits, bw +| REF_DIFF_SIL_WORDS, @t[..], sc[1u64], res, 1u32);
+            rtri(bits, bw +| REF_DIFF_SIL_WORDS *| 2u64, @t[..], sc[2u64], res, 2u32);
+        },
+        false -> {}
+    };
+    transition go {
+        true -> raster_mesh_silhouettes(bytes, s, np, sc, res, bits, bw),
+        false -> {}
+    }
+
+    machine cpx(
+        v: f64,
+        res: u32
+    ) -> u32 {
+        let u: u32 = u32_sat(sel::<f64>(v < 0.0, 0.0, v));
+        sel::<u32>(u < res, u, res -| 1u32)
+    }
+
+    machine px_loop(
+        bits: @mutable [u64],
+        poff: u64,
+        tv: @[f64],
+        res: u32,
+        x0: u32,
+        y0: u32,
+        w: u32,
+        i: u32,
+        tot: u32
+    )
+        requires tv.length >= 6u64
+        terminates by tot -| i
+    {
+        let act: bool8 = i < tot && w > 0u32;
+        match act {
+            true -> {
+                let x: u32 = x0 +| (i % w);
+                let y: u32 = y0 +| (i / w);
+                let px: f64 = |floats|::F64::from_u32(x) + 0.5;
+                let py: f64 = |floats|::F64::from_u32(y) + 0.5;
+                let e0: f64 = (tv[2u64] - tv[0u64]) * (py - tv[1u64]) - (tv[3u64] - tv[1u64]) * (px - tv[0u64]);
+                let e1: f64 = (tv[4u64] - tv[2u64]) * (py - tv[3u64]) - (tv[5u64] - tv[3u64]) * (px - tv[2u64]);
+                let e2: f64 = (tv[0u64] - tv[4u64]) * (py - tv[5u64]) - (tv[1u64] - tv[5u64]) * (px - tv[4u64]);
+                let bi: u64 = (y as u64) *| (res as u64) +| (x as u64);
+                let wi: u64 = poff +| (bi >> 6u64);
+                match (tot == 1u32 || (e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0) || (e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0)) && x < res && y < res && wi < bits.length {
+                    true -> {
+                        bits[wi] = bits[wi] | (1u64 <<% (bi & 63u64));
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> px_loop(bits, poff, tv, res, x0, y0, w, i + 1u32, tot),
+            false -> {}
+        }
+    }
+
+    machine rtri(
+        bits: @mutable [u64],
+        poff: u64,
+        t: @[Pt3],
+        sv: f64,
+        res: u32,
+        ax: u32
+    )
+        requires t.length >= 3u64
+    {
+        let h: f64 = 0.5 * |floats|::F64::from_u32(res);
+        let x0: f64 = sel::<f64>(ax == 2u32, t[0u64].y, t[0u64].x) * sv + h;
+        let y0: f64 = sel::<f64>(ax == 0u32, t[0u64].y, t[0u64].z) * sv + h;
+        let x1: f64 = sel::<f64>(ax == 2u32, t[1u64].y, t[1u64].x) * sv + h;
+        let y1: f64 = sel::<f64>(ax == 0u32, t[1u64].y, t[1u64].z) * sv + h;
+        let x2: f64 = sel::<f64>(ax == 2u32, t[2u64].y, t[2u64].x) * sv + h;
+        let y2: f64 = sel::<f64>(ax == 0u32, t[2u64].y, t[2u64].z) * sv + h;
+        let tv: [f64; 6] = [x0, y0, x1, y1, x2, y2];
+        let u0: u32 = cpx(x0, res);
+        let v0: u32 = cpx(y0, res);
+        let u1: u32 = cpx(x1, res);
+        let v1: u32 = cpx(y1, res);
+        let u2: u32 = cpx(x2, res);
+        let v2: u32 = cpx(y2, res);
+        let mn_x: u32 = sel::<u32>(u0 <= u1 && u0 <= u2, u0, sel::<u32>(u1 <= u2, u1, u2));
+        let mx_x: u32 = sel::<u32>(u0 >= u1 && u0 >= u2, u0, sel::<u32>(u1 >= u2, u1, u2));
+        let mn_y: u32 = sel::<u32>(v0 <= v1 && v0 <= v2, v0, sel::<u32>(v1 <= v2, v1, v2));
+        let mx_y: u32 = sel::<u32>(v0 >= v1 && v0 >= v2, v0, sel::<u32>(v1 >= v2, v1, v2));
+        let w: u32 = (mx_x -| mn_x) +| 1u32;
+        let tot: u32 = sel::<u32>(|math|::abs_f64((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)) > 1.0e-6, w *| ((mx_y -| mn_y) +| 1u32), 1u32);
+        px_loop(bits, poff, @tv[..], res, mn_x, mn_y, w, 0u32, tot);
+    }
+}
+
+machine plane_iou(
+    bits: @[u64],
+    oa: u64,
+    ob: u64,
+    i: u64,
+    inter: u64,
+    uni: u64
+) -> f64
+    terminates by REF_DIFF_SIL_WORDS -| i
+{
+    let act: bool8 = i < REF_DIFF_SIL_WORDS && oa +| i < bits.length && ob +| i < bits.length;
+    let wa: u64 = match act {
+        true -> bits[oa +| i],
+        false -> 0u64
+    };
+    let wb: u64 = match act {
+        true -> bits[ob +| i],
+        false -> 0u64
+    };
+    let ni: u64 = inter +| pop(wa & wb);
+    let nu: u64 = uni +| pop(wa | wb);
+    let dv: f64 = sel::<f64>(nu > 0u64, |floats|::F64::from_u64(ni) / |floats|::F64::from_u64(nu), 0.0);
+    transition act {
+        true -> plane_iou(bits, oa, ob, i + 1u64, ni, nu),
+        false -> dv
+    }
+
+    machine pop(
+        x: u64
+    ) -> u64 {
+        let a: u64 = x -| ((x >> 1u64) & 0x5555555555555555u64);
+        let b: u64 = (a & 0x3333333333333333u64) +| ((a >> 2u64) & 0x3333333333333333u64);
+        (((b +| (b >> 4u64)) & 0x0f0f0f0f0f0f0f0fu64) *% 0x0101010101010101u64) >> 56u64
+    }
+}
+
+// === Main Proof Gate Entry Point ===
+
+public machine ref_diff_stl(
+    gen_bytes: @[u8],
+    ref_bytes: @[u8],
+    opts: @RefDiffOptions,
+    pts_a: @mutable [Pt3],
+    pts_b: @mutable [Pt3],
+    cell_head: @mutable [u32],
+    pt_next: @mutable [u32],
+    dists: @mutable [f64],
+    sil_bits: @mutable [u64]
+) -> RefDiffReport {
+    mutable rep: RefDiffReport;
+    let id_r: [u32; 4] = [0u32, 0u32, 0u32, 0u32];
+    let id_s: [f64; 6] = [1.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+    let rx0: u32 = ((opts.ref_rot_x_q % 4 +| 4) & 3) as u32;
+    let ry0: u32 = ((opts.ref_rot_y_q % 4 +| 4) & 3) as u32;
+    let rz0: u32 = ((opts.ref_rot_z_q % 4 +| 4) & 3) as u32;
+    let r0: [u32; 4] = [rx0, ry0, rz0, 0u32];
+    let sg0: MeshSrc = make_src(false, 0u64, @id_r[..], @id_s[..]);
+    let sr0: MeshSrc = make_src(false, 0u64, @r0[..], @id_s[..]);
+    let mg: MeshMeta = scan_mesh_meta(gen_bytes, @sg0);
+    let mr0: MeshMeta = scan_mesh_meta(ref_bytes, @sr0);
+    let ok_in: bool8 = mg.ok && mr0.ok && sil_bits.length >= REF_DIFF_SIL_TOTAL_WORDS && pts_a.length > 0u64 && pts_b.length > 0u64 && pt_next.length >= pts_a.length
+        && pt_next.length >= pts_b.length && cell_head.length >= 64u64;
+    match ok_in {
+        true -> {
+            let gw: f64 = mg.b[1u64] - mg.b[0u64];
+            let gd: f64 = mg.b[3u64] - mg.b[2u64];
+            let gh: f64 = mg.b[5u64] - mg.b[4u64];
+            let rw0: f64 = mr0.b[1u64] - mr0.b[0u64];
+            let rd0: f64 = mr0.b[3u64] - mr0.b[2u64];
+            let rh0: f64 = mr0.b[5u64] - mr0.b[4u64];
+            let d0: f64 = |math|::abs_f64(gw - rw0) + |math|::abs_f64(gd - rd0) + |math|::abs_f64(gh - rh0);
+            let d1: f64 = |math|::abs_f64(gw - rw0) + |math|::abs_f64(gd - rh0) + |math|::abs_f64(gh - rd0);
+            let d2: f64 = |math|::abs_f64(gw - rd0) + |math|::abs_f64(gd - rw0) + |math|::abs_f64(gh - rh0);
+            let d3: f64 = |math|::abs_f64(gw - rd0) + |math|::abs_f64(gd - rh0) + |math|::abs_f64(gh - rw0);
+            let d4: f64 = |math|::abs_f64(gw - rh0) + |math|::abs_f64(gd - rw0) + |math|::abs_f64(gh - rd0);
+            let d5: f64 = |math|::abs_f64(gw - rh0) + |math|::abs_f64(gd - rd0) + |math|::abs_f64(gh - rw0);
+            let bm: f64 = |math|::min_f64(|math|::min_f64(|math|::min_f64(d0, d1), |math|::min_f64(d2, d3)), |math|::min_f64(d4, d5));
+            let perm: u32 = sel::<u32>(
+                !opts.align_axes || d0 <= bm,
+                0u32,
+                sel::<u32>(d1 <= bm, 1u32, sel::<u32>(d2 <= bm, 2u32, sel::<u32>(d3 <= bm, 3u32, sel::<u32>(d4 <= bm, 4u32, 5u32))))
+            );
+            let rp: [u32; 4] = [r0[0u64], r0[1u64], r0[2u64], perm];
+            let srp: MeshSrc = make_src(false, 0u64, @rp[..], @id_s[..]);
+            let mrp: MeshMeta = match perm == 0u32 {
+                true -> mr0,
+                false -> scan_mesh_meta(ref_bytes, @srp)
+            };
+            let rwp: f64 = mrp.b[1u64] - mrp.b[0u64];
+            let rdp: f64 = mrp.b[3u64] - mrp.b[2u64];
+            let rhp: f64 = mrp.b[5u64] - mrp.b[4u64];
+            let rsx: f64 = sel::<f64>(opts.has_target_dims && opts.target_w_mm > 1.0e-6 && rwp > 1.0e-6, opts.target_w_mm / rwp, 1.0);
+            let rsy: f64 = sel::<f64>(opts.has_target_dims && opts.target_d_mm > 1.0e-6 && rdp > 1.0e-6, opts.target_d_mm / rdp, 1.0);
+            let rsz: f64 = sel::<f64>(opts.has_target_dims && opts.target_h_mm > 1.0e-6 && rhp > 1.0e-6, opts.target_h_mm / rhp, 1.0);
+            let gcx: f64 = 0.5 * (mg.b[0u64] + mg.b[1u64]);
+            let gcy: f64 = 0.5 * (mg.b[2u64] + mg.b[3u64]);
+            let gcz: f64 = 0.5 * (mg.b[4u64] + mg.b[5u64]);
+            let rcx: f64 = 0.5 * (mrp.b[0u64] + mrp.b[1u64]) * rsx;
+            let rcy: f64 = 0.5 * (mrp.b[2u64] + mrp.b[3u64]) * rsy;
+            let rcz: f64 = 0.5 * (mrp.b[4u64] + mrp.b[5u64]) * rsz;
+            let sg_sc: [f64; 6] = [1.0, 1.0, 1.0, gcx, gcy, gcz];
+            let sr_sc: [f64; 6] = [rsx, rsy, rsz, rcx, rcy, rcz];
+            let sg: MeshSrc = make_src(mg.is_bin, mg.tris as u64, @id_r[..], @sg_sc[..]);
+            let sr: MeshSrc = make_src(mrp.is_bin, mrp.tris as u64, @rp[..], @sr_sc[..]);
+            let rw: f64 = rwp * rsx;
+            let rd: f64 = rdp * rsy;
+            let rh: f64 = rhp * rsz;
+            let mr_area: f64 = match opts.has_target_dims {
+                true -> scan_mesh_meta(ref_bytes, @sr).area,
+                false -> mrp.area
+            };
+            let na: u32 = sample_mesh_surface(gen_bytes, @sg, mg.area, pts_a);
+            let nb: u32 = sample_mesh_surface(ref_bytes, @sr, mr_area, pts_b);
+            let na64: u64 = min_u64(na as u64, pts_a.length);
+            let nb64: u64 = min_u64(nb as u64, pts_b.length);
+            let uw: f64 = |math|::max_f64(gw, rw);
+            let ud: f64 = |math|::max_f64(gd, rd);
+            let uh: f64 = |math|::max_f64(gh, rh);
+            let cl: u64 = cell_head.length;
+            let g: u32 = sel::<u32>(cl >= 32768u64, 32u32, sel::<u32>(cl >= 4096u64, 16u32, sel::<u32>(cl >= 512u64, 8u32, 4u32)));
+            let span: f64 = |math|::max_f64(1.0, |math|::max_f64(uw, |math|::max_f64(ud, uh)) * 1.02);
+            let h: f64 = span / |floats|::F64::from_u32(g);
+            let gs: GridSpec = GridSpec {
+                g: g,
+                cells: (g as u64) *| (g as u64) *| (g as u64),
+                orig: 0.0 - 0.5 * span,
+                h: h,
+                inv_h: 1.0 / h
+            };
+            let da_end: u64 = min_u64(na64, dists.length);
+            let db_end: u64 = da_end + min_u64(nb64, dists.length - da_end);
+            build_grid(@pts_b[..nb64], @gs, cell_head, pt_next);
+            q_all(@pts_a[..na64], @gs, @cell_head[..], @pt_next[..], @pts_b[..nb64], @mutable dists[..da_end], 0u64);
+            build_grid(@pts_a[..na64], @gs, cell_head, pt_next);
+            refine_with_tris(ref_bytes, @sr, 0u64, @gs, @cell_head[..], @pt_next[..], @pts_a[..na64], @mutable dists[..da_end]);
+            q_all(@pts_b[..nb64], @gs, @cell_head[..], @pt_next[..], @pts_a[..na64], @mutable dists[da_end..db_end], 0u64);
+            build_grid(@pts_b[..nb64], @gs, cell_head, pt_next);
+            refine_with_tris(gen_bytes, @sg, 0u64, @gs, @cell_head[..], @pt_next[..], @pts_b[..nb64], @mutable dists[da_end..db_end]);
+            let tot: u64 = db_end;
+            let sum_d: f64 = sqrt_sum(dists, tot, 0u64, 0.0);
+            sort_f64(dists, tot);
+            let med: f64 = sel::<f64>(tot > 0u64, f_at(@dists[..], tot / 2u64), 0.0);
+            let p95: f64 = sel::<f64>(tot > 0u64, f_at(@dists[..], ((tot -| 1u64) *| 95u64) / 100u64), 0.0);
+            let mx: f64 = sel::<f64>(tot > 0u64, f_at(@dists[..], tot -| 1u64), 0.0);
+            let mn: f64 = sel::<f64>(tot > 0u64, sum_d / |floats|::F64::from_u64(tot), 0.0);
+            fill_n::<u64>(sil_bits, REF_DIFF_SIL_TOTAL_WORDS, 0u64, 0u64);
+            let sres: u32 = match opts.sil_res >= 16u32 && opts.sil_res <= REF_DIFF_SIL_RES {
+                true -> opts.sil_res,
+                false -> REF_DIFF_SIL_RES
+            };
+            let rf: f64 = |floats|::F64::from_u32(sres -| 1u32);
+            let s0: f64 = rf / |math|::max_f64(1.0e-3, |math|::max_f64(uw, ud) * 1.04);
+            let s1: f64 = rf / |math|::max_f64(1.0e-3, |math|::max_f64(uw, uh) * 1.04);
+            let s2: f64 = rf / |math|::max_f64(1.0e-3, |math|::max_f64(ud, uh) * 1.04);
+            let sc: [f64; 3] = [s0, s1, s2];
+            raster_mesh_silhouettes(gen_bytes, @sg, 0u64, @sc[..], sres, sil_bits, 0u64);
+            raster_mesh_silhouettes(ref_bytes, @sr, 0u64, @sc[..], sres, sil_bits, REF_DIFF_SIL_WORDS *| 3u64);
+            let ixy: f64 = plane_iou(@sil_bits[..], 0u64, REF_DIFF_SIL_WORDS *| 3u64, 0u64, 0u64, 0u64);
+            let ixz: f64 = plane_iou(@sil_bits[..], REF_DIFF_SIL_WORDS, REF_DIFF_SIL_WORDS *| 4u64, 0u64, 0u64, 0u64);
+            let iyz: f64 = plane_iou(@sil_bits[..], REF_DIFF_SIL_WORDS *| 2u64, REF_DIFF_SIL_WORDS *| 5u64, 0u64, 0u64, 0u64);
+            let miou: f64 = |math|::min_f64(ixy, |math|::min_f64(ixz, iyz));
+            let dw: f64 = |math|::abs_f64(gw - rw);
+            let dd: f64 = |math|::abs_f64(gd - rd);
+            let dh: f64 = |math|::abs_f64(gh - rh);
+            rep = RefDiffReport {
+                ok: tot > 0u64,
+                passed: tot > 0u64 && med <= sel::<f64>(opts.tol_med_mm > 0.0, opts.tol_med_mm, 0.75) && p95 <= sel::<f64>(
+                    opts.tol_p95_mm > 0.0,
+                    opts.tol_p95_mm,
+                    1.5
+                ) && miou >= sel::<f64>(opts.tol_iou > 0.0, opts.tol_iou, 0.94),
+                gen_tris: mg.tris,
+                ref_tris: mrp.tris,
+                samples_a: na,
+                samples_b: nb,
+                gen_w_mm: gw,
+                gen_d_mm: gd,
+                gen_h_mm: gh,
+                ref_w_mm: rw,
+                ref_d_mm: rd,
+                ref_h_mm: rh,
+                dw_mm: dw,
+                dd_mm: dd,
+                dh_mm: dh,
+                max_bbox_err_mm: |math|::max_f64(dw, |math|::max_f64(dd, dh)),
+                median_mm: med,
+                p95_mm: p95,
+                max_mm: mx,
+                mean_mm: mn,
+                iou_xy: ixy,
+                iou_xz: ixz,
+                iou_yz: iyz,
+                min_iou: miou
+            };
+        },
+        false -> {}
+    };
+    rep
+
+    machine q_all(
+        q_pts: @[Pt3],
+        gs: @GridSpec,
+        head: @[u32],
+        nxt: @[u32],
+        t_pts: @[Pt3],
+        d2: @mutable [f64],
+        i: u64
+    )
+        terminates by q_pts.length -| i
+    {
+        let act: bool8 = i < q_pts.length && i < d2.length;
+        match act {
+            true -> {
+                d2[i] = nearest_pt_in_grid(q_pts[i], gs, head, nxt, t_pts);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> q_all(q_pts, gs, head, nxt, t_pts, d2, i + 1u64),
+            false -> {}
+        }
+    }
+
+    machine sqrt_sum(
+        d: @mutable [f64],
+        n: u64,
+        i: u64,
+        acc: f64
+    ) -> f64
+        terminates by n -| i
+    {
+        let act: bool8 = i < n && i < d.length;
+        let na: f64 = match act {
+            true -> {
+                let v: f64 = |math|::sqrt_f64(|math|::max_f64(0.0, d[i]));
+                d[i] = v;
+                acc + v
+            },
+            false -> acc
+        };
+        transition act {
+            true -> sqrt_sum(d, n, i + 1u64, na),
+            false -> na
+        }
+    }
+}

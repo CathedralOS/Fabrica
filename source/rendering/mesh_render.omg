@@ -36,13 +36,8 @@ data ClipVert [copy] {
     inv_w: f64;
     wp: |m3|::Vec3;
     wn: |m3|::Vec3;
-    u: f64;
-    v: f64;
-    r: f64;
-    g: f64;
-    b: f64;
-    a: f64;
-    ao: f64;
+    rgb: |m3|::Vec3;
+    uv_a_ao: [f64; 4];
 }
 
 data PickBest [copy] {
@@ -50,11 +45,28 @@ data PickBest [copy] {
     part_id: u32;
 }
 
-data TexSample [copy] {
-    r: f64;
-    g: f64;
-    b: f64;
-    a: f64;
+data RastCtx [copy] {
+    eye: |m3|::Vec3;
+    inv_area: f64;
+    pcb_w: u32;
+    pcb_h: u32;
+    meta: [u32; 3];
+    translucent: bool8;
+    w: u64;
+    x0: u64;
+    x_end: u64;
+    y_end: u64;
+}
+
+data DrawCtx [copy] {
+    eye: |m3|::Vec3;
+    wf: f64;
+    hf: f64;
+    vc: u64;
+    pcb_w: u32;
+    pcb_h: u32;
+    width: u32;
+    height: u32;
 }
 
 machine f64_of(
@@ -100,6 +112,31 @@ machine lerp(
     t: f64
 ) -> f64 {
     a + (b - a) * t
+}
+
+machine sel_f(
+    c: bool8,
+    a: f64,
+    b: f64
+) -> f64 {
+    transition c {
+        true -> a,
+        false -> b
+    }
+}
+
+machine clamp_u64_hi(
+    v: i64,
+    hi: i64
+) -> u64
+    requires hi >= 0i64
+{
+    let c: i64 = match {
+        v < 0i64 -> 0i64,
+        v > hi -> hi,
+        _ -> v
+    };
+    c as u64
 }
 
 // Apply resolved parent-child world mat4 (`PartMatrix`) to a MeshVertex.
@@ -236,37 +273,32 @@ machine pick_index_list(
         requires vc <= verts.length && i <= tc
         terminates by tc - i
     {
-        let next: PickBest = match i < tc {
+        let k0: u64 = i *| 3u64;
+        let k1: u64 = k0 +| 1u64;
+        let k2: u64 = k0 +| 2u64;
+        let next: PickBest = match i < tc && k0 < indices.length && k1 < indices.length && k2 < indices.length {
             false -> best,
             true -> {
-                let k0: u64 = i *| 3u64;
-                let k1: u64 = k0 +| 1u64;
-                let k2: u64 = k0 +| 2u64;
-                match k0 < indices.length && k1 < indices.length && k2 < indices.length {
+                let i0: u64 = indices[k0] as u64;
+                let i1: u64 = indices[k1] as u64;
+                let i2: u64 = indices[k2] as u64;
+                match i0 < vc && i1 < vc && i2 < vc {
                     false -> best,
                     true -> {
-                        let i0: u64 = indices[k0] as u64;
-                        let i1: u64 = indices[k1] as u64;
-                        let i2: u64 = indices[k2] as u64;
-                        match i0 < vc && i1 < vc && i2 < vc {
-                            false -> best,
-                            true -> {
-                                let v0: XformVert = transform_vertex(s, @verts[i0]);
-                                match (v0.state_flags & |mp|::PART_STATE_HIDDEN) != 0u32 {
-                                    true -> best,
-                                    false -> {
-                                        let v1: XformVert = transform_vertex(s, @verts[i1]);
-                                        let v2: XformVert = transform_vertex(s, @verts[i2]);
-                                        let t: f64 = intersect_tri(ray, v0.p, v1.p, v2.p, best.t);
-                                        match t < best.t {
-                                            false -> best,
-                                            true -> {
-                                                let hp: |m3|::Vec3 = |m3|::vec3(ray.ox + ray.dx * t, ray.oy + ray.dy * t, ray.oz + ray.dz * t);
-                                                match cutaway_clipped(s.cutaway, v0.mat_flags, hp) {
-                                                    true -> best,
-                                                    false -> PickBest { t: t, part_id: v0.part_id }
-                                                }
-                                            }
+                        let v0: XformVert = transform_vertex(s, @verts[i0]);
+                        match (v0.state_flags & |mp|::PART_STATE_HIDDEN) != 0u32 {
+                            true -> best,
+                            false -> {
+                                let v1: XformVert = transform_vertex(s, @verts[i1]);
+                                let v2: XformVert = transform_vertex(s, @verts[i2]);
+                                let t: f64 = intersect_tri(ray, v0.p, v1.p, v2.p, best.t);
+                                match t < best.t {
+                                    false -> best,
+                                    true -> {
+                                        let hp: |m3|::Vec3 = |m3|::vec3(ray.ox + ray.dx * t, ray.oy + ray.dy * t, ray.oz + ray.dz * t);
+                                        match cutaway_clipped(s.cutaway, v0.mat_flags, hp) {
+                                            true -> best,
+                                            false -> PickBest { t: t, part_id: v0.part_id }
                                         }
                                     }
                                 }
@@ -327,42 +359,26 @@ machine sample_rgba_nearest(
     th: u32,
     u: f64,
     v: f64
-) -> TexSample {
+) -> [f64; 4] {
     let valid: bool8 = tw > 0u32 && th > 0u32 && tex.length >= (tw as u64) *| (th as u64) *| 4u64;
-    let res: TexSample = match valid {
-        false -> TexSample { r: 0.08, g: 0.37, b: 0.24, a: 1.0 },
+    let res: [f64; 4] = match valid {
+        false -> [0.08, 0.37, 0.24, 1.0],
         true -> {
-            let ix_raw: i64 = floor_i64(|m3|::clamp01(u) * |floats|::F64::from_u32(tw));
-            let iy_raw: i64 = floor_i64(|m3|::clamp01(v) * |floats|::F64::from_u32(th));
-            let max_x: i64 = (tw as i64) -| 1i64;
-            let max_y: i64 = (th as i64) -| 1i64;
-            let ix: u64 = (
-                match {
-                    ix_raw < 0i64 -> 0i64,
-                    ix_raw > max_x -> max_x,
-                    _ -> ix_raw
-                }
-            ) as u64;
-            let iy: u64 = (
-                match {
-                    iy_raw < 0i64 -> 0i64,
-                    iy_raw > max_y -> max_y,
-                    _ -> iy_raw
-                }
-            ) as u64;
+            let ix: u64 = clamp_u64_hi(floor_i64(|m3|::clamp01(u) * |floats|::F64::from_u32(tw)), (tw - 1u32) as i64);
+            let iy: u64 = clamp_u64_hi(floor_i64(|m3|::clamp01(v) * |floats|::F64::from_u32(th)), (th - 1u32) as i64);
             let off: u64 = (iy *| (tw as u64) +| ix) *| 4u64;
             let o1: u64 = off +| 1u64;
             let o2: u64 = off +| 2u64;
             let o3: u64 = off +| 3u64;
             match off < tex.length && o1 < tex.length && o2 < tex.length && o3 < tex.length {
                 true ->
-                    TexSample {
-                        r: |floats|::F64::from_u8(tex[off]) / 255.0,
-                        g: |floats|::F64::from_u8(tex[o1]) / 255.0,
-                        b: |floats|::F64::from_u8(tex[o2]) / 255.0,
-                        a: |floats|::F64::from_u8(tex[o3]) / 255.0
-                    },
-                false -> TexSample { r: 0.08, g: 0.37, b: 0.24, a: 1.0 }
+                    [
+                        |floats|::F64::from_u8(tex[off]) / 255.0,
+                        |floats|::F64::from_u8(tex[o1]) / 255.0,
+                        |floats|::F64::from_u8(tex[o2]) / 255.0,
+                        |floats|::F64::from_u8(tex[o3]) / 255.0
+                    ],
+                false -> [0.08, 0.37, 0.24, 1.0]
             }
         }
     };
@@ -371,17 +387,17 @@ machine sample_rgba_nearest(
 
 machine sample_screen_profile(
     screen_u16: @[u16],
-    sw: u32,
-    sh: u32,
+    s: @|ms|::MeshScene,
     u: f64,
     v: f64,
-    brightness: f64,
-    subpixel_strength: f64,
-    powered: bool8,
-    profile: u32,
     ndl_key: f64
 ) -> |m3|::Vec3 {
-    let valid: bool8 = powered && sw > 0u32 && sh > 0u32 && screen_u16.length > 0u64;
+    let sw: u32 = s.screen_w;
+    let sh: u32 = s.screen_h;
+    let brightness: f64 = f64_of(s.screen_brightness);
+    let sub_str: f64 = f64_of(s.screen_subpixel);
+    let profile: u32 = s.display_profile;
+    let valid: bool8 = s.screen_powered && sw > 0u32 && sh > 0u32 && screen_u16.length > 0u64;
     let off_col: |m3|::Vec3 = match profile {
         |mp|::DISPLAY_OLED -> |m3|::vec3(0.01, 0.01, 0.012),
         |mp|::DISPLAY_DMG_OLIVE -> |m3|::vec3(0.32, 0.40, 0.06),
@@ -394,23 +410,7 @@ machine sample_screen_profile(
             let fy: f64 = |m3|::clamp01(v) * |floats|::F64::from_u32(sh);
             let ix_raw: i64 = floor_i64(fx);
             let iy_raw: i64 = floor_i64(fy);
-            let max_x: i64 = (sw as i64) -| 1i64;
-            let max_y: i64 = (sh as i64) -| 1i64;
-            let ix: u64 = (
-                match {
-                    ix_raw < 0i64 -> 0i64,
-                    ix_raw > max_x -> max_x,
-                    _ -> ix_raw
-                }
-            ) as u64;
-            let iy: u64 = (
-                match {
-                    iy_raw < 0i64 -> 0i64,
-                    iy_raw > max_y -> max_y,
-                    _ -> iy_raw
-                }
-            ) as u64;
-            let pidx: u64 = iy *| (sw as u64) +| ix;
+            let pidx: u64 = clamp_u64_hi(iy_raw, (sh - 1u32) as i64) *| (sw as u64) +| clamp_u64_hi(ix_raw, (sw - 1u32) as i64);
             let raw: u16 = match pidx < screen_u16.length {
                 true -> screen_u16[pidx],
                 false -> 0u16
@@ -420,42 +420,19 @@ machine sample_screen_profile(
             let b5: f64 = |floats|::F64::from_u32(((raw as u32) >> 10u8) & 31u32) / 31.0;
             let sub_x: f64 = fx - |floats|::F64::from_i64(ix_raw);
             let sub_y: f64 = fy - |floats|::F64::from_i64(iy_raw);
-            let row_mask: f64 = match sub_y > 0.88 {
-                true -> lerp(1.0, 0.80, subpixel_strength),
-                false -> 1.0
-            };
-            let rm: f64 = lerp(
-                1.0,
-                match sub_x < 0.333 {
-                    true -> 1.15,
-                    false -> 0.80
-                },
-                subpixel_strength
-            ) * row_mask;
-            let gm: f64 = lerp(
-                1.0,
-                match sub_x >= 0.333 && sub_x < 0.666 {
-                    true -> 1.15,
-                    false -> 0.80
-                },
-                subpixel_strength
-            ) * row_mask;
-            let bm: f64 = lerp(
-                1.0,
-                match sub_x >= 0.666 {
-                    true -> 1.15,
-                    false -> 0.80
-                },
-                subpixel_strength
-            ) * row_mask;
+            let row_m: f64 = sel_f(sub_y > 0.88, lerp(1.0, 0.80, sub_str), 1.0);
+            let rm: f64 = lerp(1.0, sel_f(sub_x < 0.333, 1.15, 0.80), sub_str) * row_m;
+            let gm: f64 = lerp(1.0, sel_f(sub_x >= 0.333 && sub_x < 0.666, 1.15, 0.80), sub_str) * row_m;
+            let bm: f64 = lerp(1.0, sel_f(sub_x >= 0.666, 1.15, 0.80), sub_str) * row_m;
             match profile {
                 |mp|::DISPLAY_AGB_REFLECTIVE -> {
                     let luma: f64 = 0.299 * r5 + 0.587 * g5 + 0.114 * b5;
-                    let vr: f64 = lerp(luma, r5, 0.78) * 0.96;
-                    let vg: f64 = lerp(luma, g5, 0.78) * 0.99;
-                    let vb: f64 = lerp(luma, b5, 0.78) * 0.88;
-                    let refl_lit: f64 = (0.36 + 0.78 * |m3|::max_f64(0.12, ndl_key)) * |math|::clamp_f64(brightness, 0.65, 1.15);
-                    |m3|::vec3(|m3|::clamp01(vr * rm * refl_lit + 0.025), |m3|::clamp01(vg * gm * refl_lit + 0.032), |m3|::clamp01(vb * bm * refl_lit + 0.022))
+                    let rl: f64 = (0.36 + 0.78 * |m3|::max_f64(0.12, ndl_key)) * |math|::clamp_f64(brightness, 0.65, 1.15);
+                    |m3|::vec3(
+                        |m3|::clamp01(lerp(luma, r5, 0.78) * 0.96 * rm * rl + 0.025),
+                        |m3|::clamp01(lerp(luma, g5, 0.78) * 0.99 * gm * rl + 0.032),
+                        |m3|::clamp01(lerp(luma, b5, 0.78) * 0.88 * bm * rl + 0.022)
+                    )
                 },
                 |mp|::DISPLAY_DMG_OLIVE -> {
                     let luma: f64 = 0.299 * r5 + 0.587 * g5 + 0.114 * b5;
@@ -466,29 +443,18 @@ machine sample_screen_profile(
                         _ -> |m3|::vec3(0.059, 0.220, 0.059)
                     };
                     let gap: bool8 = sub_x > 0.86 || sub_y > 0.86;
-                    let gr: f64 = match gap {
-                        true -> lerp(q.x, 0.608, 0.35),
-                        false -> q.x
-                    };
-                    let gg: f64 = match gap {
-                        true -> lerp(q.y, 0.737, 0.35),
-                        false -> q.y
-                    };
-                    let gb: f64 = match gap {
-                        true -> lerp(q.z, 0.059, 0.35),
-                        false -> q.z
-                    };
-                    let dmg_lit: f64 = (0.48 + 0.62 * |m3|::max_f64(0.15, ndl_key)) * |math|::clamp_f64(brightness, 0.70, 1.15);
-                    |m3|::vec3(|m3|::clamp01(gr * dmg_lit), |m3|::clamp01(gg * dmg_lit), |m3|::clamp01(gb * dmg_lit))
+                    let dl: f64 = (0.48 + 0.62 * |m3|::max_f64(0.15, ndl_key)) * |math|::clamp_f64(brightness, 0.70, 1.15);
+                    |m3|::vec3(
+                        |m3|::clamp01(sel_f(gap, lerp(q.x, 0.608, 0.35), q.x) * dl),
+                        |m3|::clamp01(sel_f(gap, lerp(q.y, 0.737, 0.35), q.y) * dl),
+                        |m3|::clamp01(sel_f(gap, lerp(q.z, 0.059, 0.35), q.z) * dl)
+                    )
                 },
                 |mp|::DISPLAY_OLED -> {
-                    let or: f64 = |m3|::clamp01(r5 * (r5 * 0.28 + 0.82));
-                    let og: f64 = |m3|::clamp01(g5 * (g5 * 0.28 + 0.82));
-                    let ob: f64 = |m3|::clamp01(b5 * (b5 * 0.28 + 0.82));
-                    let orm: f64 = lerp(1.0, rm, 0.25);
-                    let ogm: f64 = lerp(1.0, gm, 0.25);
-                    let obm: f64 = lerp(1.0, bm, 0.25);
-                    |m3|::vec3(|m3|::clamp01(or * orm * brightness), |m3|::clamp01(og * ogm * brightness), |m3|::clamp01(ob * obm * brightness))
+                    let or: f64 = |m3|::clamp01(r5 * (r5 * 0.28 + 0.82)) * lerp(1.0, rm, 0.25) * brightness;
+                    let og: f64 = |m3|::clamp01(g5 * (g5 * 0.28 + 0.82)) * lerp(1.0, gm, 0.25) * brightness;
+                    let ob: f64 = |m3|::clamp01(b5 * (b5 * 0.28 + 0.82)) * lerp(1.0, bm, 0.25) * brightness;
+                    |m3|::vec3(|m3|::clamp01(or), |m3|::clamp01(og), |m3|::clamp01(ob))
                 },
                 _ -> |m3|::vec3(|m3|::clamp01(r5 * rm * brightness), |m3|::clamp01(g5 * gm * brightness), |m3|::clamp01(b5 * bm * brightness))
             }
@@ -497,114 +463,132 @@ machine sample_screen_profile(
     col
 }
 
+machine pow_spec(
+    x: f64,
+    p: f64
+) -> f64 {
+    let x2: f64 = x * x;
+    let x4: f64 = x2 * x2;
+    let x8: f64 = x4 * x4;
+    let x16: f64 = x8 * x8;
+    let x32: f64 = x16 * x16;
+    let x64: f64 = x32 * x32;
+    transition {
+        p >= 128.0 -> x64 * x64,
+        p >= 64.0 -> x64,
+        p >= 32.0 -> x32,
+        _ -> x16
+    }
+}
+
+machine eval_ggx_light(
+    n: |m3|::Vec3,
+    view: |m3|::Vec3,
+    l: |m3|::Vec3,
+    base_rgb: |m3|::Vec3,
+    f0: |m3|::Vec3,
+    lp: [f64; 3],
+    lc: |m3|::Vec3
+) -> |m3|::Vec3 {
+    let ndl: f64 = |m3|::max_f64(0.0, |m3|::dot(n, l));
+    let res: |m3|::Vec3 = match ndl <= 0.0001 {
+        true -> |m3|::vec3(0.0, 0.0, 0.0),
+        false -> {
+            let h: |m3|::Vec3 = |m3|::normalize(|m3|::add(l, view));
+            let ndh: f64 = |m3|::max_f64(0.0, |m3|::dot(n, h));
+            let om: f64 = 1.0 - |m3|::max_f64(0.0, |m3|::dot(h, view));
+            let om5: f64 = om * om * om * om * om;
+            let denom: f64 = ndh * ndh * (lp[0] - 1.0) + 1.0;
+            let st: f64 = (lp[0] / (PI_F64 * denom * denom + 0.0001)) * (0.25 / (lp[2] * ndl + 0.14));
+            |m3|::vec3(
+                (lp[1] * base_rgb.x + (f0.x + (1.0 - f0.x) * om5) * st) * lc.x * ndl,
+                (lp[1] * base_rgb.y + (f0.y + (1.0 - f0.y) * om5) * st) * lc.y * ndl,
+                (lp[1] * base_rgb.z + (f0.z + (1.0 - f0.z) * om5) * st) * lc.z * ndl
+            )
+        }
+    };
+    res
+}
+
 // GGX PBR studio shading matching Metal, WebGPU, and WebGL 2 shaders.
 machine shade_pbr(
     s: @|ms|::MeshScene,
     screen_u16: @[u16],
     pcb_rgba: @[u8],
-    pcb_w: u32,
-    pcb_h: u32,
-    eye: |m3|::Vec3,
+    rc: @RastCtx,
     wp: |m3|::Vec3,
     wn_in: |m3|::Vec3,
-    u: f64,
-    v: f64,
     base_rgb_in: |m3|::Vec3,
-    vert_alpha: f64,
-    vert_ao: f64,
-    is_opaque: bool8,
-    part_id: u32,
-    mat_flags: u32,
-    state_flags: u32
+    uv_a_ao: [f64; 4]
 ) -> |m3|::Vec3 {
-    let view: |m3|::Vec3 = |m3|::normalize(|m3|::sub(eye, wp));
+    let view: |m3|::Vec3 = |m3|::normalize(|m3|::sub(rc.eye, wp));
     let n0: |m3|::Vec3 = |m3|::normalize(wn_in);
     let n: |m3|::Vec3 = match |m3|::dot(n0, view) < 0.0 {
         true -> |m3|::vec3(0.0 - n0.x, 0.0 - n0.y, 0.0 - n0.z),
         false -> n0
     };
-    let is_abs: bool8 = (mat_flags & |prim|::MAT_ABS_PLASTIC) != 0u32;
-    let is_brushed: bool8 = (mat_flags & |prim|::MAT_BRUSHED_METAL) != 0u32;
-    let is_pcb_tex: bool8 = (mat_flags & |prim|::MAT_PCB_TEXTURED) != 0u32 && s.has_pcb_texture && pcb_w > 0u32 && pcb_h > 0u32;
-    let is_gold: bool8 = (mat_flags & |prim|::MAT_GOLD_ENIG) != 0u32;
-    let is_copper: bool8 = (mat_flags & |prim|::MAT_COPPER) != 0u32;
-    let is_metal: bool8 = (mat_flags & (|prim|::MAT_METAL | |prim|::MAT_COPPER | |prim|::MAT_GOLD_ENIG | |prim|::MAT_BRUSHED_METAL)) != 0u32;
-    let is_plain_metal: bool8 = (mat_flags & |prim|::MAT_METAL) != 0u32 && !is_brushed && !is_gold && !is_copper;
-    let is_glass: bool8 = (mat_flags & (|prim|::MAT_GLASS | |prim|::MAT_GLACIER_SHELL)) != 0u32;
-    let is_rubber: bool8 = (mat_flags & |prim|::MAT_RUBBER) != 0u32;
-    let is_pcb: bool8 = (mat_flags & |prim|::MAT_PCB_MASK) != 0u32 || is_pcb_tex;
-    let is_ic: bool8 = (mat_flags & |prim|::MAT_EPOXY_IC) != 0u32;
-    let is_wood: bool8 = (mat_flags & |prim|::MAT_WOOD_SATIN) != 0u32 && !is_metal && !is_glass && !is_abs && !is_pcb && !is_ic && !is_rubber;
-    let pcb_sample: TexSample = match is_pcb_tex {
-        true -> sample_rgba_nearest(pcb_rgba, pcb_w, pcb_h, u, v),
-        false -> TexSample { r: base_rgb_in.x, g: base_rgb_in.y, b: base_rgb_in.z, a: 1.0 }
+    let mf: u32 = rc.meta[1];
+    let is_abs: bool8 = (mf & |prim|::MAT_ABS_PLASTIC) != 0u32;
+    let is_brushed: bool8 = (mf & |prim|::MAT_BRUSHED_METAL) != 0u32;
+    let is_pcb_tex: bool8 = (mf & |prim|::MAT_PCB_TEXTURED) != 0u32 && s.has_pcb_texture && rc.pcb_w > 0u32 && rc.pcb_h > 0u32;
+    let is_gold: bool8 = (mf & |prim|::MAT_GOLD_ENIG) != 0u32;
+    let is_copper: bool8 = (mf & |prim|::MAT_COPPER) != 0u32;
+    let is_metal: bool8 = (mf & (|prim|::MAT_METAL | |prim|::MAT_COPPER | |prim|::MAT_GOLD_ENIG | |prim|::MAT_BRUSHED_METAL)) != 0u32;
+    let is_plain_metal: bool8 = (mf & |prim|::MAT_METAL) != 0u32 && !is_brushed && !is_gold && !is_copper;
+    let is_glass: bool8 = (mf & (|prim|::MAT_GLASS | |prim|::MAT_GLACIER_SHELL)) != 0u32;
+    let is_rubber: bool8 = (mf & |prim|::MAT_RUBBER) != 0u32;
+    let is_pcb: bool8 = (mf & |prim|::MAT_PCB_MASK) != 0u32 || is_pcb_tex;
+    let is_ic: bool8 = (mf & |prim|::MAT_EPOXY_IC) != 0u32;
+    let is_wood: bool8 = (mf & |prim|::MAT_WOOD_SATIN) != 0u32 && !is_metal && !is_glass && !is_abs && !is_pcb && !is_ic && !is_rubber;
+    let pcb_sample: [f64; 4] = match is_pcb_tex {
+        true -> sample_rgba_nearest(pcb_rgba, rc.pcb_w, rc.pcb_h, uv_a_ao[0], uv_a_ao[1]),
+        false -> [base_rgb_in.x, base_rgb_in.y, base_rgb_in.z, 1.0]
     };
-    let abs_g1: f64 = match is_abs && !is_pcb_tex {
-        true -> |math|::sin(wp.x * 58.0 + wp.z * 37.0) * |math|::cos(wp.y * 61.0 - wp.z * 43.0),
-        false -> 0.0
-    };
-    let abs_g2: f64 = match is_abs && !is_pcb_tex {
-        true -> |math|::sin(wp.x * 131.0 - wp.y * 97.0 + wp.z * 83.0),
-        false -> 0.0
-    };
+    let abs_g1: f64 = sel_f(is_abs && !is_pcb_tex, |math|::sin(wp.x * 58.0 + wp.z * 37.0) * |math|::cos(wp.y * 61.0 - wp.z * 43.0), 0.0);
+    let abs_g2: f64 = sel_f(is_abs && !is_pcb_tex, |math|::sin(wp.x * 131.0 - wp.y * 97.0 + wp.z * 83.0), 0.0);
     let abs_grain: f64 = abs_g1 * 0.65 + abs_g2 * 0.35;
     let brush_sig: f64 = match is_brushed && !is_pcb_tex {
-        true -> {
-            let b1: f64 = |math|::sin(wp.y * 44.0 + wp.z * 9.0 + |math|::sin(wp.x * 3.5) * 0.6);
-            let b2: f64 = |math|::sin(wp.z * 78.0 + wp.y * 19.0 - wp.x * 2.2);
-            let b3: f64 = |math|::cos(wp.x * 52.0 + wp.y * 112.0 + wp.z * 31.0);
-            b1 * 0.50 + b2 * 0.32 + b3 * 0.18
-        },
+        true ->
+            |math|::sin(wp.y * 44.0 + wp.z * 9.0 + |math|::sin(wp.x * 3.5) * 0.6) * 0.50 + |math|::sin(wp.z * 78.0 + wp.y * 19.0 - wp.x * 2.2) * 0.32 + |math|::cos(wp.x * 52.0 + wp.y * 112.0 + wp.z * 31.0) * 0.18,
         false -> 0.0
     };
-    let metal_sig: f64 = match is_plain_metal && !is_pcb_tex {
-        true -> |math|::sin(wp.x * 38.0 + wp.z * 62.0) * 0.55 + |math|::sin(wp.y * 46.0 - wp.z * 24.0) * 0.45,
-        false -> 0.0
-    };
+    let metal_sig: f64 = sel_f(
+        is_plain_metal && !is_pcb_tex,
+        |math|::sin(wp.x * 38.0 + wp.z * 62.0) * 0.55 + |math|::sin(wp.y * 46.0 - wp.z * 24.0) * 0.45,
+        0.0
+    );
     let wood_grain: f64 = match is_wood && !is_pcb_tex {
         true -> {
-            let w_flow: f64 = |math|::sin(wp.x * 0.48 + wp.z * 0.36) * 0.85 + |math|::cos(wp.y * 0.42 - wp.x * 0.22) * 0.45;
-            let w_ring: f64 = wp.y * 1.85 + wp.z * 1.35 + w_flow;
-            let wf1: f64 = |math|::sin(w_ring);
-            let wf2: f64 = |math|::sin(w_ring * 2.15 + 0.7 + |math|::sin(wp.x * 0.72) * 0.65);
-            let wf3: f64 = |math|::sin(wp.x * 0.95 + wp.y * 3.40 - wp.z * 0.85);
-            let gr: f64 = wf1 * 0.58 + wf2 * 0.28 + wf3 * 0.14;
+            let wr: f64 = wp.y * 1.85 + wp.z * 1.35 + |math|::sin(wp.x * 0.48 + wp.z * 0.36) * 0.85 + |math|::cos(wp.y * 0.42 - wp.x * 0.22) * 0.45;
+            let gr: f64 = |math|::sin(wr) * 0.58 + |math|::sin(wr * 2.15 + 0.7 + |math|::sin(wp.x * 0.72) * 0.65) * 0.28 + |math|::sin(wp.x * 0.95 + wp.y * 3.40 - wp.z * 0.85) * 0.14;
             gr * (0.72 + 0.28 * |m3|::abs_f64(gr))
         },
         false -> 0.0
     };
     let base_rgb: |m3|::Vec3 = match {
-        is_pcb_tex -> |m3|::vec3(pcb_sample.r, pcb_sample.g, pcb_sample.b),
-        is_brushed -> {
-            let bmod: f64 = 1.0 + brush_sig * 0.042;
-            |m3|::vec3(|m3|::clamp01(base_rgb_in.x * bmod), |m3|::clamp01(base_rgb_in.y * bmod), |m3|::clamp01(base_rgb_in.z * bmod))
-        },
-        is_plain_metal -> {
-            let mmod: f64 = 1.0 + metal_sig * 0.020;
-            |m3|::vec3(|m3|::clamp01(base_rgb_in.x * mmod), |m3|::clamp01(base_rgb_in.y * mmod), |m3|::clamp01(base_rgb_in.z * mmod))
-        },
-        is_abs -> {
-            let amod: f64 = 1.0 + abs_grain * 0.024;
-            |m3|::vec3(|m3|::clamp01(base_rgb_in.x * amod), |m3|::clamp01(base_rgb_in.y * amod), |m3|::clamp01(base_rgb_in.z * amod))
-        },
+        is_pcb_tex -> |m3|::vec3(pcb_sample[0], pcb_sample[1], pcb_sample[2]),
         is_wood ->
             |m3|::vec3(
                 |m3|::clamp01(base_rgb_in.x * (1.0 + wood_grain * 0.085)),
                 |m3|::clamp01(base_rgb_in.y * (1.0 + wood_grain * 0.072)),
                 |m3|::clamp01(base_rgb_in.z * (1.0 + wood_grain * 0.052))
             ),
-        _ -> base_rgb_in
+        _ -> {
+            let smod: f64 = match {
+                is_brushed -> 1.0 + brush_sig * 0.042,
+                is_plain_metal -> 1.0 + metal_sig * 0.020,
+                is_abs -> 1.0 + abs_grain * 0.018,
+                _ -> 1.0
+            };
+            |m3|::vec3(|m3|::clamp01(base_rgb_in.x * smod), |m3|::clamp01(base_rgb_in.y * smod), |m3|::clamp01(base_rgb_in.z * smod))
+        }
     };
-    let is_screen: bool8 = (mat_flags & |prim|::MAT_SCREEN) != 0u32;
-    let is_emissive: bool8 = (mat_flags & |prim|::MAT_EMISSIVE) != 0u32 || (state_flags & |mp|::PART_STATE_EMISSIVE) != 0u32;
-
-    let pcb_met: f64 = match is_pcb_tex {
-        true -> |math|::clamp_f64((1.0 - pcb_sample.a) * 3.2, 0.0, 0.95),
-        false -> 0.0
-    };
+    let is_screen: bool8 = (mf & |prim|::MAT_SCREEN) != 0u32;
+    let is_emissive: bool8 = (mf & |prim|::MAT_EMISSIVE) != 0u32 || (rc.meta[2] & |mp|::PART_STATE_EMISSIVE) != 0u32;
+    let pcb_met: f64 = sel_f(is_pcb_tex, |math|::clamp_f64((1.0 - pcb_sample[3]) * 3.2, 0.0, 0.95), 0.0);
     let n_eff: |m3|::Vec3 = match {
         is_brushed && !is_pcb_tex -> |m3|::normalize(|m3|::vec3(n.x + brush_sig * 0.014, n.y + brush_sig * 0.022, n.z - brush_sig * 0.010)),
-        is_abs && !is_pcb_tex -> |m3|::normalize(|m3|::vec3(n.x + abs_g1 * 0.018, n.y + abs_g2 * 0.018, n.z + (abs_g1 - abs_g2) * 0.010)),
+        is_abs && !is_pcb_tex -> |m3|::normalize(|m3|::vec3(n.x + abs_g1 * 0.012, n.y + abs_g2 * 0.012, n.z + (abs_g1 - abs_g2) * 0.007)),
         _ -> n
     };
     let rough: f64 = match {
@@ -614,7 +598,7 @@ machine shade_pbr(
         is_brushed -> |math|::clamp_f64(0.24 + brush_sig * 0.055, 0.16, 0.33),
         is_plain_metal -> |math|::clamp_f64(0.22 + metal_sig * 0.032, 0.16, 0.28),
         is_metal -> 0.22,
-        is_abs -> |math|::clamp_f64(0.35 + abs_grain * 0.055, 0.27, 0.45),
+        is_abs -> |math|::clamp_f64(0.31 + abs_grain * 0.040, 0.27, 0.36),
         is_pcb -> 0.36,
         is_wood -> |math|::clamp_f64(0.40 - wood_grain * 0.045, 0.34, 0.47),
         is_ic -> 0.54,
@@ -629,212 +613,113 @@ machine shade_pbr(
         _ -> 0.0
     };
     let key_l: |m3|::Vec3 = |m3|::normalize(|m3|::vec3(0.45, 0.72, 0.53));
-    let fill_l: |m3|::Vec3 = |m3|::normalize(|m3|::vec3(-0.70, 0.40, 0.59));
-    let rim_l: |m3|::Vec3 = |m3|::normalize(|m3|::vec3(0.62, 0.45, -0.64));
+    let fill_l: |m3|::Vec3 = |m3|::normalize(|m3|::vec3(-0.72, 0.42, 0.56));
+    let rim_l: |m3|::Vec3 = |m3|::normalize(|m3|::vec3(-0.38, 0.64, -0.66));
     let ndv: f64 = |m3|::max_f64(0.001, |m3|::dot(n_eff, view));
-    let alpha_ao: f64 = match is_opaque {
-        true -> |m3|::max_f64(0.28, |m3|::min_f64(1.0, vert_alpha)),
-        false -> 1.0
-    };
-    let crevice_ao: f64 = |math|::clamp_f64(vert_ao, 0.06, 1.0);
-    let ao: f64 = alpha_ao * crevice_ao;
-
+    let ao: f64 = sel_f(!rc.translucent, |m3|::max_f64(0.28, |m3|::min_f64(1.0, uv_a_ao[2])), 1.0) * |math|::clamp_f64(uv_a_ao[3], 0.06, 1.0);
+    let spec_ao: f64 = |math|::clamp_f64(ao * (0.22 + 0.78 * ao), 0.04, 1.0);
     let res: |m3|::Vec3 = match {
         is_screen -> {
-            let ndl_k: f64 = |m3|::max_f64(0.0, |m3|::dot(n, key_l));
-            let lcd: |m3|::Vec3 = sample_screen_profile(
-                screen_u16,
-                s.screen_w,
-                s.screen_h,
-                u,
-                v,
-                f64_of(s.screen_brightness),
-                f64_of(s.screen_subpixel),
-                s.screen_powered,
-                s.display_profile,
-                ndl_k
-            );
+            let lcd: |m3|::Vec3 = sample_screen_profile(screen_u16, s, uv_a_ao[0], uv_a_ao[1], |m3|::max_f64(0.0, |m3|::dot(n, key_l)));
             let h_key: |m3|::Vec3 = |m3|::normalize(|m3|::add(key_l, view));
             let omv_s: f64 = 1.0 - ndv;
-            let omv_s2: f64 = omv_s * omv_s;
-            let omv_s4: f64 = omv_s2 * omv_s2;
+            let omv_s4: f64 = (omv_s * omv_s) * (omv_s * omv_s);
             match s.display_profile == |mp|::DISPLAY_OLED {
                 true -> {
-                    let ar_spec: f64 = pow_spec(|m3|::max_f64(0.0, |m3|::dot(n, h_key)), 128.0) * 0.11;
-                    let refl_ys: f64 = 2.0 * ndv * n.y - view.y;
-                    let glaze_env: f64 = 0.35 + 0.65 * |m3|::max_f64(0.0, refl_ys);
-                    let ar_fres: f64 = omv_s4 * (0.045 + 0.075 * glaze_env);
+                    let ar_s: f64 = pow_spec(|m3|::max_f64(0.0, |m3|::dot(n, h_key)), 128.0) * 0.11;
+                    let ar_f: f64 = omv_s4 * (0.045 + 0.075 * (0.35 + 0.65 * |m3|::max_f64(0.0, 2.0 * ndv * n.y - view.y)));
                     |m3|::vec3(
-                        |m3|::clamp01(lcd.x + 0.90 * ar_spec + 0.76 * ar_fres),
-                        |m3|::clamp01(lcd.y + 0.95 * ar_spec + 0.84 * ar_fres),
-                        |m3|::clamp01(lcd.z + 1.02 * ar_spec + 0.96 * ar_fres)
+                        |m3|::clamp01(lcd.x + 0.90 * ar_s + 0.76 * ar_f),
+                        |m3|::clamp01(lcd.y + 0.95 * ar_s + 0.84 * ar_f),
+                        |m3|::clamp01(lcd.z + 1.02 * ar_s + 0.96 * ar_f)
                     )
                 },
                 false -> {
-                    let spec: f64 = pow_spec(|m3|::max_f64(0.0, |m3|::dot(n, h_key)), 128.0) * 0.16;
-                    let fres_s: f64 = omv_s4 * omv_s * 0.06;
-                    |m3|::vec3(|m3|::clamp01(lcd.x + spec + fres_s), |m3|::clamp01(lcd.y + spec + fres_s), |m3|::clamp01(lcd.z + spec + fres_s))
+                    let gl: f64 = pow_spec(|m3|::max_f64(0.0, |m3|::dot(n, h_key)), 128.0) * 0.16 + omv_s4 * omv_s * 0.06;
+                    |m3|::vec3(|m3|::clamp01(lcd.x + gl), |m3|::clamp01(lcd.y + gl), |m3|::clamp01(lcd.z + gl))
                 }
             }
         },
-        is_emissive -> {
-            |m3|::vec3(|m3|::clamp01(base_rgb.x * 1.45 + 0.14), |m3|::clamp01(base_rgb.y * 1.45 + 0.14), |m3|::clamp01(base_rgb.z * 1.45 + 0.14))
-        },
+        is_emissive -> |m3|::vec3(|m3|::clamp01(base_rgb.x * 1.45 + 0.14), |m3|::clamp01(base_rgb.y * 1.45 + 0.14), |m3|::clamp01(base_rgb.z * 1.45 + 0.14)),
         _ -> {
-            let f0_r: f64 = lerp(0.04, base_rgb.x, metallic);
-            let f0_g: f64 = lerp(0.04, base_rgb.y, metallic);
-            let f0_b: f64 = lerp(0.04, base_rgb.z, metallic);
-            let alpha2: f64 = rough * rough * rough * rough;
-            let k_diff: f64 = (1.0 - metallic) / PI_F64;
-
-            let c_key: |m3|::Vec3 = eval_light(n_eff, view, key_l, base_rgb, f0_r, f0_g, f0_b, alpha2, k_diff, ndv, 2.58, 2.50, 2.38);
-            let c_fill: |m3|::Vec3 = eval_light(n_eff, view, fill_l, base_rgb, f0_r, f0_g, f0_b, alpha2, k_diff, ndv, 0.86, 0.96, 1.12);
-            let c_rim: |m3|::Vec3 = eval_light(n_eff, view, rim_l, base_rgb, f0_r, f0_g, f0_b, alpha2, k_diff, ndv, 0.94, 0.86, 0.78);
-
-            let key_ao: f64 = lerp(0.62, 1.0, ao);
+            let f0: |m3|::Vec3 = |m3|::vec3(lerp(0.04, base_rgb.x, metallic), lerp(0.04, base_rgb.y, metallic), lerp(0.04, base_rgb.z, metallic));
+            let lp: [f64; 3] = [rough * rough * rough * rough, (1.0 - metallic) / PI_F64, ndv];
+            let c_key: |m3|::Vec3 = eval_ggx_light(n_eff, view, key_l, base_rgb, f0, lp, |m3|::vec3(2.62, 2.54, 2.40));
+            let c_fill: |m3|::Vec3 = eval_ggx_light(n_eff, view, fill_l, base_rgb, f0, lp, |m3|::vec3(0.88, 0.99, 1.16));
+            let c_rim: |m3|::Vec3 = eval_ggx_light(n_eff, view, rim_l, base_rgb, f0, lp, |m3|::vec3(1.32, 1.38, 1.50));
+            let key_ao: f64 = lerp(0.36, 1.0, ao);
+            let h_key: |m3|::Vec3 = |m3|::normalize(|m3|::add(key_l, view));
+            let ndh_k: f64 = |m3|::max_f64(0.0, |m3|::dot(n_eff, h_key));
             let cc_vec: |m3|::Vec3 = match {
                 is_glass -> {
-                    let h_cc: |m3|::Vec3 = |m3|::normalize(|m3|::add(key_l, view));
-                    let g_s: f64 = pow_spec(|m3|::max_f64(0.0, |m3|::dot(n_eff, h_cc)), 128.0) * 0.45;
+                    let g_s: f64 = pow_spec(ndh_k, 128.0) * 0.45;
                     |m3|::vec3(g_s, g_s, g_s)
                 },
                 is_wood -> {
-                    let h_cc: |m3|::Vec3 = |m3|::normalize(|m3|::add(key_l, view));
-                    let w_s: f64 = pow_spec(|m3|::max_f64(0.0, |m3|::dot(n_eff, h_cc)), 64.0) * 0.16 * key_ao;
+                    let w_s: f64 = pow_spec(ndh_k, 64.0) * 0.16 * spec_ao;
                     |m3|::vec3(1.04 * w_s, 0.97 * w_s, 0.88 * w_s)
                 },
                 is_brushed -> {
-                    let h_an: |m3|::Vec3 = |m3|::normalize(|m3|::add(key_l, view));
                     let ref_a: |m3|::Vec3 = match |m3|::abs_f64(n_eff.y) < 0.9 {
                         true -> |m3|::vec3(0.0, 1.0, 0.0),
                         false -> |m3|::vec3(1.0, 0.0, 0.0)
                     };
-                    let t_an: |m3|::Vec3 = |m3|::normalize(|m3|::cross(n_eff, ref_a));
-                    let tdh: f64 = |m3|::dot(t_an, h_an);
-                    let an_s: f64 = pow_spec(|m3|::max_f64(0.0, |m3|::dot(n_eff, h_an)), 16.0) * |m3|::max_f64(0.0, 1.0 - tdh * tdh) * 0.24 * key_ao;
-                    |m3|::vec3(f0_r * an_s, f0_g * an_s, f0_b * an_s)
+                    let tdh: f64 = |m3|::dot(|m3|::normalize(|m3|::cross(n_eff, ref_a)), h_key);
+                    let an_s: f64 = pow_spec(ndh_k, 16.0) * |m3|::max_f64(0.0, 1.0 - tdh * tdh) * 0.24 * spec_ao;
+                    |m3|::vec3(f0.x * an_s, f0.y * an_s, f0.z * an_s)
+                },
+                is_abs -> {
+                    let om_a: f64 = 1.0 - |m3|::max_f64(0.0, |m3|::dot(h_key, view));
+                    let f_ab: f64 = 0.04 + 0.96 * (om_a * om_a) * (om_a * om_a) * om_a;
+                    let sat_k: f64 = (pow_spec(ndh_k, 64.0) * 0.46 + pow_spec(ndh_k, 16.0) * 0.08) * (0.40 + 2.20 * f_ab) * |m3|::max_f64(
+                        0.0,
+                        |m3|::dot(n_eff, key_l)
+                    ) * spec_ao;
+                    let h_rm: |m3|::Vec3 = |m3|::normalize(|m3|::add(rim_l, view));
+                    let sat_r: f64 = pow_spec(|m3|::max_f64(0.0, |m3|::dot(n_eff, h_rm)), 32.0) * 0.24 * |m3|::max_f64(0.0, |m3|::dot(n_eff, rim_l)) * spec_ao;
+                    |m3|::vec3(1.02 * sat_k + 0.92 * sat_r, 1.00 * sat_k + 0.96 * sat_r, 0.97 * sat_k + 1.05 * sat_r)
                 },
                 _ -> |m3|::vec3(0.0, 0.0, 0.0)
             };
-
             let hemi: f64 = 0.5 + 0.5 * n_eff.y;
             let bounce: f64 = |m3|::max_f64(0.0, 0.0 - n_eff.y);
-            let refl_y: f64 = 2.0 * ndv * n_eff.y - view.y;
-            let sb_up: f64 = |m3|::max_f64(0.0, refl_y);
-            let sb2: f64 = sb_up * sb_up;
-            let sb4: f64 = sb2 * sb2;
-            let sb8: f64 = sb4 * sb4;
-            let sb_lobe: f64 = lerp(sb8, sb4, rough) * (0.28 - 0.18 * rough);
+            let sb2: f64 = |m3|::max_f64(0.0, 2.0 * ndv * n_eff.y - view.y);
+            let sb4: f64 = (sb2 * sb2) * (sb2 * sb2);
+            let sb_lobe: f64 = lerp(sb4 * sb4, sb4, rough) * (0.28 - 0.18 * rough);
             let omv: f64 = 1.0 - ndv;
             let omv2: f64 = omv * omv;
-            let omv3: f64 = omv2 * omv;
             let omv4: f64 = omv2 * omv2;
             let omv5: f64 = omv4 * omv;
-            let fv_r: f64 = f0_r + (1.0 - f0_r) * omv5;
-            let fv_g: f64 = f0_g + (1.0 - f0_g) * omv5;
-            let fv_b: f64 = f0_b + (1.0 - f0_b) * omv5;
             let spec_mod: f64 = match {
                 is_brushed -> 1.0 + brush_sig * 0.12,
                 is_plain_metal -> 1.0 + metal_sig * 0.06,
                 _ -> 1.0
             };
-            let es0_r: f64 = fv_r * (0.34 * (0.35 + 0.65 * hemi) + sb_lobe) * spec_mod;
-            let es0_g: f64 = fv_g * (0.40 * (0.35 + 0.65 * hemi) + sb_lobe) * spec_mod;
-            let es0_b: f64 = fv_b * (0.50 * (0.35 + 0.65 * hemi) + 1.02 * sb_lobe) * spec_mod;
-            let graz: f64 = omv3 * (0.55 + 0.45 * hemi) * (1.0 - 0.45 * rough);
+            let graz: f64 = omv2 * omv * (0.55 + 0.45 * hemi) * (1.0 - 0.45 * rough);
             let sheen_v: |m3|::Vec3 = match {
-                is_metal -> |m3|::vec3(f0_r * graz * 0.28, f0_g * graz * 0.28, f0_b * graz * 0.28),
-                is_abs -> |m3|::vec3(0.78 * graz * 0.16, 0.86 * graz * 0.16, 0.98 * graz * 0.16),
-                is_wood -> {
-                    let sh_w: f64 = omv4 * (0.09 + 0.06 * hemi);
-                    |m3|::vec3(0.96 * sh_w, 0.88 * sh_w, 0.76 * sh_w)
-                },
+                is_metal -> |m3|::vec3(f0.x * graz * 0.28, f0.y * graz * 0.28, f0.z * graz * 0.28),
+                is_abs -> |m3|::vec3(0.84 * graz * 0.24, 0.90 * graz * 0.24, 1.00 * graz * 0.24),
+                is_wood -> |m3|::vec3(0.96 * omv4 * (0.09 + 0.06 * hemi), 0.88 * omv4 * (0.09 + 0.06 * hemi), 0.76 * omv4 * (0.09 + 0.06 * hemi)),
                 _ -> |m3|::vec3(0.72 * graz * 0.08, 0.80 * graz * 0.08, 0.94 * graz * 0.08)
             };
-            let es_r: f64 = es0_r + sheen_v.x;
-            let es_g: f64 = es0_g + sheen_v.y;
-            let es_b: f64 = es0_b + sheen_v.z;
-            let amb_r: f64 = ((lerp(0.14, 0.34, hemi) + 0.17 * bounce) * base_rgb.x * (1.0 - 0.55 * metallic) + es_r) * ao;
-            let amb_g: f64 = ((lerp(0.16, 0.39, hemi) + 0.18 * bounce) * base_rgb.y * (1.0 - 0.55 * metallic) + es_g) * ao;
-            let amb_b: f64 = ((lerp(0.21, 0.48, hemi) + 0.21 * bounce) * base_rgb.z * (1.0 - 0.55 * metallic) + es_b) * ao;
-
-            let r_lin: f64 = amb_r + c_key.x * key_ao + (c_fill.x + c_rim.x) * ao + cc_vec.x;
-            let g_lin: f64 = amb_g + c_key.y * key_ao + (c_fill.y + c_rim.y) * ao + cc_vec.y;
-            let b_lin: f64 = amb_b + c_key.z * key_ao + (c_fill.z + c_rim.z) * ao + cc_vec.z;
-            let r_tm: f64 = aces_ch(r_lin);
-            let g_tm: f64 = aces_ch(g_lin);
-            let b_tm: f64 = aces_ch(b_lin);
-            let sel: bool8 = (part_id != 0u32 && part_id == s.selected_part) || (state_flags & |mp|::PART_STATE_HIGHLIGHT) != 0u32;
-            let hov: bool8 = part_id != 0u32 && part_id == s.hover_part;
-            let rim_f: f64 = omv * omv;
+            let hm: f64 = 0.35 + 0.65 * hemi;
+            let es_r: f64 = ((f0.x + (1.0 - f0.x) * omv5) * (0.34 * hm + 1.02 * sb_lobe) * spec_mod + sheen_v.x) * spec_ao;
+            let es_g: f64 = ((f0.y + (1.0 - f0.y) * omv5) * (0.40 * hm + 1.01 * sb_lobe) * spec_mod + sheen_v.y) * spec_ao;
+            let es_b: f64 = ((f0.z + (1.0 - f0.z) * omv5) * (0.50 * hm + sb_lobe) * spec_mod + sheen_v.z) * spec_ao;
+            let dm: f64 = (1.0 - 0.55 * metallic) * ao;
+            let r_tm: f64 = aces_ch((lerp(0.14, 0.34, hemi) + 0.17 * bounce) * base_rgb.x * dm + es_r + c_key.x * key_ao + (c_fill.x + c_rim.x) * ao + cc_vec.x);
+            let g_tm: f64 = aces_ch((lerp(0.16, 0.39, hemi) + 0.18 * bounce) * base_rgb.y * dm + es_g + c_key.y * key_ao + (c_fill.y + c_rim.y) * ao + cc_vec.y);
+            let b_tm: f64 = aces_ch((lerp(0.21, 0.48, hemi) + 0.21 * bounce) * base_rgb.z * dm + es_b + c_key.z * key_ao + (c_fill.z + c_rim.z) * ao + cc_vec.z);
+            let sel: bool8 = (rc.meta[0] != 0u32 && rc.meta[0] == s.selected_part) || (rc.meta[2] & |mp|::PART_STATE_HIGHLIGHT) != 0u32;
+            let hov: bool8 = rc.meta[0] != 0u32 && rc.meta[0] == s.hover_part;
             match {
-                sel ->
-                    |m3|::vec3(|m3|::clamp01(r_tm + 0.38 * rim_f + 0.08), |m3|::clamp01(g_tm + 0.25 * rim_f + 0.05), |m3|::clamp01(b_tm + 0.06 * rim_f + 0.01)),
-                hov ->
-                    |m3|::vec3(|m3|::clamp01(r_tm + 0.14 * rim_f + 0.03), |m3|::clamp01(g_tm + 0.22 * rim_f + 0.05), |m3|::clamp01(b_tm + 0.30 * rim_f + 0.07)),
+                sel -> |m3|::vec3(|m3|::clamp01(r_tm + 0.38 * omv2 + 0.08), |m3|::clamp01(g_tm + 0.25 * omv2 + 0.05), |m3|::clamp01(b_tm + 0.06 * omv2 + 0.01)),
+                hov -> |m3|::vec3(|m3|::clamp01(r_tm + 0.14 * omv2 + 0.03), |m3|::clamp01(g_tm + 0.22 * omv2 + 0.05), |m3|::clamp01(b_tm + 0.30 * omv2 + 0.07)),
                 _ -> |m3|::vec3(r_tm, g_tm, b_tm)
             }
         }
     };
     res
-
-    machine pow_spec(
-        x: f64,
-        p: f64
-    ) -> f64 {
-        let x2: f64 = x * x;
-        let x4: f64 = x2 * x2;
-        let x8: f64 = x4 * x4;
-        let x16: f64 = x8 * x8;
-        let x32: f64 = x16 * x16;
-        let x64: f64 = x32 * x32;
-        transition {
-            p >= 128.0 -> x64 * x64,
-            p >= 64.0 -> x64,
-            _ -> x16
-        }
-    }
-
-    machine eval_light(
-        n: |m3|::Vec3,
-        view: |m3|::Vec3,
-        l: |m3|::Vec3,
-        base_rgb: |m3|::Vec3,
-        f0_r: f64,
-        f0_g: f64,
-        f0_b: f64,
-        alpha2: f64,
-        k_diff: f64,
-        ndv: f64,
-        lr: f64,
-        lg: f64,
-        lb: f64
-    ) -> |m3|::Vec3 {
-        let ndl: f64 = |m3|::max_f64(0.0, |m3|::dot(n, l));
-        let res: |m3|::Vec3 = match ndl <= 0.0001 {
-            true -> |m3|::vec3(0.0, 0.0, 0.0),
-            false -> {
-                let h: |m3|::Vec3 = |m3|::normalize(|m3|::add(l, view));
-                let ndh: f64 = |m3|::max_f64(0.0, |m3|::dot(n, h));
-                let hdv: f64 = |m3|::max_f64(0.0, |m3|::dot(h, view));
-                let denom: f64 = ndh * ndh * (alpha2 - 1.0) + 1.0;
-                let ndf: f64 = alpha2 / (PI_F64 * denom * denom + 0.0001);
-                let om: f64 = 1.0 - hdv;
-                let om5: f64 = om * om * om * om * om;
-                let fr: f64 = f0_r + (1.0 - f0_r) * om5;
-                let fg: f64 = f0_g + (1.0 - f0_g) * om5;
-                let fb: f64 = f0_b + (1.0 - f0_b) * om5;
-                let vis: f64 = 0.25 / (ndv * ndl + 0.14);
-                let s_term: f64 = ndf * vis;
-                |m3|::vec3(
-                    (k_diff * base_rgb.x + fr * s_term) * lr * ndl,
-                    (k_diff * base_rgb.y + fg * s_term) * lg * ndl,
-                    (k_diff * base_rgb.z + fb * s_term) * lb * ndl
-                )
-            }
-        };
-        res
-    }
 }
 
 machine project_vert(
@@ -857,23 +742,15 @@ machine project_vert(
         true -> 1.0 / cw,
         false -> 1.0
     };
-    let ndc_x: f64 = cx * inv_w;
-    let ndc_y: f64 = cy * inv_w;
-    let ndc_z: f64 = cz * inv_w;
     ClipVert {
-        sx: (ndc_x * 0.5 + 0.5) * wf,
-        sy: (0.5 - ndc_y * 0.5) * hf,
-        sz: ndc_z,
+        sx: (cx * inv_w * 0.5 + 0.5) * wf,
+        sy: (0.5 - cy * inv_w * 0.5) * hf,
+        sz: cz * inv_w,
         inv_w: inv_w,
         wp: xv.p,
         wn: xv.n,
-        u: xv.u,
-        v: xv.v,
-        r: xv.r,
-        g: xv.g,
-        b: xv.b,
-        a: xv.a,
-        ao: xv.ao
+        rgb: |m3|::vec3(xv.r, xv.g, xv.b),
+        uv_a_ao: [xv.u, xv.v, xv.a, xv.ao]
     }
 }
 
@@ -892,91 +769,43 @@ machine rasterize_tri(
     s: @|ms|::MeshScene,
     screen_u16: @[u16],
     pcb_rgba: @[u8],
-    pcb_w: u32,
-    pcb_h: u32,
-    eye: |m3|::Vec3,
+    d: @DrawCtx,
+    translucent: bool8,
     c0: @ClipVert,
     c1: @ClipVert,
     c2: @ClipVert,
-    part_id: u32,
-    mat_flags: u32,
-    state_flags: u32,
-    translucent: bool8,
-    width: u32,
-    height: u32,
+    meta: [u32; 3],
     out_rgba: @mutable [u8],
     depth_buf: @mutable [f32]
 ) {
     let area: f64 = edge_fn(c0.sx, c0.sy, c1.sx, c1.sy, c2.sx, c2.sy);
-    match |m3|::abs_f64(area) > 0.0001 && width > 0u32 && height > 0u32 {
+    match |m3|::abs_f64(area) > 0.0001 && d.width > 0u32 && d.height > 0u32 {
         false -> {},
         true -> {
-            let inv_area: f64 = 1.0 / area;
-            let min_xf: f64 = |m3|::min_f64(c0.sx, |m3|::min_f64(c1.sx, c2.sx));
-            let max_xf: f64 = |m3|::max_f64(c0.sx, |m3|::max_f64(c1.sx, c2.sx));
-            let min_yf: f64 = |m3|::min_f64(c0.sy, |m3|::min_f64(c1.sy, c2.sy));
-            let max_yf: f64 = |m3|::max_f64(c0.sy, |m3|::max_f64(c1.sy, c2.sy));
-            let max_xi: i64 = (width - 1u32) as i64;
-            let max_yi: i64 = (height - 1u32) as i64;
-            let x0i: i64 = floor_i64(min_xf);
-            let x1i: i64 = floor_i64(max_xf);
-            let y0i: i64 = floor_i64(min_yf);
-            let y1i: i64 = floor_i64(max_yf);
-            let x0: u64 = (
-                match {
-                    x0i < 0i64 -> 0i64,
-                    x0i > max_xi -> max_xi,
-                    _ -> x0i
-                }
-            ) as u64;
-            let x1: u64 = (
-                match {
-                    x1i < 0i64 -> 0i64,
-                    x1i > max_xi -> max_xi,
-                    _ -> x1i
-                }
-            ) as u64;
-            let y0: u64 = (
-                match {
-                    y0i < 0i64 -> 0i64,
-                    y0i > max_yi -> max_yi,
-                    _ -> y0i
-                }
-            ) as u64;
-            let y1: u64 = (
-                match {
-                    y1i < 0i64 -> 0i64,
-                    y1i > max_yi -> max_yi,
-                    _ -> y1i
-                }
-            ) as u64;
-            let x_end: u64 = x1 +| 1u64;
-            let y_end: u64 = y1 +| 1u64;
+            let max_xi: i64 = (d.width - 1u32) as i64;
+            let max_yi: i64 = (d.height - 1u32) as i64;
+            let x0i: i64 = floor_i64(|m3|::min_f64(c0.sx, |m3|::min_f64(c1.sx, c2.sx)));
+            let x1i: i64 = floor_i64(|m3|::max_f64(c0.sx, |m3|::max_f64(c1.sx, c2.sx)));
+            let y0i: i64 = floor_i64(|m3|::min_f64(c0.sy, |m3|::min_f64(c1.sy, c2.sy)));
+            let y1i: i64 = floor_i64(|m3|::max_f64(c0.sy, |m3|::max_f64(c1.sy, c2.sy)));
+            let x0: u64 = clamp_u64_hi(x0i, max_xi);
+            let x_end: u64 = clamp_u64_hi(x1i, max_xi) +| 1u64;
+            let y0: u64 = clamp_u64_hi(y0i, max_yi);
+            let y_end: u64 = clamp_u64_hi(y1i, max_yi) +| 1u64;
+            let rc: RastCtx = RastCtx {
+                eye: d.eye,
+                inv_area: 1.0 / area,
+                pcb_w: d.pcb_w,
+                pcb_h: d.pcb_h,
+                meta: meta,
+                translucent: translucent,
+                w: d.width as u64,
+                x0: x0,
+                x_end: x_end,
+                y_end: y_end
+            };
             match x1i >= 0i64 && y1i >= 0i64 && x0i <= max_xi && y0i <= max_yi && x0 < x_end && y0 < y_end {
-                true ->
-                    scan_rows(
-                        s,
-                        screen_u16,
-                        pcb_rgba,
-                        pcb_w,
-                        pcb_h,
-                        eye,
-                        c0,
-                        c1,
-                        c2,
-                        inv_area,
-                        part_id,
-                        mat_flags,
-                        state_flags,
-                        translucent,
-                        width as u64,
-                        x0,
-                        x_end,
-                        y0,
-                        y_end,
-                        out_rgba,
-                        depth_buf
-                    ),
+                true -> scan_rows(s, screen_u16, pcb_rgba, @rc, c0, c1, c2, y0, out_rgba, depth_buf),
                 false -> {}
             };
         }
@@ -986,79 +815,23 @@ machine rasterize_tri(
         s: @|ms|::MeshScene,
         screen_u16: @[u16],
         pcb_rgba: @[u8],
-        pcb_w: u32,
-        pcb_h: u32,
-        eye: |m3|::Vec3,
+        rc: @RastCtx,
         c0: @ClipVert,
         c1: @ClipVert,
         c2: @ClipVert,
-        inv_area: f64,
-        part_id: u32,
-        mat_flags: u32,
-        state_flags: u32,
-        translucent: bool8,
-        w: u64,
-        x0: u64,
-        x_end: u64,
         y: u64,
-        y_end: u64,
         out_rgba: @mutable [u8],
         depth_buf: @mutable [f32]
     )
-        requires x0 <= x_end && y <= y_end
-        terminates by y_end - y
+        requires rc.x0 <= rc.x_end && y <= rc.y_end
+        terminates by rc.y_end - y
     {
-        match y < y_end {
-            true ->
-                scan_cols(
-                    s,
-                    screen_u16,
-                    pcb_rgba,
-                    pcb_w,
-                    pcb_h,
-                    eye,
-                    c0,
-                    c1,
-                    c2,
-                    inv_area,
-                    part_id,
-                    mat_flags,
-                    state_flags,
-                    translucent,
-                    w,
-                    x0,
-                    x_end,
-                    y,
-                    out_rgba,
-                    depth_buf
-                ),
+        match y < rc.y_end {
+            true -> scan_cols(s, screen_u16, pcb_rgba, rc, c0, c1, c2, rc.x0, y, out_rgba, depth_buf),
             false -> {}
         };
-        transition y < y_end {
-            true ->
-                scan_rows(
-                    s,
-                    screen_u16,
-                    pcb_rgba,
-                    pcb_w,
-                    pcb_h,
-                    eye,
-                    c0,
-                    c1,
-                    c2,
-                    inv_area,
-                    part_id,
-                    mat_flags,
-                    state_flags,
-                    translucent,
-                    w,
-                    x0,
-                    x_end,
-                    y + 1u64,
-                    y_end,
-                    out_rgba,
-                    depth_buf
-                ),
+        transition y < rc.y_end {
+            true -> scan_rows(s, screen_u16, pcb_rgba, rc, c0, c1, c2, y + 1u64, out_rgba, depth_buf),
             false -> {}
         }
     }
@@ -1067,170 +840,115 @@ machine rasterize_tri(
         s: @|ms|::MeshScene,
         screen_u16: @[u16],
         pcb_rgba: @[u8],
-        pcb_w: u32,
-        pcb_h: u32,
-        eye: |m3|::Vec3,
+        rc: @RastCtx,
         c0: @ClipVert,
         c1: @ClipVert,
         c2: @ClipVert,
-        inv_area: f64,
-        part_id: u32,
-        mat_flags: u32,
-        state_flags: u32,
-        translucent: bool8,
-        w: u64,
         x: u64,
-        x_end: u64,
         y: u64,
         out_rgba: @mutable [u8],
         depth_buf: @mutable [f32]
     )
-        requires x <= x_end
-        terminates by x_end - x
+        requires x <= rc.x_end
+        terminates by rc.x_end - x
     {
-        match x < x_end {
+        match x < rc.x_end {
             true -> {
                 let px: f64 = |floats|::F64::from_u64(x) + 0.5;
                 let py: f64 = |floats|::F64::from_u64(y) + 0.5;
-                let l0: f64 = edge_fn(c1.sx, c1.sy, c2.sx, c2.sy, px, py) * inv_area;
-                let l1: f64 = edge_fn(c2.sx, c2.sy, c0.sx, c0.sy, px, py) * inv_area;
-                let l2: f64 = edge_fn(c0.sx, c0.sy, c1.sx, c1.sy, px, py) * inv_area;
-                match l0 >= -0.00001 && l1 >= -0.00001 && l2 >= -0.00001 {
+                let l0: f64 = edge_fn(c1.sx, c1.sy, c2.sx, c2.sy, px, py) * rc.inv_area;
+                let l1: f64 = edge_fn(c2.sx, c2.sy, c0.sx, c0.sy, px, py) * rc.inv_area;
+                let l2: f64 = edge_fn(c0.sx, c0.sy, c1.sx, c1.sy, px, py) * rc.inv_area;
+                let depth: f64 = l0 * c0.sz + l1 * c1.sz + l2 * c2.sz;
+                let pidx: u64 = y *| rc.w +| x;
+                let off0: u64 = pidx *| 4u64;
+                let off1: u64 = off0 +| 1u64;
+                let off2: u64 = off0 +| 2u64;
+                let off3: u64 = off0 +| 3u64;
+                match l0 >= -0.00001 && l1 >= -0.00001 && l2 >= -0.00001 && pidx < depth_buf.length && off0 < out_rgba.length && off1 < out_rgba.length
+                        && off2 < out_rgba.length && off3 < out_rgba.length && depth >= 0.0 && depth <= 1.0 && depth <= f64_of(depth_buf[pidx]) {
                     true -> {
-                        let depth: f64 = l0 * c0.sz + l1 * c1.sz + l2 * c2.sz;
-                        let pidx: u64 = y *| w +| x;
-                        let off0: u64 = pidx *| 4u64;
-                        let off1: u64 = off0 +| 1u64;
-                        let off2: u64 = off0 +| 2u64;
-                        let off3: u64 = off0 +| 3u64;
-                        match pidx < depth_buf.length && off0 < out_rgba.length && off1 < out_rgba.length && off2 < out_rgba.length && off3 < out_rgba.length
-                                && depth >= 0.0 && depth <= 1.0 && depth <= f64_of(depth_buf[pidx]) {
-                            true -> {
-                                let pw0: f64 = l0 * c0.inv_w;
-                                let pw1: f64 = l1 * c1.inv_w;
-                                let pw2: f64 = l2 * c2.inv_w;
-                                let psum: f64 = pw0 + pw1 + pw2;
-                                let inv_p: f64 = match psum > 0.0000001 {
-                                    true -> 1.0 / psum,
-                                    false -> 1.0
-                                };
-                                let b0: f64 = pw0 * inv_p;
-                                let b1: f64 = pw1 * inv_p;
-                                let b2: f64 = pw2 * inv_p;
-                                let wp: |m3|::Vec3 = |m3|::vec3(
-                                    b0 * c0.wp.x + b1 * c1.wp.x + b2 * c2.wp.x,
-                                    b0 * c0.wp.y + b1 * c1.wp.y + b2 * c2.wp.y,
-                                    b0 * c0.wp.z + b1 * c1.wp.z + b2 * c2.wp.z
+                        let pw0: f64 = l0 * c0.inv_w;
+                        let pw1: f64 = l1 * c1.inv_w;
+                        let pw2: f64 = l2 * c2.inv_w;
+                        let psum: f64 = pw0 + pw1 + pw2;
+                        let inv_p: f64 = sel_f(psum > 0.0000001, 1.0 / psum, 1.0);
+                        let b0: f64 = pw0 * inv_p;
+                        let b1: f64 = pw1 * inv_p;
+                        let b2: f64 = pw2 * inv_p;
+                        let wp: |m3|::Vec3 = |m3|::vec3(
+                            b0 * c0.wp.x + b1 * c1.wp.x + b2 * c2.wp.x,
+                            b0 * c0.wp.y + b1 * c1.wp.y + b2 * c2.wp.y,
+                            b0 * c0.wp.z + b1 * c1.wp.z + b2 * c2.wp.z
+                        );
+                        match cutaway_clipped(s.cutaway, rc.meta[1], wp) {
+                            true -> {},
+                            false -> {
+                                let wn: |m3|::Vec3 = |m3|::vec3(
+                                    b0 * c0.wn.x + b1 * c1.wn.x + b2 * c2.wn.x,
+                                    b0 * c0.wn.y + b1 * c1.wn.y + b2 * c2.wn.y,
+                                    b0 * c0.wn.z + b1 * c1.wn.z + b2 * c2.wn.z
                                 );
-                                match cutaway_clipped(s.cutaway, mat_flags, wp) {
-                                    true -> {},
+                                let base_rgb: |m3|::Vec3 = |m3|::vec3(
+                                    b0 * c0.rgb.x + b1 * c1.rgb.x + b2 * c2.rgb.x,
+                                    b0 * c0.rgb.y + b1 * c1.rgb.y + b2 * c2.rgb.y,
+                                    b0 * c0.rgb.z + b1 * c1.rgb.z + b2 * c2.rgb.z
+                                );
+                                let uv_a_ao: [f64; 4] = [
+                                    b0 * c0.uv_a_ao[0] + b1 * c1.uv_a_ao[0] + b2 * c2.uv_a_ao[0],
+                                    b0 * c0.uv_a_ao[1] + b1 * c1.uv_a_ao[1] + b2 * c2.uv_a_ao[1],
+                                    b0 * c0.uv_a_ao[2] + b1 * c1.uv_a_ao[2] + b2 * c2.uv_a_ao[2],
+                                    b0 * c0.uv_a_ao[3] + b1 * c1.uv_a_ao[3] + b2 * c2.uv_a_ao[3]
+                                ];
+                                let shaded: |m3|::Vec3 = shade_pbr(s, screen_u16, pcb_rgba, rc, wp, wn, base_rgb, uv_a_ao);
+                                match rc.translucent {
                                     false -> {
-                                        let wn: |m3|::Vec3 = |m3|::vec3(
-                                            b0 * c0.wn.x + b1 * c1.wn.x + b2 * c2.wn.x,
-                                            b0 * c0.wn.y + b1 * c1.wn.y + b2 * c2.wn.y,
-                                            b0 * c0.wn.z + b1 * c1.wn.z + b2 * c2.wn.z
-                                        );
-                                        let u: f64 = b0 * c0.u + b1 * c1.u + b2 * c2.u;
-                                        let v: f64 = b0 * c0.v + b1 * c1.v + b2 * c2.v;
-                                        let base_rgb: |m3|::Vec3 = |m3|::vec3(
-                                            b0 * c0.r + b1 * c1.r + b2 * c2.r,
-                                            b0 * c0.g + b1 * c1.g + b2 * c2.g,
-                                            b0 * c0.b + b1 * c1.b + b2 * c2.b
-                                        );
-                                        let vert_a: f64 = b0 * c0.a + b1 * c1.a + b2 * c2.a;
-                                        let vert_ao: f64 = b0 * c0.ao + b1 * c1.ao + b2 * c2.ao;
-                                        let shaded: |m3|::Vec3 = shade_pbr(
-                                            s,
-                                            screen_u16,
-                                            pcb_rgba,
-                                            pcb_w,
-                                            pcb_h,
-                                            eye,
-                                            wp,
-                                            wn,
-                                            u,
-                                            v,
-                                            base_rgb,
-                                            vert_a,
-                                            vert_ao,
-                                            !translucent,
-                                            part_id,
-                                            mat_flags,
-                                            state_flags
-                                        );
-                                        match translucent {
-                                            false -> {
-                                                depth_buf[pidx] = f32_of(depth);
-                                                out_rgba[off0] = clamp_u8(shaded.x);
-                                                out_rgba[off1] = clamp_u8(shaded.y);
-                                                out_rgba[off2] = clamp_u8(shaded.z);
-                                                out_rgba[off3] = 255u8;
-                                            },
-                                            true -> {
-                                                let view: |m3|::Vec3 = |m3|::normalize(|m3|::sub(eye, wp));
-                                                let n_u: |m3|::Vec3 = |m3|::normalize(wn);
-                                                let n_f: |m3|::Vec3 = match |m3|::dot(n_u, view) < 0.0 {
-                                                    true -> |m3|::vec3(0.0 - n_u.x, 0.0 - n_u.y, 0.0 - n_u.z),
-                                                    false -> n_u
-                                                };
-                                                let ndv: f64 = |m3|::abs_f64(|m3|::dot(n_f, view));
-                                                let fres: f64 = (1.0 - ndv) * (1.0 - ndv) * (1.0 - ndv);
-                                                let is_glass_tr: bool8 = (mat_flags & |prim|::MAT_GLASS) != 0u32;
-                                                let is_glacier_tr: bool8 = (mat_flags & |prim|::MAT_GLACIER_SHELL) != 0u32;
-                                                let glass_spec: f64 = match is_glass_tr {
-                                                    true -> {
-                                                        let key_l: |m3|::Vec3 = |m3|::normalize(|m3|::vec3(0.45, 0.72, 0.53));
-                                                        let h_g: |m3|::Vec3 = |m3|::normalize(|m3|::add(key_l, view));
-                                                        let ndh: f64 = |m3|::max_f64(0.0, |m3|::dot(n_f, h_g));
-                                                        let g2: f64 = ndh * ndh;
-                                                        let g4: f64 = g2 * g2;
-                                                        let g8: f64 = g4 * g4;
-                                                        let g16: f64 = g8 * g8;
-                                                        let g32: f64 = g16 * g16;
-                                                        let g64: f64 = g32 * g32;
-                                                        g64 * g64 * 0.45
-                                                    },
-                                                    false -> 0.0
-                                                };
-                                                let src_r: f64 = match {
-                                                    is_glass_tr -> |m3|::clamp01(shaded.x + glass_spec),
-                                                    is_glacier_tr -> lerp(shaded.x, 0.76, fres * 0.35),
-                                                    _ -> shaded.x
-                                                };
-                                                let src_g: f64 = match {
-                                                    is_glass_tr -> |m3|::clamp01(shaded.y + glass_spec),
-                                                    is_glacier_tr -> lerp(shaded.y, 0.88, fres * 0.35),
-                                                    _ -> shaded.y
-                                                };
-                                                let src_b: f64 = match {
-                                                    is_glass_tr -> |m3|::clamp01(shaded.z + glass_spec),
-                                                    is_glacier_tr -> lerp(shaded.z, 0.96, fres * 0.35),
-                                                    _ -> shaded.z
-                                                };
-                                                let eff_a: f64 = match is_glass_tr {
-                                                    true -> |m3|::max_f64(0.04, |m3|::min_f64(0.55, 0.06 + fres * 0.32 + glass_spec * 0.50)),
-                                                    false -> {
-                                                        let base_a: f64 = match {
-                                                            is_glacier_tr -> 0.32,
-                                                            s.xray_enabled && (mat_flags & |prim|::MAT_XRAY) != 0u32 -> f64_of(s.xray_alpha),
-                                                            _ -> vert_a
-                                                        };
-                                                        |m3|::max_f64(0.05, |m3|::min_f64(0.92, base_a + fres * 0.44))
-                                                    }
-                                                };
-                                                let dst_r: f64 = |floats|::F64::from_u8(out_rgba[off0]) / 255.0;
-                                                let dst_g: f64 = |floats|::F64::from_u8(out_rgba[off1]) / 255.0;
-                                                let dst_b: f64 = |floats|::F64::from_u8(out_rgba[off2]) / 255.0;
-                                                out_rgba[off0] = clamp_u8(lerp(dst_r, src_r, eff_a));
-                                                out_rgba[off1] = clamp_u8(lerp(dst_g, src_g, eff_a));
-                                                out_rgba[off2] = clamp_u8(lerp(dst_b, src_b, eff_a));
-                                                out_rgba[off3] = 255u8;
-                                            }
+                                        depth_buf[pidx] = f32_of(depth);
+                                        out_rgba[off0] = clamp_u8(shaded.x);
+                                        out_rgba[off1] = clamp_u8(shaded.y);
+                                        out_rgba[off2] = clamp_u8(shaded.z);
+                                        out_rgba[off3] = 255u8;
+                                    },
+                                    true -> {
+                                        let view: |m3|::Vec3 = |m3|::normalize(|m3|::sub(rc.eye, wp));
+                                        let n_u: |m3|::Vec3 = |m3|::normalize(wn);
+                                        let n_f: |m3|::Vec3 = match |m3|::dot(n_u, view) < 0.0 {
+                                            true -> |m3|::vec3(0.0 - n_u.x, 0.0 - n_u.y, 0.0 - n_u.z),
+                                            false -> n_u
                                         };
+                                        let om: f64 = 1.0 - |m3|::abs_f64(|m3|::dot(n_f, view));
+                                        let fres: f64 = om * om * om;
+                                        let is_g: bool8 = (rc.meta[1] & |prim|::MAT_GLASS) != 0u32;
+                                        let is_gl: bool8 = (rc.meta[1] & |prim|::MAT_GLACIER_SHELL) != 0u32;
+                                        let h_k: |m3|::Vec3 = |m3|::normalize(|m3|::add(|m3|::normalize(|m3|::vec3(0.45, 0.72, 0.53)), view));
+                                        let gs: f64 = sel_f(is_g, pow_spec(|m3|::max_f64(0.0, |m3|::dot(n_f, h_k)), 128.0) * 0.45, 0.0);
+                                        let src: |m3|::Vec3 = match {
+                                            is_g -> |m3|::vec3(|m3|::clamp01(shaded.x + gs), |m3|::clamp01(shaded.y + gs), |m3|::clamp01(shaded.z + gs)),
+                                            is_gl ->
+                                                |m3|::vec3(
+                                                    lerp(shaded.x, 0.76, fres * 0.35),
+                                                    lerp(shaded.y, 0.88, fres * 0.35),
+                                                    lerp(shaded.z, 0.96, fres * 0.35)
+                                                ),
+                                            _ -> shaded
+                                        };
+                                        let base_a: f64 = sel_f(
+                                            is_gl,
+                                            0.32,
+                                            sel_f(s.xray_enabled && (rc.meta[1] & |prim|::MAT_XRAY) != 0u32, f64_of(s.xray_alpha), uv_a_ao[2])
+                                        );
+                                        let eff_a: f64 = sel_f(
+                                            is_g,
+                                            |math|::clamp_f64(0.06 + fres * 0.32 + gs * 0.50, 0.04, 0.55),
+                                            |math|::clamp_f64(base_a + fres * 0.44, 0.05, 0.92)
+                                        );
+                                        out_rgba[off0] = clamp_u8(lerp(|floats|::F64::from_u8(out_rgba[off0]) / 255.0, src.x, eff_a));
+                                        out_rgba[off1] = clamp_u8(lerp(|floats|::F64::from_u8(out_rgba[off1]) / 255.0, src.y, eff_a));
+                                        out_rgba[off2] = clamp_u8(lerp(|floats|::F64::from_u8(out_rgba[off2]) / 255.0, src.z, eff_a));
+                                        out_rgba[off3] = 255u8;
                                     }
                                 };
-                            },
-                            false -> {}
+                            }
                         };
                     },
                     false -> {}
@@ -1238,30 +956,8 @@ machine rasterize_tri(
             },
             false -> {}
         };
-        transition x < x_end {
-            true ->
-                scan_cols(
-                    s,
-                    screen_u16,
-                    pcb_rgba,
-                    pcb_w,
-                    pcb_h,
-                    eye,
-                    c0,
-                    c1,
-                    c2,
-                    inv_area,
-                    part_id,
-                    mat_flags,
-                    state_flags,
-                    translucent,
-                    w,
-                    x + 1u64,
-                    x_end,
-                    y,
-                    out_rgba,
-                    depth_buf
-                ),
+        transition x < rc.x_end {
+            true -> scan_cols(s, screen_u16, pcb_rgba, rc, c0, c1, c2, x + 1u64, y, out_rgba, depth_buf),
             false -> {}
         }
     }
@@ -1273,101 +969,76 @@ machine draw_index_list(
     indices: @[u32],
     icount: u32,
     vp: @[f32; 16],
-    eye: |m3|::Vec3,
+    dc: @DrawCtx,
+    translucent: bool8,
     screen_u16: @[u16],
     pcb_rgba: @[u8],
-    pcb_w: u32,
-    pcb_h: u32,
-    translucent: bool8,
-    width: u32,
-    height: u32,
     out_rgba: @mutable [u8],
     depth_buf: @mutable [f32]
 ) {
-    let vc: u64 = s.vcount as u64;
     let tc: u64 = (icount as u64) / 3u64;
-    let wf: f64 = |floats|::F64::from_u32(width);
-    let hf: f64 = |floats|::F64::from_u32(height);
-    match vc <= verts.length && (icount as u64) <= indices.length {
-        true -> loop_tris(s, verts, vc, indices, tc, vp, eye, screen_u16, pcb_rgba, pcb_w, pcb_h, translucent, width, height, wf, hf, out_rgba, depth_buf, 0u64),
+    match dc.vc <= verts.length && (icount as u64) <= indices.length {
+        true -> loop_tris(s, verts, indices, tc, vp, dc, translucent, screen_u16, pcb_rgba, out_rgba, depth_buf, 0u64),
         false -> {}
     };
 
     machine loop_tris(
         s: @|ms|::MeshScene,
         verts: @[|mp|::MeshVertex],
-        vc: u64,
         indices: @[u32],
         tc: u64,
         vp: @[f32; 16],
-        eye: |m3|::Vec3,
+        dc: @DrawCtx,
+        translucent: bool8,
         screen_u16: @[u16],
         pcb_rgba: @[u8],
-        pcb_w: u32,
-        pcb_h: u32,
-        translucent: bool8,
-        width: u32,
-        height: u32,
-        wf: f64,
-        hf: f64,
         out_rgba: @mutable [u8],
         depth_buf: @mutable [f32],
         i: u64
     )
-        requires vc <= verts.length && i <= tc
+        requires dc.vc <= verts.length && i <= tc
         terminates by tc - i
     {
-        match i < tc {
+        let k0: u64 = i *| 3u64;
+        let k1: u64 = k0 +| 1u64;
+        let k2: u64 = k0 +| 2u64;
+        match i < tc && k0 < indices.length && k1 < indices.length && k2 < indices.length {
             true -> {
-                let k0: u64 = i *| 3u64;
-                let k1: u64 = k0 +| 1u64;
-                let k2: u64 = k0 +| 2u64;
-                match k0 < indices.length && k1 < indices.length && k2 < indices.length {
+                let i0: u64 = indices[k0] as u64;
+                let i1: u64 = indices[k1] as u64;
+                let i2: u64 = indices[k2] as u64;
+                match i0 < dc.vc && i1 < dc.vc && i2 < dc.vc {
                     true -> {
-                        let i0: u64 = indices[k0] as u64;
-                        let i1: u64 = indices[k1] as u64;
-                        let i2: u64 = indices[k2] as u64;
-                        match i0 < vc && i1 < vc && i2 < vc {
-                            true -> {
-                                let v0: XformVert = transform_vertex(s, @verts[i0]);
-                                match (v0.state_flags & |mp|::PART_STATE_HIDDEN) != 0u32 {
-                                    true -> {},
-                                    false -> {
-                                        let v1: XformVert = transform_vertex(s, @verts[i1]);
-                                        let v2: XformVert = transform_vertex(s, @verts[i2]);
-                                        mutable ok0: bool8 = false;
-                                        mutable ok1: bool8 = false;
-                                        mutable ok2: bool8 = false;
-                                        let c0: ClipVert = project_vert(vp, @v0, wf, hf, @mutable ok0);
-                                        let c1: ClipVert = project_vert(vp, @v1, wf, hf, @mutable ok1);
-                                        let c2: ClipVert = project_vert(vp, @v2, wf, hf, @mutable ok2);
-                                        match ok0 && ok1 && ok2 {
-                                            true ->
-                                                rasterize_tri(
-                                                    s,
-                                                    screen_u16,
-                                                    pcb_rgba,
-                                                    pcb_w,
-                                                    pcb_h,
-                                                    eye,
-                                                    @c0,
-                                                    @c1,
-                                                    @c2,
-                                                    v0.part_id,
-                                                    v0.mat_flags,
-                                                    v0.state_flags,
-                                                    translucent,
-                                                    width,
-                                                    height,
-                                                    out_rgba,
-                                                    depth_buf
-                                                ),
-                                            false -> {}
-                                        };
-                                    }
+                        let v0: XformVert = transform_vertex(s, @verts[i0]);
+                        match (v0.state_flags & |mp|::PART_STATE_HIDDEN) != 0u32 {
+                            true -> {},
+                            false -> {
+                                let v1: XformVert = transform_vertex(s, @verts[i1]);
+                                let v2: XformVert = transform_vertex(s, @verts[i2]);
+                                mutable ok0: bool8 = false;
+                                mutable ok1: bool8 = false;
+                                mutable ok2: bool8 = false;
+                                let c0: ClipVert = project_vert(vp, @v0, dc.wf, dc.hf, @mutable ok0);
+                                let c1: ClipVert = project_vert(vp, @v1, dc.wf, dc.hf, @mutable ok1);
+                                let c2: ClipVert = project_vert(vp, @v2, dc.wf, dc.hf, @mutable ok2);
+                                match ok0 && ok1 && ok2 {
+                                    true ->
+                                        rasterize_tri(
+                                            s,
+                                            screen_u16,
+                                            pcb_rgba,
+                                            dc,
+                                            translucent,
+                                            @c0,
+                                            @c1,
+                                            @c2,
+                                            [v0.part_id, v0.mat_flags, v0.state_flags],
+                                            out_rgba,
+                                            depth_buf
+                                        ),
+                                    false -> {}
                                 };
-                            },
-                            false -> {}
+                            }
                         };
                     },
                     false -> {}
@@ -1377,28 +1048,7 @@ machine draw_index_list(
         };
         transition i == tc {
             true -> {},
-            false ->
-                loop_tris(
-                    s,
-                    verts,
-                    vc,
-                    indices,
-                    tc,
-                    vp,
-                    eye,
-                    screen_u16,
-                    pcb_rgba,
-                    pcb_w,
-                    pcb_h,
-                    translucent,
-                    width,
-                    height,
-                    wf,
-                    hf,
-                    out_rgba,
-                    depth_buf,
-                    i + 1u64
-                )
+            false -> loop_tris(s, verts, indices, tc, vp, dc, translucent, screen_u16, pcb_rgba, out_rgba, depth_buf, i + 1u64)
         }
     }
 }
@@ -1412,32 +1062,22 @@ machine clear_buffers(
     depth_buf: @mutable [f32]
 ) {
     let w: u64 = width as u64;
-    let h: u64 = height as u64;
-    let total: u64 = w *| h;
-    let tr: f64 = |floats|::F64::from_u32((bg_top >> 16u8) & 0xffu32) / 255.0;
-    let tg: f64 = |floats|::F64::from_u32((bg_top >> 8u8) & 0xffu32) / 255.0;
-    let tb: f64 = |floats|::F64::from_u32(bg_top & 0xffu32) / 255.0;
-    let br: f64 = |floats|::F64::from_u32((bg_bot >> 16u8) & 0xffu32) / 255.0;
-    let bg: f64 = |floats|::F64::from_u32((bg_bot >> 8u8) & 0xffu32) / 255.0;
-    let bb: f64 = |floats|::F64::from_u32(bg_bot & 0xffu32) / 255.0;
-    let hf: f64 = |floats|::F64::from_u32(
-        match height <= 1u32 {
-            true -> 1u32,
-            false -> height - 1u32
-        }
-    );
-    clear_loop(w, total, hf, tr, tg, tb, br, bg, bb, out_rgba, depth_buf, 0u64);
+    let total: u64 = w *| (height as u64);
+    let bgc: [f64; 7] = [
+        |floats|::F64::from_u32((bg_top >> 16u8) & 0xffu32) / 255.0,
+        |floats|::F64::from_u32((bg_top >> 8u8) & 0xffu32) / 255.0,
+        |floats|::F64::from_u32(bg_top & 0xffu32) / 255.0,
+        |floats|::F64::from_u32((bg_bot >> 16u8) & 0xffu32) / 255.0,
+        |floats|::F64::from_u32((bg_bot >> 8u8) & 0xffu32) / 255.0,
+        |floats|::F64::from_u32(bg_bot & 0xffu32) / 255.0,
+        |floats|::F64::from_u32(|math|::max_u32(height -| 1u32, 1u32))
+    ];
+    clear_loop(w, total, @bgc, out_rgba, depth_buf, 0u64);
 
     machine clear_loop(
         w: u64,
         total: u64,
-        hf: f64,
-        tr: f64,
-        tg: f64,
-        tb: f64,
-        br: f64,
-        bg: f64,
-        bb: f64,
+        bgc: @[f64; 7],
         out_rgba: @mutable [u8],
         depth_buf: @mutable [f32],
         i: u64
@@ -1445,33 +1085,28 @@ machine clear_buffers(
         requires i <= total
         terminates by total - i
     {
-        match i < total {
+        let off0: u64 = i *| 4u64;
+        let off1: u64 = off0 +| 1u64;
+        let off2: u64 = off0 +| 2u64;
+        let off3: u64 = off0 +| 3u64;
+        match i < total && i < depth_buf.length && off0 < out_rgba.length && off1 < out_rgba.length && off2 < out_rgba.length && off3 < out_rgba.length {
             true -> {
                 let y: u64 = match w > 0u64 {
                     true -> i / w,
                     false -> 0u64
                 };
-                let t: f64 = |floats|::F64::from_u64(y) / hf;
-                let off0: u64 = i *| 4u64;
-                let off1: u64 = off0 +| 1u64;
-                let off2: u64 = off0 +| 2u64;
-                let off3: u64 = off0 +| 3u64;
-                match i < depth_buf.length && off0 < out_rgba.length && off1 < out_rgba.length && off2 < out_rgba.length && off3 < out_rgba.length {
-                    true -> {
-                        depth_buf[i] = f32_of(1.0);
-                        out_rgba[off0] = clamp_u8(lerp(tr, br, t));
-                        out_rgba[off1] = clamp_u8(lerp(tg, bg, t));
-                        out_rgba[off2] = clamp_u8(lerp(tb, bb, t));
-                        out_rgba[off3] = 255u8;
-                    },
-                    false -> {}
-                };
+                let t: f64 = |floats|::F64::from_u64(y) / bgc[6];
+                depth_buf[i] = f32_of(1.0);
+                out_rgba[off0] = clamp_u8(lerp(bgc[0], bgc[3], t));
+                out_rgba[off1] = clamp_u8(lerp(bgc[1], bgc[4], t));
+                out_rgba[off2] = clamp_u8(lerp(bgc[2], bgc[5], t));
+                out_rgba[off3] = 255u8;
             },
             false -> {}
         };
         transition i == total {
             true -> {},
-            false -> clear_loop(w, total, hf, tr, tg, tb, br, bg, bb, out_rgba, depth_buf, i + 1u64)
+            false -> clear_loop(w, total, bgc, out_rgba, depth_buf, i + 1u64)
         }
     }
 }
@@ -1501,50 +1136,19 @@ public machine render_mesh_rgba_with_pcb(
             clear_buffers(s.bg_top, s.bg_bottom, width, height, out_rgba, depth_buf);
             let vp: [f32; 16] = |mp|::build_view_proj(pose, width, height, 0.2, 400.0);
             let cam: |m3|::CameraRays = |m3|::camera_rays(pose, width, height);
-            draw_index_list(s, verts, opaque_idx, s.opaque_icount, @vp, cam.eye, screen_u16, pcb_rgba, pcb_w, pcb_h, false, width, height, out_rgba, depth_buf);
-            match !s.xray_enabled {
-                true ->
-                    draw_index_list(
-                        s,
-                        verts,
-                        xray_idx,
-                        s.xray_icount,
-                        @vp,
-                        cam.eye,
-                        screen_u16,
-                        pcb_rgba,
-                        pcb_w,
-                        pcb_h,
-                        false,
-                        width,
-                        height,
-                        out_rgba,
-                        depth_buf
-                    ),
-                false -> {}
+            let dc: DrawCtx = DrawCtx {
+                eye: cam.eye,
+                wf: |floats|::F64::from_u32(width),
+                hf: |floats|::F64::from_u32(height),
+                vc: s.vcount as u64,
+                pcb_w: pcb_w,
+                pcb_h: pcb_h,
+                width: width,
+                height: height
             };
-            match s.xray_enabled {
-                true ->
-                    draw_index_list(
-                        s,
-                        verts,
-                        xray_idx,
-                        s.xray_icount,
-                        @vp,
-                        cam.eye,
-                        screen_u16,
-                        pcb_rgba,
-                        pcb_w,
-                        pcb_h,
-                        true,
-                        width,
-                        height,
-                        out_rgba,
-                        depth_buf
-                    ),
-                false -> {}
-            };
-            draw_index_list(s, verts, trans_idx, s.trans_icount, @vp, cam.eye, screen_u16, pcb_rgba, pcb_w, pcb_h, true, width, height, out_rgba, depth_buf);
+            draw_index_list(s, verts, opaque_idx, s.opaque_icount, @vp, @dc, false, screen_u16, pcb_rgba, out_rgba, depth_buf);
+            draw_index_list(s, verts, xray_idx, s.xray_icount, @vp, @dc, s.xray_enabled, screen_u16, pcb_rgba, out_rgba, depth_buf);
+            draw_index_list(s, verts, trans_idx, s.trans_icount, @vp, @dc, true, screen_u16, pcb_rgba, out_rgba, depth_buf);
         },
         false -> {}
     };

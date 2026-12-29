@@ -8,6 +8,7 @@ use subd.omg;
 use sdf_solid.omg as sdf;
 use sdf_clamshell.omg as clamshell;
 use sculpt.omg;
+use contour_shell.omg as cshell;
 
 public trait SmoothCadTests {
     machine run()
@@ -122,7 +123,9 @@ machine insert_half_edge(
         true -> 1,
         false -> -1
     };
-    let start: u64 = ((lo *| 2654435761u64) ^ (hi *| 40503u64)) % EDGE_CAP;
+    let fl: u64 = (lo ^ (lo >> 20u64) ^ (lo >> 40u64)) & 0xfffffu64;
+    let fh: u64 = (hi ^ (hi >> 20u64) ^ (hi >> 40u64)) & 0xfffffu64;
+    let start: u64 = ((fl *| 2654435761u64) ^ (fh *| 40503u64)) % EDGE_CAP;
     probe(lo, hi, delta, tbl, start, 0u64)
 
     machine probe(
@@ -894,4 +897,216 @@ public machine test_hollow_clamshell_and_cavities()
     check(count_boundary_edges(@verts[..], cur_l.vcount, @indices[..], cur_l.icount, false) == 0u32);
     let rep_l: |dfm|::PrintDfmReport = |dfm|::check_print_dfm(@verts[..], cur_l.vcount, @indices[..], cur_l.icount, rules);
     check(rep_l.manifold_ok && rep_l.volume_mm3 > 1000.0 && rep_l.volume_mm3 < 8500.0);
+}
+
+// ============================================================================
+// Test 6: Organic Loft-From-Contours Hollow Clamshell, Tapered Bezel & Louvers
+// ============================================================================
+
+machine has_bevel_normal(
+    verts: @[|loft|::LoftVertex],
+    vc: u64,
+    i: u64
+) -> bool8
+    requires i <= vc
+    terminates by vc - i
+{
+    let hit: bool8 = match i < vc && i < verts.length {
+        true -> {
+            let nz: f64 = abs_f(|floats|::F64::from_f32(verts[i].nz));
+            nz > 0.35 && nz < 0.90
+        },
+        false -> false
+    };
+    transition {
+        hit -> true,
+        i == vc -> false,
+        _ -> has_bevel_normal(verts, vc, i + 1u64)
+    }
+}
+
+public machine test_contour_shell_clamshell()
+    satisfies SmoothCadTests::run
+    crashes? Trap
+{
+    mutable verts: [|loft|::LoftVertex; 1536];
+    mutable indices: [u32; 8192];
+    let rules: |dfm|::PrintDfmRules = |dfm|::fdm_rules();
+
+    // 6a. Contour helpers: tapered shield, CCW orientation, resampling, miter-clamped inset
+    let shield: |cshell|::ContourLoop = |cshell|::make_tapered_shield_contour(0.0, 0.0, 144.0, 134.0, 82.0, 3.2, 14.0, 18.0, 2u64);
+    check(shield.count == 16u64);
+    check(|cshell|::contour_signed_area(@shield) > 9500.0);
+    let resamp: |cshell|::ContourLoop = |cshell|::resample_contour_loop(@shield, 24u64);
+    check(resamp.count == 24u64 && |cshell|::contour_signed_area(@resamp) > 9400.0);
+    let inner_lp: |cshell|::ContourLoop = |cshell|::inset_contour_loop(@shield, 2.2);
+    check(inner_lp.count == 16u64 && |cshell|::contour_signed_area(@inner_lp) < |cshell|::contour_signed_area(@shield) - 800.0);
+
+    // Gate 10 smooth curvature check around 80-pt shield contour (max turn step <= 12 deg -> cos >= 0.978)
+    let shield_hi: |cshell|::ContourLoop = |cshell|::make_tapered_shield_contour(0.0, 0.0, 144.0, 134.0, 82.0, 3.2, 14.0, 18.0, 10u64);
+    check(shield_hi.count == 80u64 && max_loop_step_cos(@shield_hi, 80u64, 0u64, 1.0) >= 0.978);
+
+    // 6b. Multi-station contour loft solid with smooth curve + sharp crease + crowned top cap
+    let lp_lo: |cshell|::ContourLoop = |cshell|::inset_contour_loop(@shield, 1.5);
+    let lp_hi: |cshell|::ContourLoop = |cshell|::inset_contour_loop(@shield, 2.0);
+    let sl_loft: [|cshell|::ContourSlice; 4] = [
+        |cshell|::ContourSlice { z_mm: 0.0, loop: lp_lo, crease_after: false },
+        |cshell|::ContourSlice { z_mm: 4.0, loop: shield, crease_after: false },
+        |cshell|::ContourSlice { z_mm: 11.0, loop: shield, crease_after: true },
+        |cshell|::ContourSlice { z_mm: 13.0, loop: lp_hi, crease_after: false }
+    ];
+    mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+    check(|cshell|::emit_contour_loft_solid(@sl_loft[..], 4u64, 0.0, 1.4, true, true, @mutable verts[..], @mutable indices[..], @mutable cur));
+    check(cur.vcount > 120u32 && cur.icount > 500u32);
+    check(all_normals_unit(@verts[..], cur.vcount as u64, 0u64));
+    check(count_boundary_edges(@verts[..], cur.vcount, @indices[..], cur.icount, true) == 0u32);
+    let rep_loft: |dfm|::PrintDfmReport = |dfm|::check_print_dfm(@verts[..], cur.vcount, @indices[..], cur.icount, rules);
+    check(rep_loft.manifold_ok && rep_loft.max_z_um > 14200 && rep_loft.max_z_um < 14600);
+
+    // 6c. Hollow thin-walled clamshell halves (upper groove + lower tongue + perimeter chamfer)
+    cur = |loft|::empty_cursor();
+    check(|cshell|::emit_contour_clamshell_half(
+        @shield,
+        0.0,
+        12.0,
+        2.2,
+        1.4,
+        1.2,
+        1.0,
+        1.2,
+        1.1,
+        false,
+        true,
+        @mutable verts[..],
+        @mutable indices[..],
+        @mutable cur
+    ));
+    check(cur.vcount > 200u32 && cur.icount > 900u32);
+    check(all_normals_unit(@verts[..], cur.vcount as u64, 0u64));
+    check(count_boundary_edges(@verts[..], cur.vcount, @indices[..], cur.icount, true) == 0u32);
+    let rep_up: |dfm|::PrintDfmReport = |dfm|::check_print_dfm(@verts[..], cur.vcount, @indices[..], cur.icount, rules);
+    // Hollow shell volume is much smaller than solid envelope (~130,000 mm3)
+    check(rep_up.manifold_ok && rep_up.volume_mm3 > 20000.0 && rep_up.volume_mm3 < 65000.0);
+    check(has_bevel_normal(@verts[..], cur.vcount as u64, 0u64));
+
+    cur = |loft|::empty_cursor();
+    check(|cshell|::emit_contour_clamshell_half(
+        @shield,
+        0.0,
+        12.0,
+        2.2,
+        1.4,
+        1.2,
+        0.8,
+        1.2,
+        1.1,
+        true,
+        false,
+        @mutable verts[..],
+        @mutable indices[..],
+        @mutable cur
+    ));
+    check(cur.vcount > 200u32 && cur.icount > 900u32);
+    check(all_normals_unit(@verts[..], cur.vcount as u64, 0u64));
+    check(count_boundary_edges(@verts[..], cur.vcount, @indices[..], cur.icount, true) == 0u32);
+    let rep_lo: |dfm|::PrintDfmReport = |dfm|::check_print_dfm(@verts[..], cur.vcount, @indices[..], cur.icount, rules);
+    check(rep_lo.manifold_ok && rep_lo.min_z_um < -12500 && rep_lo.max_z_um > 1000);
+    check(rep_lo.volume_mm3 > 20000.0 && rep_lo.volume_mm3 < 65000.0);
+
+    machine max_loop_step_cos(
+        lp: @|cshell|::ContourLoop,
+        n: u64,
+        i: u64,
+        worst: f64
+    ) -> f64
+        requires n >= 3u64 && n <= 96u64 && i <= n
+        terminates by n - i
+    {
+        let next: f64 = match i < n {
+            true -> {
+                let p0: |cshell|::ContourPoint2D = lp.pts[(i + n - 1u64) % n];
+                let p1: |cshell|::ContourPoint2D = lp.pts[i];
+                let p2: |cshell|::ContourPoint2D = lp.pts[(i + 1u64) % n];
+                let d0x: f64 = p1.x_mm - p0.x_mm;
+                let d0y: f64 = p1.y_mm - p0.y_mm;
+                let d1x: f64 = p2.x_mm - p1.x_mm;
+                let d1y: f64 = p2.y_mm - p1.y_mm;
+                let l0: f64 = |math|::max_f64(|math|::sqrt_f64(d0x * d0x + d0y * d0y), 0.0001);
+                let l1: f64 = |math|::max_f64(|math|::sqrt_f64(d1x * d1x + d1y * d1y), 0.0001);
+                let c: f64 = (d0x * d1x + d0y * d1y) / (l0 * l1);
+                |math|::min_f64(worst, c)
+            },
+            false -> worst
+        };
+        transition i == n {
+            true -> worst,
+            false -> max_loop_step_cos(lp, n, i + 1u64, next)
+        }
+    }
+}
+
+public machine test_contour_shell_bezel_and_louvers()
+    satisfies SmoothCadTests::run
+    crashes? Trap
+{
+    mutable verts: [|loft|::LoftVertex; 1536];
+    mutable indices: [u32; 8192];
+    let rules: |dfm|::PrintDfmRules = |dfm|::fdm_rules();
+
+    // 6d. GBA-style curved-flank tapered shield bezel with recessed inner LCD lip step
+    mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+    check(|cshell|::emit_tapered_recessed_bezel(
+        0.0,
+        2.0,
+        12.0,
+        3.2,
+        78.0,
+        70.0,
+        58.0,
+        1.8,
+        7.5,
+        9.0,
+        61.2,
+        40.8,
+        1.2,
+        1.0,
+        0.8,
+        1.3,
+        1.8,
+        2u64,
+        @mutable verts[..],
+        @mutable indices[..],
+        @mutable cur
+    ));
+    check(cur.vcount > 160u32 && cur.icount > 600u32);
+    check(all_normals_unit(@verts[..], cur.vcount as u64, 0u64));
+    check(count_boundary_edges(@verts[..], cur.vcount, @indices[..], cur.icount, true) == 0u32);
+    let rep_bz: |dfm|::PrintDfmReport = |dfm|::check_print_dfm(@verts[..], cur.vcount, @indices[..], cur.icount, rules);
+    check(rep_bz.manifold_ok && rep_bz.volume_mm3 > 2500.0 && rep_bz.volume_mm3 < 15000.0);
+    check(rep_bz.min_z_um >= 11900 && rep_bz.max_z_um <= 15300);
+
+    // 6e. Carved recessed molded speaker louvers (watertight, 45-deg beveled walls + recessed floor)
+    cur = |loft|::empty_cursor();
+    check(|cshell|::emit_carved_molded_louvers(
+        42.0,
+        -18.0,
+        12.0,
+        11.0,
+        1.6,
+        3.2,
+        2u64,
+        0.38,
+        1.1,
+        0.35,
+        0.45,
+        0.8,
+        @mutable verts[..],
+        @mutable indices[..],
+        @mutable cur
+    ));
+    check(cur.vcount > 350u32 && cur.icount > 1200u32);
+    check(all_normals_unit(@verts[..], cur.vcount as u64, 0u64));
+    check(count_boundary_edges(@verts[..], cur.vcount, @indices[..], cur.icount, true) == 0u32);
+    let rep_lv: |dfm|::PrintDfmReport = |dfm|::check_print_dfm(@verts[..], cur.vcount, @indices[..], cur.icount, rules);
+    check(rep_lv.manifold_ok && rep_lv.volume_mm3 > 50.0 && has_bevel_normal(@verts[..], cur.vcount as u64, 0u64));
 }
