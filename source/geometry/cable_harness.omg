@@ -1,0 +1,951 @@
+// Pure-Omega, zero-heap-allocation universal socket-driven cable harness and
+// quasistatic Position-Based Dynamics (PBD) wire relaxer.
+//
+// Coordinates and radii are in millimetres (mm). Supports straight strain-relief
+// socket exits, gravity settling onto a bench floor plane, smooth vinyl/rubber
+// bending stiffness, and up to 16 scene AABB obstacles (consoles, controllers,
+// CRTs, switch boxes) so routed cables naturally drape around hardware.
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public const PLUG_NONE: u32 = 0u32;
+public const PLUG_PS1_3LOBE: u32 = 1u32;
+public const PLUG_GC_ROUND: u32 = 2u32;
+public const PLUG_N64_3PIN: u32 = 3u32;
+public const PLUG_XBOX_BREAKAWAY: u32 = 4u32;
+public const PLUG_NES_7PIN: u32 = 5u32;
+public const PLUG_SNES_7PIN: u32 = 6u32;
+public const PLUG_DC_MAPLE: u32 = 7u32;
+public const PLUG_RCA_SINGLE: u32 = 8u32;
+public const PLUG_AV_MULTI: u32 = 9u32;
+public const PLUG_AC_C8: u32 = 10u32;
+
+public const MAX_CABLE_NODES: u32 = 32u32;
+public const MAX_CABLE_OBSTACLES: u64 = 16u64;
+public const PBD_DEFAULT_NODES: u32 = 28u32;
+public const PBD_DEFAULT_ITERS: u32 = 64u32;
+
+const PI_F64: f64 = 3.14159265358979324;
+
+public data CableSocket [copy] {
+    px: f32;
+    py: f32;
+    pz: f32;
+    nx: f32;
+    ny: f32;
+    nz: f32;
+    upx: f32;
+    upy: f32;
+    upz: f32;
+    plug_kind: u32;
+    plug_len_mm: f32;
+    boot_len_mm: f32;
+}
+
+public data CableObstacle [copy] {
+    min_x: f32;
+    min_y: f32;
+    min_z: f32;
+    max_x: f32;
+    max_y: f32;
+    max_z: f32;
+}
+
+public data CableSpec [copy] {
+    start: CableSocket;
+    end: CableSocket;
+    length_mm: f32;
+    radius_mm: f32;
+    floor_y_mm: f32;
+    stiffness: f32;
+    ferrite_t: f32;
+    ferrite_r_mm: f32;
+    ferrite_len_mm: f32;
+    breakaway_t: f32;
+}
+
+public data CableSolution [copy] {
+    pts: [f32; 96];
+    count: u32;
+    final_length_mm: f32;
+    min_floor_clearance_mm: f32;
+    obstacle_penetrations: u32;
+}
+
+data V3 [copy] {
+    x: f64;
+    y: f64;
+    z: f64;
+}
+
+data WorkNodes [copy] {
+    x: [f64; 32];
+    y: [f64; 32];
+    z: [f64; 32];
+}
+
+data PbdCtx [copy] {
+    n: u64;
+    seg_len: f64;
+    radius: f64;
+    floor_lim: f64;
+    stiff: f64;
+    pin0: V3;
+    pin1: V3;
+    pin_prev: V3;
+    pin_last: V3;
+    obs_cnt: u64;
+}
+
+machine f64_of(
+    v: f32
+) -> f64
+    reaches none
+{
+    |floats|::F64::from_f32(v)
+}
+
+machine f32_of(
+    v: f64
+) -> f32
+    reaches none
+{
+    |floats|::F32::from_f64(v)
+}
+
+machine abs_f64(
+    v: f64
+) -> f64
+    reaches none
+{
+    transition v < 0.0 {
+        true -> 0.0 - v,
+        false -> v
+    }
+}
+
+machine max_f64(
+    a: f64,
+    b: f64
+) -> f64
+    reaches none
+{
+    transition a > b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine min_f64(
+    a: f64,
+    b: f64
+) -> f64
+    reaches none
+{
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine v3(
+    x: f64,
+    y: f64,
+    z: f64
+) -> V3
+    reaches none
+{
+    V3 { x: x, y: y, z: z }
+}
+
+machine v3_add(
+    a: V3,
+    b: V3
+) -> V3
+    reaches none
+{
+    V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+machine v3_sub(
+    a: V3,
+    b: V3
+) -> V3
+    reaches none
+{
+    V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+machine v3_scale(
+    a: V3,
+    s: f64
+) -> V3
+    reaches none
+{
+    V3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+machine v3_dot(
+    a: V3,
+    b: V3
+) -> f64
+    reaches none
+{
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+machine v3_len(
+    a: V3
+) -> f64
+    reaches none
+{
+    |math|::sqrt_f64(v3_dot(a, a))
+}
+
+machine v3_norm(
+    a: V3,
+    fallback: V3
+) -> V3
+    reaches none
+{
+    let len: f64 = v3_len(a);
+    transition len > 0.000001 {
+        true -> V3 { x: a.x / len, y: a.y / len, z: a.z / len },
+        false -> fallback
+    }
+}
+
+public machine make_socket(
+    px: f32,
+    py: f32,
+    pz: f32,
+    nx: f32,
+    ny: f32,
+    nz: f32,
+    upx: f32,
+    upy: f32,
+    upz: f32,
+    plug_kind: u32,
+    plug_len_mm: f32,
+    boot_len_mm: f32
+) -> CableSocket
+    reaches none
+{
+    let nu: V3 = v3_norm(v3(f64_of(nx), f64_of(ny), f64_of(nz)), v3(0.0, 0.0, 1.0));
+    let up_raw: V3 = v3(f64_of(upx), f64_of(upy), f64_of(upz));
+    let up_proj: V3 = v3_sub(up_raw, v3_scale(nu, v3_dot(up_raw, nu)));
+    let up_fb: V3 = match abs_f64(nu.y) < 0.92 {
+        true -> v3(0.0, 1.0, 0.0),
+        false -> v3(0.0, 0.0, 1.0)
+    };
+    let up_u: V3 = v3_norm(up_proj, v3_norm(v3_sub(up_fb, v3_scale(nu, v3_dot(up_fb, nu))), v3(0.0, 1.0, 0.0)));
+    CableSocket {
+        px: px,
+        py: py,
+        pz: pz,
+        nx: f32_of(nu.x),
+        ny: f32_of(nu.y),
+        nz: f32_of(nu.z),
+        upx: f32_of(up_u.x),
+        upy: f32_of(up_u.y),
+        upz: f32_of(up_u.z),
+        plug_kind: plug_kind,
+        plug_len_mm: plug_len_mm,
+        boot_len_mm: boot_len_mm
+    }
+}
+
+public machine make_obstacle(
+    min_x: f32,
+    min_y: f32,
+    min_z: f32,
+    max_x: f32,
+    max_y: f32,
+    max_z: f32
+) -> CableObstacle
+    reaches none
+{
+    let x0: f64 = min_f64(f64_of(min_x), f64_of(max_x));
+    let y0: f64 = min_f64(f64_of(min_y), f64_of(max_y));
+    let z0: f64 = min_f64(f64_of(min_z), f64_of(max_z));
+    let x1: f64 = max_f64(f64_of(min_x), f64_of(max_x));
+    let y1: f64 = max_f64(f64_of(min_y), f64_of(max_y));
+    let z1: f64 = max_f64(f64_of(min_z), f64_of(max_z));
+    CableObstacle {
+        min_x: f32_of(x0),
+        min_y: f32_of(y0),
+        min_z: f32_of(z0),
+        max_x: f32_of(x1),
+        max_y: f32_of(y1),
+        max_z: f32_of(z1)
+    }
+}
+
+public machine socket_exit_point(
+    sock: @CableSocket
+) -> [f32; 3]
+    reaches none
+{
+    let nu: V3 = v3_norm(v3(f64_of(sock.nx), f64_of(sock.ny), f64_of(sock.nz)), v3(0.0, 0.0, 1.0));
+    let ext: f64 = max_f64(0.0, f64_of(sock.plug_len_mm)) + max_f64(0.0, f64_of(sock.boot_len_mm));
+    [
+        f32_of(f64_of(sock.px) + nu.x * ext),
+        f32_of(f64_of(sock.py) + nu.y * ext),
+        f32_of(f64_of(sock.pz) + nu.z * ext)
+    ]
+}
+
+public machine solution_point(
+    sol: @CableSolution,
+    idx: u32
+) -> [f32; 3]
+    reaches none
+{
+    let lim: u32 = match sol.count > MAX_CABLE_NODES {
+        true -> MAX_CABLE_NODES,
+        false -> sol.count
+    };
+    let clamped: u64 = match {
+        lim == 0u32 -> 0u64,
+        idx >= lim -> (lim - 1u32) as u64,
+        _ -> idx as u64
+    };
+    let b: u64 = clamped * 3u64;
+    [sol.pts[b], sol.pts[b + 1u64], sol.pts[b + 2u64]]
+}
+
+// Sample position and unit tangent along a solved cable at normalized arc-length
+// parameter `t` in [0, 1].
+public machine sample_cable_point_tangent(
+    sol: @CableSolution,
+    t: f32,
+    out_pos: @mutable [f32; 3],
+    out_tan: @mutable [f32; 3]
+) -> bool8
+    reaches none
+{
+    let n: u64 = match sol.count > MAX_CABLE_NODES {
+        true -> MAX_CABLE_NODES as u64,
+        false -> sol.count as u64
+    };
+    let ok: bool8 = n >= 2u64;
+    match ok {
+        false -> {
+            out_pos[0] = f32_of(0.0);
+            out_pos[1] = f32_of(0.0);
+            out_pos[2] = f32_of(0.0);
+            out_tan[0] = f32_of(0.0);
+            out_tan[1] = f32_of(0.0);
+            out_tan[2] = f32_of(1.0);
+        },
+        true -> {
+            let total: f64 = max_f64(0.0001, measure_len(sol, n, 0u64, 0.0));
+            let target_s: f64 = |math|::clamp_f64(f64_of(t), 0.0, 1.0) * total;
+            walk_arc(sol, n, target_s, 0u64, 0.0, out_pos, out_tan);
+        }
+    };
+    ok
+
+    machine measure_len(
+        sol: @CableSolution,
+        n: u64,
+        i: u64,
+        acc: f64
+    ) -> f64
+        requires n >= 2u64 && n <= 32u64 && i <= n - 1u64
+        terminates by n - i
+        reaches none
+    {
+        let next: f64 = match i + 1u64 < n {
+            false -> acc,
+            true -> {
+                let b0: u64 = i * 3u64;
+                let b1: u64 = (i + 1u64) * 3u64;
+                let d: V3 = v3(
+                    f64_of(sol.pts[b1]) - f64_of(sol.pts[b0]),
+                    f64_of(sol.pts[b1 + 1u64]) - f64_of(sol.pts[b0 + 1u64]),
+                    f64_of(sol.pts[b1 + 2u64]) - f64_of(sol.pts[b0 + 2u64])
+                );
+                acc + v3_len(d)
+            }
+        };
+        transition i == n - 1u64 {
+            true -> acc,
+            false -> measure_len(sol, n, i + 1u64, next)
+        }
+    }
+
+    machine walk_arc(
+        sol: @CableSolution,
+        n: u64,
+        target_s: f64,
+        i: u64,
+        acc: f64,
+        out_pos: @mutable [f32; 3],
+        out_tan: @mutable [f32; 3]
+    )
+        requires n >= 2u64 && n <= 32u64 && i <= n - 1u64
+        terminates by n - i
+        reaches none
+    {
+        let b0: u64 = i * 3u64;
+        let b1: u64 = (i + 1u64) * 3u64;
+        let valid_seg: bool8 = i + 1u64 < n;
+        let done: bool8 = match valid_seg {
+            false -> true,
+            true -> {
+                let p0: V3 = v3(f64_of(sol.pts[b0]), f64_of(sol.pts[b0 + 1u64]), f64_of(sol.pts[b0 + 2u64]));
+                let p1: V3 = v3(f64_of(sol.pts[b1]), f64_of(sol.pts[b1 + 1u64]), f64_of(sol.pts[b1 + 2u64]));
+                let d: V3 = v3_sub(p1, p0);
+                let slen: f64 = v3_len(d);
+                let is_last: bool8 = i + 2u64 >= n;
+                match acc + slen >= target_s || is_last {
+                    false -> false,
+                    true -> {
+                        let frac: f64 = match slen > 0.000001 {
+                            true -> |math|::clamp_f64((target_s - acc) / slen, 0.0, 1.0),
+                            false -> 0.0
+                        };
+                        let pos: V3 = v3_add(p0, v3_scale(d, frac));
+                        let tan: V3 = v3_norm(d, v3(0.0, 0.0, 1.0));
+                        out_pos[0] = f32_of(pos.x);
+                        out_pos[1] = f32_of(pos.y);
+                        out_pos[2] = f32_of(pos.z);
+                        out_tan[0] = f32_of(tan.x);
+                        out_tan[1] = f32_of(tan.y);
+                        out_tan[2] = f32_of(tan.z);
+                        true
+                    }
+                }
+            }
+        };
+        let next_acc: f64 = match valid_seg && !done {
+            false -> acc,
+            true -> {
+                let d: V3 = v3(
+                    f64_of(sol.pts[b1]) - f64_of(sol.pts[b0]),
+                    f64_of(sol.pts[b1 + 1u64]) - f64_of(sol.pts[b0 + 1u64]),
+                    f64_of(sol.pts[b1 + 2u64]) - f64_of(sol.pts[b0 + 2u64])
+                );
+                acc + v3_len(d)
+            }
+        };
+        transition done || i == n - 1u64 {
+            true -> {},
+            false -> walk_arc(sol, n, target_s, i + 1u64, next_acc, out_pos, out_tan)
+        }
+    }
+}
+
+// Push a single node outside an AABB obstacle expanded by `pad`, preferring
+// horizontal/upward clearance so cables never get trapped under the floor plane.
+machine push_node_out_of_aabb(
+    p: V3,
+    ob: @CableObstacle,
+    pad: f64,
+    floor_lim: f64
+) -> V3
+    reaches none
+{
+    let x0: f64 = f64_of(ob.min_x) - pad;
+    let y0: f64 = f64_of(ob.min_y) - pad;
+    let z0: f64 = f64_of(ob.min_z) - pad;
+    let x1: f64 = f64_of(ob.max_x) + pad;
+    let y1: f64 = f64_of(ob.max_y) + pad;
+    let z1: f64 = f64_of(ob.max_z) + pad;
+    let inside: bool8 = p.x > x0 && p.x < x1 && p.y > y0 && p.y < y1 && p.z > z0 && p.z < z1;
+    let out: V3 = match !inside {
+        true -> p,
+        false -> {
+            let dx0: f64 = p.x - x0;
+            let dx1: f64 = x1 - p.x;
+            // Disallow pushing below floor_lim so cables route over/around hardware on the bench.
+            let dy0: f64 = match y0 < floor_lim {
+                true -> 1000000.0,
+                false -> p.y - y0
+            };
+            let dy1: f64 = y1 - p.y;
+            let dz0: f64 = p.z - z0;
+            let dz1: f64 = z1 - p.z;
+            let best_x: f64 = min_f64(dx0, dx1);
+            let best_y: f64 = min_f64(dy0, dy1);
+            let best_z: f64 = min_f64(dz0, dz1);
+            let best_all: f64 = min_f64(best_x, min_f64(best_y, best_z));
+            match {
+                best_all == dx0 -> v3(x0, p.y, p.z),
+                best_all == dx1 -> v3(x1, p.y, p.z),
+                best_all == dz0 -> v3(p.x, p.y, z0),
+                best_all == dz1 -> v3(p.x, p.y, z1),
+                best_all == dy1 -> v3(p.x, y1, p.z),
+                _ -> v3(p.x, max_f64(floor_lim, y0), p.z)
+            }
+        }
+    };
+    out
+}
+
+machine project_node_obstacles(
+    p: V3,
+    obstacles: @[CableObstacle],
+    obs_cnt: u64,
+    pad: f64,
+    floor_lim: f64,
+    k: u64
+) -> V3
+    requires obs_cnt <= obstacles.length && k <= obs_cnt
+    terminates by obs_cnt - k
+    reaches none
+{
+    let next_p: V3 = match k < obs_cnt {
+        true -> push_node_out_of_aabb(p, @obstacles[k], pad, floor_lim),
+        false -> p
+    };
+    transition k == obs_cnt {
+        true -> p,
+        false -> project_node_obstacles(next_p, obstacles, obs_cnt, pad, floor_lim, k + 1u64)
+    }
+}
+
+machine apply_pins(
+    w: @mutable WorkNodes,
+    ctx: @PbdCtx
+)
+    requires ctx.n >= 4u64 && ctx.n <= 32u64
+    reaches none
+{
+    let last: u64 = ctx.n - 1u64;
+    let prev: u64 = ctx.n - 2u64;
+    w.x[0] = ctx.pin0.x;
+    w.y[0] = ctx.pin0.y;
+    w.z[0] = ctx.pin0.z;
+    w.x[1] = ctx.pin1.x;
+    w.y[1] = ctx.pin1.y;
+    w.z[1] = ctx.pin1.z;
+    w.x[prev] = ctx.pin_prev.x;
+    w.y[prev] = ctx.pin_prev.y;
+    w.z[prev] = ctx.pin_prev.z;
+    w.x[last] = ctx.pin_last.x;
+    w.y[last] = ctx.pin_last.y;
+    w.z[last] = ctx.pin_last.z;
+}
+
+machine solve_segment(
+    w: @mutable WorkNodes,
+    ctx: @PbdCtx,
+    i: u64
+)
+    requires ctx.n >= 4u64 && ctx.n <= 32u64 && i < ctx.n - 1u64
+    reaches none
+{
+    let j: u64 = i + 1u64;
+    let pin_i: bool8 = i <= 1u64 || i >= ctx.n - 2u64;
+    let pin_j: bool8 = j <= 1u64 || j >= ctx.n - 2u64;
+    let wi: f64 = match pin_i {
+        true -> 0.0,
+        false -> 1.0
+    };
+    let wj: f64 = match pin_j {
+        true -> 0.0,
+        false -> 1.0
+    };
+    let wsum: f64 = wi + wj;
+    match wsum > 0.0 {
+        false -> {},
+        true -> {
+            let dx: f64 = w.x[j] - w.x[i];
+            let dy: f64 = w.y[j] - w.y[i];
+            let dz: f64 = w.z[j] - w.z[i];
+            let len: f64 = |math|::sqrt_f64(dx * dx + dy * dy + dz * dz);
+            match len > 0.000001 {
+                false -> {},
+                true -> {
+                    let corr: f64 = (len - ctx.seg_len) / (len * wsum);
+                    w.x[i] = w.x[i] + dx * corr * wi;
+                    w.y[i] = w.y[i] + dy * corr * wi;
+                    w.z[i] = w.z[i] + dz * corr * wi;
+                    w.x[j] = w.x[j] - dx * corr * wj;
+                    w.y[j] = w.y[j] - dy * corr * wj;
+                    w.z[j] = w.z[j] - dz * corr * wj;
+                }
+            };
+        }
+    };
+}
+
+machine sweep_dist_fwd(
+    w: @mutable WorkNodes,
+    ctx: @PbdCtx,
+    i: u64
+)
+    requires ctx.n >= 4u64 && ctx.n <= 32u64 && i <= ctx.n - 1u64
+    terminates by ctx.n - i
+    reaches none
+{
+    match i < ctx.n - 1u64 {
+        true -> solve_segment(w, ctx, i),
+        false -> {}
+    };
+    transition i == ctx.n - 1u64 {
+        true -> {},
+        false -> sweep_dist_fwd(w, ctx, i + 1u64)
+    }
+}
+
+machine sweep_dist_bwd(
+    w: @mutable WorkNodes,
+    ctx: @PbdCtx,
+    rem: u64
+)
+    requires ctx.n >= 4u64 && ctx.n <= 32u64 && rem <= ctx.n - 1u64
+    terminates by rem
+    reaches none
+{
+    match rem > 0u64 {
+        true -> solve_segment(w, ctx, rem - 1u64),
+        false -> {}
+    };
+    transition rem == 0u64 {
+        true -> {},
+        false -> sweep_dist_bwd(w, ctx, rem - 1u64)
+    }
+}
+
+machine project_all_constraints(
+    w: @mutable WorkNodes,
+    ctx: @PbdCtx,
+    obstacles: @[CableObstacle],
+    pad: f64,
+    i: u64
+)
+    requires ctx.n >= 4u64 && ctx.n <= 32u64 && ctx.obs_cnt <= obstacles.length && i <= ctx.n - 2u64
+    terminates by ctx.n - i
+    reaches none
+{
+    match i >= 2u64 && i < ctx.n - 2u64 {
+        true -> {
+            let y_clamped: f64 = max_f64(ctx.floor_lim, w.y[i]);
+            let p_out: V3 = project_node_obstacles(v3(w.x[i], y_clamped, w.z[i]), obstacles, ctx.obs_cnt, pad, ctx.floor_lim, 0u64);
+            w.x[i] = p_out.x;
+            w.y[i] = max_f64(ctx.floor_lim, p_out.y);
+            w.z[i] = p_out.z;
+        },
+        false -> {}
+    };
+    transition i == ctx.n - 2u64 {
+        true -> {},
+        false -> project_all_constraints(w, ctx, obstacles, pad, i + 1u64)
+    }
+}
+
+machine smooth_bending(
+    w: @mutable WorkNodes,
+    ctx: @PbdCtx,
+    k_bend: f64
+)
+    requires ctx.n >= 4u64 && ctx.n <= 32u64
+    reaches none
+{
+    let snap: WorkNodes = $w;
+    step_bend(w, @snap, ctx, k_bend, 2u64);
+
+    machine step_bend(
+        w: @mutable WorkNodes,
+        snap: @WorkNodes,
+        ctx: @PbdCtx,
+        kb: f64,
+        i: u64
+    )
+        requires ctx.n >= 4u64 && ctx.n <= 32u64 && i >= 2u64 && i <= ctx.n - 2u64
+        terminates by ctx.n - i
+        reaches none
+    {
+        match i < ctx.n - 2u64 {
+            true -> {
+                let mx: f64 = 0.5 * (snap.x[i - 1u64] + snap.x[i + 1u64]);
+                let my: f64 = 0.5 * (snap.y[i - 1u64] + snap.y[i + 1u64]);
+                let mz: f64 = 0.5 * (snap.z[i - 1u64] + snap.z[i + 1u64]);
+                w.x[i] = snap.x[i] + (mx - snap.x[i]) * kb;
+                w.y[i] = snap.y[i] + (my - snap.y[i]) * kb;
+                w.z[i] = snap.z[i] + (mz - snap.z[i]) * kb;
+            },
+            false -> {}
+        };
+        transition i == ctx.n - 2u64 {
+            true -> {},
+            false -> step_bend(w, snap, ctx, kb, i + 1u64)
+        }
+    }
+}
+
+// Quasistatic Position-Based Dynamics (PBD) wire relaxer with strain-relief
+// tangent pinning, gravity bench-floor settling, smooth bending, and AABB
+// obstacle avoidance.
+public machine solve_cable_pbd(
+    spec: @CableSpec,
+    obstacles: @[CableObstacle],
+    obstacle_count: u32
+) -> CableSolution
+    reaches none
+{
+    let n: u64 = PBD_DEFAULT_NODES as u64;
+    let sn: V3 = v3_norm(v3(f64_of(spec.start.nx), f64_of(spec.start.ny), f64_of(spec.start.nz)), v3(0.0, 0.0, 1.0));
+    let en: V3 = v3_norm(v3(f64_of(spec.end.nx), f64_of(spec.end.ny), f64_of(spec.end.nz)), v3(0.0, 0.0, -1.0));
+    let s_ext: f64 = max_f64(0.0, f64_of(spec.start.plug_len_mm)) + max_f64(0.0, f64_of(spec.start.boot_len_mm));
+    let e_ext: f64 = max_f64(0.0, f64_of(spec.end.plug_len_mm)) + max_f64(0.0, f64_of(spec.end.boot_len_mm));
+    let p_start: V3 = v3(f64_of(spec.start.px) + sn.x * s_ext, f64_of(spec.start.py) + sn.y * s_ext, f64_of(spec.start.pz) + sn.z * s_ext);
+    let p_end: V3 = v3(f64_of(spec.end.px) + en.x * e_ext, f64_of(spec.end.py) + en.y * e_ext, f64_of(spec.end.pz) + en.z * e_ext);
+    let chord_v: V3 = v3_sub(p_end, p_start);
+    let chord: f64 = max_f64(1.0, v3_len(chord_v));
+    let req_len: f64 = f64_of(spec.length_mm);
+    let target_len: f64 = match req_len <= 0.0 {
+        true -> chord * 1.18,
+        false -> max_f64(req_len, chord * 1.01)
+    };
+    let seg_len: f64 = target_len / |floats|::F64::from_u64(n - 1u64);
+    let radius: f64 = max_f64(0.5, f64_of(spec.radius_mm));
+    let floor_lim: f64 = f64_of(spec.floor_y_mm) + radius;
+    let raw_stiff: f64 = f64_of(spec.stiffness);
+    let stiff: f64 = match raw_stiff <= 0.0 {
+        true -> 0.35,
+        false -> |math|::clamp_f64(raw_stiff, 0.05, 0.95)
+    };
+    let obs_cap: u64 = match (obstacle_count as u64) > MAX_CABLE_OBSTACLES {
+        true -> MAX_CABLE_OBSTACLES,
+        false -> obstacle_count as u64
+    };
+    let obs_cnt: u64 = match obs_cap > obstacles.length {
+        true -> obstacles.length,
+        false -> obs_cap
+    };
+    let ctx: PbdCtx = PbdCtx {
+        n: n,
+        seg_len: seg_len,
+        radius: radius,
+        floor_lim: floor_lim,
+        stiff: stiff,
+        pin0: p_start,
+        pin1: v3_add(p_start, v3_scale(sn, seg_len)),
+        pin_prev: v3_add(p_end, v3_scale(en, seg_len)),
+        pin_last: p_end,
+        obs_cnt: obs_cnt
+    };
+    let lat: V3 = v3_norm(v3(0.0 - chord_v.z, 0.0, chord_v.x), v3(1.0, 0.0, 0.0));
+    let handle: f64 = target_len * 0.30;
+    let pad: f64 = radius + 0.5;
+    mutable w: WorkNodes = WorkNodes { .. };
+    init_hermite(@mutable w, @ctx, sn, en, lat, handle, chord, 0u64);
+    apply_pins(@mutable w, @ctx);
+    project_all_constraints(@mutable w, @ctx, obstacles, pad, 2u64);
+    relax_loop(@mutable w, @ctx, obstacles, pad, 0u32);
+    polish_loop(@mutable w, @ctx, obstacles, pad, 0u32);
+    apply_pins(@mutable w, @ctx);
+
+    mutable sol: CableSolution = CableSolution { count: PBD_DEFAULT_NODES, .. };
+    pack_solution(@w, @ctx, obstacles, @mutable sol, 0u64);
+    sol
+
+    machine init_hermite(
+        w: @mutable WorkNodes,
+        ctx: @PbdCtx,
+        sn: V3,
+        en: V3,
+        lat: V3,
+        handle: f64,
+        chord: f64,
+        i: u64
+    )
+        requires ctx.n >= 4u64 && ctx.n <= 32u64 && i <= ctx.n
+        terminates by ctx.n - i
+        reaches none
+    {
+        match i < ctx.n {
+            true -> {
+                let t: f64 = |floats|::F64::from_u64(i) / |floats|::F64::from_u64(ctx.n - 1u64);
+                let t2: f64 = t * t;
+                let t3: f64 = t2 * t;
+                let h00: f64 = 2.0 * t3 - 3.0 * t2 + 1.0;
+                let h10: f64 = t3 - 2.0 * t2 + t;
+                let h01: f64 = -2.0 * t3 + 3.0 * t2;
+                let h11: f64 = t3 - t2;
+                let m0: V3 = v3_scale(sn, handle);
+                let m1: V3 = v3_scale(en, 0.0 - handle);
+                let bow: f64 = |math|::sin(t * PI_F64);
+                let sag: f64 = 0.08 * chord * bow;
+                let side: f64 = 0.03 * chord * bow;
+                let px: f64 = h00 * ctx.pin0.x + h10 * m0.x + h01 * ctx.pin_last.x + h11 * m1.x + lat.x * side;
+                let py: f64 = max_f64(ctx.floor_lim, h00 * ctx.pin0.y + h10 * m0.y + h01 * ctx.pin_last.y + h11 * m1.y - sag);
+                let pz: f64 = h00 * ctx.pin0.z + h10 * m0.z + h01 * ctx.pin_last.z + h11 * m1.z + lat.z * side;
+                w.x[i] = px;
+                w.y[i] = py;
+                w.z[i] = pz;
+            },
+            false -> {}
+        };
+        transition i == ctx.n {
+            true -> {},
+            false -> init_hermite(w, ctx, sn, en, lat, handle, chord, i + 1u64)
+        }
+    }
+
+    machine apply_gravity(
+        w: @mutable WorkNodes,
+        ctx: @PbdCtx,
+        g_mm: f64,
+        i: u64
+    )
+        requires ctx.n >= 4u64 && ctx.n <= 32u64 && i >= 2u64 && i <= ctx.n - 2u64
+        terminates by ctx.n - i
+        reaches none
+    {
+        match i < ctx.n - 2u64 {
+            true -> {
+                w.y[i] = max_f64(ctx.floor_lim, w.y[i] - g_mm);
+            },
+            false -> {}
+        };
+        transition i == ctx.n - 2u64 {
+            true -> {},
+            false -> apply_gravity(w, ctx, g_mm, i + 1u64)
+        }
+    }
+
+    machine relax_loop(
+        w: @mutable WorkNodes,
+        ctx: @PbdCtx,
+        obstacles: @[CableObstacle],
+        pad: f64,
+        it: u32
+    )
+        requires ctx.n >= 4u64 && ctx.n <= 32u64 && ctx.obs_cnt <= obstacles.length && it <= PBD_DEFAULT_ITERS
+        terminates by PBD_DEFAULT_ITERS - it
+        reaches none
+    {
+        match it < PBD_DEFAULT_ITERS {
+            true -> {
+                let g_fade: f64 = match it < 44u32 {
+                    true -> 1.0,
+                    false -> max_f64(0.10, 1.0 - |floats|::F64::from_u32(it - 44u32) * 0.045)
+                };
+                let g_mm: f64 = max_f64(0.8, 0.14 * ctx.seg_len) * (1.0 - 0.30 * ctx.stiff) * g_fade;
+                apply_gravity(w, ctx, g_mm, 2u64);
+                let kb: f64 = (0.14 + 0.24 * ctx.stiff) * 0.45;
+                smooth_bending(w, ctx, kb);
+                sweep_dist_fwd(w, ctx, 0u64);
+                sweep_dist_bwd(w, ctx, ctx.n - 1u64);
+                sweep_dist_fwd(w, ctx, 0u64);
+                sweep_dist_bwd(w, ctx, ctx.n - 1u64);
+                project_all_constraints(w, ctx, obstacles, pad, 2u64);
+                apply_pins(w, ctx);
+            },
+            false -> {}
+        };
+        transition it == PBD_DEFAULT_ITERS {
+            true -> {},
+            false -> relax_loop(w, ctx, obstacles, pad, it + 1u32)
+        }
+    }
+
+    machine polish_loop(
+        w: @mutable WorkNodes,
+        ctx: @PbdCtx,
+        obstacles: @[CableObstacle],
+        pad: f64,
+        it: u32
+    )
+        requires ctx.n >= 4u64 && ctx.n <= 32u64 && ctx.obs_cnt <= obstacles.length && it <= 6u32
+        terminates by 6u32 - it
+        reaches none
+    {
+        match it < 6u32 {
+            true -> {
+                sweep_dist_fwd(w, ctx, 0u64);
+                sweep_dist_bwd(w, ctx, ctx.n - 1u64);
+                project_all_constraints(w, ctx, obstacles, pad, 2u64);
+                apply_pins(w, ctx);
+            },
+            false -> {}
+        };
+        transition it == 6u32 {
+            true -> {},
+            false -> polish_loop(w, ctx, obstacles, pad, it + 1u32)
+        }
+    }
+
+    machine check_node_penetration(
+        p: V3,
+        obstacles: @[CableObstacle],
+        obs_cnt: u64,
+        r_tol: f64,
+        k: u64
+    ) -> bool8
+        requires obs_cnt <= obstacles.length && k <= obs_cnt
+        terminates by obs_cnt - k
+        reaches none
+    {
+        let hit: bool8 = match k < obs_cnt {
+            false -> false,
+            true -> {
+                let ob: CableObstacle = obstacles[k];
+                p.x > f64_of(ob.min_x) - r_tol && p.x < f64_of(ob.max_x) + r_tol && p.y > f64_of(ob.min_y) - r_tol && p.y < f64_of(ob.max_y) + r_tol
+                    && p.z > f64_of(ob.min_z) - r_tol && p.z < f64_of(ob.max_z) + r_tol
+            }
+        };
+        transition {
+            hit -> true,
+            k == obs_cnt -> false,
+            _ -> check_node_penetration(p, obstacles, obs_cnt, r_tol, k + 1u64)
+        }
+    }
+
+    machine pack_solution(
+        w: @WorkNodes,
+        ctx: @PbdCtx,
+        obstacles: @[CableObstacle],
+        sol: @mutable CableSolution,
+        i: u64
+    )
+        requires ctx.n >= 4u64 && ctx.n <= 32u64 && ctx.obs_cnt <= obstacles.length && i <= ctx.n
+        terminates by ctx.n - i
+        reaches none
+    {
+        match i < ctx.n {
+            true -> {
+                let b: u64 = i * 3u64;
+                sol.pts[b] = f32_of(w.x[i]);
+                sol.pts[b + 1u64] = f32_of(w.y[i]);
+                sol.pts[b + 2u64] = f32_of(w.z[i]);
+                let clr: f64 = w.y[i] - ctx.floor_lim;
+                match i == 0u64 || clr < f64_of(sol.min_floor_clearance_mm) {
+                    true -> {
+                        sol.min_floor_clearance_mm = f32_of(clr);
+                    },
+                    false -> {}
+                };
+                match i > 0u64 {
+                    true -> {
+                        let d: V3 = v3(w.x[i] - w.x[i - 1u64], w.y[i] - w.y[i - 1u64], w.z[i] - w.z[i - 1u64]);
+                        sol.final_length_mm = f32_of(f64_of(sol.final_length_mm) + v3_len(d));
+                    },
+                    false -> {}
+                };
+                match i >= 2u64 && i < ctx.n - 2u64 {
+                    true -> {
+                        let r_tol: f64 = max_f64(0.0, ctx.radius - 0.05);
+                        match check_node_penetration(v3(w.x[i], w.y[i], w.z[i]), obstacles, ctx.obs_cnt, r_tol, 0u64) {
+                            true -> {
+                                sol.obstacle_penetrations = sol.obstacle_penetrations +| 1u32;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == ctx.n {
+            true -> {},
+            false -> pack_solution(w, ctx, obstacles, sol, i + 1u64)
+        }
+    }
+}

@@ -1,0 +1,1192 @@
+// Pure-Omega Feature-Preserving Scan-to-CAD Remesher (`source/geometry/scan_remesh.omg`).
+// Zero-heap, pure (`reaches none`), `wasm32_freestanding`-compatible.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use fmesh.omg as fm;
+use loft_core.omg as lc;
+use ref_diff.omg as refd;
+use ref_extract.omg as refx;
+
+public const REMESH_MAX_CELLS: u64 = 32768u64;
+public const REMESH_MAX_TRIS: u64 = 65536u64;
+public const REMESH_U32_POOL: u64 = 491520u64;
+
+const OFF_THT: u64 = 65536u64;
+const OFF_HEAD: u64 = 196608u64;
+const OFF_CNT: u64 = 229376u64;
+const OFF_VF: u64 = 262144u64;
+const OFF_ADJ: u64 = 294912u64;
+const NONE_U32: u32 = 0xffffffffu32;
+const DEG_RAD: f64 = 0.017453292519943295;
+const INIT_BB: [f64; 6] = [1.0e30, -1.0e30, 1.0e30, -1.0e30, 1.0e30, -1.0e30];
+
+public data V3 = |lc|::Vec3F;
+
+public data RemeshOptions [copy] {
+    target_tris: u32;
+    crease_deg: f64;
+    smooth_iters: u32;
+    rot_deg: [f64; 3];
+    scale: f64;
+    center_xy: bool8;
+    base_z0: bool8;
+    has_patch_box: bool8;
+    patch: [f64; 6];
+}
+
+public data ScanXform [copy] {
+    is_bin: bool8;
+    tc: u64;
+    m: [f64; 9];
+    t: [f64; 3];
+}
+
+public data RemeshReport [copy] {
+    ok: bool8;
+    raw_tris: u32;
+    raw_area_mm2: f64;
+    cluster_verts: u32;
+    cluster_tris: u32;
+    out_verts: u32;
+    out_tris: u32;
+    cell_mm: f64;
+    bbox_mm: [f64; 6];
+    xf: ScanXform;
+}
+
+public data QuadricCell [copy] {
+    k: [i32; 3];
+    used: u32;
+    q: [f64; 10];
+    p: [f64; 3];
+    sw: f64;
+    bb: [f64; 6];
+}
+public data TriRec [copy] {
+    a: u32;
+    b: u32;
+    c: u32;
+    alive: u32;
+}
+data RingSpan [copy] {
+    h0: u64;
+    n: u64;
+    w: u32;
+    oth: u32;
+}
+
+data RemeshSt [copy] {
+    o: [f64; 3];
+    h: f64;
+    inv_h: f64;
+    raw: u32;
+    tgt: u32;
+    vc: u32;
+    tc: u32;
+    ovf: bool8;
+    al: u32;
+    did: u32;
+    thr: f64;
+    cc: f64;
+    nv: u32;
+    ni: u32;
+}
+
+public machine default_remesh_options(
+) -> RemeshOptions {
+    RemeshOptions {
+        target_tris: 8000u32,
+        crease_deg: 35.0,
+        smooth_iters: 1u32,
+        scale: 1.0,
+        ..
+    }
+}
+
+machine sel<T>(
+    c: bool8,
+    a: T,
+    b: T
+) -> T {
+    transition c {
+        true -> a,
+        false -> b
+    }
+}
+
+machine v3(
+    x: f64,
+    y: f64,
+    z: f64
+) -> V3 {
+    V3 { x: x, y: y, z: z }
+}
+
+machine ug(
+    u: @[u32],
+    i: u64,
+    fb: u32
+) -> u32 {
+    transition i < u.length {
+        true -> u[i],
+        false -> fb
+    }
+}
+
+machine us(
+    u: @mutable [u32],
+    i: u64,
+    v: u32
+) {
+    match i < u.length {
+        true -> {
+            u[i] = v;
+        },
+        false -> {}
+    };
+}
+
+machine tget(
+    ts: @[TriRec],
+    i: u64
+) -> TriRec {
+    transition i < ts.length {
+        true -> ts[i],
+        false -> TriRec { .. }
+    }
+}
+
+machine cpos(
+    cs: @[QuadricCell],
+    v: u32
+) -> V3 {
+    let i: u64 = v as u64;
+    transition i < cs.length {
+        true -> v3(cs[i].p[0u64], cs[i].p[1u64], cs[i].p[2u64]),
+        false -> V3 { .. }
+    }
+}
+
+machine tnraw(
+    cs: @[QuadricCell],
+    tr: TriRec
+) -> V3 {
+    let a: V3 = cpos(cs, tr.a);
+    |lc|::v3_cross(|lc|::v3_sub(cpos(cs, tr.b), a), |lc|::v3_sub(cpos(cs, tr.c), a))
+}
+
+machine rof(
+    u: @[u32],
+    w: u32,
+    oth: u32
+) -> RingSpan {
+    RingSpan {
+        h0: ug(u, OFF_HEAD +| (w as u64), 0u32) as u64,
+        n: ug(u, OFF_CNT +| (w as u64), 0u32) as u64,
+        w: w,
+        oth: oth
+    }
+}
+
+machine sort3(
+    a: u32,
+    b: u32,
+    c: u32
+) -> [u32; 3] {
+    let s0: u32 = sel::<u32>(a <= b && a <= c, a, sel::<u32>(b <= c, b, c));
+    let s2: u32 = sel::<u32>(a >= b && a >= c, a, sel::<u32>(b >= c, b, c));
+    [s0, a +% b +% c -% s0 -% s2, s2]
+}
+
+machine floor_i32(
+    v: f64
+) -> i32 {
+    let n: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(v);
+    let t: i64 = n as - |numeric_policy|::Saturating;
+    let a: i64 = sel::<i64>(v < |floats|::F64::from_i64(t), t -| 1, t);
+    transition {
+        a > 2147483647 -> 2147483647,
+        a < -2147483648 -> -2147483648,
+        _ -> a as i32
+    }
+}
+
+machine add_q10(
+    a: [f64; 10],
+    b: [f64; 10]
+) -> [f64; 10] {
+    [
+        a[0u64] + b[0u64],
+        a[1u64] + b[1u64],
+        a[2u64] + b[2u64],
+        a[3u64] + b[3u64],
+        a[4u64] + b[4u64],
+        a[5u64] + b[5u64],
+        a[6u64] + b[6u64],
+        a[7u64] + b[7u64],
+        a[8u64] + b[8u64],
+        a[9u64] + b[9u64]
+    ]
+}
+
+public machine fill_u32(
+    a: @mutable [u32],
+    off: u64,
+    n: u64,
+    v: u32,
+    i: u64
+)
+    terminates by n -| i
+{
+    let idx: u64 = off +| i;
+    let act: bool8 = i < n && idx < a.length;
+    us(a, sel::<u64>(act, idx, a.length), v);
+    transition act {
+        true -> fill_u32(a, off, n, v, i + 1u64),
+        false -> {}
+    }
+}
+
+// === Step 1: Transform, STL Streaming & QEM Linear Solver ===
+
+public machine read_xf_tri(
+    b: @[u8],
+    xf: @ScanXform,
+    pos: u64,
+    out: @mutable [V3]
+) -> u64
+    requires out.length >= 3u64
+{
+    let done: bool8 = pos >= b.length || (xf.is_bin && pos >= xf.tc);
+    let tr: |refx|::TriPts = match {
+        done -> |refx|::TriPts { .. },
+        xf.is_bin -> |refx|::read_bin_tri(b, pos),
+        _ -> |refx|::scan_ascii_tri(b, pos)
+    };
+    let ok: bool8 = !done && tr.ok && tr.next_pos > pos;
+    match ok {
+        true -> {
+            let p: [f64; 9] = tr.p;
+            out[0u64] = xp(xf, p[0u64], p[1u64], p[2u64]);
+            out[1u64] = xp(xf, p[3u64], p[4u64], p[5u64]);
+            out[2u64] = xp(xf, p[6u64], p[7u64], p[8u64]);
+        },
+        false -> {}
+    };
+    sel::<u64>(ok, tr.next_pos, pos)
+
+    machine xp(
+        xf: @ScanXform,
+        x: f64,
+        y: f64,
+        z: f64
+    ) -> V3 {
+        v3(
+            xf.m[0u64] * x + xf.m[1u64] * y + xf.m[2u64] * z + xf.t[0u64],
+            xf.m[3u64] * x + xf.m[4u64] * y + xf.m[5u64] * z + xf.t[1u64],
+            xf.m[6u64] * x + xf.m[7u64] * y + xf.m[8u64] * z + xf.t[2u64]
+        )
+    }
+}
+
+machine scan_bounds(
+    b: @[u8],
+    xf: @ScanXform,
+    pos: u64,
+    cnt: u32,
+    bb: @mutable [f64],
+    area: @mutable f64
+) -> u32
+    requires bb.length >= 6u64
+    terminates by b.length -| pos
+{
+    mutable tv: [V3; 3];
+    let np: u64 = read_xf_tri(b, xf, pos, @mutable tv[..]);
+    let go: bool8 = np > pos && pos < b.length;
+    match go {
+        true -> {
+            bb[0u64] = |math|::min_f64(bb[0u64], |math|::min_f64(tv[0u64].x, |math|::min_f64(tv[1u64].x, tv[2u64].x)));
+            bb[1u64] = |math|::max_f64(bb[1u64], |math|::max_f64(tv[0u64].x, |math|::max_f64(tv[1u64].x, tv[2u64].x)));
+            bb[2u64] = |math|::min_f64(bb[2u64], |math|::min_f64(tv[0u64].y, |math|::min_f64(tv[1u64].y, tv[2u64].y)));
+            bb[3u64] = |math|::max_f64(bb[3u64], |math|::max_f64(tv[0u64].y, |math|::max_f64(tv[1u64].y, tv[2u64].y)));
+            bb[4u64] = |math|::min_f64(bb[4u64], |math|::min_f64(tv[0u64].z, |math|::min_f64(tv[1u64].z, tv[2u64].z)));
+            bb[5u64] = |math|::max_f64(bb[5u64], |math|::max_f64(tv[0u64].z, |math|::max_f64(tv[1u64].z, tv[2u64].z)));
+            let cr: V3 = |lc|::v3_cross(|lc|::v3_sub(tv[1u64], tv[0u64]), |lc|::v3_sub(tv[2u64], tv[0u64]));
+            $area = $area + 0.5 * |math|::sqrt_f64(|lc|::v3_dot(cr, cr));
+        },
+        false -> {}
+    };
+    transition go {
+        true -> scan_bounds(b, xf, np, cnt +| 1u32, bb, area),
+        false -> cnt
+    }
+}
+
+machine solve_qem(
+    q: [f64; 10],
+    rp: V3,
+    lo: V3,
+    hi: V3
+) -> V3 {
+    let eps: f64 = |math|::max_f64(q[0u64] + q[4u64] + q[7u64], 1.0e-6) * 1.0e-4;
+    let a0: f64 = q[0u64] + eps;
+    let a4: f64 = q[4u64] + eps;
+    let a7: f64 = q[7u64] + eps;
+    let c00: f64 = a4 * a7 - q[5u64] * q[5u64];
+    let c01: f64 = q[2u64] * q[5u64] - q[1u64] * a7;
+    let c02: f64 = q[1u64] * q[5u64] - q[2u64] * a4;
+    let c11: f64 = a0 * a7 - q[2u64] * q[2u64];
+    let c12: f64 = q[1u64] * q[2u64] - a0 * q[5u64];
+    let c22: f64 = a0 * a4 - q[1u64] * q[1u64];
+    let det: f64 = a0 * c00 + q[1u64] * c01 + q[2u64] * c02;
+    let r0: f64 = eps * rp.x - q[3u64];
+    let r1: f64 = eps * rp.y - q[6u64];
+    let r2: f64 = eps * rp.z - q[8u64];
+    let inv: f64 = sel::<f64>(|math|::abs_f64(det) > 1.0e-18, 1.0 / det, 0.0);
+    let px: f64 = (c00 * r0 + c01 * r1 + c02 * r2) * inv;
+    let py: f64 = (c01 * r0 + c11 * r1 + c12 * r2) * inv;
+    let pz: f64 = (c02 * r0 + c12 * r1 + c22 * r2) * inv;
+    let raw: V3 = sel::<V3>(inv != 0.0 && |math|::is_finite(px) && |math|::is_finite(py) && |math|::is_finite(pz), v3(px, py, pz), rp);
+    v3(
+        |math|::min_f64(hi.x, |math|::max_f64(lo.x, raw.x)),
+        |math|::min_f64(hi.y, |math|::max_f64(lo.y, raw.y)),
+        |math|::min_f64(hi.z, |math|::max_f64(lo.z, raw.z))
+    )
+}
+
+// === Step 2: Spatial QEM Vertex Clustering ===
+
+machine run_clustering(
+    b: @[u8],
+    xf: @ScanXform,
+    u: @mutable [u32],
+    cs: @mutable [QuadricCell],
+    ts: @mutable [TriRec],
+    st: @mutable RemeshSt,
+    att: u32
+) -> bool8
+    requires att <= 4u32
+    terminates by 4u32 - att
+{
+    st.inv_h = 1.0 / |math|::max_f64(st.h, 1.0e-5);
+    st.vc = 0u32;
+    st.tc = 0u32;
+    st.ovf = false;
+    fill_u32(u, 0u64, 196608u64, NONE_U32, 0u64);
+    stream(b, xf, u, cs, ts, st, 0u64);
+    solve_all(cs, st.vc as u64, st.h * 0.15, 0u64);
+    let ok: bool8 = !st.ovf && st.vc >= 3u32 && st.tc >= 1u32;
+    let dense: bool8 = !ok || st.vc > 28000u32 || st.tc > 56000u32;
+    let retry: bool8 = att < 3u32 && (dense || (ok && st.raw > st.tgt *| 2u32 && st.tc < (st.tgt *| 90u32) / 100u32));
+    st.h = sel::<f64>(retry, sel::<f64>(dense, st.h * 1.35, st.h * 0.78), st.h);
+    transition retry {
+        true -> run_clustering(b, xf, u, cs, ts, st, att + 1u32),
+        false -> ok
+    }
+
+    machine get_acc(
+        p: V3,
+        pq: [f64; 10],
+        u: @mutable [u32],
+        cs: @mutable [QuadricCell],
+        st: @mutable RemeshSt
+    ) -> u32 {
+        let k0: i32 = floor_i32((p.x - st.o[0u64]) * st.inv_h);
+        let k1: i32 = floor_i32((p.y - st.o[1u64]) * st.inv_h);
+        let k2: i32 = floor_i32((p.z - st.o[2u64]) * st.inv_h);
+        let h0: u64 = ((((k0 as i64) + 2147483648) as u64 *% 73856093u64) ^ (((k1 as i64) + 2147483648) as u64 *% 19349663u64) ^ (((k2 as i64) + 2147483648) as u64 *% 83492791u64)) & 65535u64;
+        let cid: u32 = pr([k0, k1, k2], u, cs, st, h0, 0u64);
+        let i: u64 = cid as u64;
+        match cid != NONE_U32 && i < cs.length {
+            true -> {
+                let w: f64 = pq[0u64] + pq[4u64] + pq[7u64];
+                cs[i].q = add_q10(cs[i].q, pq);
+                cs[i].sw = cs[i].sw + w;
+                let q: [f64; 3] = cs[i].p;
+                cs[i].p = [q[0u64] + p.x * w, q[1u64] + p.y * w, q[2u64] + p.z * w];
+                cs[i].bb[0u64] = |math|::min_f64(cs[i].bb[0u64], p.x);
+                cs[i].bb[1u64] = |math|::max_f64(cs[i].bb[1u64], p.x);
+                cs[i].bb[2u64] = |math|::min_f64(cs[i].bb[2u64], p.y);
+                cs[i].bb[3u64] = |math|::max_f64(cs[i].bb[3u64], p.y);
+                cs[i].bb[4u64] = |math|::min_f64(cs[i].bb[4u64], p.z);
+                cs[i].bb[5u64] = |math|::max_f64(cs[i].bb[5u64], p.z);
+            },
+            false -> {}
+        };
+        cid
+
+        machine pr(
+            k: [i32; 3],
+            u: @mutable [u32],
+            cs: @mutable [QuadricCell],
+            st: @mutable RemeshSt,
+            sl: u64,
+            n: u64
+        ) -> u32
+            terminates by 128u64 -| n
+        {
+            let ok: bool8 = n < 128u64 && sl < u.length;
+            let cur: u32 = ug(@u[..], sl, NONE_U32);
+            let emp: bool8 = ok && cur == NONE_U32;
+            let hit: bool8 = ok && !emp && (cur as u64) < cs.length && cs[cur as u64].k[0u64] == k[0u64] && cs[cur as u64].k[1u64] == k[1u64]
+                && cs[cur as u64].k[2u64] == k[2u64];
+            let ok_new: bool8 = emp && (st.vc as u64) < cs.length && (st.vc as u64) < REMESH_MAX_CELLS;
+            let nid: u32 = st.vc;
+            match ok_new {
+                true -> {
+                    cs[nid as u64] = QuadricCell { k: k, used: 1u32, bb: INIT_BB, .. };
+                    u[sl] = nid;
+                    st.vc = nid +| 1u32;
+                },
+                false -> {}
+            };
+            st.ovf = st.ovf || ((!ok || emp) && !hit && !ok_new);
+            let res: u32 = sel::<u32>(hit, cur, sel::<u32>(ok_new, nid, NONE_U32));
+            transition !ok || hit || emp {
+                true -> res,
+                false -> pr(k, u, cs, st, (sl +| 1u64) & 65535u64, n + 1u64)
+            }
+        }
+    }
+
+    machine pt(
+        tr: TriRec,
+        sk: [u32; 3],
+        u: @mutable [u32],
+        ts: @mutable [TriRec],
+        st: @mutable RemeshSt,
+        sl: u64,
+        n: u64
+    )
+        terminates by 64u64 -| n
+    {
+        let idx: u64 = OFF_THT +| sl;
+        let ok: bool8 = n < 64u64 && idx < u.length;
+        let cur: u32 = ug(@u[..], idx, NONE_U32);
+        let emp: bool8 = ok && cur == NONE_U32;
+        let et: TriRec = tget(@ts[..], cur as u64);
+        let ek: [u32; 3] = sort3(et.a, et.b, et.c);
+        let dup: bool8 = ok && !emp && (cur as u64) < ts.length && ek[0u64] == sk[0u64] && ek[1u64] == sk[1u64] && ek[2u64] == sk[2u64];
+        let ok_ins: bool8 = emp && (st.tc as u64) < ts.length && (st.tc as u64) < REMESH_MAX_TRIS;
+        match ok_ins {
+            true -> {
+                ts[st.tc as u64] = tr;
+                u[idx] = st.tc;
+                st.tc = st.tc +| 1u32;
+            },
+            false -> {}
+        };
+        st.ovf = st.ovf || (emp && !ok_ins);
+        transition !ok || emp || dup {
+            true -> {},
+            false -> pt(tr, sk, u, ts, st, (sl +| 1u64) & 131071u64, n + 1u64)
+        }
+    }
+
+    machine stream(
+        b: @[u8],
+        xf: @ScanXform,
+        u: @mutable [u32],
+        cs: @mutable [QuadricCell],
+        ts: @mutable [TriRec],
+        st: @mutable RemeshSt,
+        pos: u64
+    )
+        terminates by b.length -| pos
+    {
+        mutable tv: [V3; 3];
+        let np: u64 = sel::<u64>(st.ovf, pos, read_xf_tri(b, xf, pos, @mutable tv[..]));
+        let go: bool8 = !st.ovf && np > pos && pos < b.length;
+        match go {
+            true -> {
+                let cr: V3 = |lc|::v3_cross(|lc|::v3_sub(tv[1u64], tv[0u64]), |lc|::v3_sub(tv[2u64], tv[0u64]));
+                let w: f64 = |math|::max_f64(0.5 * |math|::sqrt_f64(|lc|::v3_dot(cr, cr)), 1.0e-8);
+                let n: V3 = |lc|::v3_norm(cr);
+                let d: f64 = 0.0 - |lc|::v3_dot(n, tv[0u64]);
+                let pq: [f64; 10] = [
+                    w * n.x * n.x,
+                    w * n.x * n.y,
+                    w * n.x * n.z,
+                    w * n.x * d,
+                    w * n.y * n.y,
+                    w * n.y * n.z,
+                    w * n.y * d,
+                    w * n.z * n.z,
+                    w * n.z * d,
+                    w * d * d
+                ];
+                let c0: u32 = get_acc(tv[0u64], pq, u, cs, st);
+                let c1: u32 = get_acc(tv[1u64], pq, u, cs, st);
+                let c2: u32 = get_acc(tv[2u64], pq, u, cs, st);
+                match c0 != NONE_U32 && c1 != NONE_U32 && c2 != NONE_U32 && c0 != c1 && c1 != c2 && c2 != c0 {
+                    true -> {
+                        let sk: [u32; 3] = sort3(c0, c1, c2);
+                        let h0: u64 = (((sk[0u64] as u64) *% 73856093u64) ^ ((sk[1u64] as u64) *% 19349663u64) ^ ((sk[2u64] as u64) *% 83492791u64)) & 131071u64;
+                        pt(TriRec { a: c0, b: c1, c: c2, alive: 1u32 }, sk, u, ts, st, h0, 0u64);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition go {
+            true -> stream(b, xf, u, cs, ts, st, np),
+            false -> {}
+        }
+    }
+
+    machine solve_all(
+        cs: @mutable [QuadricCell],
+        vc: u64,
+        pad: f64,
+        i: u64
+    )
+        requires i <= vc
+        terminates by vc - i
+    {
+        match i < vc && i < cs.length {
+            true -> {
+                let sw: f64 = |math|::max_f64(cs[i].sw, 1.0e-12);
+                let bb: [f64; 6] = cs[i].bb;
+                let rp: V3 = v3(cs[i].p[0u64] / sw, cs[i].p[1u64] / sw, cs[i].p[2u64] / sw);
+                let opt: V3 = solve_qem(cs[i].q, rp, v3(bb[0u64] - pad, bb[2u64] - pad, bb[4u64] - pad), v3(bb[1u64] + pad, bb[3u64] + pad, bb[5u64] + pad));
+                cs[i].p = [opt.x, opt.y, opt.z];
+            },
+            false -> {}
+        };
+        transition i == vc {
+            true -> {},
+            false -> solve_all(cs, vc, pad, i + 1u64)
+        }
+    }
+}
+
+// === CSR Adjacency & Step 3: QEM Edge-Collapse ===
+
+machine build_v2t(
+    vc: u32,
+    tc: u32,
+    ts: @[TriRec],
+    u: @mutable [u32]
+) {
+    fill_u32(u, OFF_CNT, vc as u64, 0u32, 0u64);
+    scan(ts, tc, u, false, 0u32);
+    pref(vc as u64, u, 0u64, 0u32);
+    fill_u32(u, OFF_CNT, vc as u64, 0u32, 0u64);
+    scan(ts, tc, u, true, 0u32);
+
+    machine pref(
+        vc: u64,
+        u: @mutable [u32],
+        i: u64,
+        acc: u32
+    )
+        requires i <= vc
+        terminates by vc - i
+    {
+        let na: u32 = sel::<u32>(i < vc, acc +| ug(@u[..], OFF_CNT +| i, 0u32), acc);
+        us(u, sel::<u64>(i < vc, OFF_HEAD +| i, u.length), acc);
+        transition i == vc {
+            true -> {},
+            false -> pref(vc, u, i + 1u64, na)
+        }
+    }
+
+    machine scan(
+        ts: @[TriRec],
+        tc: u32,
+        u: @mutable [u32],
+        sc: bool8,
+        t: u32
+    )
+        requires t <= tc
+        terminates by tc - t
+    {
+        let ti: u64 = t as u64;
+        match t < tc && ti < ts.length && ts[ti].alive != 0u32 {
+            true -> {
+                put(u, ts[ti].a, t, sc);
+                put(u, ts[ti].b, t, sc);
+                put(u, ts[ti].c, t, sc);
+            },
+            false -> {}
+        };
+        transition t == tc {
+            true -> {},
+            false -> scan(ts, tc, u, sc, t + 1u32)
+        }
+
+        machine put(
+            u: @mutable [u32],
+            v: u32,
+            t: u32,
+            sc: bool8
+        ) {
+            let ci: u64 = OFF_CNT +| (v as u64);
+            let c: u32 = ug(@u[..], ci, 0u32);
+            us(u, sel::<u64>(sc, OFF_ADJ +| ((ug(@u[..], OFF_HEAD +| (v as u64), 0u32) +| c) as u64), u.length), t);
+            us(u, ci, c +| 1u32);
+        }
+    }
+}
+
+machine qem_collapse(
+    cs: @mutable [QuadricCell],
+    ts: @mutable [TriRec],
+    u: @mutable [u32],
+    st: @mutable RemeshSt,
+    r: u32
+)
+    requires r <= 32u32
+    terminates by 32u32 - r
+{
+    let go: bool8 = r < 32u32 && st.al > st.tgt;
+    match go {
+        true -> {
+            st.did = 0u32;
+            build_v2t(st.vc, st.tc, @ts[..], u);
+            fill_u32(u, OFF_VF, st.vc as u64, 0u32, 0u64);
+            sweep(cs, ts, u, st, st.tc, 0u32);
+            st.thr = st.thr * 2.0;
+        },
+        false -> {}
+    };
+    transition !go || (st.did == 0u32 && r >= 26u32) {
+        true -> {},
+        false -> qem_collapse(cs, ts, u, st, r + 1u32)
+    }
+
+    machine ring_ok(
+        cs: @[QuadricCell],
+        ts: @[TriRec],
+        u: @[u32],
+        rs: RingSpan,
+        np: V3,
+        k: u64
+    ) -> bool8
+        requires k <= rs.n
+        terminates by rs.n - k
+    {
+        let ti: u64 = ug(u, OFF_ADJ +| rs.h0 +| k, NONE_U32) as u64;
+        let tr: TriRec = tget(ts, ti);
+        let act: bool8 = k < rs.n && ti < ts.length && tr.alive != 0u32;
+        let ok: bool8 = match !act || tr.a == rs.oth || tr.b == rs.oth || tr.c == rs.oth {
+            true -> true,
+            false -> {
+                let pa: V3 = cpos(cs, tr.a);
+                let pb: V3 = cpos(cs, tr.b);
+                let pc: V3 = cpos(cs, tr.c);
+                let n0: V3 = |lc|::v3_cross(|lc|::v3_sub(pb, pa), |lc|::v3_sub(pc, pa));
+                let qa: V3 = sel::<V3>(tr.a == rs.w, np, pa);
+                let n1: V3 = |lc|::v3_cross(|lc|::v3_sub(sel::<V3>(tr.b == rs.w, np, pb), qa), |lc|::v3_sub(sel::<V3>(tr.c == rs.w, np, pc), qa));
+                let l0: f64 = |math|::sqrt_f64(|lc|::v3_dot(n0, n0));
+                let l1: f64 = |math|::sqrt_f64(|lc|::v3_dot(n1, n1));
+                l1 > 1.0e-10 && (l0 <= 1.0e-10 || |lc|::v3_dot(n0, n1) > 0.25 * l0 * l1)
+            }
+        };
+        transition {
+            !ok -> false,
+            k == rs.n -> true,
+            _ -> ring_ok(cs, ts, u, rs, np, k + 1u64)
+        }
+    }
+
+    machine lock_rem(
+        ts: @mutable [TriRec],
+        u: @mutable [u32],
+        rs: RingSpan,
+        rem: bool8,
+        st: @mutable RemeshSt,
+        k: u64
+    )
+        requires k <= rs.n
+        terminates by rs.n - k
+    {
+        let ti: u64 = ug(@u[..], OFF_ADJ +| rs.h0 +| k, NONE_U32) as u64;
+        let tr: TriRec = tget(@ts[..], ti);
+        let act: bool8 = k < rs.n && ti < ts.length && tr.alive != 0u32;
+        us(u, sel::<u64>(act, OFF_VF +| (tr.a as u64), u.length), 1u32);
+        us(u, sel::<u64>(act, OFF_VF +| (tr.b as u64), u.length), 1u32);
+        us(u, sel::<u64>(act, OFF_VF +| (tr.c as u64), u.length), 1u32);
+        match act && rem {
+            true -> {
+                let na: u32 = sel::<u32>(tr.a == rs.w, rs.oth, tr.a);
+                let nb: u32 = sel::<u32>(tr.b == rs.w, rs.oth, tr.b);
+                let nc: u32 = sel::<u32>(tr.c == rs.w, rs.oth, tr.c);
+                let deg: bool8 = na == nb || nb == nc || nc == na;
+                ts[ti] = TriRec { a: na, b: nb, c: nc, alive: sel::<u32>(deg, 0u32, 1u32) };
+                st.al = sel::<u32>(deg, st.al -| 1u32, st.al);
+            },
+            false -> {}
+        };
+        transition k == rs.n {
+            true -> {},
+            false -> lock_rem(ts, u, rs, rem, st, k + 1u64)
+        }
+    }
+
+    machine try_e(
+        cs: @mutable [QuadricCell],
+        ts: @mutable [TriRec],
+        u: @mutable [u32],
+        st: @mutable RemeshSt,
+        ok_t: bool8,
+        a: u32,
+        b: u32
+    ) {
+        let ai: u64 = a as u64;
+        let bi: u64 = b as u64;
+        let free: bool8 = ug(@u[..], OFF_VF +| ai, 1u32) == 0u32 && ug(@u[..], OFF_VF +| bi, 1u32) == 0u32;
+        let bnd: bool8 = (ug(@u[..], OFF_CNT +| ai, 0u32) <= 3u32) == (ug(@u[..], OFF_CNT +| bi, 0u32) <= 3u32);
+        match ok_t && st.al > st.tgt && a != b && ai < cs.length && bi < cs.length && free && bnd {
+            true -> {
+                let qs: [f64; 10] = add_q10(cs[ai].q, cs[bi].q);
+                let pu: V3 = cpos(@cs[..], a);
+                let pv: V3 = cpos(@cs[..], b);
+                let dv: V3 = |lc|::v3_sub(pv, pu);
+                let el2: f64 = |lc|::v3_dot(dv, dv);
+                let pd: f64 = |math|::sqrt_f64(el2) * 0.25;
+                let mid: V3 = v3(0.5 * (pu.x + pv.x), 0.5 * (pu.y + pv.y), 0.5 * (pu.z + pv.z));
+                let lo: V3 = v3(|math|::min_f64(pu.x, pv.x) - pd, |math|::min_f64(pu.y, pv.y) - pd, |math|::min_f64(pu.z, pv.z) - pd);
+                let hi: V3 = v3(|math|::max_f64(pu.x, pv.x) + pd, |math|::max_f64(pu.y, pv.y) + pd, |math|::max_f64(pu.z, pv.z) + pd);
+                let np: V3 = solve_qem(qs, mid, lo, hi);
+                let qv: f64 = qs[0u64] * np.x * np.x + 2.0 * qs[1u64] * np.x * np.y + 2.0 * qs[2u64] * np.x * np.z + 2.0 * qs[3u64] * np.x + qs[4u64] * np.y * np.y + 2.0 * qs[5u64] * np.y * np.z + 2.0 * qs[6u64] * np.y + qs[7u64] * np.z * np.z + 2.0 * qs[8u64] * np.z + qs[9u64];
+                let ra: RingSpan = rof(@u[..], a, b);
+                let rb: RingSpan = rof(@u[..], b, a);
+                let oka: bool8 = |math|::max_f64(0.0, qv) + el2 * 1.0e-5 <= st.thr && ring_ok(@cs[..], @ts[..], @u[..], ra, np, 0u64);
+                match oka && ring_ok(@cs[..], @ts[..], @u[..], rb, np, 0u64) {
+                    true -> {
+                        lock_rem(ts, u, ra, false, st, 0u64);
+                        lock_rem(ts, u, rb, true, st, 0u64);
+                        cs[ai].p = [np.x, np.y, np.z];
+                        cs[ai].q = qs;
+                        cs[bi].used = 0u32;
+                        st.did = st.did +| 1u32;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+    }
+
+    machine sweep(
+        cs: @mutable [QuadricCell],
+        ts: @mutable [TriRec],
+        u: @mutable [u32],
+        st: @mutable RemeshSt,
+        tc: u32,
+        t: u32
+    )
+        requires t <= tc
+        terminates by tc - t
+    {
+        let ti: u64 = t as u64;
+        let tr: TriRec = tget(@ts[..], ti);
+        let go: bool8 = t < tc && ti < ts.length && tr.alive != 0u32 && st.al > st.tgt;
+        try_e(cs, ts, u, st, go, tr.a, tr.b);
+        try_e(cs, ts, u, st, go && tget(@ts[..], ti).alive != 0u32, tr.b, tr.c);
+        try_e(cs, ts, u, st, go && tget(@ts[..], ti).alive != 0u32, tr.c, tr.a);
+        transition t == tc || st.al <= st.tgt {
+            true -> {},
+            false -> sweep(cs, ts, u, st, tc, t + 1u32)
+        }
+    }
+}
+
+// === Step 4: Patch-Box Flattening & Step 5: CSR Crease-Preserving Taubin Smoothing ===
+
+machine apply_patch_box(
+    cs: @mutable [QuadricCell],
+    ts: @[TriRec],
+    st: @RemeshSt,
+    o: @RemeshOptions
+) {
+    mutable acc: [f64; 7];
+    fit(@cs[..], ts, sel::<u64>(o.has_patch_box, st.tc as u64, 0u64), o, @mutable acc[..], 0u64);
+    let nl: f64 = |math|::sqrt_f64(acc[3u64] * acc[3u64] + acc[4u64] * acc[4u64] + acc[5u64] * acc[5u64]);
+    let w: f64 = |math|::max_f64(acc[6u64], 1.0);
+    let n: f64 = |math|::max_f64(nl, 1.0e-12);
+    let vn: u32 = sel::<u32>(o.has_patch_box && acc[6u64] > 0.5 && nl > 1.0e-12, st.vc, 0u32);
+    proj(cs, vn, o, v3(acc[0u64] / w, acc[1u64] / w, acc[2u64] / w), v3(acc[3u64] / n, acc[4u64] / n, acc[5u64] / n), 0u32);
+
+    machine in_b(
+        p: V3,
+        o: @RemeshOptions
+    ) -> bool8 {
+        p.x >= o.patch[0u64] && p.x <= o.patch[1u64] && p.y >= o.patch[2u64] && p.y <= o.patch[3u64] && p.z >= o.patch[4u64] && p.z <= o.patch[5u64]
+    }
+
+    machine fit(
+        cs: @[QuadricCell],
+        ts: @[TriRec],
+        tc: u64,
+        o: @RemeshOptions,
+        acc: @mutable [f64],
+        t: u64
+    )
+        requires t <= tc && acc.length >= 7u64
+        terminates by tc - t
+    {
+        let tr: TriRec = tget(ts, t);
+        let act: bool8 = t < tc && t < ts.length && tr.alive != 0u32;
+        let pa: V3 = cpos(cs, tr.a);
+        let pb: V3 = cpos(cs, tr.b);
+        let pc: V3 = cpos(cs, tr.c);
+        let wa: f64 = sel::<f64>(in_b(pa, o), 0.0, 1.0);
+        let wb: f64 = sel::<f64>(in_b(pb, o), 0.0, 1.0);
+        let wc: f64 = sel::<f64>(in_b(pc, o), 0.0, 1.0);
+        let ws: f64 = wa + wb + wc;
+        let k: f64 = sel::<f64>(act && ws > 0.5 && ws < 2.5, 1.0, 0.0);
+        let fnv: V3 = tnraw(cs, tr);
+        acc[0u64] = acc[0u64] + k * (pa.x * wa + pb.x * wb + pc.x * wc);
+        acc[1u64] = acc[1u64] + k * (pa.y * wa + pb.y * wb + pc.y * wc);
+        acc[2u64] = acc[2u64] + k * (pa.z * wa + pb.z * wb + pc.z * wc);
+        acc[3u64] = acc[3u64] + k * fnv.x;
+        acc[4u64] = acc[4u64] + k * fnv.y;
+        acc[5u64] = acc[5u64] + k * fnv.z;
+        acc[6u64] = acc[6u64] + k * ws;
+        transition t == tc {
+            true -> {},
+            false -> fit(cs, ts, tc, o, acc, t + 1u64)
+        }
+    }
+
+    machine proj(
+        cs: @mutable [QuadricCell],
+        vc: u32,
+        o: @RemeshOptions,
+        c: V3,
+        n: V3,
+        v: u32
+    )
+        requires v <= vc
+        terminates by vc - v
+    {
+        let i: u64 = v as u64;
+        let p: V3 = cpos(@cs[..], v);
+        match v < vc && i < cs.length && cs[i].used != 0u32 && in_b(p, o) {
+            true -> {
+                let d: f64 = |lc|::v3_dot(|lc|::v3_sub(p, c), n);
+                cs[i].p = [p.x - n.x * d, p.y - n.y * d, p.z - n.z * d];
+            },
+            false -> {}
+        };
+        transition v == vc {
+            true -> {},
+            false -> proj(cs, vc, o, c, n, v + 1u32)
+        }
+    }
+}
+
+machine taubin_csr(
+    cs: @mutable [QuadricCell],
+    ts: @[TriRec],
+    u: @[u32],
+    st: @RemeshSt,
+    steps: u32,
+    k: u32
+)
+    requires k <= steps
+    terminates by steps - k
+{
+    step_v(cs, sel::<u32>(k < steps, st.vc, 0u32), ts, u, st.cc, sel::<f64>((k & 1u32) == 0u32, 0.35, -0.36), 0u32);
+    transition k == steps {
+        true -> {},
+        false -> taubin_csr(cs, ts, u, st, steps, k + 1u32)
+    }
+
+    machine ring_avg(
+        cs: @[QuadricCell],
+        ts: @[TriRec],
+        u: @[u32],
+        rs: RingSpan,
+        cc: f64,
+        k: u64,
+        rn: V3,
+        s: V3,
+        cnt: u32
+    ) -> V3
+        requires k <= rs.n
+        terminates by rs.n - k
+    {
+        let ti: u64 = ug(u, OFF_ADJ +| rs.h0 +| k, NONE_U32) as u64;
+        let tr: TriRec = tget(ts, ti);
+        let act: bool8 = k < rs.n && ti < ts.length && tr.alive != 0u32;
+        let p0: V3 = cpos(cs, rs.w);
+        let fn_u: V3 = |lc|::v3_norm(tnraw(cs, tr));
+        let nref: V3 = sel::<V3>(|lc|::v3_dot(rn, rn) <= 0.5 && act, fn_u, rn);
+        let smooth: bool8 = !act || |lc|::v3_dot(rn, rn) <= 0.5 || |lc|::v3_dot(fn_u, rn) >= cc;
+        let qa: V3 = cpos(cs, tr.a);
+        let qb: V3 = cpos(cs, tr.b);
+        let qc: V3 = cpos(cs, tr.c);
+        let psum: V3 = sel::<V3>(act && smooth, v3(s.x + qa.x + qb.x + qc.x - p0.x, s.y + qa.y + qb.y + qc.y - p0.y, s.z + qa.z + qb.z + qc.z - p0.z), s);
+        let ncnt: u32 = sel::<u32>(act && smooth, cnt +| 2u32, cnt);
+        let inv: f64 = 1.0 / |floats|::F64::from_u32(sel::<u32>(cnt >= 6u32, cnt, 1u32));
+        let done_p: V3 = sel::<V3>(cnt >= 6u32, v3(s.x * inv, s.y * inv, s.z * inv), p0);
+        transition {
+            !smooth -> p0,
+            k == rs.n -> done_p,
+            _ -> ring_avg(cs, ts, u, rs, cc, k + 1u64, nref, psum, ncnt)
+        }
+    }
+
+    machine step_v(
+        cs: @mutable [QuadricCell],
+        vc: u32,
+        ts: @[TriRec],
+        u: @[u32],
+        cc: f64,
+        fac: f64,
+        v: u32
+    )
+        requires v <= vc
+        terminates by vc - v
+    {
+        let i: u64 = v as u64;
+        let rs: RingSpan = rof(u, v, 0u32);
+        match v < vc && i < cs.length && cs[i].used != 0u32 && rs.n >= 3u64 {
+            true -> {
+                let p: V3 = cpos(@cs[..], v);
+                let avg: V3 = ring_avg(@cs[..], ts, u, rs, cc, 0u64, V3 { .. }, V3 { .. }, 0u32);
+                cs[i].p[0u64] = p.x + fac * (avg.x - p.x);
+                cs[i].p[1u64] = p.y + fac * (avg.y - p.y);
+                cs[i].p[2u64] = p.z + fac * (avg.z - p.z);
+            },
+            false -> {}
+        };
+        transition v == vc {
+            true -> {},
+            false -> step_v(cs, vc, ts, u, cc, fac, v + 1u32)
+        }
+    }
+}
+
+// === Step 6: Crease-Split Angle-Weighted Normals + Per-Cell Normal-Group Welding ===
+
+machine emit_welded(
+    cs: @[QuadricCell],
+    ts: @[TriRec],
+    tc: u32,
+    u: @mutable [u32],
+    ov: @mutable [|fm|::LoftVertex],
+    oi: @mutable [u32],
+    st: @mutable RemeshSt,
+    t: u32
+) -> bool8
+    requires t <= tc
+    terminates by tc - t
+{
+    let ti: u64 = t as u64;
+    let tr: TriRec = tget(ts, ti);
+    let fn_r: V3 = tnraw(cs, tr);
+    let ok: bool8 = match t < tc && ti < ts.length && tr.alive != 0u32 && |lc|::v3_dot(fn_r, fn_r) > 1.0e-18 {
+        false -> true,
+        true -> {
+            let rn: V3 = |lc|::v3_norm(fn_r);
+            let i0: u32 = weld_v(tr.a, cs, ts, rn, u, ov, st);
+            let i1: u32 = weld_v(tr.b, cs, ts, rn, u, ov, st);
+            let i2: u32 = weld_v(tr.c, cs, ts, rn, u, ov, st);
+            let k: u64 = st.ni as u64;
+            let w_ok: bool8 = i0 != NONE_U32 && i1 != NONE_U32 && i2 != NONE_U32 && oi.length >= 3u64 && k <= oi.length - 3u64;
+            us(oi, sel::<u64>(w_ok, k, oi.length), i0);
+            us(oi, sel::<u64>(w_ok, k + 1u64, oi.length), i1);
+            us(oi, sel::<u64>(w_ok, k + 2u64, oi.length), i2);
+            st.ni = sel::<u32>(w_ok, st.ni +| 3u32, st.ni);
+            w_ok
+        }
+    };
+    transition {
+        !ok -> false,
+        t == tc -> true,
+        _ -> emit_welded(cs, ts, tc, u, ov, oi, st, t + 1u32)
+    }
+
+    machine cnorm(
+        cs: @[QuadricCell],
+        ts: @[TriRec],
+        u: @[u32],
+        rs: RingSpan,
+        rn: V3,
+        cc: f64,
+        k: u64,
+        a: V3
+    ) -> V3
+        requires k <= rs.n
+        terminates by rs.n - k
+    {
+        let ti: u64 = ug(u, OFF_ADJ +| rs.h0 +| k, NONE_U32) as u64;
+        let tr: TriRec = tget(ts, ti);
+        let act: bool8 = k < rs.n && ti < ts.length && tr.alive != 0u32;
+        let fn_u: V3 = |lc|::v3_norm(tnraw(cs, tr));
+        let p0: V3 = cpos(cs, rs.w);
+        let e1: V3 = |lc|::v3_sub(cpos(cs, sel::<u32>(tr.a == rs.w, tr.b, tr.a)), p0);
+        let e2: V3 = |lc|::v3_sub(cpos(cs, sel::<u32>(tr.c == rs.w, tr.b, tr.c)), p0);
+        let cr: V3 = |lc|::v3_cross(e1, e2);
+        let w: f64 = |math|::max_f64(0.01, |refx|::atan2_f64(|math|::sqrt_f64(|lc|::v3_dot(cr, cr)), |lc|::v3_dot(e1, e2)));
+        let nxt: V3 = sel::<V3>(act && |lc|::v3_dot(fn_u, rn) >= cc, v3(a.x + fn_u.x * w, a.y + fn_u.y * w, a.z + fn_u.z * w), a);
+        let done_v: V3 = sel::<V3>(|lc|::v3_dot(a, a) > 1.0e-18, |lc|::v3_norm(a), rn);
+        transition k == rs.n {
+            true -> done_v,
+            false -> cnorm(cs, ts, u, rs, rn, cc, k + 1u64, nxt)
+        }
+    }
+
+    machine weld_v(
+        v: u32,
+        cs: @[QuadricCell],
+        ts: @[TriRec],
+        rn: V3,
+        u: @mutable [u32],
+        ov: @mutable [|fm|::LoftVertex],
+        st: @mutable RemeshSt
+    ) -> u32 {
+        let p: V3 = cpos(cs, v);
+        let n: V3 = cnorm(cs, ts, @u[..], rof(@u[..], v, 0u32), rn, st.cc, 0u64, V3 { .. });
+        let lv: |fm|::LoftVertex = |fm|::LoftVertex {
+            px: |lc|::f32_of(p.x),
+            py: |lc|::f32_of(p.y),
+            pz: |lc|::f32_of(p.z),
+            nx: |lc|::f32_of(n.x),
+            ny: |lc|::f32_of(n.y),
+            nz: |lc|::f32_of(n.z),
+            u: |lc|::f32_of(0.0),
+            v: |lc|::f32_of(0.0)
+        };
+        let oct: |fm|::OctNormal = |fm|::encode_oct_i8(lv.nx, lv.ny, lv.nz);
+        let hit: u32 = find_g(@u[..], @ov[..], oct, ug(@u[..], v as u64, NONE_U32), 0u32);
+        let add: bool8 = hit == NONE_U32 && st.nv < |fm|::FMESH_MAX_VERTS && (st.nv as u64) < ov.length;
+        let nid: u32 = st.nv;
+        match add {
+            true -> {
+                ov[nid as u64] = lv;
+                us(u, OFF_THT +| (nid as u64), ug(@u[..], v as u64, NONE_U32));
+                us(u, v as u64, nid);
+                st.nv = nid +| 1u32;
+            },
+            false -> {}
+        };
+        sel::<u32>(hit != NONE_U32, hit, sel::<u32>(add, nid, NONE_U32))
+
+        machine find_g(
+            u: @[u32],
+            ov: @[|fm|::LoftVertex],
+            oct: |fm|::OctNormal,
+            cur: u32,
+            g: u32
+        ) -> u32
+            requires g <= 32u32
+            terminates by 32u32 - g
+        {
+            let act: bool8 = g < 32u32 && cur != NONE_U32 && (cur as u64) < ov.length;
+            let ob: |fm|::OctNormal = match act {
+                true -> |fm|::encode_oct_i8(ov[cur as u64].nx, ov[cur as u64].ny, ov[cur as u64].nz),
+                false -> |fm|::OctNormal { .. }
+            };
+            let nxt: u32 = sel::<u32>(act, ug(u, OFF_THT +| (cur as u64), NONE_U32), NONE_U32);
+            transition {
+                act && oct.nx == ob.nx && oct.ny == ob.ny -> cur,
+                !act -> NONE_U32,
+                _ -> find_g(u, ov, oct, nxt, g + 1u32)
+            }
+        }
+    }
+}
+
+// === Top-Level Pure-Omega Scan Remesher ===
+
+public machine remesh_stl_to_loft(
+    stl_bytes: @[u8],
+    opts: @RemeshOptions,
+    u_pool: @mutable [u32],
+    cells: @mutable [QuadricCell],
+    tris: @mutable [TriRec],
+    smooth_tmp: @mutable [|refd|::Pt3],
+    out_verts: @mutable [|fm|::LoftVertex],
+    out_idx: @mutable [u32]
+) -> RemeshReport
+    reaches none
+{
+    mutable rep: RemeshReport;
+    mutable bn: u32 = 0u32;
+    let kind: u32 = |refx|::stl_detect(stl_bytes, @mutable bn);
+    let ok_in: bool8 = kind > 0u32 && u_pool.length >= REMESH_U32_POOL && cells.length >= REMESH_MAX_CELLS && tris.length >= REMESH_MAX_TRIS && smooth_tmp.length >= REMESH_MAX_CELLS;
+    let sc: f64 = sel::<f64>(opts.scale > 1.0e-9 && |math|::is_finite(opts.scale), opts.scale, 1.0);
+    let cx: f64 = |math|::cos(opts.rot_deg[0u64] * DEG_RAD);
+    let sx: f64 = |math|::sin(opts.rot_deg[0u64] * DEG_RAD);
+    let cy: f64 = |math|::cos(opts.rot_deg[1u64] * DEG_RAD);
+    let sy: f64 = |math|::sin(opts.rot_deg[1u64] * DEG_RAD);
+    let cz: f64 = |math|::cos(opts.rot_deg[2u64] * DEG_RAD);
+    let sz: f64 = |math|::sin(opts.rot_deg[2u64] * DEG_RAD);
+    mutable xf: ScanXform = ScanXform {
+        is_bin: kind == 2u32,
+        tc: bn as u64,
+        m: [
+            (cz * cy) * sc,
+            (cz * sy * sx - sz * cx) * sc,
+            (cz * sy * cx + sz * sx) * sc,
+            (sz * cy) * sc,
+            (sz * sy * sx + cz * cx) * sc,
+            (sz * sy * cx - cz * sx) * sc,
+            (0.0 - sy) * sc,
+            (cy * sx) * sc,
+            (cy * cx) * sc
+        ],
+        t: [0.0, 0.0, 0.0]
+    };
+    mutable bb: [f64; 6] = INIT_BB;
+    mutable area: f64 = 0.0;
+    let raw_tc: u32 = sel::<u32>(ok_in, scan_bounds(stl_bytes, @xf, 0u64, 0u32, @mutable bb[..], @mutable area), 0u32);
+    let tx: f64 = sel::<f64>(opts.center_xy, 0.0 - 0.5 * (bb[0u64] + bb[1u64]), 0.0);
+    let ty: f64 = sel::<f64>(opts.center_xy, 0.0 - 0.5 * (bb[2u64] + bb[3u64]), 0.0);
+    let tz: f64 = sel::<f64>(opts.base_z0, 0.0 - bb[4u64], 0.0);
+    xf.t = [tx, ty, tz];
+    bb[0u64] = bb[0u64] + tx;
+    bb[1u64] = bb[1u64] + tx;
+    bb[2u64] = bb[2u64] + ty;
+    bb[3u64] = bb[3u64] + ty;
+    bb[4u64] = bb[4u64] + tz;
+    bb[5u64] = bb[5u64] + tz;
+    let target: u32 = sel::<u32>(opts.target_tris >= 12u32 && opts.target_tris <= 24000u32, opts.target_tris, 8000u32);
+    let h0: f64 = sel::<f64>(
+        raw_tc <= target,
+        0.001,
+        |math|::max_f64(0.05, |math|::sqrt_f64((2.3 * area) / |floats|::F64::from_u32(sel::<u32>(target *| 3u32 > 28000u32, 28000u32, target *| 3u32))))
+    );
+    let ccos: f64 = |math|::cos(sel::<f64>(opts.crease_deg > 0.0 && opts.crease_deg < 180.0, opts.crease_deg, 35.0) * DEG_RAD);
+    mutable st: RemeshSt = RemeshSt {
+        o: [bb[0u64], bb[2u64], bb[4u64]],
+        h: h0,
+        raw: raw_tc,
+        tgt: target,
+        thr: 1.0e-6,
+        cc: ccos,
+        ..
+    };
+    match ok_in && raw_tc > 0u32 && run_clustering(stl_bytes, @xf, u_pool, cells, tris, @mutable st, 0u32) {
+        false -> {},
+        true -> {
+            st.al = st.tc;
+            qem_collapse(cells, tris, u_pool, @mutable st, 0u32);
+            apply_patch_box(cells, @tris[..], @st, opts);
+            build_v2t(st.vc, st.tc, @tris[..], u_pool);
+            taubin_csr(cells, @tris[..], @u_pool[..], @st, opts.smooth_iters *| 2u32, 0u32);
+            fill_u32(u_pool, 0u64, st.vc as u64, NONE_U32, 0u64);
+            let eok: bool8 = emit_welded(@cells[..], @tris[..], st.tc, u_pool, out_verts, out_idx, @mutable st, 0u32) && st.ni >= 3u32;
+            rep = RemeshReport {
+                ok: eok,
+                raw_tris: raw_tc,
+                raw_area_mm2: area,
+                cluster_verts: st.vc,
+                cluster_tris: st.tc,
+                out_verts: st.nv,
+                out_tris: st.ni / 3u32,
+                cell_mm: st.h,
+                bbox_mm: bb,
+                xf: xf
+            };
+        }
+    };
+    rep
+}

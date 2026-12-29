@@ -1,0 +1,337 @@
+// Zero-Allocation Runtime `.fmesh` & `FPAK` -> `MeshScene` Emitter.
+//
+// Decodes a compact binary `.fmesh` byte slice directly into caller-owned
+// `MeshScene` vertex/index slices with scale (`scale_cm_per_mm`, e.g. 0.1 for
+// mm -> cm), optional 3x3 row-major rotation matrix, and world translation
+// `(tx, ty, tz)`, updating `scene.bounds` and routing triangles cleanly into
+// `opaque_idx`, `xray_idx`, or `trans_idx`.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {geometry}/fmesh.omg as fm;
+use mesh_packet.omg as mp;
+use mesh_scene.omg as ms;
+
+machine f32_of(
+    v: f64
+) -> f32
+    reaches none
+{
+    |floats|::F32::from_f64(v)
+}
+
+machine f64_of(
+    v: f32
+) -> f64
+    reaches none
+{
+    |floats|::F64::from_f32(v)
+}
+
+machine read_u16_le(
+    b: @[u8],
+    off: u64
+) -> u16
+    reaches none
+{
+    transition b.length >= 2u64 && off <= b.length - 2u64 {
+        true -> (b[off] as u16) | ((b[off + 1u64] as u16) << 8u16),
+        false -> 0u16
+    }
+}
+
+machine push_tri_stream(
+    indices: @mutable [u32],
+    icount: @mutable u32,
+    overflow: @mutable bool8,
+    v0: u32,
+    v1: u32,
+    v2: u32
+) -> bool8
+    reaches none
+{
+    let cur: u32 = $icount;
+    let b0: u64 = cur as u64;
+    let b1: u64 = b0 +| 1u64;
+    let b2: u64 = b0 +| 2u64;
+    let ok: bool8 = !$overflow && b0 < indices.length && b1 < indices.length && b2 < indices.length;
+    match ok {
+        true -> {
+            indices[b0] = v0;
+            indices[b1] = v1;
+            indices[b2] = v2;
+            $icount = cur +| 3u32;
+        },
+        false -> {
+            $overflow = true;
+        }
+    };
+    ok
+}
+
+// Decode a `.fmesh` byte slice directly into `MeshScene`.
+// `rot3x3`: optional row-major 3x3 rotation matrix (9 f32s); pass empty slice for identity.
+public machine emit_fmesh_to_scene(
+    s: @mutable |ms|::MeshScene,
+    verts: @mutable [|mp|::MeshVertex],
+    opaque_idx: @mutable [u32],
+    xray_idx: @mutable [u32],
+    trans_idx: @mutable [u32],
+    fmesh_bytes: @[u8],
+    part_id: u32,
+    color_rgba: u32,
+    mat_flags: u32,
+    scale_cm_per_mm: f32,
+    rot3x3: @[f32],
+    tx: f32,
+    ty: f32,
+    tz: f32
+) -> bool8 {
+    mutable hdr: |fm|::FmeshHeader;
+    let ok_h: bool8 = !s.overflow && |fm|::parse_fmesh_header(fmesh_bytes, @mutable hdr);
+    let vc: u64 = hdr.vcount as u64;
+    let tc: u64 = hdr.tcount as u64;
+    let has_rot: bool8 = rot3x3.length >= 9u64;
+    let rm: [f64; 9] = match has_rot {
+        true ->
+            [
+                f64_of(rot3x3[0u64]),
+                f64_of(rot3x3[1u64]),
+                f64_of(rot3x3[2u64]),
+                f64_of(rot3x3[3u64]),
+                f64_of(rot3x3[4u64]),
+                f64_of(rot3x3[5u64]),
+                f64_of(rot3x3[6u64]),
+                f64_of(rot3x3[7u64]),
+                f64_of(rot3x3[8u64])
+            ],
+        false -> [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    };
+    let xf: [f64; 4] = [f64_of(scale_cm_per_mm), f64_of(tx), f64_of(ty), f64_of(tz)];
+    match ok_h {
+        true -> {
+            let base: u32 = s.vcount;
+            let alpha: u8 = ((color_rgba >> 24u32) & 0xffu32) as u8;
+            let bucket: u32 = |ms|::classify_bucket(mat_flags, alpha);
+            let meta: u32 = |mp|::pack_meta(part_id, mat_flags, 0u32);
+            emit_verts(s, verts, fmesh_bytes, @hdr, @rm[..], @xf[..], color_rgba, meta, vc, 0u64);
+            let idx_off: u64 = |fm|::FMESH_HEADER_BYTES +| vc *| |fm|::FMESH_VERTEX_BYTES;
+            emit_tris(s, opaque_idx, xray_idx, trans_idx, fmesh_bytes, idx_off, hdr.vcount, base, bucket, tc, 0u64);
+        },
+        false -> {}
+    };
+    ok_h && !s.overflow
+
+    machine emit_verts(
+        s: @mutable |ms|::MeshScene,
+        verts: @mutable [|mp|::MeshVertex],
+        buf: @[u8],
+        h: @|fm|::FmeshHeader,
+        rm: @[f64],
+        xf: @[f64],
+        color_rgba: u32,
+        meta: u32,
+        vc: u64,
+        i: u64
+    )
+        requires rm.length >= 9u64 && xf.length >= 4u64 && i <= vc
+        terminates by vc - i
+    {
+        match i < vc && !s.overflow {
+            true -> {
+                let off: u64 = |fm|::FMESH_HEADER_BYTES +| i *| |fm|::FMESH_VERTEX_BYTES;
+                let qx: u16 = read_u16_le(buf, off);
+                let qy: u16 = read_u16_le(buf, off +| 2u64);
+                let qz: u16 = read_u16_le(buf, off +| 4u64);
+                let x0: f64 = |fm|::dequant_mm(qx, h.bbox_min_x_um, h.bbox_max_x_um) * xf[0u64];
+                let y0: f64 = |fm|::dequant_mm(qy, h.bbox_min_y_um, h.bbox_max_y_um) * xf[0u64];
+                let z0: f64 = |fm|::dequant_mm(qz, h.bbox_min_z_um, h.bbox_max_z_um) * xf[0u64];
+                let px: f64 = rm[0u64] * x0 + rm[1u64] * y0 + rm[2u64] * z0 + xf[1u64];
+                let py: f64 = rm[3u64] * x0 + rm[4u64] * y0 + rm[5u64] * z0 + xf[2u64];
+                let pz: f64 = rm[6u64] * x0 + rm[7u64] * y0 + rm[8u64] * z0 + xf[3u64];
+                let nxb: i8 = match off +| 6u64 < buf.length {
+                    true -> {
+                        let w: i32 = buf[off +| 6u64] as i32;
+                        match w >= 128 {
+                            true -> (w - 256) as i8,
+                            false -> w as i8
+                        }
+                    },
+                    false -> 0i8
+                };
+                let nyb: i8 = match off +| 7u64 < buf.length {
+                    true -> {
+                        let w: i32 = buf[off +| 7u64] as i32;
+                        match w >= 128 {
+                            true -> (w - 256) as i8,
+                            false -> w as i8
+                        }
+                    },
+                    false -> 0i8
+                };
+                let dn: |fm|::DecodedNormal = |fm|::decode_oct_i8(nxb, nyb);
+                let nx0: f64 = f64_of(dn.x);
+                let ny0: f64 = f64_of(dn.y);
+                let nz0: f64 = f64_of(dn.z);
+                let rnx: f64 = rm[0u64] * nx0 + rm[1u64] * ny0 + rm[2u64] * nz0;
+                let rny: f64 = rm[3u64] * nx0 + rm[4u64] * ny0 + rm[5u64] * nz0;
+                let rnz: f64 = rm[6u64] * nx0 + rm[7u64] * ny0 + rm[8u64] * nz0;
+                let nl2: f64 = rnx * rnx + rny * rny + rnz * rnz;
+                let inv_n: f64 = match nl2 > 1.0e-18 {
+                    true -> 1.0 / |math|::sqrt_f64(nl2),
+                    false -> 1.0
+                };
+                let u: f32 = f32_of(|floats|::F64::from_u32(qx as u32) / 65535.0);
+                let v: f32 = f32_of(|floats|::F64::from_u32(qy as u32) / 65535.0);
+                _ = |ms|::push_vertex(
+                    s,
+                    verts,
+                    f32_of(px),
+                    f32_of(py),
+                    f32_of(pz),
+                    f32_of(rnx * inv_n),
+                    f32_of(rny * inv_n),
+                    f32_of(rnz * inv_n),
+                    u,
+                    v,
+                    color_rgba,
+                    meta
+                );
+            },
+            false -> {}
+        };
+        transition i == vc || s.overflow {
+            true -> {},
+            false -> emit_verts(s, verts, buf, h, rm, xf, color_rgba, meta, vc, i + 1u64)
+        }
+    }
+
+    machine emit_tris(
+        s: @mutable |ms|::MeshScene,
+        opaque_idx: @mutable [u32],
+        xray_idx: @mutable [u32],
+        trans_idx: @mutable [u32],
+        buf: @[u8],
+        idx_off: u64,
+        vcount: u32,
+        base: u32,
+        bucket: u32,
+        tc: u64,
+        t: u64
+    )
+        requires t <= tc
+        terminates by tc - t
+    {
+        match t < tc && !s.overflow {
+            true -> {
+                let off: u64 = idx_off +| t *| |fm|::FMESH_TRI_BYTES;
+                let i0: u32 = read_u16_le(buf, off) as u32;
+                let i1: u32 = read_u16_le(buf, off +| 2u64) as u32;
+                let i2: u32 = read_u16_le(buf, off +| 4u64) as u32;
+                match i0 < vcount && i1 < vcount && i2 < vcount {
+                    true -> {
+                        let a: u32 = base +| i0;
+                        let b: u32 = base +| i1;
+                        let c: u32 = base +| i2;
+                        match bucket {
+                            0u32 -> {
+                                _ = push_tri_stream(opaque_idx, @mutable s.opaque_icount, @mutable s.overflow, a, b, c);
+                            },
+                            1u32 -> {
+                                _ = push_tri_stream(xray_idx, @mutable s.xray_icount, @mutable s.overflow, a, b, c);
+                            },
+                            _ -> {
+                                _ = push_tri_stream(trans_idx, @mutable s.trans_icount, @mutable s.overflow, a, b, c);
+                            }
+                        };
+                    },
+                    false -> {
+                        s.overflow = true;
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition t == tc || s.overflow {
+            true -> {},
+            false -> emit_tris(s, opaque_idx, xray_idx, trans_idx, buf, idx_off, vcount, base, bucket, tc, t + 1u64)
+        }
+    }
+}
+
+// Convenience wrapper with identity rotation and RGB hex + alpha.
+public machine emit_fmesh_simple(
+    s: @mutable |ms|::MeshScene,
+    verts: @mutable [|mp|::MeshVertex],
+    opaque_idx: @mutable [u32],
+    xray_idx: @mutable [u32],
+    trans_idx: @mutable [u32],
+    fmesh_bytes: @[u8],
+    part_id: u32,
+    rgb24: u32,
+    alpha: u8,
+    mat_flags: u32,
+    scale_cm_per_mm: f32,
+    tx: f32,
+    ty: f32,
+    tz: f32
+) -> bool8 {
+    let empty_rot: [f32; 0] = [];
+    emit_fmesh_to_scene(
+        s,
+        verts,
+        opaque_idx,
+        xray_idx,
+        trans_idx,
+        fmesh_bytes,
+        part_id,
+        |mp|::pack_rgb_hex(rgb24, alpha),
+        mat_flags,
+        scale_cm_per_mm,
+        @empty_rot[..],
+        tx,
+        ty,
+        tz
+    )
+}
+
+// Locate `slot_id` inside an `FPAK` container and emit its `.fmesh` payload into `MeshScene`.
+public machine emit_fpak_slot_to_scene(
+    s: @mutable |ms|::MeshScene,
+    verts: @mutable [|mp|::MeshVertex],
+    opaque_idx: @mutable [u32],
+    xray_idx: @mutable [u32],
+    trans_idx: @mutable [u32],
+    fpak_bytes: @[u8],
+    slot_id: u32,
+    part_id: u32,
+    color_rgba: u32,
+    mat_flags: u32,
+    scale_cm_per_mm: f32,
+    rot3x3: @[f32],
+    tx: f32,
+    ty: f32,
+    tz: f32
+) -> bool8 {
+    let slot: |fm|::FpakSlot = |fm|::fpak_find_slot(fpak_bytes, slot_id);
+    let end: u64 = slot.offset +| slot.byte_len;
+    transition slot.found && slot.offset <= end && end <= fpak_bytes.length {
+        false -> false,
+        true ->
+            emit_fmesh_to_scene(
+                s,
+                verts,
+                opaque_idx,
+                xray_idx,
+                trans_idx,
+                @fpak_bytes[slot.offset..end],
+                part_id,
+                color_rgba,
+                mat_flags,
+                scale_cm_per_mm,
+                rot3x3,
+                tx,
+                ty,
+                tz
+            )
+    }
+}
