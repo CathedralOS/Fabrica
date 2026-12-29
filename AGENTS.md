@@ -11,7 +11,7 @@
   export OMEGA_LIBRARY_ROOT=/Users/zcanann/Documents/Projects/Omega/source/library
   "$OMEGA" source format <paths...>
   ```
-- **Single Source of Truth**: Derive 3D PCBAs from `pcb::Board` (`pcba_mesh::emit_pcba_from_board`), derive enclosure bosses from board holes (`enclosure_mates::extract_board_mounts` + `emit_pcb_driven_bosses`), and verify every export (`verify_step_ap214`, `verify_svg_blueprint`, `verify_binary_stl`).
+- **Single Source of Truth**: Derive 3D PCBAs from `pcb::Board` (`pcba_mesh::emit_pcba_from_board`), derive enclosure bosses from board holes (`enclosure_mates::extract_board_mounts` + `emit_pcb_driven_bosses`), emit smooth curved solids (`tessellate.omg`, `subd.omg`, `sdf_solid.omg`, smooth `sculpt.omg`, 36–48 side smooth connectors), and verify every export (`verify_step_ap214` w/ `toroidal_surface_count`, `verify_svg_blueprint`, `verify_binary_stl`).
 
 ## 2. `fabrica-mcp` JSON-RPC 2.0 Server Setup
 Build the native stdio MCP binary once:
@@ -35,7 +35,7 @@ Register in any MCP client (`stdio`, newline-delimited JSON-RPC 2.0, protocol `2
 | Tool | Arguments | Behavior & Output |
 | :--- | :--- | :--- |
 | `eval` | `{ "code": string, "strict"?: bool }` | Evaluates `Fabrica-Pipe` script lines in the persistent session. Auto-rolls back on any error/DFM violation and returns a `< 600 B` observation with `; fix:` remediation hints. |
-| `inspect` | `{ "target"?: string }` | Returns compact geometry, bore-fit, and pairwise contact lint (`CONTACTS ...`). Omit `target` for live scene, pass a part name, or pass `flashlight\|handheld\|ags_sp\|concert_piano`. |
+| `inspect` | `{ "target"?: string }` | Returns compact geometry, bore-fit, pairwise contact (`CONTACTS ...`), and Gate 10 visual smoothness (`VISUAL ...`) lint. Omit `target` for live scene, pass a part name, or pass `flashlight\|handheld\|ags_sp\|concert_piano`. |
 | `render` | `{ "out": string, "part"?: string, "section_z_mm"?: number }` | Writes a self-verified (`verify_svg_blueprint`) 4-quadrant orthographic + Z-section `.svg` blueprint and returns verified byte count and bbox. |
 | `export` | `{ "out": string, "format": "step"\|"3mf"\|"stl"\|"obj"\|"svg"\|"coupon", "part"?: string }` | Exports and self-verifies (`verify_step_ap214` 0 dangling refs, `verify_binary_stl`, `verify_svg_blueprint`, ZIP magic) to disk. For `"coupon"`, `part` selects `fdm\|sla\|mjf`. |
 
@@ -59,10 +59,15 @@ rollback                                        # restore latest checkpoint
 ```
 Semantic selectors for `| select(...)`: `top`, `bottom`, `front`, `back`, `left`, `right`, `vertical`, `bevel`, `hole`, `top_rim`.
 
-## 4. Headless CLI Quick Reference (`fabrica-headless`)
-Build with `make OMEGA="$OMEGA" fabrica-headless`:
+## 4. Smooth Geometry, STEP AP214 & Shared Workbench Host APIs
+- **Smooth Streaming Solids (`source/geometry/`)**: `tessellate.omg` (`chordal_circle_segments` ≥ 36 sides, `emit_smooth_cylinder`/`tube`/`filleted_box`/`torus_ring`), `subd.omg` (creased Catmull-Clark `subd_eval_to_loft`, 1–3 levels), `sdf_solid.omg` (polynomial C2 smooth CSG + 2-slice watertight Surface Nets `extract_sdf_to_loft`), and smooth `sculpt.omg` (`loft_multi_station_smooth`, `emit_filleted_slab_smooth`).
+- **Smooth Connectors & Analytic STEP**: `parts_connectors_3d.omg` renders 36–48 side smooth circular collars (48-side Neutrik XLR, 40-side 1/4" & 3.5 mm TRS / MIDI DIN5, 36-side RCA / DC barrel); `step_ap214.omg` supports analytic `TOROIDAL_SURFACE` fillet rings (`add_fillet_ring`, `toroidal_surface_count`).
+- **Shared Workbench Hosting (`source/distribution/desktop/`)**: `workbench_host.omg` (viewport/HiDPI/GPU backend, orbit/pan drag, zoom, camera presets, export slot & texture upload guards) + `bundle_html_lib.omg` & `build/fabrica-bundle-html` (pure-Omega offline HTML+Base64 Wasm bundler for `CathedralOS/Nostalgia`, `Atlantis`, and samples).
+
+## 5. Headless CLI Quick Reference (`fabrica-headless` & `fabrica-bundle-html`)
+Build with `make OMEGA="$OMEGA" fabrica-headless fabrica-bundle-html`:
 ```sh
-build/fabrica-headless lint   <flashlight|handheld|ags_sp|concert_piano|part.fpart>
+build/fabrica-headless lint   <flashlight|handheld|ags_sp|concert_piano|part.fpart>  # includes VISUAL ...
 build/fabrica-headless draw   <flashlight|handheld|ags_sp|concert_piano|part.fpart> <out.svg>
 build/fabrica-headless step   <flashlight|handheld|ags_sp|concert_piano|part.fpart> <out.step>
 build/fabrica-headless coupon [fdm|sla|mjf] <out.3mf>
@@ -70,10 +75,11 @@ build/fabrica-headless fab-pack <flashlight|handheld|cartridge|ags_sp> <out.zip>
 build/fabrica-headless dfm-check <flashlight|handheld|ags_sp>
 build/fabrica-headless auto-route ags_sp <out.kicad_pcb>
 build/fabrica-headless interconnect-check
+build/fabrica-bundle-html source/distribution/desktop/wasm.html.in <app.wasm> <out.html> "<Title>"
 ```
 
-## 5. 9-Gate Hardware Release Audit Checklist (`device_audit::run_9gate_device_audit`)
-Every shippable hardware assembly must pass `device_audit::device_audit_9gate_passed(rep) == true`:
+## 6. 10-Gate Hardware Release Audit Checklist (`device_audit::run_10gate_device_audit`)
+Every shippable hardware assembly must pass `device_audit::device_audit_10gate_passed(rep) == true`:
 1. **`audit_netlist_ok`** — `.fab` / `SchematicSpec` → `pcb::Board` parity (0 missing ICs/pins, 0 phantom nets).
 2. **`audit_drc_ok`** — Exact integer-geometry PCB DRC (0 clearance/trace/drill violations).
 3. **`audit_connectivity_ok`** — Exact copper continuity (0 opens, 0 shorts across all layers/planes).
@@ -83,10 +89,11 @@ Every shippable hardware assembly must pass `device_audit::device_audit_9gate_pa
 7. **`audit_dfm_ok`** — Watertight 2-manifold shell, build-plate fit, min wall thickness, and overhang DFM.
 8. **`audit_bore_fits_ok`** — Independent post-mesh boss bore ID & wall measurement (`fit_verify::verify_boss_fits`) + PCB-driven boss/keep-out/Z-clearance mates (`enclosure_mates::emit_pcb_driven_bosses`).
 9. **`audit_assembly_ok`** — Zero unintended pairwise 3D assembly interference across operating sweeps (`fit_verify::check_assembly_contacts`) + feasible straight/tilted insertion path (`fit_verify::verify_insertion_path`).
+10. **`audit_visual_ok`** — Gate 10 `LintProfile::Visual` (`visual_lint::visual_profile_strict()`): 0 open boundary seam holes, 0 non-manifold edges, 0 faceted curve edges (≤ 12° curved dihedral step, ≥ 32–36+ effective cylinder sides; emits compact `VISUAL ...` summary).
 
-## 6. Key Verification Targets
+## 7. Key Verification Targets
 ```sh
 make OMEGA="$OMEGA" test-concert-piano concert-piano-html concert-piano-desktop
-make OMEGA="$OMEGA" test-headless test-mcp
+make OMEGA="$OMEGA" test-headless test-mcp test-bundle-html
 make OMEGA="$OMEGA" check-format
 ```
