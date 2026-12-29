@@ -12,14 +12,14 @@ Every core Fabrica library package is pure Omega with **zero heap allocation**, 
 
 | Package (`build.omg` name) | Path | Primary Entry Points | Responsibilities | `wasm32_freestanding` & `reaches none` |
 | :--- | :--- | :--- | :--- | :--- |
-| `geometry` | `source/geometry/` | `sculpt.omg`, `aperture.omg`, `profiles.omg`, `loft.omg`, `hinge.omg`, `normals.omg`, `dfm_print.omg`, `sketch.omg`, `solid.omg`, `fit.omg`, `turning.omg`, `structural.omg`, `statics.omg` | Multi-station sculpted lofts, true 12-edge/8-corner 3D filleted slabs, contoured piano keys, parting seams, cooling louvers, watertight connector-punched shell walls + aperture clearance verifier, cubic Bézier 2D contours, barrel-hinge knuckles, crease-aware normals, FDM/SLA print DFM, DIN 8996 keys, structural steel/trunnions, and 3D CoG/anti-tipping statics. | Yes (`reaches none`, zero alloc) |
-| `fabrica_design` | `source/design/` | `device_audit.omg`, `assembly.omg`, `constraints.omg`, `socket.omg` | Unified 7-gate hardware release audit (`netlist_bind`, DRC, connectivity, cross-board interconnect, 3D PCBA parity, connector↔shell aperture clearance, FDM/SLA DFM) plus mechanical mate/socket clearance checks. | Yes (`reaches none`, zero alloc) |
-| `fabrica_manufacturing` | `source/manufacturing/` | `plate_3mf.omg`, `three_mf.omg`, `stl.omg`, `obj.omg`, `fab_pack.omg`, `zip32.omg`, `crc32.omg` | Multi-part auto-nested `.3mf` build plates, IEEE-754 binary `.stl` (+ `verify_binary_stl`), Wavefront `.obj`, and 11-file (2L) / 13-file (4L) JLCPCB/PCBWay `gerbers.zip` streaming packager. | Yes (`reaches none`, zero alloc) |
+| `geometry` | `source/geometry/` | `sculpt.omg`, `aperture.omg`, `fits.omg`, `fasteners_cad.omg`, `enclosure_mates.omg`, `part_dsl.omg`, `profiles.omg`, `loft.omg`, `hinge.omg`, `normals.omg`, `dfm_print.omg`, `sketch.omg`, `solid.omg`, `fit.omg`, `turning.omg`, `structural.omg`, `statics.omg` | Multi-station sculpted lofts, 3D filleted slabs, watertight connector-punched walls + aperture verifier, process-aware hole-fit solver (`FDM`/`SLA`/`MJF`/`CNC`/`INJECTION`) & Go/No-Go calibration coupon, ISO M1.6–M6 screw bosses w/ gusset ribs + counterbore/countersink pockets + interlocking parting lips + anisotropic cantilever snap-fits, PCB-driven enclosure boss/keep-out/Z-clearance mates, compact `Fabrica-Pipe` transactional CAD DSL w/ semantic selectors, DIN 8996 keys, structural trunnions, and 3D CoG/anti-tipping statics. | Yes (`reaches none`, zero alloc) |
+| `fabrica_design` | `source/design/` | `device_audit.omg`, `fit_verify.omg`, `assembly.omg`, `constraints.omg`, `socket.omg` | Unified **9-gate** hardware release audit (`netlist_bind`, DRC, connectivity, cross-board interconnect, 3D PCBA parity, connector↔shell aperture clearance, FDM/SLA DFM, post-mesh bore/boss wall & enclosure mate verification, pairwise 3D assembly contact graph & straight/tilted insertion-path feasibility) plus mechanical mate/socket checks. | Yes (`reaches none`, zero alloc) |
+| `fabrica_manufacturing` | `source/manufacturing/` | `step_ap214.omg`, `svg_blueprint.omg`, `plate_3mf.omg`, `three_mf.omg`, `stl.omg`, `obj.omg`, `fab_pack.omg`, `zip32.omg`, `crc32.omg` | ISO 10303-21 **STEP AP214** analytic plate (`CYLINDRICAL_SURFACE`/`PLANE`) & `TriMesh` `MANIFOLD_SOLID_BREP` exporter + 2-pass zero-dangling-ref validator, dimensioned 4-quadrant orthographic + cross-section & PCB-to-enclosure **SVG blueprint** exporter + structural validator, multi-part auto-nested `.3mf` build plates, IEEE-754 binary `.stl` (+ `verify_binary_stl`), Wavefront `.obj`, and 11-file (2L) / 13-file (4L) JLCPCB/PCBWay `gerbers.zip` packager. | Yes (`reaches none`, zero alloc) |
 | `fabrica_pcb` | `source/pcb/` | `netlist_bind.omg`, `board.omg`, `packages.omg`, `router.omg`, `interconnect.omg`, `drc.omg`, `connectivity.omg`, `gerber.omg`, `gerber_verify.omg`, `kicad.omg`, `silk_font.omg`, `layouts.omg`, `concert_boards.omg` | `.fab` / `circuit::Circuit` → `pcb::Board` netlist compiler & 6-category verifier, 2L/4L PCB model (`In1.Cu`/`In2.Cu` `CopperZone` planes), 26 JEDEC/IPC-7351 packages, MST + Lee auto-router, cross-board connector verifier, DRC, connectivity, Gerber X2 / Excellon emitter + self-verifier, KiCad 8 codec, handheld & concert reference PCBs. | Yes (`reaches none`, zero alloc) |
 | `electrical` | `source/electrical/` | `power_tree.omg`, `concert_power.omg`, `dc_solver.omg`, `network.omg`, `contacts.omg` | Multi-rail DC/DC & LDO power tree solver (`SRC_AA_2X`/`4X`, `SRC_LIION_1S`, `SRC_USB_5V`, `SRC_STUDIO_24V`; `TOPO_BUCK`/`BOOST`/`INVERTING`/`LDO`/`LED_DRIVER`) with junction thermal estimation ($T_j$), runtime, brownout flags, and 6-rail isolated studio/OLED power model. | Yes (`reaches none`, zero alloc) |
 | `fabrica_rendering` | `source/rendering/` | `pcba_mesh.omg`, `parts_3d.omg`, `parts_connectors_3d.omg`, `mesh_packet.omg`, `kinematics.omg`, `mesh_scene.omg`, `mesh_render.omg`, `pcb_texture.omg`, `primitives.omg`, `math3d.omg` | Procedural `pcb::Board` → 3D populated PCBA generator (`emit_pcba_from_board`), standardized 3D IC/passive/connector parts library (QFP/BGA/DIP/SOIC, electrolytics, TO-220 heatsinks, Neutrik XLR, 1/4" & 3.5 mm TRS, MIDI DIN5, USB-B/C, HDMI, DP, TOSLINK, IEC C14 + mains rocker, RCA, Multi-Out, 7-pin Nintendo ports, DC barrel, cart slots), binary GPU PBR contract (`MeshVertex` 40 B w/ crevice AO bits `24..31`, `PartMatrix[128]` 10,240 B, `MeshUniforms` 320 B, `480×270` 16:9 display support), 128-part `mat4` kinematics, micro-grain ABS / brushed metal / satin wood / anti-glare OLED shaders, live RGBA8 3D PCB baker. | Yes (`reaches none`, zero alloc) |
 | `fabrica_rendering_gpu` | `source/rendering/gpu/` | `mesh_pass.omg`, `mesh_shader.omg` | Native Metal 2-pass renderer over `CathedralOS/Gpu`: Pass 1 `1024×1024` shadow map (`render_shadow_pass`, `PartMatrix[128]`), Pass 2 `4× MSAA` Retina resolve, scale-adaptive PCF 3×3 contact shadows, Display Optics (`IPS`/`AGB`/`DMG`/`OLED`), 2D UI overlay. | Native macOS Metal (`ForeignCodeExecution`) |
-| `fabrica_headless` | `source/platform/headless/` | `studio_cli.omg`, `commands.omg`, `devices.omg`, `json.omg`, `png.omg`, `report.omg`, `snapshot.omg`, `verify_outputs.omg` | Library helpers (`png.omg`, `json.omg`, `report.omg`, `snapshot.omg` are `reaches none`) + standalone `fabrica-headless` CLI binary (`studio_build.omg`) for CI inspection, DFM, auto-routing, interconnect, STL/OBJ, PCB textures, and fab-pack verification. | Library: Yes (`reaches none`); CLI binary: Native host |
+| `fabrica_headless` | `source/platform/headless/` | `studio_cli.omg`, `commands.omg`, `commands_cad.omg`, `mcp_server.omg`, `mcp_json.omg`, `devices.omg`, `json.omg`, `png.omg`, `report.omg`, `snapshot.omg`, `verify_outputs.omg` | Library helpers (`png.omg`, `json.omg`, `report.omg`, `snapshot.omg`, `mcp_json.omg` are `reaches none`), standalone `fabrica-headless` CLI (`studio_build.omg`) with `lint`/`draw`/`step`/`coupon` + DFM/auto-route/interconnect/STL/OBJ/fab-pack, and standalone stdio JSON-RPC 2.0 `fabrica-mcp` server (`mcp_build.omg`) exposing `eval`/`inspect`/`render`/`export`. | Library: Yes (`reaches none`); CLI & MCP binaries: Native host |
 | `fabrica_inspector` | `source/distribution/desktop/` | `chrome.omg`, `pcb_view.omg`, `cart_bus_view.omg`, `fit_view.omg`, `trace_view.omg`, `wasm.html.in`, `studio_host.omg` | Reusable workbench UI chrome, 2D PCB viewer, cartridge bus inspector, turning/clamshell fit view, logic waveform analyzer, desktop Metal host scaffold (`studio_host.omg`), and zero-dependency WebGPU / WebGL 2 / Canvas browser template (`wasm.html.in`). | UI views: Yes (`reaches none`); `studio_host.omg`: Native host |
 
 ---
@@ -238,11 +238,12 @@ let s4: bool8 = s3 && |mesh_pass|::record(@mutable renderer, @device, @mutable p
 _ = |gpu_pres|::present(@mutable pass);
 ```
 
-### Recipe 5: Headless CLI Verification Workflow (`fabrica-headless`)
+### Recipe 5: Headless CLI (`fabrica-headless`) & Stdio MCP Server (`fabrica-mcp`)
 
-Build with `make fabrica-headless` (`build/fabrica-headless`) or run the CI verification suite with `make test-headless`:
+Build with `make fabrica-headless fabrica-mcp` (`build/fabrica-headless`, `build/fabrica-mcp`) or run the CI verification suites with `make test-headless test-mcp`:
 
 ```sh
+# Built-in device inspection, DFM, routing, PCB textures, and manufacturing bundles
 build/fabrica-headless inspect flashlight > build/headless_out/flashlight.json
 build/fabrica-headless dfm-check ags_sp
 build/fabrica-headless auto-route ags_sp build/headless_out/ags_sp_routed.kicad_pcb
@@ -251,38 +252,122 @@ build/fabrica-headless interconnect-check
 build/fabrica-headless stl flashlight build/headless_out/flashlight.stl
 build/fabrica-headless pcb-tex ags_sp build/headless_out/ags_sp_pcb_tex.png
 build/fabrica-headless fab-pack ags_sp build/headless_out/ags_sp_gerbers.zip
+
+# Pillar 1-3 CAD commands: compact lint, dimensioned SVG blueprints, STEP AP214, calibration coupons
+build/fabrica-headless lint concert_piano
+build/fabrica-headless lint bracket.fpart
+build/fabrica-headless draw concert_piano build/headless_out/concert_piano.svg
+build/fabrica-headless step concert_piano build/headless_out/concert_piano.step
+build/fabrica-headless coupon fdm build/headless_out/fdm_coupon.3mf
+
+# Stdio JSON-RPC 2.0 MCP server (tools: eval, inspect, render, export)
+build/fabrica-mcp
 ```
 
-### Recipe 6: Single-Source-of-Truth Pipeline (`.fab` → `pcb::Board` → 3D PCBA → Punched Shell → 7-Gate Audit)
+### Recipe 6: Single-Source-of-Truth Pipeline (`.fab` → `pcb::Board` → 3D PCBA → Bosses/Lips → 9-Gate Audit)
 
-New and updated consumer hardware twins should **never** hand-stack placeholder boxes for ICs/connectors or invent unbacked PCB nets. Always wire the full pipeline:
+New and updated consumer hardware twins should **never** hand-stack placeholder boxes for ICs/connectors, hardcode boss coordinates, or skip interference/insertion checks. Always wire the full 9-gate pipeline:
 
 ```omega
 use {fabrica_pcb}/netlist_bind.omg as nb;
-use {geometry}/sculpt.omg as sc;
+use {geometry}/fits.omg;
+use {geometry}/fasteners_cad.omg as fast;
+use {geometry}/enclosure_mates.omg as mates;
 use {geometry}/aperture.omg as ap;
 use {fabrica_rendering}/pcba_mesh.omg as pcba;
-use {fabrica_rendering}/mesh_scene.omg as ms;
+use {fabrica_design}/fit_verify.omg as fv;
 use {fabrica_design}/device_audit.omg as audit;
 
 // 1. Bind & verify pcb::Board strictly against its .fab / SchematicSpec (0 missing ICs/pins, 0 phantom nets).
 let nb_rep: |nb|::NetlistBindReport = |nb|::verify_board_against_spec(@board, @spec);
 
-// 2. Procedurally emit FR-4 textured substrate + EVERY footprint (QFP/BGA/DIP, electrolytics, heatsinks,
-//    XLR/TRS/MIDI/USB/HDMI/IEC/RCA/Multi-Out/7-pin/cart slots) directly from pcb::Board!
+// 2. Procedurally emit FR-4 textured substrate + EVERY footprint directly from pcb::Board.
 mutable pcba_rep: |pcba|::PcbaEmitReport = |pcba|::empty_emit_report();
-|pcba|::emit_pcba_from_board(@mutable scene, @mutable verts[..], @mutable idx[..], @board, place, @mutable pcba_rep);
+_ = |pcba|::emit_pcba_from_board(@mutable scene, @mutable verts[..], @mutable idx[..], @board, place, @mutable pcba_rep);
 
-// 3. Build sculpted industrial shells (sculpt::loft_multi_station / add_filleted_slab / add_louver_bank),
-//    punch real watertight port tunnels from board-edge connector coordinates (aperture::build_punched_wall),
-//    and bake crevice AO along seams/keybeds (ms::apply_box_crevice_ao).
-let wall_ok: bool8 = |ap|::build_punched_wall(wall, @cutouts[..], cutout_count, @mutable wall_mesh);
-let ap_rep: |ap|::ApertureCheckReport = |ap|::verify_connector_apertures(@conns[..], conn_count, @cutouts[..], cutout_count, 0.4);
-|ms|::apply_box_crevice_ao(@mutable scene, @mutable verts[..], v_start, v_end, y_floor, 1.8, 128u32);
+// 3. Extract PCB mounting holes -> auto-emit concentric lower M3 heat-set bosses + upper counterbores
+//    + interlocking tongue-and-groove parting lip (0 boss-component collisions, 0 lid/floor violations).
+let prof: |fits|::ProcessProfile = |fits|::fdm_profile();
+let plan: |mates|::BoardMountPlan = |mates|::extract_board_mounts(@board, 12000, 11000, 8000);
+let mate_rep: |mates|::EnclosureMateReport = |mates|::emit_pcb_driven_bosses(@plan, 0, 40000, |fast|::M3, |fits|::FIT_HEATSET, prof, @mutable lower_tm, @mutable upper_tm);
+let lip_lo: |fast|::LipMateSpec = |fast|::add_shell_parting_lip(0, 0, 244000, 142000, 22000, 2400, 2000, false, prof, @mutable lower_tm);
+let lip_hi: |fast|::LipMateSpec = |fast|::add_shell_parting_lip(0, 0, 244000, 142000, 22000, 2400, 2000, true, prof, @mutable upper_tm);
 
-// 4. Enforce all 7 release gates (netlist, DRC, connectivity, interconnect, 3D PCBA parity, apertures, DFM).
-let dev_rep: |audit|::DeviceAuditReport = |audit|::run_linked_device_audit(@board_a, @board_b, @link, @spec, @bodies[..], body_n, @edge_conns[..], edge_n, @apertures[..], ap_n, @shell_verts[..], sv_n, @shell_idx[..], si_n);
-// Gate: |audit|::device_audit_passed(@dev_rep) == true
+// 4. Enforce all 9 release gates (netlist, DRC, connectivity, interconnect, 3D PCBA parity,
+//    apertures, DFM, post-mesh bore/boss fits + enclosure mates, assembly contacts + insertion path).
+let dev_rep: |audit|::DeviceAuditReport = |audit|::run_9gate_device_audit(
+    @board_a, @spec, true, @board_b, @link, @bodies[..], @edge_conns[..], @apertures[..],
+    @shell_verts[..], sv_n, @shell_idx[..], si_n, |dfm|::fdm_rules(),
+    @lower_tm, @bosses[..], boss_n, prof, mate_rep, @parts[..], part_n, 50, ins_spec, @obstacles[..], obs_n
+);
+// Gate: |audit|::device_audit_9gate_passed(dev_rep) == true
+```
+
+### Recipe 7: Process-Aware Hole Fits, Fastener Mechanics & Calibration Coupon (`fits.omg`, `fasteners_cad.omg`)
+
+```omega
+use {geometry}/fits.omg;
+use {geometry}/fasteners_cad.omg as fast;
+use {geometry}/mesh.omg;
+use {fabrica_manufacturing}/three_mf.omg as tmf;
+
+// 1. Apply measured Go/No-Go coupon calibration to FDM profile & solve M3 close-fit bore diameter.
+let cal: |fits|::CalibrationOverride = |fits|::CalibrationOverride { active: true, measured_bias_vert_um: -180, measured_bias_horiz_um: -320, measured_tol_um: 90 };
+let prof: |fits|::ProcessProfile = |fits|::apply_calibration(|fits|::fdm_profile(), cal);
+let m3_win: |fits|::FitWindow = |fits|::solve_hole_fit(3000, |fits|::FIT_CLOSE, prof, |fits|::AXIS_VERTICAL);
+
+// 2. Emit watertight gusseted M3 heat-set boss, horizontal teardrop counterbore, and cantilever snap-fit.
+mutable tm: |mesh|::TriMesh = |mesh|::empty_mesh();
+let bspec: |fast|::BossSpec = |fast|::add_screw_boss(0, 0, 0, 8000, |fast|::M3, |fits|::FIT_HEATSET, prof, 4u32, @mutable tm);
+let pspec: |fast|::PocketSpec = |fast|::add_cbore_pocket(20000, 0, 0, 8000, |fast|::M3, |fits|::AXIS_HORIZONTAL, prof, @mutable tm);
+let srep: |fast|::SnapFitReport = |fast|::add_cantilever_snap_fit(40000, 0, 0, 14000, 1600, 6000, 1200, |fast|::MAT_ABS, false, prof, @mutable tm);
+
+// 3. Generate watertight 72 x 28 x 6 mm FDM Go/No-Go calibration coupon (6 vert bores + horiz teardrop) -> .3mf.
+mutable coupon_tm: |mesh|::TriMesh = |mesh|::empty_mesh();
+let cspec: |fits|::CouponSpec = |fits|::build_calibration_coupon_mesh(prof, true, @mutable coupon_tm);
+let n_3mf: u64 = |tmf|::write_trimesh_3mf(@coupon_tm, "fdm_coupon", @mutable out_buf[..]);
+```
+
+### Recipe 8: Post-Mesh Bore Audit, Pairwise Contacts & Insertion-Path Verification (`fit_verify.omg`)
+
+```omega
+use {design}/fit_verify.omg as fv; // or {fabrica_design}/fit_verify.omg
+use {geometry}/solid.omg;
+
+// 1. Independently measure tessellated inner bore ID, boss OD, radial wall, and roundness directly from TriMesh.
+let bore_rep: |fv|::BoreAuditReport = |fv|::verify_boss_fits(@lower_tm, @bosses[..], boss_n, prof);
+
+// 2. Check all pairwise 3D assembly clearances and format a ~60-token LLM-readable diagnostic summary.
+let contact_rep: |fv|::AssemblyContactReport = |fv|::check_assembly_contacts(@parts[..], part_n, 50);
+let txt_len: u64 = |fv|::format_contact_report_compact(@contact_rep, @parts[..], @mutable txt_buf[..]);
+
+// 3. Prove straight drop-in or tilted port-first PCB insertion clearance against enclosure walls/ribs.
+let ins_rep: |fv|::InsertionPathReport = |fv|::verify_insertion_path(pcb_box, 0, 0, 50000, 16u32, 15u32, @walls[..], wall_n);
+```
+
+### Recipe 9: `Fabrica-Pipe` DSL (`part_dsl.omg`), 2D SVG Blueprints (`svg_blueprint.omg`) & STEP AP214 (`step_ap214.omg`)
+
+```omega
+use {geometry}/part_dsl.omg as dsl;
+use {fabrica_manufacturing}/svg_blueprint.omg as bp;
+use {fabrica_manufacturing}/step_ap214.omg as step;
+
+// 1. Evaluate a transactional Fabrica-Pipe script (auto-rolls back with `; fix:` hints on invalid ops).
+mutable sc: |dsl|::DslScene = |dsl|::empty_scene(true);
+let ev: |dsl|::EvalResult = |dsl|::eval_script(@mutable sc, "process(\"fdm\")\nbase = box(80, 50, 4) | fillet(1.5) | select(top)\nboss1 = boss(M3, heatset, h=8, ribs=4) | at(-30, -18, 4)\n");
+let obs_n: u64 = |dsl|::observe_dsl_scene(@sc, @mutable obs_buf[..]);
+
+// 2. Export dimensioned 2D PCB-to-enclosure alignment blueprint SVG & self-verify.
+let svg_n: u64 = |bp|::write_board_enclosure_blueprint_svg(@board, 244000, 40000, 142000, "DSP ENCLOSURE", @mutable svg_buf[..]);
+let svg_ok: bool8 = |bp|::verify_svg_blueprint(@svg_buf[..svg_n]);
+
+// 3. Export analytic plate (true CYLINDRICAL_SURFACE bores/bosses) or TriMesh to ISO 10303-21 STEP AP214 & self-verify (0 dangling refs).
+mutable plate: |step|::StepPart = |step|::make_plate_part("CHASSIS_RAIL", 244000, 142000, 4000, 6000);
+_ = |step|::add_through_bore(@mutable plate, 18000, 17000, 3400);
+_ = |step|::add_boss(@mutable plate, 122000, 26000, 10120, 4200, 8000);
+let step_n: u64 = |step|::write_analytic_plate_step(@plate, @mutable step_buf[..]);
+let step_rep: |step|::StepAuditReport = |step|::verify_step_ap214(@step_buf[..step_n]);
+// Also: |step|::write_trimesh_step_ap214(@tri_mesh, "TRUNNION_YOKE", @mutable step_buf[..])
 ```
 
 ---
