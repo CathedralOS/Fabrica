@@ -1,0 +1,1096 @@
+// Pure-Omega Reference Geometry Inspector core (`source/geometry/ref_extract.omg`).
+// Zero-heap, `reaches none`, `wasm32_freestanding`-compatible streaming analyzers for:
+//   1. Binary & ASCII `.stl`: exact mm bounds + streaming plane slicer with
+//      64-sector angular outer hull and 32-station cross-section width table.
+//   2. KiCad 5/6/7/8/10 `.kicad_pcb`: exact `Edge.Cuts` outline edges/arcs,
+//      board bounding box, and board-center-normalized footprints/mounting holes.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/float/float.omg as fbits;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_policy.omg;
+
+public const AXIS_X: u32 = 0u32;
+public const AXIS_Y: u32 = 1u32;
+public const AXIS_Z: u32 = 2u32;
+public const HULL_BINS: u32 = 64u32;
+public const STATION_BINS: u32 = 32u32;
+
+const TWO_PI: f64 = 6.28318530717958647692;
+const HUGE_F64: f64 = 1.0e30;
+
+public data StlBoundsReport [copy] {
+    ok: bool8;
+    is_binary: bool8;
+    tri_count: u32;
+    min_x: f64;
+    min_y: f64;
+    min_z: f64;
+    max_x: f64;
+    max_y: f64;
+    max_z: f64;
+    width_mm: f64;
+    depth_mm: f64;
+    height_mm: f64;
+}
+
+public data SlicePt2d [copy] {
+    u: f64;
+    v: f64;
+    valid: bool8;
+}
+
+public data SliceSeg2d [copy] {
+    u0: f64;
+    v0: f64;
+    u1: f64;
+    v1: f64;
+}
+
+public data SliceStation [copy] {
+    v_mm: f64;
+    u_min: f64;
+    u_max: f64;
+    width_mm: f64;
+    valid: bool8;
+}
+
+public data StlSliceReport [copy] {
+    ok: bool8;
+    is_binary: bool8;
+    axis: u32;
+    coord_mm: f64;
+    tri_count: u32;
+    hit_count: u32;
+    seg_count: u32;
+    u_min: f64;
+    u_max: f64;
+    v_min: f64;
+    v_max: f64;
+    u_center: f64;
+    v_center: f64;
+    width_mm: f64;
+    height_mm: f64;
+    hull_valid_bins: u32;
+    hull_pts: [SlicePt2d; 64];
+    hull_r2: [f64; 64];
+    stations: [SliceStation; 32];
+}
+
+public data KicadEdge2d [copy] {
+    x0: f64;
+    y0: f64;
+    x1: f64;
+    y1: f64;
+    has_mid: bool8;
+    mx: f64;
+    my: f64;
+}
+
+public data KicadFpRef [copy] {
+    ref_bytes: [u8; 32];
+    ref_len: u32;
+    lib_bytes: [u8; 48];
+    lib_len: u32;
+    abs_x_mm: f64;
+    abs_y_mm: f64;
+    x_mm: f64;
+    y_mm: f64;
+    rot_deg: f64;
+    is_back: bool8;
+    is_mount_hole: bool8;
+}
+
+public data KicadRefReport [copy] {
+    ok: bool8;
+    total_edge_count: u32;
+    edge_count: u32;
+    arc_count: u32;
+    total_fp_count: u32;
+    fp_count: u32;
+    min_x: f64;
+    max_x: f64;
+    min_y: f64;
+    max_y: f64;
+    center_x: f64;
+    center_y: f64;
+    width_mm: f64;
+    height_mm: f64;
+}
+
+data TriPts [copy] {
+    p: [f64; 9];
+    next_pos: u64;
+    ok: bool8;
+}
+
+data TokSpan [copy] {
+    start: u64;
+    end: u64;
+    next_pos: u64;
+    ok: bool8;
+}
+
+// === Numeric, Byte & ASCII Float Helpers ===
+
+machine sel<T>(
+    c: bool8,
+    a: T,
+    b: T
+) -> T {
+    transition c {
+        true -> a,
+        false -> b
+    }
+}
+
+machine u32_sat(
+    v: f64
+) -> u32 {
+    let s: u32 in |numeric_policy|::Saturating = |floats|::U32::from_f64(v);
+    s as - |numeric_policy|::Saturating
+}
+
+machine skip_ws(
+    src: @[u8],
+    pos: u64
+) -> u64
+    terminates by src.length -| pos
+{
+    let more: bool8 = pos < src.length && (src[pos] == 32u8 || src[pos] == 9u8 || src[pos] == 10u8 || src[pos] == 13u8);
+    transition more {
+        true -> skip_ws(src, pos + 1u64),
+        false -> pos
+    }
+}
+
+machine read_u32_le(
+    bytes: @[u8],
+    off: u64
+) -> u32 {
+    transition bytes.length >= 4u64 && off <= bytes.length - 4u64 {
+        true -> (bytes[off] as u32) | ((bytes[off + 1u64] as u32) << 8u32) | ((bytes[off + 2u64] as u32) << 16u32) | ((bytes[off + 3u64] as u32) << 24u32),
+        false -> 0u32
+    }
+}
+
+machine rf32(
+    bytes: @[u8],
+    off: u64
+) -> f64 {
+    |floats|::F64::from_f32(|fbits|::from_bits(read_u32_le(bytes, off)))
+}
+
+machine eq_at(
+    src: @[u8],
+    pos: u64,
+    lit: @[u8]
+) -> bool8 {
+    pos <= src.length && src.length - pos >= lit.length && |slice|::bytes_equal(@src[pos..(pos + lit.length)], lit)
+}
+
+machine atan2_f64(
+    y: f64,
+    x: f64
+) -> f64 {
+    let ax: f64 = |math|::abs_f64(x);
+    let ay: f64 = |math|::abs_f64(y);
+    let z: f64 = sel::<f64>(ax == 0.0 && ay == 0.0, 0.0, sel::<f64>(ay <= ax, ay / ax, ax / ay));
+    let au: f64 = (z * (0.9999993329 + z * z * (0.8384776006 + z * z * 0.1466109850))) / (1.0 + z * z * (1.1718109339 + z * z * (0.3709675498 + z * z * 0.0172536830)));
+    let base: f64 = sel::<f64>(ax == 0.0 && ay == 0.0, 0.0, sel::<f64>(ay <= ax, au, 1.57079632679489661923 - au));
+    let ang: f64 = sel::<f64>(x < 0.0, 3.14159265358979323846 - base, base);
+    sel::<f64>(y < 0.0, 0.0 - ang, ang)
+}
+
+machine next_f64(
+    src: @[u8],
+    cur: @mutable u64,
+    ok_out: @mutable bool8
+) -> f64 {
+    let p0: u64 = skip_ws(src, $cur);
+    let neg: bool8 = p0 < src.length && src[p0] == 45u8;
+    let p1: u64 = sel::<u64>(p0 < src.length && (src[p0] == 45u8 || src[p0] == 43u8), p0 +| 1u64, p0);
+    $cur = p1;
+    $ok_out = false;
+    let mant: f64 = scan_d(src, p1, 0.0, 0.0, true, cur, ok_out);
+    let pe: u64 = $cur;
+    let val: f64 = match $ok_out && pe < src.length && (src[pe] == 101u8 || src[pe] == 69u8) {
+        false -> mant,
+        true -> {
+            let ps: u64 = pe +| 1u64;
+            let eneg: bool8 = ps < src.length && src[ps] == 45u8;
+            let p2: u64 = sel::<u64>(ps < src.length && (src[ps] == 45u8 || src[ps] == 43u8), ps +| 1u64, ps);
+            $ok_out = false;
+            let er: u32 = u32_sat(scan_d(src, p2, 0.0, 0.0, false, cur, ok_out));
+            let p10: f64 = mul_p(1.0, 10.0, sel::<u32>(er > 300u32, 300u32, er));
+            sel::<f64>(eneg, mant / p10, mant * p10)
+        }
+    };
+    sel::<f64>(neg, 0.0 - val, val)
+
+    machine scan_d(
+        src: @[u8],
+        pos: u64,
+        acc: f64,
+        sc: f64,
+        allow_dot: bool8,
+        np: @mutable u64,
+        ok: @mutable bool8
+    ) -> f64
+        terminates by src.length -| pos
+    {
+        let dig: bool8 = pos < src.length && src[pos] >= 48u8 && src[pos] <= 57u8;
+        let dot: bool8 = allow_dot && pos < src.length && src[pos] == 46u8 && sc == 0.0;
+        let d: f64 = match dig {
+            true -> |floats|::F64::from_u32((src[pos] -| 48u8) as u32),
+            false -> 0.0
+        };
+        let na: f64 = sel::<f64>(!dig, acc, sel::<f64>(sc == 0.0, acc * 10.0 + d, acc + d * sc));
+        let nsc: f64 = sel::<f64>(dot, 0.1, sel::<f64>(sc > 0.0, sc * 0.1, 0.0));
+        $np = pos;
+        $ok = $ok || dig;
+        transition dig || dot {
+            true -> scan_d(src, pos + 1u64, na, nsc, allow_dot, np, ok),
+            false -> acc
+        }
+    }
+
+    machine mul_p(
+        acc: f64,
+        base: f64,
+        k: u32
+    ) -> f64
+        terminates by k
+    {
+        let na: f64 = sel::<f64>((k % 2u32) != 0u32, acc * base, acc);
+        transition k == 0u32 {
+            true -> acc,
+            false -> mul_p(na, base * base, k / 2u32)
+        }
+    }
+}
+
+public machine parse_f64_slice(
+    src: @[u8],
+    valid_out: @mutable bool8
+) -> f64 {
+    mutable pos: u64 = 0u64;
+    mutable ok: bool8 = false;
+    let v: f64 = next_f64(src, @mutable pos, @mutable ok);
+    $valid_out = ok && |math|::is_finite(v);
+    v
+}
+
+// === Part 1: Binary & ASCII STL Detection, Bounds & Slicing ===
+
+machine stl_detect(
+    bytes: @[u8],
+    tri_out: @mutable u32
+) -> u32 {
+    let n: u32 = sel::<u32>(bytes.length >= 84u64, read_u32_le(bytes, 80u64), 0u32);
+    let pay: u64 = bytes.length -| 84u64;
+    let bin: bool8 = bytes.length >= 84u64 && n > 0u32 && (pay % 50u64) == 0u64 && (pay / 50u64) == (n as u64);
+    $tri_out = sel::<u32>(bin, n, 0u32);
+    let p: u64 = sel::<u64>(bin, 0u64, skip_ws(bytes, 0u64));
+    sel::<u32>(bin, 2u32, sel::<u32>(eq_at(bytes, p, "solid") || eq_at(bytes, p, "SOLID"), 1u32, 0u32))
+}
+
+machine read_bin_tri(
+    bytes: @[u8],
+    t: u64
+) -> TriPts {
+    mutable tr: TriPts;
+    let off: u64 = 84u64 +| (t *| 50u64);
+    tr.p[0u64] = rf32(bytes, off +| 12u64);
+    tr.p[1u64] = rf32(bytes, off +| 16u64);
+    tr.p[2u64] = rf32(bytes, off +| 20u64);
+    tr.p[3u64] = rf32(bytes, off +| 24u64);
+    tr.p[4u64] = rf32(bytes, off +| 28u64);
+    tr.p[5u64] = rf32(bytes, off +| 32u64);
+    tr.p[6u64] = rf32(bytes, off +| 36u64);
+    tr.p[7u64] = rf32(bytes, off +| 40u64);
+    tr.p[8u64] = rf32(bytes, off +| 44u64);
+    tr.next_pos = t +| 1u64;
+    tr.ok = |math|::is_finite(tr.p[0u64]) && |math|::is_finite(tr.p[1u64]) && |math|::is_finite(tr.p[2u64]) && |math|::is_finite(tr.p[3u64]) && |math|::is_finite(tr.p[4u64])
+        && |math|::is_finite(tr.p[5u64]) && |math|::is_finite(tr.p[6u64]) && |math|::is_finite(tr.p[7u64]) && |math|::is_finite(tr.p[8u64]);
+    tr
+}
+
+machine scan_ascii_tri(
+    bytes: @[u8],
+    pos: u64
+) -> TriPts {
+    mutable tr: TriPts;
+    let p: u64 = scan_v(bytes, pos, @mutable tr.p[..], 0u64);
+    tr.next_pos = p;
+    tr.ok = p > pos;
+    tr
+
+    machine scan_v(
+        bytes: @[u8],
+        p: u64,
+        dst: @mutable [f64],
+        base: u64
+    ) -> u64
+        requires dst.length >= 9u64 && base <= 6u64
+        terminates by bytes.length -| p
+    {
+        let eof: bool8 = bytes.length < 7u64 || p >= bytes.length - 6u64;
+        let is_v: bool8 = !eof && (bytes[p] == 118u8 || bytes[p] == 86u8) && (p == 0u64 || bytes[p - 1u64] <= 32u8) && (eq_at(bytes, p, "vertex")
+            || eq_at(bytes, p, "VERTEX")) && bytes[p + 6u64] <= 32u8;
+        mutable c: u64 = p +| 7u64;
+        mutable o: bool8 = false;
+        let ok_v: bool8 = match is_v {
+            false -> false,
+            true -> {
+                dst[base] = next_f64(bytes, @mutable c, @mutable o);
+                let ok1: bool8 = o && |math|::is_finite(dst[base]);
+                dst[base + 1u64] = next_f64(bytes, @mutable c, @mutable o);
+                let ok2: bool8 = ok1 && o && |math|::is_finite(dst[base + 1u64]);
+                dst[base + 2u64] = next_f64(bytes, @mutable c, @mutable o);
+                ok2 && o && |math|::is_finite(dst[base + 2u64])
+            }
+        };
+        transition {
+            eof -> 0u64,
+            is_v && !ok_v -> 0u64,
+            is_v && base == 6u64 -> c,
+            is_v && base <= 3u64 && c > p -> scan_v(bytes, c, dst, base + 3u64),
+            is_v -> 0u64,
+            _ -> scan_v(bytes, p + 1u64, dst, base)
+        }
+    }
+}
+
+// Measure exact mm bounding box and triangle count of binary or ASCII STL in O(N).
+public machine stl_measure_bounds(
+    bytes: @[u8]
+) -> StlBoundsReport {
+    mutable rep: StlBoundsReport;
+    rep.min_x = HUGE_F64;
+    rep.min_y = HUGE_F64;
+    rep.min_z = HUGE_F64;
+    rep.max_x = 0.0 - HUGE_F64;
+    rep.max_y = 0.0 - HUGE_F64;
+    rep.max_z = 0.0 - HUGE_F64;
+    mutable bin_n: u32 = 0u32;
+    let kind: u32 = stl_detect(bytes, @mutable bin_n);
+    let is_bin: bool8 = kind == 2u32;
+    let n: u32 = match kind > 0u32 {
+        true -> scan_all(bytes, is_bin, bin_n as u64, 0u64, 0u32, @mutable rep),
+        false -> 0u32
+    };
+    mutable z: StlBoundsReport;
+    rep.ok = n > 0u32;
+    rep.is_binary = is_bin;
+    rep.tri_count = n;
+    rep.width_mm = rep.max_x - rep.min_x;
+    rep.depth_mm = rep.max_y - rep.min_y;
+    rep.height_mm = rep.max_z - rep.min_z;
+    sel::<StlBoundsReport>(n > 0u32, rep, z)
+
+    machine scan_all(
+        bytes: @[u8],
+        is_bin: bool8,
+        tc: u64,
+        pos: u64,
+        tris: u32,
+        rep: @mutable StlBoundsReport
+    ) -> u32
+        terminates by bytes.length -| pos
+    {
+        let at_end: bool8 = pos >= bytes.length || (is_bin && pos >= tc);
+        mutable ztr: TriPts;
+        let tr: TriPts = match {
+            at_end -> ztr,
+            is_bin -> read_bin_tri(bytes, pos),
+            _ -> scan_ascii_tri(bytes, pos)
+        };
+        let more: bool8 = !at_end && tr.ok && tr.next_pos > pos;
+        match more {
+            true -> {
+                rep.min_x = |math|::min_f64(rep.min_x, |math|::min_f64(tr.p[0u64], |math|::min_f64(tr.p[3u64], tr.p[6u64])));
+                rep.max_x = |math|::max_f64(rep.max_x, |math|::max_f64(tr.p[0u64], |math|::max_f64(tr.p[3u64], tr.p[6u64])));
+                rep.min_y = |math|::min_f64(rep.min_y, |math|::min_f64(tr.p[1u64], |math|::min_f64(tr.p[4u64], tr.p[7u64])));
+                rep.max_y = |math|::max_f64(rep.max_y, |math|::max_f64(tr.p[1u64], |math|::max_f64(tr.p[4u64], tr.p[7u64])));
+                rep.min_z = |math|::min_f64(rep.min_z, |math|::min_f64(tr.p[2u64], |math|::min_f64(tr.p[5u64], tr.p[8u64])));
+                rep.max_z = |math|::max_f64(rep.max_z, |math|::max_f64(tr.p[2u64], |math|::max_f64(tr.p[5u64], tr.p[8u64])));
+            },
+            false -> {}
+        };
+        transition {
+            !at_end && is_bin && !tr.ok -> 0u32,
+            more -> scan_all(bytes, is_bin, tc, tr.next_pos, tris +| 1u32, rep),
+            _ -> tris
+        }
+    }
+}
+
+// === Part 2: Streaming Plane Slicer, 64-Bin Outer Hull & 32-Station Widths ===
+
+machine intersect_tri(
+    axis: u32,
+    coord: f64,
+    tr: @TriPts,
+    seg: @mutable SliceSeg2d
+) -> bool8 {
+    let ai: u64 = match {
+        axis == AXIS_X -> 0u64,
+        axis == AXIS_Y -> 1u64,
+        _ -> 2u64
+    };
+    let ui: u64 = match axis == AXIS_X {
+        true -> 1u64,
+        false -> 0u64
+    };
+    let vi: u64 = match axis == AXIS_Z {
+        true -> 1u64,
+        false -> 2u64
+    };
+    let d0: f64 = tr.p[ai] - coord;
+    let d1: f64 = tr.p[3u64 + ai] - coord;
+    let d2: f64 = tr.p[6u64 + ai] - coord;
+    let s0: bool8 = d0 < 0.0;
+    let s1: bool8 = d1 < 0.0;
+    let s2: bool8 = d2 < 0.0;
+    let hit: bool8 = match (s0 != s1) || (s1 != s2) || (s2 != s0) {
+        false -> false,
+        true -> {
+            let a: u64 = match {
+                s0 != s1 && s0 != s2 -> 0u64,
+                s1 != s0 && s1 != s2 -> 3u64,
+                _ -> 6u64
+            };
+            let b: u64 = match {
+                a == 0u64 -> 3u64,
+                a == 3u64 -> 6u64,
+                _ -> 0u64
+            };
+            let c: u64 = match {
+                a == 0u64 -> 6u64,
+                a == 3u64 -> 0u64,
+                _ -> 3u64
+            };
+            let da: f64 = tr.p[a + ai] - coord;
+            let t1: f64 = da / (da - (tr.p[b + ai] - coord));
+            let t2: f64 = da / (da - (tr.p[c + ai] - coord));
+            seg.u0 = tr.p[a + ui] + t1 * (tr.p[b + ui] - tr.p[a + ui]);
+            seg.v0 = tr.p[a + vi] + t1 * (tr.p[b + vi] - tr.p[a + vi]);
+            seg.u1 = tr.p[a + ui] + t2 * (tr.p[c + ui] - tr.p[a + ui]);
+            seg.v1 = tr.p[a + vi] + t2 * (tr.p[c + vi] - tr.p[a + vi]);
+            ((seg.u1 - seg.u0) * (seg.u1 - seg.u0) + (seg.v1 - seg.v0) * (seg.v1 - seg.v0)) > 1.0e-12
+        }
+    };
+    hit
+}
+
+machine accumulate_seg(
+    rep: @mutable StlSliceReport,
+    s: @SliceSeg2d
+) {
+    hull(rep, s.u0, s.v0);
+    hull(rep, 0.5 * (s.u0 + s.u1), 0.5 * (s.v0 + s.v1));
+    hull(rep, s.u1, s.v1);
+    let span_v: f64 = rep.v_max - rep.v_min;
+    let kf0: f64 = sel::<f64>(span_v > 1.0e-9, ((|math|::min_f64(s.v0, s.v1) - rep.v_min) / span_v) * 32.0 - 0.5, 0.0);
+    let kf1: f64 = sel::<f64>(span_v > 1.0e-9, ((|math|::max_f64(s.v0, s.v1) - rep.v_min) / span_v) * 32.0 + 0.5, 0.0);
+    let k0: u32 = sel::<u32>(kf0 <= 0.0, 0u32, u32_sat(kf0));
+    let k1r: u32 = sel::<u32>(kf1 <= 0.0, 0u32, u32_sat(kf1));
+    let k1: u32 = match k1r < STATION_BINS {
+        true -> k1r,
+        false -> 31u32
+    };
+    match span_v > 1.0e-9 && k0 <= k1 {
+        true -> st_loop(rep, s, k0, k1),
+        false -> {}
+    };
+
+    machine hull(
+        rep: @mutable StlSliceReport,
+        u: f64,
+        v: f64
+    ) {
+        let du: f64 = u - rep.u_center;
+        let dv: f64 = v - rep.v_center;
+        let r2: f64 = du * du + dv * dv;
+        let a0: f64 = atan2_f64(dv, du);
+        let rb: u32 = u32_sat((sel::<f64>(a0 < 0.0, a0 + TWO_PI, a0) / TWO_PI) * 64.0);
+        let bin: u64 = match rb < HULL_BINS {
+            true -> rb as u64,
+            false -> 63u64
+        };
+        let nw: bool8 = !rep.hull_pts[bin].valid;
+        match nw || r2 > rep.hull_r2[bin] {
+            true -> {
+                rep.hull_pts[bin] = SlicePt2d { u: u, v: v, valid: true };
+                rep.hull_r2[bin] = r2;
+                rep.hull_valid_bins = rep.hull_valid_bins +| sel::<u32>(nw, 1u32, 0u32);
+            },
+            false -> {}
+        };
+    }
+
+    machine st_loop(
+        rep: @mutable StlSliceReport,
+        s: @SliceSeg2d,
+        k: u32,
+        k1: u32
+    )
+        requires k <= k1 && k1 < STATION_BINS
+        terminates by k1 - k
+    {
+        let ku: u64 = k as u64;
+        let sv: f64 = rep.v_min + ((|floats|::F64::from_u32(k) + 0.5) / 32.0) * (rep.v_max - rep.v_min);
+        match (s.v0 <= sv && s.v1 >= sv) || (s.v0 >= sv && s.v1 <= sv) {
+            true -> {
+                let den: f64 = s.v1 - s.v0;
+                let lo: f64 = sel::<f64>(|math|::abs_f64(den) > 1.0e-12, s.u0 + ((sv - s.v0) / den) * (s.u1 - s.u0), |math|::min_f64(s.u0, s.u1));
+                let hi: f64 = sel::<f64>(|math|::abs_f64(den) > 1.0e-12, lo, |math|::max_f64(s.u0, s.u1));
+                let umin: f64 = sel::<f64>(rep.stations[ku].valid, |math|::min_f64(rep.stations[ku].u_min, lo), lo);
+                let umax: f64 = sel::<f64>(rep.stations[ku].valid, |math|::max_f64(rep.stations[ku].u_max, hi), hi);
+                rep.stations[ku] = SliceStation {
+                    v_mm: sv,
+                    u_min: umin,
+                    u_max: umax,
+                    width_mm: umax - umin,
+                    valid: true
+                };
+            },
+            false -> {}
+        };
+        transition k == k1 {
+            true -> {},
+            false -> st_loop(rep, s, k + 1u32, k1)
+        }
+    }
+}
+
+// Slice binary or ASCII STL with plane `axis == coord_mm` in streaming O(N) time.
+public machine stl_slice_plane(
+    bytes: @[u8],
+    axis: u32,
+    coord_mm: f64,
+    segs_out: @mutable [SliceSeg2d],
+    max_segs: u32
+) -> StlSliceReport {
+    mutable rep: StlSliceReport;
+    rep.axis = axis;
+    rep.coord_mm = coord_mm;
+    rep.u_min = HUGE_F64;
+    rep.u_max = 0.0 - HUGE_F64;
+    rep.v_min = HUGE_F64;
+    rep.v_max = 0.0 - HUGE_F64;
+    let cap: u64 = match (max_segs as u64) <= segs_out.length {
+        true -> max_segs as u64,
+        false -> segs_out.length
+    };
+    let segs: @mutable [SliceSeg2d] = @mutable segs_out[..cap];
+    mutable bin_n: u32 = 0u32;
+    let kind: u32 = stl_detect(bytes, @mutable bin_n);
+    rep.is_binary = kind == 2u32;
+    rep.tri_count = match kind > 0u32 {
+        true -> stl_pass(bytes, rep.is_binary, bin_n as u64, 0u64, 0u32, @mutable rep, segs, false),
+        false -> 0u32
+    };
+    rep.ok = rep.tri_count > 0u32;
+    match rep.ok && rep.hit_count > 0u32 {
+        true -> {
+            rep.u_center = 0.5 * (rep.u_min + rep.u_max);
+            rep.v_center = 0.5 * (rep.v_min + rep.v_max);
+            rep.width_mm = rep.u_max - rep.u_min;
+            rep.height_mm = rep.v_max - rep.v_min;
+            match rep.hit_count <= rep.seg_count {
+                true -> from_segs(@mutable rep, segs, 0u32),
+                false -> {
+                    _ = stl_pass(bytes, rep.is_binary, bin_n as u64, 0u64, 0u32, @mutable rep, segs, true);
+                }
+            };
+        },
+        false -> {
+            rep.u_min = 0.0;
+            rep.u_max = 0.0;
+            rep.v_min = 0.0;
+            rep.v_max = 0.0;
+        }
+    };
+    rep
+
+    machine stl_pass(
+        bytes: @[u8],
+        is_bin: bool8,
+        tc: u64,
+        pos: u64,
+        tris: u32,
+        rep: @mutable StlSliceReport,
+        segs: @mutable [SliceSeg2d],
+        p2: bool8
+    ) -> u32
+        terminates by bytes.length -| pos
+    {
+        mutable np: u64 = pos;
+        mutable s: SliceSeg2d;
+        mutable hit: bool8 = false;
+        let more: bool8 = match {
+            pos >= bytes.length || (is_bin && pos >= tc) -> false,
+            is_bin -> {
+                np = pos +| 1u64;
+                let off: u64 = 84u64 +| (pos *| 50u64) +| sel::<u64>(rep.axis == AXIS_X, 12u64, sel::<u64>(rep.axis == AXIS_Y, 16u64, 20u64));
+                let s0: bool8 = rf32(bytes, off) < rep.coord_mm;
+                let s1: bool8 = rf32(bytes, off +| 12u64) < rep.coord_mm;
+                let s2: bool8 = rf32(bytes, off +| 24u64) < rep.coord_mm;
+                hit = match (s0 != s1) || (s1 != s2) || (s2 != s0) {
+                    true -> {
+                        let tr: TriPts = read_bin_tri(bytes, pos);
+                        intersect_tri(rep.axis, rep.coord_mm, @tr, @mutable s)
+                    },
+                    false -> false
+                };
+                true
+            },
+            _ -> {
+                let tr: TriPts = scan_ascii_tri(bytes, pos);
+                np = tr.next_pos;
+                hit = tr.ok && tr.next_pos > pos && intersect_tri(rep.axis, rep.coord_mm, @tr, @mutable s);
+                tr.ok && tr.next_pos > pos
+            }
+        };
+        match {
+            !(more && hit) -> {},
+            p2 -> accumulate_seg(rep, @s),
+            _ -> {
+                rep.hit_count = rep.hit_count +| 1u32;
+                rep.u_min = |math|::min_f64(rep.u_min, |math|::min_f64(s.u0, s.u1));
+                rep.u_max = |math|::max_f64(rep.u_max, |math|::max_f64(s.u0, s.u1));
+                rep.v_min = |math|::min_f64(rep.v_min, |math|::min_f64(s.v0, s.v1));
+                rep.v_max = |math|::max_f64(rep.v_max, |math|::max_f64(s.v0, s.v1));
+                match (rep.seg_count as u64) < segs.length {
+                    true -> {
+                        segs[rep.seg_count as u64] = s;
+                        rep.seg_count = rep.seg_count +| 1u32;
+                    },
+                    false -> {}
+                };
+            }
+        };
+        transition more && np > pos {
+            true -> stl_pass(bytes, is_bin, tc, np, tris +| 1u32, rep, segs, p2),
+            false -> tris
+        }
+    }
+
+    machine from_segs(
+        rep: @mutable StlSliceReport,
+        segs: @mutable [SliceSeg2d],
+        i: u32
+    )
+        requires i <= rep.seg_count
+        terminates by rep.seg_count - i
+    {
+        match i < rep.seg_count && (i as u64) < segs.length {
+            true -> accumulate_seg(rep, @segs[i as u64]),
+            false -> {}
+        };
+        transition i == rep.seg_count {
+            true -> {},
+            false -> from_segs(rep, segs, i + 1u32)
+        }
+    }
+}
+
+// === Part 3: Streaming KiCad `.kicad_pcb` Outline & Footprint Extractor ===
+
+machine read_atom(
+    src: @[u8],
+    start_pos: u64
+) -> TokSpan {
+    let p: u64 = skip_ws(src, start_pos);
+    let q: bool8 = p < src.length && src[p] == 34u8;
+    let s0: u64 = sel::<u64>(q, p +| 1u64, p);
+    let res: TokSpan = match p >= src.length || src[p] == 40u8 || src[p] == 41u8 {
+        true -> TokSpan { start: p, end: p, next_pos: p, ok: false },
+        false -> scan_tok(src, s0, s0, q, false)
+    };
+    res
+
+    machine scan_tok(
+        src: @[u8],
+        s: u64,
+        c: u64,
+        q: bool8,
+        esc: bool8
+    ) -> TokSpan
+        terminates by src.length -| c
+    {
+        let eof: bool8 = c >= src.length;
+        let b: u8 = match !eof {
+            true -> src[c],
+            false -> 0u8
+        };
+        let q_end: bool8 = !eof && q && !esc && b == 34u8;
+        let b_end: bool8 = !q && (eof || b <= 32u8 || b == 40u8 || b == 41u8 || b == 34u8);
+        transition {
+            q_end -> TokSpan { start: s, end: c, next_pos: c + 1u64, ok: true },
+            b_end || eof -> TokSpan { start: s, end: c, next_pos: c, ok: !q && c > s },
+            _ -> scan_tok(src, s, c + 1u64, q, !eof && q && !esc && b == 92u8)
+        }
+    }
+}
+
+machine span_is(
+    src: @[u8],
+    sp: TokSpan,
+    lit: @[u8]
+) -> bool8 {
+    sp.ok && sp.start <= sp.end && sp.end <= src.length && |slice|::bytes_equal(@src[sp.start..sp.end], lit)
+}
+
+machine has_hole_kw(
+    src: @[u8],
+    i: u64,
+    lim: u64
+) -> bool8
+    terminates by lim -| i
+{
+    let hit: bool8 = i <= lim && (eq_at(src, i, "Hole") || eq_at(src, i, "hole") || eq_at(src, i, "Mount"));
+    transition {
+        hit -> true,
+        i >= lim -> false,
+        _ -> has_hole_kw(src, i + 1u64, lim)
+    }
+}
+
+machine skip_sexpr(
+    src: @[u8],
+    pos: u64,
+    depth: u32,
+    in_q: bool8,
+    esc: bool8
+) -> u64
+    terminates by src.length -| pos
+{
+    let b: u8 = match depth > 0u32 && pos < src.length {
+        true -> src[pos],
+        false -> 0u8
+    };
+    let nq: bool8 = sel::<bool8>(in_q, !(!esc && b == 34u8), b == 34u8);
+    let nd: u32 = sel::<u32>(in_q, depth, sel::<u32>(b == 40u8, depth +| 1u32, sel::<u32>(b == 41u8, depth -| 1u32, depth)));
+    transition depth == 0u32 || pos >= src.length {
+        true -> pos,
+        false -> skip_sexpr(src, pos + 1u64, nd, nq, in_q && !esc && b == 92u8)
+    }
+}
+
+machine next_child_form(
+    src: @[u8],
+    p: u64,
+    pos_out: @mutable u64,
+    head: @mutable TokSpan
+) -> bool8
+    terminates by src.length -| p
+{
+    let p0: u64 = skip_ws(src, p);
+    let eof: bool8 = p0 >= src.length;
+    let done: bool8 = !eof && src[p0] == 41u8;
+    let is_sub: bool8 = !eof && src[p0] == 40u8;
+    $pos_out = sel::<u64>(eof, src.length, p0 +| 1u64);
+    let next_p: u64 = match {
+        is_sub -> {
+            $head = read_atom(src, p0 +| 1u64);
+            p0 +| 1u64
+        },
+        eof || done -> p0 +| 1u64,
+        _ -> {
+            let t: TokSpan = read_atom(src, p0);
+            sel::<u64>(t.next_pos > p0, t.next_pos, p0 +| 1u64)
+        }
+    };
+    transition {
+        eof || done -> false,
+        is_sub -> true,
+        p >= src.length || next_p <= p -> false,
+        _ -> next_child_form(src, next_p, pos_out, head)
+    }
+}
+
+machine copy_span(
+    src: @[u8],
+    sp: TokSpan,
+    dst: @mutable [u8]
+) -> u32 {
+    let raw: u64 = sel::<u64>(sp.ok && sp.start <= sp.end && sp.end <= src.length, sp.end -| sp.start, 0u64);
+    let n: u64 = match {
+        raw <= dst.length && raw <= 64u64 -> raw,
+        dst.length <= 64u64 -> dst.length,
+        _ -> 64u64
+    };
+    _ = |slice|::copy_range::<u8>(src, dst, sp.start, 0u64, n);
+    n as u32
+}
+
+machine read_xy(
+    src: @[u8],
+    pos: u64,
+    xo: @mutable f64,
+    yo: @mutable f64,
+    fl: @mutable u32,
+    bit: u32
+) -> u64 {
+    mutable p: u64 = pos;
+    mutable o: bool8 = false;
+    let vx: f64 = next_f64(src, @mutable p, @mutable o);
+    let ox: bool8 = o;
+    let vy: f64 = next_f64(src, @mutable p, @mutable o);
+    let oxy: bool8 = ox && o;
+    $xo = sel::<f64>(oxy, vx, $xo);
+    $yo = sel::<f64>(oxy, vy, $yo);
+    $fl = $fl | sel::<u32>(oxy, bit, 0u32);
+    p
+}
+
+machine emit_edge(
+    rep: @mutable KicadRefReport,
+    edges: @mutable [KicadEdge2d],
+    e: KicadEdge2d
+) {
+    rep.total_edge_count = rep.total_edge_count +| 1u32;
+    rep.arc_count = rep.arc_count +| sel::<u32>(e.has_mid, 1u32, 0u32);
+    rep.min_x = |math|::min_f64(rep.min_x, |math|::min_f64(e.x0, sel::<f64>(e.has_mid, |math|::min_f64(e.x1, e.mx), e.x1)));
+    rep.max_x = |math|::max_f64(rep.max_x, |math|::max_f64(e.x0, sel::<f64>(e.has_mid, |math|::max_f64(e.x1, e.mx), e.x1)));
+    rep.min_y = |math|::min_f64(rep.min_y, |math|::min_f64(e.y0, sel::<f64>(e.has_mid, |math|::min_f64(e.y1, e.my), e.y1)));
+    rep.max_y = |math|::max_f64(rep.max_y, |math|::max_f64(e.y0, sel::<f64>(e.has_mid, |math|::max_f64(e.y1, e.my), e.y1)));
+    match (rep.edge_count as u64) < edges.length {
+        true -> {
+            edges[rep.edge_count as u64] = e;
+            rep.edge_count = rep.edge_count +| 1u32;
+        },
+        false -> {}
+    };
+}
+
+machine parse_gr(
+    src: @[u8],
+    pos: u64,
+    kind: u32,
+    rep: @mutable KicadRefReport,
+    edges: @mutable [KicadEdge2d]
+) -> u64 {
+    mutable e: KicadEdge2d;
+    mutable fl: u32 = 0u32;
+    let end_p: u64 = scan_g(src, pos, @mutable e, @mutable fl);
+    e.has_mid = (fl & 8u32) != 0u32;
+    match (fl & 7u32) == 7u32 {
+        true ->
+            match {
+                kind <= 1u32 -> emit_edge(rep, edges, e),
+                kind == 2u32 -> {
+                    emit_edge(rep, edges, KicadEdge2d { x0: e.x0, y0: e.y0, x1: e.x1, y1: e.y0, has_mid: false, mx: 0.0, my: 0.0 });
+                    emit_edge(rep, edges, KicadEdge2d { x0: e.x1, y0: e.y0, x1: e.x1, y1: e.y1, has_mid: false, mx: 0.0, my: 0.0 });
+                    emit_edge(rep, edges, KicadEdge2d { x0: e.x1, y0: e.y1, x1: e.x0, y1: e.y1, has_mid: false, mx: 0.0, my: 0.0 });
+                    emit_edge(rep, edges, KicadEdge2d { x0: e.x0, y0: e.y1, x1: e.x0, y1: e.y0, has_mid: false, mx: 0.0, my: 0.0 });
+                },
+                _ -> {
+                    let r: f64 = |math|::sqrt_f64((e.x1 - e.x0) * (e.x1 - e.x0) + (e.y1 - e.y0) * (e.y1 - e.y0));
+                    emit_edge(rep, edges, KicadEdge2d { x0: e.x0 - r, y0: e.y0, x1: e.x0 + r, y1: e.y0, has_mid: true, mx: e.x0, my: e.y0 - r });
+                    emit_edge(rep, edges, KicadEdge2d { x0: e.x0 + r, y0: e.y0, x1: e.x0 - r, y1: e.y0, has_mid: true, mx: e.x0, my: e.y0 + r });
+                }
+            },
+        false -> {}
+    };
+    end_p
+
+    machine scan_g(
+        src: @[u8],
+        p: u64,
+        e: @mutable KicadEdge2d,
+        fl: @mutable u32
+    ) -> u64
+        terminates by src.length -| p
+    {
+        mutable cp: u64 = p;
+        mutable h: TokSpan;
+        let has: bool8 = next_child_form(src, p, @mutable cp, @mutable h);
+        let tail: u64 = match {
+            !has -> cp,
+            span_is(src, h, "start") || span_is(src, h, "center") -> read_xy(src, h.next_pos, @mutable e.x0, @mutable e.y0, fl, 1u32),
+            span_is(src, h, "end") -> read_xy(src, h.next_pos, @mutable e.x1, @mutable e.y1, fl, 2u32),
+            span_is(src, h, "mid") -> read_xy(src, h.next_pos, @mutable e.mx, @mutable e.my, fl, 8u32),
+            span_is(src, h, "layer") -> {
+                let lay: TokSpan = read_atom(src, h.next_pos);
+                $fl = $fl | sel::<u32>(span_is(src, lay, "Edge.Cuts"), 4u32, 0u32);
+                lay.next_pos
+            },
+            _ -> cp
+        };
+        let np: u64 = match has {
+            true -> skip_sexpr(src, tail, 1u32, false, false),
+            false -> cp
+        };
+        transition !has || p >= src.length || np <= p {
+            true -> np,
+            false -> scan_g(src, np, e, fl)
+        }
+    }
+}
+
+machine parse_fp(
+    src: @[u8],
+    pos: u64,
+    rep: @mutable KicadRefReport,
+    fps: @mutable [KicadFpRef]
+) -> u64 {
+    mutable fp: KicadFpRef;
+    mutable fl: u32 = 0u32;
+    let lt: TokSpan = read_atom(src, pos);
+    fp.lib_len = copy_span(src, lt, @mutable fp.lib_bytes[..]);
+    fp.is_mount_hole = lt.ok && lt.start <= lt.end && lt.end <= src.length && (lt.end - lt.start) >= 4u64 && has_hole_kw(src, lt.start, lt.end - 4u64);
+    let end_p: u64 = scan_fp(src, sel::<u64>(lt.ok, lt.next_pos, pos), @mutable fp, @mutable fl);
+    let rl: u64 = fp.ref_len as u64;
+    fp.is_mount_hole = fp.is_mount_hole || (rl >= 2u64 && fp.ref_bytes[0u64] == 72u8 && fp.ref_bytes[1u64] >= 48u8 && fp.ref_bytes[1u64] <= 57u8)
+        || (rl >= 3u64 && fp.ref_bytes[0u64] == 77u8 && (fp.ref_bytes[1u64] == 72u8 || fp.ref_bytes[1u64] == 80u8) && fp.ref_bytes[2u64] >= 48u8
+        && fp.ref_bytes[2u64] <= 57u8);
+    let has_at: bool8 = (fl & 1u32) != 0u32;
+    rep.total_fp_count = rep.total_fp_count +| sel::<u32>(has_at, 1u32, 0u32);
+    match has_at && (rep.fp_count as u64) < fps.length {
+        true -> {
+            fps[rep.fp_count as u64] = fp;
+            rep.fp_count = rep.fp_count +| 1u32;
+        },
+        false -> {}
+    };
+    end_p
+
+    machine scan_fp(
+        src: @[u8],
+        p: u64,
+        fp: @mutable KicadFpRef,
+        fl: @mutable u32
+    ) -> u64
+        terminates by src.length -| p
+    {
+        mutable cp: u64 = p;
+        mutable h: TokSpan;
+        let has: bool8 = next_child_form(src, p, @mutable cp, @mutable h);
+        let tail: u64 = match {
+            !has -> cp,
+            span_is(src, h, "at") -> {
+                mutable ap: u64 = read_xy(src, h.next_pos, @mutable fp.abs_x_mm, @mutable fp.abs_y_mm, fl, 1u32);
+                mutable orot: bool8 = false;
+                let vr: f64 = next_f64(src, @mutable ap, @mutable orot);
+                fp.rot_deg = sel::<f64>(($fl & 1u32) != 0u32 && orot, vr, fp.rot_deg);
+                ap
+            },
+            span_is(src, h, "layer") -> {
+                let lay: TokSpan = read_atom(src, h.next_pos);
+                fp.is_back = fp.is_back || span_is(src, lay, "B.Cu");
+                lay.next_pos
+            },
+            span_is(src, h, "property") || span_is(src, h, "fp_text") -> {
+                let k: TokSpan = read_atom(src, h.next_pos);
+                match span_is(src, k, "Reference") || span_is(src, k, "reference") {
+                    true -> {
+                        let v: TokSpan = read_atom(src, k.next_pos);
+                        fp.ref_len = copy_span(src, v, @mutable fp.ref_bytes[..]);
+                        v.next_pos
+                    },
+                    false -> k.next_pos
+                }
+            },
+            span_is(src, h, "pad") -> {
+                let nt: TokSpan = read_atom(src, h.next_pos);
+                let pt: TokSpan = read_atom(src, nt.next_pos);
+                fp.is_mount_hole = fp.is_mount_hole || span_is(src, pt, "np_thru_hole");
+                pt.next_pos
+            },
+            _ -> cp
+        };
+        let np: u64 = match has {
+            true -> skip_sexpr(src, tail, 1u32, false, false),
+            false -> cp
+        };
+        transition !has || p >= src.length || np <= p {
+            true -> np,
+            false -> scan_fp(src, np, fp, fl)
+        }
+    }
+}
+
+// Streaming zero-heap KiCad `.kicad_pcb` reference extractor.
+public machine extract_kicad_reference(
+    bytes: @[u8],
+    edges_out: @mutable [KicadEdge2d],
+    fps_out: @mutable [KicadFpRef]
+) -> KicadRefReport {
+    mutable rep: KicadRefReport;
+    rep.min_x = HUGE_F64;
+    rep.max_x = 0.0 - HUGE_F64;
+    rep.min_y = HUGE_F64;
+    rep.max_y = 0.0 - HUGE_F64;
+    mutable p0: u64 = 0u64;
+    mutable head: TokSpan;
+    match next_child_form(bytes, 0u64, @mutable p0, @mutable head) && span_is(bytes, head, "kicad_pcb") {
+        true -> scan_top(bytes, head.next_pos, @mutable rep, edges_out, fps_out),
+        false -> {}
+    };
+    mutable zrep: KicadRefReport;
+    let ok: bool8 = rep.total_edge_count > 0u32;
+    rep.ok = ok;
+    rep.width_mm = rep.max_x - rep.min_x;
+    rep.height_mm = rep.max_y - rep.min_y;
+    rep.center_x = 0.5 * (rep.min_x + rep.max_x);
+    rep.center_y = 0.5 * (rep.min_y + rep.max_y);
+    match ok {
+        true -> norm_fps(fps_out, rep.fp_count, rep.center_x, rep.center_y, 0u32),
+        false -> {}
+    };
+    sel::<KicadRefReport>(ok, rep, zrep)
+
+    machine scan_top(
+        src: @[u8],
+        p: u64,
+        rep: @mutable KicadRefReport,
+        edges: @mutable [KicadEdge2d],
+        fps: @mutable [KicadFpRef]
+    )
+        terminates by src.length -| p
+    {
+        mutable cp: u64 = p;
+        mutable h: TokSpan;
+        let has: bool8 = next_child_form(src, p, @mutable cp, @mutable h);
+        let np: u64 = match {
+            !has -> cp,
+            span_is(src, h, "gr_line") -> parse_gr(src, h.next_pos, 0u32, rep, edges),
+            span_is(src, h, "gr_arc") -> parse_gr(src, h.next_pos, 1u32, rep, edges),
+            span_is(src, h, "gr_rect") -> parse_gr(src, h.next_pos, 2u32, rep, edges),
+            span_is(src, h, "gr_circle") -> parse_gr(src, h.next_pos, 3u32, rep, edges),
+            span_is(src, h, "footprint") || span_is(src, h, "module") -> parse_fp(src, h.next_pos, rep, fps),
+            _ -> skip_sexpr(src, cp, 1u32, false, false)
+        };
+        transition !has || p >= src.length || np <= p {
+            true -> {},
+            false -> scan_top(src, np, rep, edges, fps)
+        }
+    }
+
+    machine norm_fps(
+        fps: @mutable [KicadFpRef],
+        count: u32,
+        cx: f64,
+        cy: f64,
+        i: u32
+    )
+        requires i <= count
+        terminates by count - i
+    {
+        match i < count && (i as u64) < fps.length {
+            true -> {
+                fps[i as u64].x_mm = fps[i as u64].abs_x_mm - cx;
+                fps[i as u64].y_mm = fps[i as u64].abs_y_mm - cy;
+            },
+            false -> {}
+        };
+        transition i == count {
+            true -> {},
+            false -> norm_fps(fps, count, cx, cy, i + 1u32)
+        }
+    }
+}

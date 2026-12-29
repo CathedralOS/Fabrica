@@ -1,0 +1,244 @@
+// Unit tests for Pure-Omega Reference Geometry Inspector (`ref_extract.omg`):
+//   1. Binary STL bounds + Z/X/Y plane slicing + 64-bin hull + 32-station profile
+//      (both buffered single-pass and streaming fallback with max_segs = 0).
+//   2. ASCII STL bounds + tapered wedge slicing with scientific notation floats.
+//   3. Invalid / truncated STL rejection.
+//   4. KiCad 6/7/8/10 `.kicad_pcb` Edge.Cuts lines+arcs, bbox, and normalized footprints.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/float/float.omg as fbits;
+use {omega}/language/core/float/float_operations.omg as floats;
+use ref_extract.omg as refx;
+
+public trait RefExtractTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+
+machine abs_f64(
+    v: f64
+) -> f64 {
+    transition v < 0.0 {
+        true -> 0.0 - v,
+        false -> v
+    }
+}
+
+machine approx(
+    a: f64,
+    b: f64,
+    tol: f64
+) -> bool8 {
+    abs_f64(a - b) <= tol
+}
+
+machine put_u32_le(
+    out: @mutable [u8],
+    off: u64,
+    v: u32
+) {
+    match out.length >= 4u64 && off <= out.length - 4u64 {
+        true -> {
+            out[off] = (v & 255u32) as u8;
+            out[off + 1u64] = ((v >> 8u32) & 255u32) as u8;
+            out[off + 2u64] = ((v >> 16u32) & 255u32) as u8;
+            out[off + 3u64] = ((v >> 24u32) & 255u32) as u8;
+        },
+        false -> {}
+    };
+}
+
+machine put_f32_le(
+    out: @mutable [u8],
+    off: u64,
+    v: f64
+) {
+    let f: f32 = |floats|::F32::from_f64(v);
+    put_u32_le(out, off, |fbits|::to_bits(f));
+}
+
+machine write_bin_tri(
+    out: @mutable [u8],
+    idx: u64,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    x2: f64,
+    y2: f64,
+    z2: f64
+) {
+    let off: u64 = 84u64 +| (idx *| 50u64);
+    put_f32_le(out, off +| 0u64, 0.0);
+    put_f32_le(out, off +| 4u64, 0.0);
+    put_f32_le(out, off +| 8u64, 1.0);
+    put_f32_le(out, off +| 12u64, x0);
+    put_f32_le(out, off +| 16u64, y0);
+    put_f32_le(out, off +| 20u64, z0);
+    put_f32_le(out, off +| 24u64, x1);
+    put_f32_le(out, off +| 28u64, y1);
+    put_f32_le(out, off +| 32u64, z1);
+    put_f32_le(out, off +| 36u64, x2);
+    put_f32_le(out, off +| 40u64, y2);
+    put_f32_le(out, off +| 44u64, z2);
+}
+
+// Build a 12-triangle binary STL box covering [x0..x1] x [y0..y1] x [z0..z1].
+machine build_box_stl(
+    out: @mutable [u8],
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    z0: f64,
+    z1: f64
+)
+    requires out.length >= 684u64
+{
+    // Include "solid " in header to confirm binary check wins over ASCII prefix.
+    out[0u64] = 115u8;
+    out[1u64] = 111u8;
+    out[2u64] = 108u8;
+    out[3u64] = 105u8;
+    out[4u64] = 100u8;
+    out[5u64] = 32u8;
+    put_u32_le(out, 80u64, 12u32);
+    // -Z bottom
+    write_bin_tri(out, 0u64, x0, y0, z0, x1, y1, z0, x1, y0, z0);
+    write_bin_tri(out, 1u64, x0, y0, z0, x0, y1, z0, x1, y1, z0);
+    // +Z top
+    write_bin_tri(out, 2u64, x0, y0, z1, x1, y0, z1, x1, y1, z1);
+    write_bin_tri(out, 3u64, x0, y0, z1, x1, y1, z1, x0, y1, z1);
+    // -Y front
+    write_bin_tri(out, 4u64, x0, y0, z0, x1, y0, z0, x1, y0, z1);
+    write_bin_tri(out, 5u64, x0, y0, z0, x1, y0, z1, x0, y0, z1);
+    // +Y back
+    write_bin_tri(out, 6u64, x0, y1, z0, x1, y1, z1, x1, y1, z0);
+    write_bin_tri(out, 7u64, x0, y1, z0, x0, y1, z1, x1, y1, z1);
+    // -X left
+    write_bin_tri(out, 8u64, x0, y0, z0, x0, y0, z1, x0, y1, z1);
+    write_bin_tri(out, 9u64, x0, y0, z0, x0, y1, z1, x0, y1, z0);
+    // +X right
+    write_bin_tri(out, 10u64, x1, y0, z0, x1, y1, z1, x1, y0, z1);
+    write_bin_tri(out, 11u64, x1, y0, z0, x1, y1, z0, x1, y1, z1);
+}
+
+// 1. Binary STL exact bounds, Z/X/Y slicing, 32-station width profile, and streaming fallback.
+public machine binary_stl_bounds_and_plane_slicing()
+    satisfies RefExtractTests::run
+    crashes? Trap
+{
+    mutable buf: [u8; 684];
+    build_box_stl(@mutable buf[..], -15.0, 25.0, -13.0, 7.0, -3.0, 7.0);
+
+    let b: |refx|::StlBoundsReport = |refx|::stl_measure_bounds(@buf[..]);
+    check(b.ok && b.is_binary && b.tri_count == 12u32);
+    check(approx(b.min_x, -15.0, 0.001) && approx(b.max_x, 25.0, 0.001));
+    check(approx(b.min_y, -13.0, 0.001) && approx(b.max_y, 7.0, 0.001));
+    check(approx(b.min_z, -3.0, 0.001) && approx(b.max_z, 7.0, 0.001));
+    check(approx(b.width_mm, 40.0, 0.001) && approx(b.depth_mm, 20.0, 0.001) && approx(b.height_mm, 10.0, 0.001));
+
+    // Slice Z = 2.0 mm -> exact 40 x 20 mm cross-section in (X, Y).
+    mutable segs: [|refx|::SliceSeg2d; 64];
+    let sz: |refx|::StlSliceReport = |refx|::stl_slice_plane(@buf[..], |refx|::AXIS_Z, 2.0, @mutable segs[..], 64u32);
+    check(sz.ok && sz.is_binary && sz.tri_count == 12u32 && sz.hit_count >= 4u32 && sz.seg_count == sz.hit_count);
+    check(approx(sz.u_min, -15.0, 0.001) && approx(sz.u_max, 25.0, 0.001));
+    check(approx(sz.v_min, -13.0, 0.001) && approx(sz.v_max, 7.0, 0.001));
+    check(approx(sz.width_mm, 40.0, 0.001) && approx(sz.height_mm, 20.0, 0.001));
+    check(sz.hull_valid_bins >= 12u32);
+    // Every station across Y in [-13..7] must report exact X width = 40.0 mm.
+    check(sz.stations[0u64].valid && approx(sz.stations[0u64].width_mm, 40.0, 0.01));
+    check(sz.stations[15u64].valid && approx(sz.stations[15u64].u_min, -15.0, 0.01) && approx(sz.stations[15u64].u_max, 25.0, 0.01));
+    check(sz.stations[31u64].valid && approx(sz.stations[31u64].width_mm, 40.0, 0.01));
+
+    // Streaming fallback with max_segs = 0 must match buffered slice identically.
+    let sz0: |refx|::StlSliceReport = |refx|::stl_slice_plane(@buf[..], |refx|::AXIS_Z, 2.0, @mutable segs[..], 0u32);
+    check(sz0.ok && sz0.seg_count == 0u32 && sz0.hit_count == sz.hit_count);
+    check(approx(sz0.width_mm, 40.0, 0.001) && approx(sz0.height_mm, 20.0, 0.001));
+    check(sz0.hull_valid_bins == sz.hull_valid_bins);
+    check(sz0.stations[15u64].valid && approx(sz0.stations[15u64].width_mm, 40.0, 0.01));
+
+    // Slice X = 5.0 mm -> (Y, Z) = 20 x 10 mm; slice Y = -3.0 mm -> (X, Z) = 40 x 10 mm.
+    let sx: |refx|::StlSliceReport = |refx|::stl_slice_plane(@buf[..], |refx|::AXIS_X, 5.0, @mutable segs[..], 64u32);
+    check(sx.ok && approx(sx.width_mm, 20.0, 0.001) && approx(sx.height_mm, 10.0, 0.001));
+    let sy: |refx|::StlSliceReport = |refx|::stl_slice_plane(@buf[..], |refx|::AXIS_Y, -3.0, @mutable segs[..], 64u32);
+    check(sy.ok && approx(sy.width_mm, 40.0, 0.001) && approx(sy.height_mm, 10.0, 0.001));
+}
+
+// 2. ASCII STL with scientific notation + tapered pyramid slicing + invalid STL rejection.
+public machine ascii_stl_and_invalid_rejection()
+    satisfies RefExtractTests::run
+    crashes? Trap
+{
+    let ascii: @[u8] = "solid pyramid\nfacet normal 0 -1 0\n outer loop\n  vertex -1.0e1 -10.0 0.0\n  vertex 1.0E+1 -10.0 0.0\n  vertex 0.0 0.0 2.0e1\n endloop\nendfacet\nfacet normal 1 0 0\n outer loop\n  vertex 10.0 -10.0 0.0\n  vertex 10.0 10.0 0.0\n  vertex 0.0 0.0 20.0\n endloop\nendfacet\nfacet normal 0 1 0\n outer loop\n  vertex 10.0 10.0 0.0\n  vertex -10.0 10.0 0.0\n  vertex 0.0 0.0 20.0\n endloop\nendfacet\nfacet normal -1 0 0\n outer loop\n  vertex -10.0 10.0 0.0\n  vertex -10.0 -10.0 0.0\n  vertex 0.0 0.0 20.0\n endloop\nendfacet\nendsolid pyramid\n";
+
+    let b: |refx|::StlBoundsReport = |refx|::stl_measure_bounds(ascii);
+    check(b.ok && !b.is_binary && b.tri_count == 4u32);
+    check(approx(b.width_mm, 20.0, 0.001) && approx(b.depth_mm, 20.0, 0.001) && approx(b.height_mm, 20.0, 0.001));
+
+    // At half-height Z = 10.0 mm, a 20x20 pyramid narrows to exactly 10x10 mm ([-5..5] x [-5..5]).
+    mutable segs: [|refx|::SliceSeg2d; 16];
+    let s: |refx|::StlSliceReport = |refx|::stl_slice_plane(ascii, |refx|::AXIS_Z, 10.0, @mutable segs[..], 16u32);
+    check(s.ok && !s.is_binary && s.hit_count == 4u32);
+    check(approx(s.u_min, -5.0, 0.01) && approx(s.u_max, 5.0, 0.01));
+    check(approx(s.v_min, -5.0, 0.01) && approx(s.v_max, 5.0, 0.01));
+    check(approx(s.width_mm, 10.0, 0.01) && approx(s.height_mm, 10.0, 0.01));
+
+    // Invalid/truncated payloads must fail cleanly.
+    let empty_rep: |refx|::StlBoundsReport = |refx|::stl_measure_bounds("");
+    check(!empty_rep.ok);
+    let bad_rep: |refx|::StlBoundsReport = |refx|::stl_measure_bounds("not an stl file at all");
+    check(!bad_rep.ok);
+}
+
+// 3. KiCad 6/7/8/10 `.kicad_pcb` Edge.Cuts lines+arcs, bbox, and board-centered footprints.
+public machine kicad_pcb_outline_and_footprints()
+    satisfies RefExtractTests::run
+    crashes? Trap
+{
+    let pcb: @[u8] = "(kicad_pcb\n\t(version 20240108)\n\t(image (at 0 0) (data \"AAAA(not_a_form)BBBB\"))\n\t(footprint \"OpeN64:N64_U1\"\n\t\t(layer \"F.Cu\")\n\t\t(at 150.0 80.0 90)\n\t\t(property \"Reference\" \"U1\"\n\t\t\t(at -3.0 -2.0 0)\n\t\t\t(render_cache \"U1\" 0 (polygon (pts (xy 1 2))))\n\t\t)\n\t)\n\t(footprint \"MountingHole:MountingHole_3.2mm\"\n\t\t(layer \"F.Cu\")\n\t\t(at 105.0 55.0)\n\t\t(fp_text reference \"H1\" (at 0 0))\n\t\t(pad \"\" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2))\n\t)\n\t(footprint \"Lib:SW_Back\"\n\t\t(layer \"B.Cu\")\n\t\t(at 120.0 60.0 180)\n\t\t(property \"Reference\" \"SW1\" (at 0 0 0))\n\t)\n\t(gr_line (start 100.0 50.0) (end 180.0 50.0) (layer \"Edge.Cuts\"))\n\t(gr_line (start 180.0 50.0) (end 180.0 100.0) (layer \"Edge.Cuts\"))\n\t(gr_arc (start 180.0 100.0) (mid 177.0 105.0) (end 170.0 105.0) (layer \"Edge.Cuts\"))\n\t(gr_line (start 170.0 105.0) (end 100.0 105.0) (layer \"Edge.Cuts\"))\n\t(gr_line (start 100.0 105.0) (end 100.0 50.0) (layer \"Edge.Cuts\"))\n\t(gr_line (start 0.0 0.0) (end 999.0 999.0) (layer \"F.SilkS\"))\n)\n";
+
+    mutable edges: [|refx|::KicadEdge2d; 16];
+    mutable fps: [|refx|::KicadFpRef; 16];
+    let r: |refx|::KicadRefReport = |refx|::extract_kicad_reference(pcb, @mutable edges[..], @mutable fps[..]);
+
+    check(r.ok && r.total_edge_count == 5u32 && r.edge_count == 5u32 && r.arc_count == 1u32);
+    check(r.total_fp_count == 3u32 && r.fp_count == 3u32);
+    // Board X in [100..180] (W=80, cx=140), Y in [50..105] (H=55, cy=77.5); F.SilkS ignored!
+    check(approx(r.min_x, 100.0, 0.001) && approx(r.max_x, 180.0, 0.001));
+    check(approx(r.min_y, 50.0, 0.001) && approx(r.max_y, 105.0, 0.001));
+    check(approx(r.width_mm, 80.0, 0.001) && approx(r.height_mm, 55.0, 0.001));
+    check(approx(r.center_x, 140.0, 0.001) && approx(r.center_y, 77.5, 0.001));
+
+    // Verify arc midpoint captured on edge index 2.
+    check(edges[2u64].has_mid && approx(edges[2u64].mx, 177.0, 0.001) && approx(edges[2u64].my, 105.0, 0.001));
+
+    // Footprint 0: U1 at (150, 80, 90 deg) -> relative (+10.0, +2.5)
+    check(fps[0u64].ref_len == 2u32 && |slice|::bytes_equal(@fps[0u64].ref_bytes[..2u64], "U1"));
+    check(approx(fps[0u64].x_mm, 10.0, 0.001) && approx(fps[0u64].y_mm, 2.5, 0.001) && approx(fps[0u64].rot_deg, 90.0, 0.001));
+    check(!fps[0u64].is_back && !fps[0u64].is_mount_hole);
+
+    // Footprint 1: H1 at (105, 55, 0 deg) -> relative (-35.0, -22.5), mount hole
+    check(fps[1u64].ref_len == 2u32 && |slice|::bytes_equal(@fps[1u64].ref_bytes[..2u64], "H1"));
+    check(approx(fps[1u64].x_mm, -35.0, 0.001) && approx(fps[1u64].y_mm, -22.5, 0.001));
+    check(fps[1u64].is_mount_hole);
+
+    // Footprint 2: SW1 on B.Cu at (120, 60, 180 deg) -> relative (-20.0, -17.5)
+    check(fps[2u64].ref_len == 3u32 && |slice|::bytes_equal(@fps[2u64].ref_bytes[..3u64], "SW1"));
+    check(approx(fps[2u64].x_mm, -20.0, 0.001) && approx(fps[2u64].y_mm, -17.5, 0.001) && approx(fps[2u64].rot_deg, 180.0, 0.001));
+    check(fps[2u64].is_back);
+}
