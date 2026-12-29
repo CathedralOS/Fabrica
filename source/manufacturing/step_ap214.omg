@@ -10,6 +10,7 @@ use three_mf_xml.omg as xml;
 
 public const STEP_FEAT_BORE: u32 = 1u32;
 public const STEP_FEAT_BOSS: u32 = 2u32;
+public const STEP_FEAT_FILLET_RING: u32 = 3u32;
 public const MAX_STEP_FEATURES: u32 = 16u32;
 
 const EDGE_HASH_SIZE: u64 = 4096u64;
@@ -53,6 +54,7 @@ public data StepAuditReport [copy] {
     advanced_face_count: u32;
     cartesian_point_count: u32;
     cylindrical_surface_count: u32;
+    toroidal_surface_count: u32;
     plane_count: u32;
     si_unit_count: u32;
     valid: bool8;
@@ -162,6 +164,17 @@ machine round_i64(
     sat as - |numeric_policy|::Saturating
 }
 
+machine round_i32(
+    val: f64
+) -> i32 {
+    let s: f64 = match val >= 0.0 {
+        true -> val + 0.5,
+        false -> val - 0.5
+    };
+    let sat: i32 in |numeric_policy|::Saturating = |floats|::I32::from_f64(s);
+    sat as - |numeric_policy|::Saturating
+}
+
 public machine make_plate_part(
     name: @[u8],
     w: i32,
@@ -186,8 +199,8 @@ machine push_f(
     part: @mutable StepPart,
     f: StepFeature
 ) -> bool8 {
-    let ok: bool8 = part.feature_count < MAX_STEP_FEATURES && f.dia_um > 0 && (f.kind == STEP_FEAT_BORE || (f.height_um > 0 && f.inner_dia_um >= 0
-        && f.inner_dia_um < f.dia_um));
+    let ok: bool8 = part.feature_count < MAX_STEP_FEATURES && f.dia_um > 0 && (f.kind == STEP_FEAT_BORE || (f.kind == STEP_FEAT_BOSS && f.height_um > 0
+        && f.inner_dia_um >= 0 && f.inner_dia_um < f.dia_um) || (f.kind == STEP_FEAT_FILLET_RING && f.height_um > 0 && f.height_um < f.dia_um));
     match ok {
         true -> {
             part.features[part.feature_count as u64] = f;
@@ -216,6 +229,30 @@ public machine add_boss(
     h: i32
 ) -> bool8 {
     push_f(part, StepFeature { kind: STEP_FEAT_BOSS, cx_um: cx, cy_um: cy, dia_um: od, inner_dia_um: id, height_um: h })
+}
+
+// Add an analytic concave toroidal shoulder fillet ring on the plate top face
+// (emits exact ISO 10303-21 `TOROIDAL_SURFACE` + closed circular trim edges).
+public machine add_fillet_ring(
+    part: @mutable StepPart,
+    cx_mm: f64,
+    cy_mm: f64,
+    major_r_mm: f64,
+    minor_r_mm: f64
+) -> bool8 {
+    let valid: bool8 = major_r_mm > minor_r_mm && minor_r_mm > 0.0;
+    let feat: StepFeature = StepFeature {
+        kind: STEP_FEAT_FILLET_RING,
+        cx_um: round_i32(cx_mm * 1000.0),
+        cy_um: round_i32(cy_mm * 1000.0),
+        dia_um: round_i32(major_r_mm * 1000.0),
+        inner_dia_um: 0,
+        height_um: round_i32(minor_r_mm * 1000.0)
+    };
+    transition valid {
+        true -> push_f(part, feat),
+        false -> false
+    }
 }
 
 // --- Compact STEP AP214 Emitters (reusing zip32::Writer & three_mf_xml::write_u64) ---
@@ -308,6 +345,22 @@ machine emit_rv(
 ) -> u32 {
     let id: u32 = emit_r1(w, out, h, a, ",");
     put_r4(w, out, val_e4);
+    |zip32|::write_bytes(@mutable w.bw, out, ");\n");
+    id
+}
+
+machine emit_rv2(
+    w: @mutable StepWriter,
+    out: @mutable [u8],
+    h: @[u8],
+    a: u32,
+    v0_e4: i64,
+    v1_e4: i64
+) -> u32 {
+    let id: u32 = emit_r1(w, out, h, a, ",");
+    put_r4(w, out, v0_e4);
+    |zip32|::write_byte(@mutable w.bw, out, 44u8);
+    put_r4(w, out, v1_e4);
     |zip32|::write_bytes(@mutable w.bw, out, ");\n");
     id
 }
@@ -701,6 +754,28 @@ public machine write_analytic_plate_step(
                         };
                         push_p(pw, 0u32, emit_face(w, out, @cbs[..cc], plt, true));
                     },
+                    f.kind == STEP_FEAT_FILLET_RING -> {
+                        let maj: i64 = f.dia_um as i64;
+                        let mn: i64 = f.height_um as i64;
+                        let zt: i64 = bt +| mn;
+                        let r_top: i64 = maj -| mn;
+                        let axb: u32 = emit_ax(w, out, emit_v3(w, out, false, cx *| 10i64, cy *| 10i64, bt *| 10i64), 15u32, 17u32, false);
+                        let axt: u32 = emit_ax(w, out, emit_v3(w, out, false, cx *| 10i64, cy *| 10i64, zt *| 10i64), 15u32, 17u32, false);
+                        let vb: u32 = emit_r1(w, out, "=VERTEX_POINT('',", emit_v3(w, out, false, (cx +| maj) *| 10i64, cy *| 10i64, bt *| 10i64), ");\n");
+                        let vt: u32 = emit_r1(w, out, "=VERTEX_POINT('',", emit_v3(w, out, false, (cx +| r_top) *| 10i64, cy *| 10i64, zt *| 10i64), ");\n");
+                        let ecb: u32 = circ_e(w, out, vb, vb, axb, maj);
+                        let ect: u32 = circ_e(w, out, vt, vt, axt, r_top);
+                        let ts: u32 = emit_rv2(w, out, "=TOROIDAL_SURFACE('',", axt, maj *| 10i64, mn *| 10i64);
+                        let tbs: [u32; 2] = [
+                            one_b(w, out, ecb, true, true),
+                            one_b(w, out, ect, false, false)
+                        ];
+                        push_p(pw, 0u32, emit_face(w, out, @tbs[..], ts, false));
+                        push_p(pw, 2u32, one_b(w, out, ecb, false, false));
+                        let plt: u32 = emit_ax(w, out, emit_v3(w, out, false, cx *| 10i64, cy *| 10i64, zt *| 10i64), 15u32, 17u32, true);
+                        let cbs: [u32; 1] = [one_b(w, out, ect, true, true)];
+                        push_p(pw, 0u32, emit_face(w, out, @cbs[..], plt, true));
+                    },
                     _ -> {}
                 };
             },
@@ -1071,6 +1146,7 @@ public machine verify_step_ap214(
                 rep.advanced_face_count = rep.advanced_face_count +| b2u(|slice|::bytes_equal(tok, "ADVANCED_FACE"));
                 rep.cartesian_point_count = rep.cartesian_point_count +| b2u(|slice|::bytes_equal(tok, "CARTESIAN_POINT"));
                 rep.cylindrical_surface_count = rep.cylindrical_surface_count +| b2u(|slice|::bytes_equal(tok, "CYLINDRICAL_SURFACE"));
+                rep.toroidal_surface_count = rep.toroidal_surface_count +| b2u(|slice|::bytes_equal(tok, "TOROIDAL_SURFACE"));
                 rep.plane_count = rep.plane_count +| b2u(|slice|::bytes_equal(tok, "PLANE"));
                 rep.si_unit_count = rep.si_unit_count +| b2u(|slice|::bytes_equal(tok, "SI_UNIT"));
                 sel_u64(e > pos, e, ni)

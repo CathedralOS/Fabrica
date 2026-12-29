@@ -1,0 +1,1092 @@
+// Creased Catmull-Clark Subdivision Engine (DeRose-Kass-Truong, 1..3 levels).
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use loft.omg;
+use loft_core.omg as core;
+use normals.omg;
+
+public const MAX_CAGE_VERTS: u32 = 64u32;
+public const MAX_CAGE_FACES: u32 = 64u32;
+public const MAX_CAGE_EDGES: u32 = 128u32;
+public const CREASE_SHARP: u8 = 10u8;
+
+const NONE_U16: u16 = 65535u16;
+const MM_TO_CM: f64 = 0.1;
+
+// Compact Catmull-Clark control cage (coordinates in f64 mm).
+public data SubdCage [copy] {
+    vcount: u32;
+    fcount: u32;
+    ecount: u32;
+    overflow: bool8;
+    vx: [f64; 64];
+    vy: [f64; 64];
+    vz: [f64; 64];
+    faces: [[u32; 4]; 64];
+    edge_v0: [u32; 128];
+    edge_v1: [u32; 128];
+    edge_crease: [u8; 128];
+}
+
+data SubdQuad [copy] {
+    v0: u16;
+    v1: u16;
+    v2: u16;
+    v3: u16;
+}
+
+data SubdEdge [copy] {
+    v0: u16;
+    v1: u16;
+    f0: u16;
+    f1: u16;
+    w: u8;
+}
+
+data CreaseRec [copy] {
+    v0: u16;
+    v1: u16;
+    w: u8;
+}
+
+data StepCounts [copy] {
+    vcount: u32;
+    fcount: u32;
+    ce_count: u32;
+    ok: bool8;
+}
+
+data StepDims [copy] {
+    vc: u64;
+    fc: u64;
+    ec: u64;
+}
+
+data VertAcc [copy] {
+    f: |core|::Vec3F;
+    c: |core|::Vec3F;
+    deg: u8;
+    ccnt: u8;
+}
+
+public machine empty_cage(
+) -> SubdCage {
+    SubdCage { .. }
+}
+
+public machine add_cage_vert(
+    cage: @mutable SubdCage,
+    x: f64,
+    y: f64,
+    z: f64
+) -> u32 {
+    let cur: u32 = cage.vcount;
+    let can: bool8 = !cage.overflow && cur < MAX_CAGE_VERTS;
+    match can {
+        true -> {
+            let idx: u64 = cur as u64;
+            cage.vx[idx] = x;
+            cage.vy[idx] = y;
+            cage.vz[idx] = z;
+            cage.vcount = cur +| 1u32;
+        },
+        false -> {
+            cage.overflow = true;
+        }
+    };
+    cur
+}
+
+public machine add_cage_quad(
+    cage: @mutable SubdCage,
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32
+) -> bool8 {
+    let cur: u32 = cage.fcount;
+    let vc: u32 = cage.vcount;
+    let valid: bool8 = !cage.overflow && cur < MAX_CAGE_FACES && a < vc && b < vc && c < vc && d < vc && a != b && b != c && c != d && d != a;
+    match valid {
+        true -> {
+            cage.faces[cur as u64] = [a, b, c, d];
+            cage.fcount = cur +| 1u32;
+        },
+        false -> {
+            cage.overflow = true;
+        }
+    };
+    valid
+}
+
+public machine set_edge_crease(
+    cage: @mutable SubdCage,
+    v0: u32,
+    v1: u32,
+    weight: u8
+) -> bool8 {
+    let valid: bool8 = !cage.overflow && cage.ecount <= MAX_CAGE_EDGES && v0 < cage.vcount && v1 < cage.vcount && v0 != v1;
+    let w: u8 = match weight > CREASE_SHARP {
+        true -> CREASE_SHARP,
+        false -> weight
+    };
+    let lo: u32 = match v0 < v1 {
+        true -> v0,
+        false -> v1
+    };
+    let hi: u32 = match v0 < v1 {
+        true -> v1,
+        false -> v0
+    };
+    transition valid {
+        false -> false,
+        true -> upsert(cage, lo, hi, w, cage.ecount as u64, 0u64)
+    }
+
+    machine upsert(
+        cage: @mutable SubdCage,
+        lo: u32,
+        hi: u32,
+        w: u8,
+        ec: u64,
+        i: u64
+    ) -> bool8
+        requires ec <= 128u64 && i <= ec
+        terminates by ec - i
+    {
+        let hit: bool8 = i < ec && cage.edge_v0[i] == lo && cage.edge_v1[i] == hi;
+        match hit {
+            true -> {
+                cage.edge_crease[i] = w;
+            },
+            false -> {}
+        };
+        let done: bool8 = i == ec;
+        let appended: bool8 = match done && !hit {
+            true ->
+                match ec < 128u64 {
+                    true -> {
+                        cage.edge_v0[ec] = lo;
+                        cage.edge_v1[ec] = hi;
+                        cage.edge_crease[ec] = w;
+                        cage.ecount = (ec as u32) +| 1u32;
+                        true
+                    },
+                    false -> {
+                        cage.overflow = true;
+                        false
+                    }
+                },
+            false -> false
+        };
+        transition {
+            hit -> true,
+            done -> appended,
+            _ -> upsert(cage, lo, hi, w, ec, i + 1u64)
+        }
+    }
+}
+
+// Build a centered box cage `(w, d, h)` in mm resting on `z = 0..h` with
+// bottom/top loop crease weights (`0..10`).
+public machine make_subd_box_cage(
+    w: f64,
+    d: f64,
+    h: f64,
+    crease_bottom: u8,
+    crease_top: u8
+) -> SubdCage {
+    mutable c: SubdCage = empty_cage();
+    let hx: f64 = |math|::max_f64(w, 0.1) * 0.5;
+    let hy: f64 = |math|::max_f64(d, 0.1) * 0.5;
+    let hh: f64 = |math|::max_f64(h, 0.1);
+    let v0: u32 = add_cage_vert(@mutable c, 0.0 - hx, 0.0 - hy, 0.0);
+    let v1: u32 = add_cage_vert(@mutable c, hx, 0.0 - hy, 0.0);
+    let v2: u32 = add_cage_vert(@mutable c, hx, hy, 0.0);
+    let v3: u32 = add_cage_vert(@mutable c, 0.0 - hx, hy, 0.0);
+    let v4: u32 = add_cage_vert(@mutable c, 0.0 - hx, 0.0 - hy, hh);
+    let v5: u32 = add_cage_vert(@mutable c, hx, 0.0 - hy, hh);
+    let v6: u32 = add_cage_vert(@mutable c, hx, hy, hh);
+    let v7: u32 = add_cage_vert(@mutable c, 0.0 - hx, hy, hh);
+    _ = add_cage_quad(@mutable c, v0, v3, v2, v1);
+    _ = add_cage_quad(@mutable c, v4, v5, v6, v7);
+    _ = add_cage_quad(@mutable c, v0, v1, v5, v4);
+    _ = add_cage_quad(@mutable c, v3, v7, v6, v2);
+    _ = add_cage_quad(@mutable c, v0, v4, v7, v3);
+    _ = add_cage_quad(@mutable c, v1, v2, v6, v5);
+    set4(@mutable c, [v0, v1, v2, v3], crease_bottom);
+    set4(@mutable c, [v4, v5, v6, v7], crease_top);
+    c
+
+    machine set4(
+        c: @mutable SubdCage,
+        q: [u32; 4],
+        w: u8
+    ) {
+        match w > 0u8 {
+            true -> {
+                _ = set_edge_crease(c, q[0], q[1], w);
+                _ = set_edge_crease(c, q[1], q[2], w);
+                _ = set_edge_crease(c, q[2], q[3], w);
+                _ = set_edge_crease(c, q[3], q[0], w);
+            },
+            false -> {}
+        };
+    }
+}
+
+machine v3_add(
+    a: |core|::Vec3F,
+    b: |core|::Vec3F
+) -> |core|::Vec3F {
+    |core|::v3(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+machine v3_scale(
+    a: |core|::Vec3F,
+    s: f64
+) -> |core|::Vec3F {
+    |core|::v3(a.x * s, a.y * s, a.z * s)
+}
+
+machine lookup_edge(
+    a: u16,
+    b: u16,
+    do_insert: bool8,
+    face_id: u16,
+    ehash: @mutable [u16],
+    edges: @mutable [SubdEdge],
+    ecount: @mutable [u32; 1]
+) -> u16 {
+    let lo: u16 = match a < b {
+        true -> a,
+        false -> b
+    };
+    let hi: u16 = match a < b {
+        true -> b,
+        false -> a
+    };
+    let res: u16 = match ehash.length == 0u64 {
+        true -> NONE_U16,
+        false -> {
+            let start: u64 = (((lo as u64) *| 2654435761u64) ^ ((hi as u64) *| 40503u64)) % ehash.length;
+            probe(lo, hi, do_insert, face_id, ehash, edges, ecount, start, 0u64)
+        }
+    };
+    res
+
+    machine probe(
+        lo: u16,
+        hi: u16,
+        do_insert: bool8,
+        face_id: u16,
+        ehash: @mutable [u16],
+        edges: @mutable [SubdEdge],
+        ecount: @mutable [u32; 1],
+        slot: u64,
+        steps: u64
+    ) -> u16
+        requires ehash.length >= 1u64 && slot < ehash.length && steps <= ehash.length
+        terminates by ehash.length - steps
+    {
+        let full: bool8 = steps == ehash.length;
+        let cur: u16 = match full {
+            true -> 0u16,
+            false -> ehash[slot]
+        };
+        let is_empty: bool8 = !full && cur == 0u16;
+        let ei: u64 = match !full && cur > 0u16 {
+            true -> (cur -| 1u16) as u64,
+            false -> 0u64
+        };
+        let is_match: bool8 = !full && cur > 0u16 && ei < edges.length && edges[ei].v0 == lo && edges[ei].v1 == hi;
+        let ins: u16 = match is_empty && do_insert {
+            true -> {
+                let ne: u64 = ecount[0] as u64;
+                match ne < edges.length && ne < 65534u64 {
+                    true -> {
+                        edges[ne] = SubdEdge { v0: lo, v1: hi, f0: face_id, f1: NONE_U16, w: 0u8 };
+                        let eid: u16 = ne as u16;
+                        ehash[slot] = eid +| 1u16;
+                        ecount[0] = (ne as u32) +| 1u32;
+                        eid
+                    },
+                    false -> NONE_U16
+                }
+            },
+            false -> NONE_U16
+        };
+        match is_match && do_insert {
+            true -> {
+                let old: SubdEdge = edges[ei];
+                edges[ei] = SubdEdge { v0: old.v0, v1: old.v1, f0: old.f0, f1: face_id, w: old.w };
+            },
+            false -> {}
+        };
+        transition {
+            is_empty -> ins,
+            is_match -> cur -| 1u16,
+            full -> NONE_U16,
+            _ -> probe(lo, hi, do_insert, face_id, ehash, edges, ecount, (slot + 1u64) % ehash.length, steps + 1u64)
+        }
+    }
+}
+
+machine build_topology(
+    fc: u64,
+    faces: @[SubdQuad],
+    cec: u64,
+    creases: @[CreaseRec],
+    ehash: @mutable [u16],
+    edges: @mutable [SubdEdge],
+    f_edge: @mutable [SubdQuad],
+    ecount: @mutable [u32; 1]
+) -> bool8 {
+    let ok: bool8 = fc <= 2048u64 && scan_faces(fc, faces, ehash, edges, f_edge, ecount, 0u64);
+    match ok {
+        true -> apply_creases(cec, creases, ehash, edges, ecount, 0u64),
+        false -> {}
+    };
+    ok
+
+    machine scan_faces(
+        fc: u64,
+        faces: @[SubdQuad],
+        ehash: @mutable [u16],
+        edges: @mutable [SubdEdge],
+        f_edge: @mutable [SubdQuad],
+        ecount: @mutable [u32; 1],
+        f: u64
+    ) -> bool8
+        requires fc <= 2048u64 && f <= fc
+        terminates by fc - f
+    {
+        let ok: bool8 = match f < fc {
+            true ->
+                match f < faces.length && f < f_edge.length {
+                    true -> {
+                        let q: SubdQuad = faces[f];
+                        let fid: u16 = f as u16;
+                        let e0: u16 = lookup_edge(q.v0, q.v1, true, fid, ehash, edges, ecount);
+                        let e1: u16 = lookup_edge(q.v1, q.v2, true, fid, ehash, edges, ecount);
+                        let e2: u16 = lookup_edge(q.v2, q.v3, true, fid, ehash, edges, ecount);
+                        let e3: u16 = lookup_edge(q.v3, q.v0, true, fid, ehash, edges, ecount);
+                        f_edge[f] = SubdQuad { v0: e0, v1: e1, v2: e2, v3: e3 };
+                        e0 != NONE_U16 && e1 != NONE_U16 && e2 != NONE_U16 && e3 != NONE_U16
+                    },
+                    false -> false
+                },
+            false -> true
+        };
+        transition {
+            f == fc -> true,
+            !ok -> false,
+            _ -> scan_faces(fc, faces, ehash, edges, f_edge, ecount, f + 1u64)
+        }
+    }
+
+    machine apply_creases(
+        cec: u64,
+        creases: @[CreaseRec],
+        ehash: @mutable [u16],
+        edges: @mutable [SubdEdge],
+        ecount: @mutable [u32; 1],
+        i: u64
+    )
+        requires i <= cec
+        terminates by cec - i
+    {
+        match i < cec && i < creases.length {
+            true -> {
+                let cr: CreaseRec = creases[i];
+                let ei: u16 = lookup_edge(cr.v0, cr.v1, false, 0u16, ehash, edges, ecount);
+                match ei != NONE_U16 && (ei as u64) < edges.length {
+                    true -> {
+                        let old: SubdEdge = edges[ei as u64];
+                        edges[ei as u64] = SubdEdge { v0: old.v0, v1: old.v1, f0: old.f0, f1: old.f1, w: cr.w };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == cec {
+            true -> {},
+            false -> apply_creases(cec, creases, ehash, edges, ecount, i + 1u64)
+        }
+    }
+}
+
+// Compute Catmull-Clark VP (0..V-1), EP (V..V+E-1), FP (V+E..V+E+F-1) in O(V+F+E).
+machine compute_cc_points(
+    d: StepDims,
+    src_p: @[|core|::Vec3F],
+    faces: @[SubdQuad],
+    edges: @[SubdEdge],
+    vacc: @mutable [VertAcc],
+    out_p: @mutable [|core|::Vec3F]
+) -> bool8 {
+    let ok: bool8 = (d.vc +| d.ec +| d.fc) <= out_p.length && d.vc <= vacc.length;
+    match ok {
+        true -> {
+            let fp_base: u64 = d.vc +| d.ec;
+            face_pts(d.fc, fp_base, src_p, faces, vacc, out_p, 0u64);
+            edge_pts(d, fp_base, src_p, edges, vacc, out_p, 0u64);
+            vert_pts(d.vc, src_p, @vacc[..], out_p, 0u64);
+        },
+        false -> {}
+    };
+    ok
+
+    machine acc_v(
+        vacc: @mutable [VertAcc],
+        idx: u64,
+        df: |core|::Vec3F,
+        dc: |core|::Vec3F,
+        ddeg: u8,
+        dcc: u8
+    ) {
+        match idx < vacc.length {
+            true -> {
+                let a: VertAcc = vacc[idx];
+                vacc[idx] = VertAcc {
+                    f: v3_add(a.f, df),
+                    c: v3_add(a.c, dc),
+                    deg: a.deg +| ddeg,
+                    ccnt: a.ccnt +| dcc
+                };
+            },
+            false -> {}
+        };
+    }
+
+    machine face_pts(
+        fc: u64,
+        fp_base: u64,
+        src_p: @[|core|::Vec3F],
+        faces: @[SubdQuad],
+        vacc: @mutable [VertAcc],
+        out_p: @mutable [|core|::Vec3F],
+        f: u64
+    )
+        requires f <= fc
+        terminates by fc - f
+    {
+        match f < fc && f < faces.length && fp_base +| f < out_p.length {
+            true -> {
+                let q: SubdQuad = faces[f];
+                let i0: u64 = q.v0 as u64;
+                let i1: u64 = q.v1 as u64;
+                let i2: u64 = q.v2 as u64;
+                let i3: u64 = q.v3 as u64;
+                match i0 < src_p.length && i1 < src_p.length && i2 < src_p.length && i3 < src_p.length {
+                    true -> {
+                        let fp: |core|::Vec3F = v3_scale(v3_add(v3_add(src_p[i0], src_p[i1]), v3_add(src_p[i2], src_p[i3])), 0.25);
+                        let z3: |core|::Vec3F = |core|::v3(0.0, 0.0, 0.0);
+                        out_p[fp_base +| f] = fp;
+                        acc_v(vacc, i0, fp, z3, 0u8, 0u8);
+                        acc_v(vacc, i1, fp, z3, 0u8, 0u8);
+                        acc_v(vacc, i2, fp, z3, 0u8, 0u8);
+                        acc_v(vacc, i3, fp, z3, 0u8, 0u8);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition f == fc {
+            true -> {},
+            false -> face_pts(fc, fp_base, src_p, faces, vacc, out_p, f + 1u64)
+        }
+    }
+
+    machine edge_pts(
+        d: StepDims,
+        fp_base: u64,
+        src_p: @[|core|::Vec3F],
+        edges: @[SubdEdge],
+        vacc: @mutable [VertAcc],
+        out_p: @mutable [|core|::Vec3F],
+        e: u64
+    )
+        requires e <= d.ec
+        terminates by d.ec - e
+    {
+        match e < d.ec && e < edges.length && d.vc +| e < out_p.length {
+            true -> {
+                let ed: SubdEdge = edges[e];
+                let u: u64 = ed.v0 as u64;
+                let v: u64 = ed.v1 as u64;
+                match u < src_p.length && v < src_p.length {
+                    true -> {
+                        let pu: |core|::Vec3F = src_p[u];
+                        let pv: |core|::Vec3F = src_p[v];
+                        let mid2: |core|::Vec3F = v3_add(pu, pv);
+                        let mid: |core|::Vec3F = v3_scale(mid2, 0.5);
+                        let sharp: bool8 = ed.w > 0u8 || ed.f1 == NONE_U16;
+                        let z3: |core|::Vec3F = |core|::v3(0.0, 0.0, 0.0);
+                        let cc_inc: u8 = match sharp {
+                            true -> 1u8,
+                            false -> 0u8
+                        };
+                        let cu: |core|::Vec3F = match sharp {
+                            true -> pv,
+                            false -> z3
+                        };
+                        let cv: |core|::Vec3F = match sharp {
+                            true -> pu,
+                            false -> z3
+                        };
+                        acc_v(vacc, u, mid2, cu, 1u8, cc_inc);
+                        acc_v(vacc, v, mid2, cv, 1u8, cc_inc);
+                        out_p[d.vc +| e] = match sharp {
+                            true -> mid,
+                            false -> {
+                                let fp0: u64 = fp_base +| (ed.f0 as u64);
+                                let fp1: u64 = fp_base +| (ed.f1 as u64);
+                                match fp0 < out_p.length && fp1 < out_p.length {
+                                    true -> v3_scale(v3_add(mid2, v3_add(out_p[fp0], out_p[fp1])), 0.25),
+                                    false -> mid
+                                }
+                            }
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition e == d.ec {
+            true -> {},
+            false -> edge_pts(d, fp_base, src_p, edges, vacc, out_p, e + 1u64)
+        }
+    }
+
+    machine vert_pts(
+        vc: u64,
+        src_p: @[|core|::Vec3F],
+        vacc: @[VertAcc],
+        out_p: @mutable [|core|::Vec3F],
+        v: u64
+    )
+        requires v <= vc
+        terminates by vc - v
+    {
+        match v < vc && v < src_p.length && v < vacc.length && v < out_p.length {
+            true -> {
+                let p: |core|::Vec3F = src_p[v];
+                let a: VertAcc = vacc[v];
+                out_p[v] = match {
+                    a.ccnt >= 3u8 || a.deg < 3u8 -> p,
+                    a.ccnt == 2u8 -> v3_scale(v3_add(a.c, v3_scale(p, 6.0)), 0.125),
+                    _ -> {
+                        let nf: f64 = |floats|::F64::from_u64(a.deg as u64);
+                        v3_scale(v3_add(a.f, v3_scale(p, nf * (nf - 3.0))), 1.0 / (nf * nf))
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition v == vc {
+            true -> {},
+            false -> vert_pts(vc, src_p, vacc, out_p, v + 1u64)
+        }
+    }
+}
+
+machine emit_refined_mesh(
+    d: StepDims,
+    faces: @[SubdQuad],
+    f_edge: @[SubdQuad],
+    edges: @[SubdEdge],
+    dst_faces: @mutable [SubdQuad],
+    dst_creases: @mutable [CreaseRec]
+) -> StepCounts
+    requires d.vc <= 4096u64 && d.ec <= 4096u64 && d.fc <= 2048u64
+{
+    let ok_f: bool8 = (d.fc * 4u64) <= dst_faces.length;
+    match ok_f {
+        true -> write_q(d, faces, f_edge, dst_faces, 0u64),
+        false -> {}
+    };
+    mutable cec: [u32; 1] = [0u32];
+    let ok_e: bool8 = write_c(d.vc, d.ec, edges, dst_creases, @mutable cec, 0u64);
+    StepCounts {
+        vcount: (d.vc + d.ec + d.fc) as u32,
+        fcount: (d.fc * 4u64) as u32,
+        ce_count: cec[0],
+        ok: ok_f && ok_e
+    }
+
+    machine write_q(
+        d: StepDims,
+        sf: @[SubdQuad],
+        fe: @[SubdQuad],
+        df: @mutable [SubdQuad],
+        f: u64
+    )
+        requires d.vc <= 4096u64 && d.ec <= 4096u64 && d.fc <= 2048u64 && f <= d.fc
+        terminates by d.fc - f
+    {
+        match f < d.fc && f < sf.length && f < fe.length {
+            true -> {
+                let db: u64 = f * 4u64;
+                let db1: u64 = db + 1u64;
+                let db2: u64 = db + 2u64;
+                let db3: u64 = db + 3u64;
+                match db < df.length && db1 < df.length && db2 < df.length && db3 < df.length {
+                    true -> {
+                        let q: SubdQuad = sf[f];
+                        let eq: SubdQuad = fe[f];
+                        let v16: u16 = d.vc as u16;
+                        let e0: u16 = v16 +| eq.v0;
+                        let e1: u16 = v16 +| eq.v1;
+                        let e2: u16 = v16 +| eq.v2;
+                        let e3: u16 = v16 +| eq.v3;
+                        let fp: u16 = (d.vc + d.ec + f) as u16;
+                        df[db] = SubdQuad { v0: q.v0, v1: e0, v2: fp, v3: e3 };
+                        df[db1] = SubdQuad { v0: q.v1, v1: e1, v2: fp, v3: e0 };
+                        df[db2] = SubdQuad { v0: q.v2, v1: e2, v2: fp, v3: e1 };
+                        df[db3] = SubdQuad { v0: q.v3, v1: e3, v2: fp, v3: e2 };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition f == d.fc {
+            true -> {},
+            false -> write_q(d, sf, fe, df, f + 1u64)
+        }
+    }
+
+    machine write_c(
+        vc: u64,
+        ec: u64,
+        edges: @[SubdEdge],
+        dc: @mutable [CreaseRec],
+        cec: @mutable [u32; 1],
+        e: u64
+    ) -> bool8
+        requires vc <= 4096u64 && ec <= 4096u64 && e <= ec
+        terminates by ec - e
+    {
+        let ok: bool8 = match e < ec && e < edges.length {
+            true -> {
+                let ed: SubdEdge = edges[e];
+                let cw: u8 = match {
+                    ed.w >= CREASE_SHARP -> CREASE_SHARP,
+                    ed.w > 0u8 -> ed.w -| 1u8,
+                    _ -> 0u8
+                };
+                match cw > 0u8 {
+                    true -> {
+                        let k: u64 = cec[0] as u64;
+                        let k1: u64 = k + 1u64;
+                        match k < dc.length && k1 < dc.length && k < 65534u64 {
+                            true -> {
+                                let ep: u16 = (vc + e) as u16;
+                                dc[k] = CreaseRec { v0: ed.v0, v1: ep, w: cw };
+                                dc[k1] = CreaseRec { v0: ep, v1: ed.v1, w: cw };
+                                cec[0] = (k as u32) +| 2u32;
+                                true
+                            },
+                            false -> false
+                        }
+                    },
+                    false -> true
+                }
+            },
+            false -> true
+        };
+        transition {
+            e == ec -> true,
+            !ok -> false,
+            _ -> write_c(vc, ec, edges, dc, cec, e + 1u64)
+        }
+    }
+}
+
+machine add_quad_to_loft(
+    q: [u64; 4],
+    out_p: @[|core|::Vec3F],
+    vmap: @mutable [u32],
+    verts: @mutable [|loft|::LoftVertex],
+    indices: @mutable [u32],
+    cur: @mutable |loft|::MeshCursor
+) {
+    match q[0] < out_p.length && q[1] < out_p.length && q[2] < out_p.length && q[3] < out_p.length {
+        true -> {
+            let pa: |core|::Vec3F = v3_scale(out_p[q[0]], MM_TO_CM);
+            let pb: |core|::Vec3F = v3_scale(out_p[q[1]], MM_TO_CM);
+            let pc: |core|::Vec3F = v3_scale(out_p[q[2]], MM_TO_CM);
+            let pd: |core|::Vec3F = v3_scale(out_p[q[3]], MM_TO_CM);
+            let n: |core|::Vec3F = |core|::v3_norm(|core|::v3_cross(|core|::v3_sub(pc, pa), |core|::v3_sub(pd, pb)));
+            let i0: u32 = gv(q[0], pa, n, [0.0, 0.0], vmap, verts, cur);
+            let i1: u32 = gv(q[1], pb, n, [1.0, 0.0], vmap, verts, cur);
+            let i2: u32 = gv(q[2], pc, n, [1.0, 1.0], vmap, verts, cur);
+            let i3: u32 = gv(q[3], pd, n, [0.0, 1.0], vmap, verts, cur);
+            _ = |core|::push_loft_tri(indices, cur, i0, i1, i2);
+            _ = |core|::push_loft_tri(indices, cur, i0, i2, i3);
+        },
+        false -> {}
+    };
+
+    machine gv(
+        vi: u64,
+        p: |core|::Vec3F,
+        n: |core|::Vec3F,
+        uv: [f64; 2],
+        vmap: @mutable [u32],
+        verts: @mutable [|loft|::LoftVertex],
+        cur: @mutable |loft|::MeshCursor
+    ) -> u32 {
+        let m: u32 = match vi < vmap.length {
+            true -> vmap[vi],
+            false -> 4294967295u32
+        };
+        let res: u32 = match {
+            m == 4294967295u32 -> |core|::push_loft_vertex(verts, cur, p.x, p.y, p.z, n.x, n.y, n.z, uv[0], uv[1]),
+            m > 0u32 -> m -| 1u32,
+            _ -> {
+                let id: u32 = |core|::push_loft_vertex(verts, cur, p.x, p.y, p.z, n.x, n.y, n.z, uv[0], uv[1]);
+                vmap[vi] = id +| 1u32;
+                id
+            }
+        };
+        res
+    }
+}
+
+machine stream_final_to_loft(
+    d: StepDims,
+    faces: @[SubdQuad],
+    f_edge: @[SubdQuad],
+    edges: @[SubdEdge],
+    vacc: @[VertAcc],
+    out_p: @[|core|::Vec3F],
+    vmap: @mutable [u32],
+    crease_cos: f32,
+    verts: @mutable [|loft|::LoftVertex],
+    indices: @mutable [u32],
+    cur: @mutable |loft|::MeshCursor
+) {
+    match |floats|::F64::from_f32(crease_cos) > - 0.99 {
+        true -> mark_sharp(d.vc, d.vc +| d.ec, vacc, edges, vmap, 0u64),
+        false -> {}
+    };
+    emit_all(d, faces, f_edge, out_p, vmap, verts, indices, cur, 0u64);
+
+    machine mark_sharp(
+        vc: u64,
+        tot: u64,
+        vacc: @[VertAcc],
+        edges: @[SubdEdge],
+        vmap: @mutable [u32],
+        i: u64
+    )
+        requires i <= tot
+        terminates by tot - i
+    {
+        match i < tot && i < vmap.length && (
+                match i < vc {
+                    true -> i < vacc.length && vacc[i].ccnt > 0u8,
+                    false -> (i -| vc) < edges.length && edges[i -| vc].w > 0u8
+                }
+            ) {
+            true -> {
+                vmap[i] = 4294967295u32;
+            },
+            false -> {}
+        };
+        transition i == tot {
+            true -> {},
+            false -> mark_sharp(vc, tot, vacc, edges, vmap, i + 1u64)
+        }
+    }
+
+    machine emit_all(
+        d: StepDims,
+        sf: @[SubdQuad],
+        fe: @[SubdQuad],
+        out_p: @[|core|::Vec3F],
+        vmap: @mutable [u32],
+        verts: @mutable [|loft|::LoftVertex],
+        indices: @mutable [u32],
+        cur: @mutable |loft|::MeshCursor,
+        f: u64
+    )
+        requires f <= d.fc
+        terminates by d.fc - f
+    {
+        match f < d.fc && f < sf.length && f < fe.length {
+            true -> {
+                let q: SubdQuad = sf[f];
+                let eq: SubdQuad = fe[f];
+                let e0: u64 = d.vc +| (eq.v0 as u64);
+                let e1: u64 = d.vc +| (eq.v1 as u64);
+                let e2: u64 = d.vc +| (eq.v2 as u64);
+                let e3: u64 = d.vc +| (eq.v3 as u64);
+                let fp: u64 = d.vc +| d.ec +| f;
+                add_quad_to_loft([q.v0 as u64, e0, fp, e3], out_p, vmap, verts, indices, cur);
+                add_quad_to_loft([q.v1 as u64, e1, fp, e0], out_p, vmap, verts, indices, cur);
+                add_quad_to_loft([q.v2 as u64, e2, fp, e1], out_p, vmap, verts, indices, cur);
+                add_quad_to_loft([q.v3 as u64, e3, fp, e2], out_p, vmap, verts, indices, cur);
+            },
+            false -> {}
+        };
+        transition f == d.fc {
+            true -> {},
+            false -> emit_all(d, sf, fe, out_p, vmap, verts, indices, cur, f + 1u64)
+        }
+    }
+}
+
+machine to_u16(
+    x: u32
+) -> u16 {
+    transition x < 65535u32 {
+        true -> x as u16,
+        false -> 0u16
+    }
+}
+
+machine load_cage(
+    cage: @SubdCage,
+    pts: @mutable [|core|::Vec3F],
+    faces: @mutable [SubdQuad],
+    creases: @mutable [CreaseRec],
+    i: u64
+)
+    requires i <= 128u64
+    terminates by 128u64 - i
+{
+    match i < 64u64 && i < (cage.vcount as u64) && i < pts.length {
+        true -> {
+            pts[i] = |core|::v3(cage.vx[i], cage.vy[i], cage.vz[i]);
+        },
+        false -> {}
+    };
+    match i < 64u64 && i < (cage.fcount as u64) && i < faces.length {
+        true -> {
+            let q: [u32; 4] = cage.faces[i];
+            faces[i] = SubdQuad {
+                v0: to_u16(q[0]),
+                v1: to_u16(q[1]),
+                v2: to_u16(q[2]),
+                v3: to_u16(q[3])
+            };
+        },
+        false -> {}
+    };
+    match i < 128u64 && i < (cage.ecount as u64) && i < creases.length {
+        true -> {
+            creases[i] = CreaseRec {
+                v0: to_u16(cage.edge_v0[i]),
+                v1: to_u16(cage.edge_v1[i]),
+                w: cage.edge_crease[i]
+            };
+        },
+        false -> {}
+    };
+    transition i == 128u64 {
+        true -> {},
+        false -> load_cage(cage, pts, faces, creases, i + 1u64)
+    }
+}
+
+machine cc_step_buf(
+    st: StepCounts,
+    sp: @[|core|::Vec3F],
+    sf: @[SubdQuad],
+    sc: @[CreaseRec],
+    ehash: @mutable [u16],
+    edges: @mutable [SubdEdge],
+    fe: @mutable [SubdQuad],
+    vacc: @mutable [VertAcc],
+    dst_p: @mutable [|core|::Vec3F],
+    dst_f: @mutable [SubdQuad],
+    dst_c: @mutable [CreaseRec]
+) -> StepCounts {
+    mutable ec: [u32; 1] = [0u32];
+    let d: StepDims = StepDims { vc: st.vcount as u64, fc: st.fcount as u64, ec: 0u64 };
+    let ok1: bool8 = st.ok && build_topology(d.fc, sf, st.ce_count as u64, sc, ehash, edges, fe, @mutable ec);
+    let d2: StepDims = StepDims { vc: d.vc, fc: d.fc, ec: ec[0] as u64 };
+    let ok2: bool8 = ok1 && d2.vc <= 4096u64 && d2.ec <= 4096u64 && d2.fc <= 2048u64 && compute_cc_points(d2, sp, sf, @edges[..], vacc, dst_p);
+    transition ok2 {
+        true -> emit_refined_mesh(d2, sf, @fe[..], @edges[..], dst_f, dst_c),
+        false -> StepCounts { .. }
+    }
+}
+
+machine cc_step_loft(
+    st: StepCounts,
+    sp: @[|core|::Vec3F],
+    sf: @[SubdQuad],
+    sc: @[CreaseRec],
+    ehash: @mutable [u16],
+    edges: @mutable [SubdEdge],
+    fe: @mutable [SubdQuad],
+    vacc: @mutable [VertAcc],
+    out_p: @mutable [|core|::Vec3F],
+    vmap: @mutable [u32],
+    crease_cos: f32,
+    verts: @mutable [|loft|::LoftVertex],
+    indices: @mutable [u32],
+    cur: @mutable |loft|::MeshCursor
+) -> bool8 {
+    mutable ec: [u32; 1] = [0u32];
+    let d: StepDims = StepDims { vc: st.vcount as u64, fc: st.fcount as u64, ec: 0u64 };
+    let ok1: bool8 = st.ok && build_topology(d.fc, sf, st.ce_count as u64, sc, ehash, edges, fe, @mutable ec);
+    let d2: StepDims = StepDims { vc: d.vc, fc: d.fc, ec: ec[0] as u64 };
+    let ok2: bool8 = ok1 && compute_cc_points(d2, sp, sf, @edges[..], vacc, out_p);
+    match ok2 {
+        true -> stream_final_to_loft(d2, sf, @fe[..], @edges[..], @vacc[..], @out_p[..], vmap, crease_cos, verts, indices, cur),
+        false -> {}
+    };
+    ok2 && !cur.overflow
+}
+
+machine refine_l0_to_l1(
+    cage: @SubdCage,
+    dst_p: @mutable [|core|::Vec3F],
+    dst_f: @mutable [SubdQuad],
+    dst_c: @mutable [CreaseRec]
+) -> StepCounts {
+    mutable sp: [|core|::Vec3F; 64];
+    mutable sf: [SubdQuad; 64];
+    mutable sc: [CreaseRec; 128];
+    load_cage(cage, @mutable sp[..], @mutable sf[..], @mutable sc[..], 0u64);
+    mutable ehash: [u16; 512];
+    mutable edges: [SubdEdge; 192];
+    mutable fe: [SubdQuad; 64];
+    mutable vacc: [VertAcc; 64];
+    let st0: StepCounts = StepCounts {
+        vcount: cage.vcount,
+        fcount: cage.fcount,
+        ce_count: cage.ecount,
+        ok: true
+    };
+    cc_step_buf(st0, @sp[..], @sf[..], @sc[..], @mutable ehash[..], @mutable edges[..], @mutable fe[..], @mutable vacc[..], dst_p, dst_f, dst_c)
+}
+
+machine eval_l12(
+    cage: @SubdCage,
+    levels: u32,
+    crease_cos: f32,
+    verts: @mutable [|loft|::LoftVertex],
+    indices: @mutable [u32],
+    cur: @mutable |loft|::MeshCursor
+) -> bool8 {
+    mutable p_buf: [|core|::Vec3F; 320];
+    mutable f_buf: [SubdQuad; 256];
+    mutable c_buf: [CreaseRec; 256];
+    let st: StepCounts = match levels == 1u32 {
+        true -> {
+            load_cage(cage, @mutable p_buf[..], @mutable f_buf[..], @mutable c_buf[..], 0u64);
+            StepCounts {
+                vcount: cage.vcount,
+                fcount: cage.fcount,
+                ce_count: cage.ecount,
+                ok: true
+            }
+        },
+        false -> refine_l0_to_l1(cage, @mutable p_buf[..], @mutable f_buf[..], @mutable c_buf[..])
+    };
+    mutable eh: [u16; 1024];
+    mutable ed: [SubdEdge; 576];
+    mutable fe: [SubdQuad; 256];
+    mutable va: [VertAcc; 320];
+    mutable op: [|core|::Vec3F; 1152];
+    mutable vm: [u32; 1152];
+    cc_step_loft(
+        st,
+        @p_buf[..],
+        @f_buf[..],
+        @c_buf[..],
+        @mutable eh[..],
+        @mutable ed[..],
+        @mutable fe[..],
+        @mutable va[..],
+        @mutable op[..],
+        @mutable vm[..],
+        crease_cos,
+        verts,
+        indices,
+        cur
+    )
+}
+
+machine eval_l3(
+    cage: @SubdCage,
+    crease_cos: f32,
+    verts: @mutable [|loft|::LoftVertex],
+    indices: @mutable [u32],
+    cur: @mutable |loft|::MeshCursor
+) -> bool8 {
+    mutable l2_p: [|core|::Vec3F; 640];
+    mutable l2_f: [SubdQuad; 512];
+    mutable l2_c: [CreaseRec; 512];
+    let st2: StepCounts = build_l2(cage, @mutable l2_p[..], @mutable l2_f[..], @mutable l2_c[..]);
+    mutable eh: [u16; 2048];
+    mutable ed: [SubdEdge; 1152];
+    mutable fe: [SubdQuad; 512];
+    mutable va: [VertAcc; 640];
+    mutable op: [|core|::Vec3F; 2304];
+    mutable vm: [u32; 2304];
+    cc_step_loft(
+        st2,
+        @l2_p[..],
+        @l2_f[..],
+        @l2_c[..],
+        @mutable eh[..],
+        @mutable ed[..],
+        @mutable fe[..],
+        @mutable va[..],
+        @mutable op[..],
+        @mutable vm[..],
+        crease_cos,
+        verts,
+        indices,
+        cur
+    )
+
+    machine build_l2(
+        cage: @SubdCage,
+        l2_p: @mutable [|core|::Vec3F],
+        l2_f: @mutable [SubdQuad],
+        l2_c: @mutable [CreaseRec]
+    ) -> StepCounts {
+        mutable l1_p: [|core|::Vec3F; 320];
+        mutable l1_f: [SubdQuad; 256];
+        mutable l1_c: [CreaseRec; 256];
+        let st1: StepCounts = refine_l0_to_l1(cage, @mutable l1_p[..], @mutable l1_f[..], @mutable l1_c[..]);
+        mutable eh: [u16; 1024];
+        mutable ed: [SubdEdge; 576];
+        mutable fe: [SubdQuad; 256];
+        mutable va: [VertAcc; 320];
+        cc_step_buf(st1, @l1_p[..], @l1_f[..], @l1_c[..], @mutable eh[..], @mutable ed[..], @mutable fe[..], @mutable va[..], l2_p, l2_f, l2_c)
+    }
+}
+
+public machine subd_eval_to_loft(
+    cage: @SubdCage,
+    levels: u32,
+    crease_cos: f32,
+    verts: @mutable [|loft|::LoftVertex],
+    indices: @mutable [u32],
+    cur: @mutable |loft|::MeshCursor
+) -> bool8 {
+    let valid: bool8 = !cage.overflow && !cur.overflow && cage.vcount >= 4u32 && cage.fcount >= 1u32 && levels >= 1u32 && levels <= 3u32;
+    let ok: bool8 = valid && (
+        match levels == 3u32 {
+            false -> eval_l12(cage, levels, crease_cos, verts, indices, cur),
+            true -> eval_l3(cage, crease_cos, verts, indices, cur)
+        }
+    );
+    match ok {
+        true -> |normals|::recompute_smooth_normals(verts, cur.vcount, @indices[..], cur.icount, crease_cos),
+        false -> {}
+    };
+    ok && !cur.overflow
+}
