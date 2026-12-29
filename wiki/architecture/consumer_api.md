@@ -12,15 +12,15 @@ Every core Fabrica library package is pure Omega with **zero heap allocation**, 
 
 | Package (`build.omg` name) | Path | Primary Entry Points | Responsibilities | `wasm32_freestanding` & `reaches none` |
 | :--- | :--- | :--- | :--- | :--- |
-| `geometry` | `source/geometry/` | `sculpt.omg`, `aperture.omg`, `fits.omg`, `fasteners_cad.omg`, `enclosure_mates.omg`, `part_dsl.omg`, `profiles.omg`, `loft.omg`, `hinge.omg`, `normals.omg`, `dfm_print.omg`, `sketch.omg`, `solid.omg`, `fit.omg`, `turning.omg`, `structural.omg`, `statics.omg` | Multi-station sculpted lofts, 3D filleted slabs, watertight connector-punched walls + aperture verifier, process-aware hole-fit solver (`FDM`/`SLA`/`MJF`/`CNC`/`INJECTION`) & Go/No-Go calibration coupon, ISO M1.6–M6 screw bosses w/ gusset ribs + counterbore/countersink pockets + interlocking parting lips + anisotropic cantilever snap-fits, PCB-driven enclosure boss/keep-out/Z-clearance mates, compact `Fabrica-Pipe` transactional CAD DSL w/ semantic selectors, DIN 8996 keys, structural trunnions, and 3D CoG/anti-tipping statics. | Yes (`reaches none`, zero alloc) |
-| `fabrica_design` | `source/design/` | `device_audit.omg`, `fit_verify.omg`, `assembly.omg`, `constraints.omg`, `socket.omg` | Unified **9-gate** hardware release audit (`netlist_bind`, DRC, connectivity, cross-board interconnect, 3D PCBA parity, connector↔shell aperture clearance, FDM/SLA DFM, post-mesh bore/boss wall & enclosure mate verification, pairwise 3D assembly contact graph & straight/tilted insertion-path feasibility) plus mechanical mate/socket checks. | Yes (`reaches none`, zero alloc) |
-| `fabrica_manufacturing` | `source/manufacturing/` | `step_ap214.omg`, `svg_blueprint.omg`, `plate_3mf.omg`, `three_mf.omg`, `stl.omg`, `obj.omg`, `fab_pack.omg`, `zip32.omg`, `crc32.omg` | ISO 10303-21 **STEP AP214** analytic plate (`CYLINDRICAL_SURFACE`/`PLANE`) & `TriMesh` `MANIFOLD_SOLID_BREP` exporter + 2-pass zero-dangling-ref validator, dimensioned 4-quadrant orthographic + cross-section & PCB-to-enclosure **SVG blueprint** exporter + structural validator, multi-part auto-nested `.3mf` build plates, IEEE-754 binary `.stl` (+ `verify_binary_stl`), Wavefront `.obj`, and 11-file (2L) / 13-file (4L) JLCPCB/PCBWay `gerbers.zip` packager. | Yes (`reaches none`, zero alloc) |
+| `geometry` | `source/geometry/` | `tessellate.omg`, `subd.omg`, `sdf_solid.omg`, `sculpt.omg`, `aperture.omg`, `fits.omg`, `fasteners_cad.omg`, `enclosure_mates.omg`, `part_dsl.omg`, `profiles.omg`, `loft.omg`, `hinge.omg`, `normals.omg`, `dfm_print.omg`, `sketch.omg`, `solid.omg`, `fit.omg`, `turning.omg`, `structural.omg`, `statics.omg` | Curvature-adaptive chordal tessellator (`chordal_circle_segments`, `emit_smooth_cylinder`/`tube`/`filleted_box`/`torus_ring`), creased Catmull-Clark subdivision (`subd_eval_to_loft`), polynomial C2 smooth-Boolean SDF + 2-slice watertight Surface Nets (`extract_sdf_to_loft`), smooth streaming multi-station lofts (`loft_multi_station_smooth`, `emit_filleted_slab_smooth`), watertight connector-punched walls + aperture verifier, process-aware hole-fit solver (`FDM`/`SLA`/`MJF`/`CNC`/`INJECTION`) & calibration coupon, ISO M1.6–M6 screw bosses + pockets + parting lips + snap-fits, PCB-driven enclosure mates, `Fabrica-Pipe` DSL, DIN 8996 keys, trunnions, and 3D CoG/anti-tipping statics. | Yes (`reaches none`, zero alloc) |
+| `fabrica_design` | `source/design/` | `device_audit.omg`, `visual_lint.omg`, `fit_verify.omg`, `assembly.omg`, `constraints.omg`, `socket.omg` | Unified **10-gate** hardware release audit (`run_10gate_device_audit`, `device_audit_10gate_passed`: `netlist_bind`, DRC, connectivity, cross-board interconnect, 3D PCBA parity, connector↔shell aperture clearance, FDM/SLA DFM, post-mesh bore/boss wall & enclosure mate verification, pairwise 3D assembly contact graph & straight/tilted insertion-path feasibility, and Gate 10 `LintProfile::Visual` smoothness/anti-faceting/seam-hole audit via `visual_lint.omg`) plus mechanical mate/socket checks. | Yes (`reaches none`, zero alloc) |
+| `fabrica_manufacturing` | `source/manufacturing/` | `step_ap214.omg`, `svg_blueprint.omg`, `plate_3mf.omg`, `three_mf.omg`, `stl.omg`, `obj.omg`, `fab_pack.omg`, `zip32.omg`, `crc32.omg` | ISO 10303-21 **STEP AP214** analytic plate (`CYLINDRICAL_SURFACE`/`TOROIDAL_SURFACE`/`PLANE`, `add_fillet_ring`, `toroidal_surface_count`) & `TriMesh` `MANIFOLD_SOLID_BREP` exporter + 2-pass zero-dangling-ref validator, dimensioned 4-quadrant orthographic + cross-section & PCB-to-enclosure **SVG blueprint** exporter + structural validator, multi-part auto-nested `.3mf` build plates, IEEE-754 binary `.stl` (+ `verify_binary_stl`), Wavefront `.obj`, and 11-file (2L) / 13-file (4L) JLCPCB/PCBWay `gerbers.zip` packager. | Yes (`reaches none`, zero alloc) |
 | `fabrica_pcb` | `source/pcb/` | `netlist_bind.omg`, `board.omg`, `packages.omg`, `router.omg`, `interconnect.omg`, `drc.omg`, `connectivity.omg`, `gerber.omg`, `gerber_verify.omg`, `kicad.omg`, `silk_font.omg`, `layouts.omg`, `concert_boards.omg` | `.fab` / `circuit::Circuit` → `pcb::Board` netlist compiler & 6-category verifier, 2L/4L PCB model (`In1.Cu`/`In2.Cu` `CopperZone` planes), 26 JEDEC/IPC-7351 packages, MST + Lee auto-router, cross-board connector verifier, DRC, connectivity, Gerber X2 / Excellon emitter + self-verifier, KiCad 8 codec, handheld & concert reference PCBs. | Yes (`reaches none`, zero alloc) |
 | `electrical` | `source/electrical/` | `power_tree.omg`, `concert_power.omg`, `dc_solver.omg`, `network.omg`, `contacts.omg` | Multi-rail DC/DC & LDO power tree solver (`SRC_AA_2X`/`4X`, `SRC_LIION_1S`, `SRC_USB_5V`, `SRC_STUDIO_24V`; `TOPO_BUCK`/`BOOST`/`INVERTING`/`LDO`/`LED_DRIVER`) with junction thermal estimation ($T_j$), runtime, brownout flags, and 6-rail isolated studio/OLED power model. | Yes (`reaches none`, zero alloc) |
-| `fabrica_rendering` | `source/rendering/` | `pcba_mesh.omg`, `parts_3d.omg`, `parts_connectors_3d.omg`, `mesh_packet.omg`, `kinematics.omg`, `mesh_scene.omg`, `mesh_render.omg`, `pcb_texture.omg`, `primitives.omg`, `math3d.omg` | Procedural `pcb::Board` → 3D populated PCBA generator (`emit_pcba_from_board`), standardized 3D IC/passive/connector parts library (QFP/BGA/DIP/SOIC, electrolytics, TO-220 heatsinks, Neutrik XLR, 1/4" & 3.5 mm TRS, MIDI DIN5, USB-B/C, HDMI, DP, TOSLINK, IEC C14 + mains rocker, RCA, Multi-Out, 7-pin Nintendo ports, DC barrel, cart slots), binary GPU PBR contract (`MeshVertex` 40 B w/ crevice AO bits `24..31`, `PartMatrix[128]` 10,240 B, `MeshUniforms` 320 B, `480×270` 16:9 display support), 128-part `mat4` kinematics, micro-grain ABS / brushed metal / satin wood / anti-glare OLED shaders, live RGBA8 3D PCB baker. | Yes (`reaches none`, zero alloc) |
+| `fabrica_rendering` | `source/rendering/` | `pcba_mesh.omg`, `parts_3d.omg`, `parts_connectors_3d.omg`, `mesh_packet.omg`, `kinematics.omg`, `mesh_scene.omg`, `mesh_render.omg`, `pcb_texture.omg`, `primitives.omg`, `math3d.omg` | Procedural `pcb::Board` → 3D populated PCBA generator (`emit_pcba_from_board`), standardized 3D IC/passive/connector parts library with **36–48 side smooth circular collars** (48-side Neutrik XLR, 40-side 1/4" & 3.5 mm TRS, 40-side MIDI DIN5, 36-side RCA & DC barrel, plus QFP/BGA/DIP/SOIC, electrolytics, TO-220 heatsinks, USB-B/C, HDMI, DP, TOSLINK, IEC C14 + mains rocker, Multi-Out, 7-pin Nintendo ports, cart slots), binary GPU PBR contract (`MeshVertex` 40 B w/ crevice AO bits `24..31`, `PartMatrix[128]` 10,240 B, `MeshUniforms` 320 B, `480×270` 16:9 display support), 128-part `mat4` kinematics, micro-grain ABS / brushed metal / satin wood / anti-glare OLED shaders, live RGBA8 3D PCB baker. | Yes (`reaches none`, zero alloc) |
 | `fabrica_rendering_gpu` | `source/rendering/gpu/` | `mesh_pass.omg`, `mesh_shader.omg` | Native Metal 2-pass renderer over `CathedralOS/Gpu`: Pass 1 `1024×1024` shadow map (`render_shadow_pass`, `PartMatrix[128]`), Pass 2 `4× MSAA` Retina resolve, scale-adaptive PCF 3×3 contact shadows, Display Optics (`IPS`/`AGB`/`DMG`/`OLED`), 2D UI overlay. | Native macOS Metal (`ForeignCodeExecution`) |
 | `fabrica_headless` | `source/platform/headless/` | `studio_cli.omg`, `commands.omg`, `commands_cad.omg`, `mcp_server.omg`, `mcp_json.omg`, `devices.omg`, `json.omg`, `png.omg`, `report.omg`, `snapshot.omg`, `verify_outputs.omg` | Library helpers (`png.omg`, `json.omg`, `report.omg`, `snapshot.omg`, `mcp_json.omg` are `reaches none`), standalone `fabrica-headless` CLI (`studio_build.omg`) with `lint`/`draw`/`step`/`coupon` + DFM/auto-route/interconnect/STL/OBJ/fab-pack, and standalone stdio JSON-RPC 2.0 `fabrica-mcp` server (`mcp_build.omg`) exposing `eval`/`inspect`/`render`/`export`. | Library: Yes (`reaches none`); CLI & MCP binaries: Native host |
-| `fabrica_inspector` | `source/distribution/desktop/` | `chrome.omg`, `pcb_view.omg`, `cart_bus_view.omg`, `fit_view.omg`, `trace_view.omg`, `wasm.html.in`, `studio_host.omg` | Reusable workbench UI chrome, 2D PCB viewer, cartridge bus inspector, turning/clamshell fit view, logic waveform analyzer, desktop Metal host scaffold (`studio_host.omg`), and zero-dependency WebGPU / WebGL 2 / Canvas browser template (`wasm.html.in`). | UI views: Yes (`reaches none`); `studio_host.omg`: Native host |
+| `fabrica_inspector` | `source/distribution/desktop/` | `workbench_host.omg`, `bundle_html_lib.omg`, `bundle_html_cli.omg`, `chrome.omg`, `pcb_view.omg`, `cart_bus_view.omg`, `fit_view.omg`, `trace_view.omg`, `wasm.html.in`, `studio_host.omg` | Shared `CathedralOS/Nostalgia` workbench hosting layer: viewport/HiDPI/GPU-backend/drag/zoom/hotkey/export/generation helpers (`workbench_host.omg`), pure-Omega RFC 4648 Base64 offline HTML bundler (`bundle_html_lib.omg` + native `build/fabrica-bundle-html` CLI), reusable workbench UI chrome, 2D PCB viewer, cartridge bus inspector, turning/clamshell fit view, logic waveform analyzer, studio camera host (`studio_host.omg`), and zero-dependency WebGPU / WebGL 2 / Canvas browser template (`wasm.html.in`). | `workbench_host.omg`, `bundle_html_lib.omg`, UI views: Yes (`reaches none`); `bundle_html_cli.omg`: Native host |
 
 ---
 
@@ -264,9 +264,9 @@ build/fabrica-headless coupon fdm build/headless_out/fdm_coupon.3mf
 build/fabrica-mcp
 ```
 
-### Recipe 6: Single-Source-of-Truth Pipeline (`.fab` → `pcb::Board` → 3D PCBA → Bosses/Lips → 9-Gate Audit)
+### Recipe 6: Single-Source-of-Truth Pipeline (`.fab` → `pcb::Board` → 3D PCBA → Bosses/Lips → 10-Gate Audit)
 
-New and updated consumer hardware twins should **never** hand-stack placeholder boxes for ICs/connectors, hardcode boss coordinates, or skip interference/insertion checks. Always wire the full 9-gate pipeline:
+New and updated consumer hardware twins should **never** hand-stack placeholder boxes for ICs/connectors, hardcode boss coordinates, use coarse `< 36`-side circular parts, or skip interference/insertion/visual checks. Always wire the full **10-gate** pipeline (`device_audit::run_10gate_device_audit`):
 
 ```omega
 use {fabrica_pcb}/netlist_bind.omg as nb;
@@ -274,8 +274,10 @@ use {geometry}/fits.omg;
 use {geometry}/fasteners_cad.omg as fast;
 use {geometry}/enclosure_mates.omg as mates;
 use {geometry}/aperture.omg as ap;
+use {geometry}/tessellate.omg;
 use {fabrica_rendering}/pcba_mesh.omg as pcba;
 use {fabrica_design}/fit_verify.omg as fv;
+use {fabrica_design}/visual_lint.omg as vlint;
 use {fabrica_design}/device_audit.omg as audit;
 
 // 1. Bind & verify pcb::Board strictly against its .fab / SchematicSpec (0 missing ICs/pins, 0 phantom nets).
@@ -285,22 +287,25 @@ let nb_rep: |nb|::NetlistBindReport = |nb|::verify_board_against_spec(@board, @s
 mutable pcba_rep: |pcba|::PcbaEmitReport = |pcba|::empty_emit_report();
 _ = |pcba|::emit_pcba_from_board(@mutable scene, @mutable verts[..], @mutable idx[..], @board, place, @mutable pcba_rep);
 
-// 3. Extract PCB mounting holes -> auto-emit concentric lower M3 heat-set bosses + upper counterbores
-//    + interlocking tongue-and-groove parting lip (0 boss-component collisions, 0 lid/floor violations).
+// 3. Emit high-res smooth chordal enclosure shell (`tessellate::emit_smooth_filleted_box` or `subd::subd_eval_to_loft`)
+//    plus PCB-driven concentric lower M3 heat-set bosses + upper counterbores + interlocking parting lip.
 let prof: |fits|::ProcessProfile = |fits|::fdm_profile();
 let plan: |mates|::BoardMountPlan = |mates|::extract_board_mounts(@board, 12000, 11000, 8000);
 let mate_rep: |mates|::EnclosureMateReport = |mates|::emit_pcb_driven_bosses(@plan, 0, 40000, |fast|::M3, |fits|::FIT_HEATSET, prof, @mutable lower_tm, @mutable upper_tm);
 let lip_lo: |fast|::LipMateSpec = |fast|::add_shell_parting_lip(0, 0, 244000, 142000, 22000, 2400, 2000, false, prof, @mutable lower_tm);
 let lip_hi: |fast|::LipMateSpec = |fast|::add_shell_parting_lip(0, 0, 244000, 142000, 22000, 2400, 2000, true, prof, @mutable upper_tm);
 
-// 4. Enforce all 9 release gates (netlist, DRC, connectivity, interconnect, 3D PCBA parity,
-//    apertures, DFM, post-mesh bore/boss fits + enclosure mates, assembly contacts + insertion path).
-let dev_rep: |audit|::DeviceAuditReport = |audit|::run_9gate_device_audit(
+// 4. Enforce all 10 release gates (netlist, DRC, connectivity, interconnect, 3D PCBA parity,
+//    apertures, DFM, post-mesh bore/boss fits + enclosure mates, assembly contacts + insertion path,
+//    and Gate 10 `visual_lint::visual_profile_strict()` anti-faceting & watertight seam-hole check).
+let dev_rep: |audit|::DeviceAuditReport = |audit|::run_10gate_device_audit(
     @board_a, @spec, true, @board_b, @link, @bodies[..], @edge_conns[..], @apertures[..],
     @shell_verts[..], sv_n, @shell_idx[..], si_n, |dfm|::fdm_rules(),
     @lower_tm, @bosses[..], boss_n, prof, mate_rep, @parts[..], part_n, 50, ins_spec, @obstacles[..], obs_n
 );
-// Gate: |audit|::device_audit_9gate_passed(dev_rep) == true
+// Gate: |audit|::device_audit_10gate_passed(dev_rep) == true
+// Compact LLM visual lint line (`VISUAL ok open_edges=0 nm_edges=0 max_curve_step=7.5deg min_cyl_sides=48 faceted=0`):
+let vlen: u64 = |vlint|::format_visual_lint_compact(dev_rep.visual_lint, @mutable vbuf[..]);
 ```
 
 ### Recipe 7: Process-Aware Hole Fits, Fastener Mechanics & Calibration Coupon (`fits.omg`, `fasteners_cad.omg`)
@@ -361,14 +366,61 @@ let obs_n: u64 = |dsl|::observe_dsl_scene(@sc, @mutable obs_buf[..]);
 let svg_n: u64 = |bp|::write_board_enclosure_blueprint_svg(@board, 244000, 40000, 142000, "DSP ENCLOSURE", @mutable svg_buf[..]);
 let svg_ok: bool8 = |bp|::verify_svg_blueprint(@svg_buf[..svg_n]);
 
-// 3. Export analytic plate (true CYLINDRICAL_SURFACE bores/bosses) or TriMesh to ISO 10303-21 STEP AP214 & self-verify (0 dangling refs).
+// 3. Export analytic plate (true CYLINDRICAL_SURFACE bores/bosses + TOROIDAL_SURFACE fillet rings)
+//    or TriMesh to ISO 10303-21 STEP AP214 & self-verify (0 dangling refs, `toroidal_surface_count >= 1`).
 mutable plate: |step|::StepPart = |step|::make_plate_part("CHASSIS_RAIL", 244000, 142000, 4000, 6000);
 _ = |step|::add_through_bore(@mutable plate, 18000, 17000, 3400);
 _ = |step|::add_boss(@mutable plate, 122000, 26000, 10120, 4200, 8000);
+_ = |step|::add_fillet_ring(@mutable plate, 122.0, 71.0, 14.0, 2.5); // analytic TOROIDAL_SURFACE
 let step_n: u64 = |step|::write_analytic_plate_step(@plate, @mutable step_buf[..]);
 let step_rep: |step|::StepAuditReport = |step|::verify_step_ap214(@step_buf[..step_n]);
 // Also: |step|::write_trimesh_step_ap214(@tri_mesh, "TRUNNION_YOKE", @mutable step_buf[..])
 ```
+
+### Recipe 10: High-Res Smooth Geometry (`tessellate.omg`, `subd.omg`, `sdf_solid.omg`, `sculpt.omg`) & Gate 10 `visual_lint.omg`
+
+All smooth streaming emitters bypass the 512-vertex `TriMesh` cap and stream directly into caller `LoftVertex` pools (`reaches none`, zero heap):
+
+```omega
+use {geometry}/tessellate.omg;
+use {geometry}/subd.omg;
+use {geometry}/sdf_solid.omg as sdf;
+use {geometry}/sculpt.omg;
+use {fabrica_design}/visual_lint.omg as vlint;
+
+// 1. Curvature-adaptive chordal smooth cylinder (>= 36 sides), 12-edge/8-corner filleted box, and toroidal ring:
+_ = |tessellate|::emit_smooth_cylinder(0, 0, 0, 13000, 12000, 18000, 1u32, |tessellate|::SAGITTA_CAD_MM, false, true, @mutable lv[..], @mutable li[..], @mutable cur);
+_ = |tessellate|::emit_smooth_filleted_box(0, 0, 20000, 244000, 142000, 40000, 2000, 0.003, @mutable lv[..], @mutable li[..], @mutable cur);
+_ = |tessellate|::emit_smooth_torus_ring(0, 0, 0, 14000, 2500, 2u32, |tessellate|::SAGITTA_PREVIEW_MM, @mutable lv[..], @mutable li[..], @mutable cur);
+
+// 2. Smooth multi-station streaming loft (up to 128 ring segs, analytical smooth side normals + split caps):
+_ = |sculpt|::loft_multi_station_smooth(@stations[..], 4u32, 48u32, |tessellate|::SAGITTA_PREVIEW_MM, true, true, @mutable lv[..], @mutable li[..], @mutable cur);
+
+// 3. Creased Catmull-Clark Subdivision (DeRose-Kass-Truong, 1..3 levels, sharp base + smooth dome):
+let cage: |subd|::SubdCage = |subd|::make_subd_box_cage(268.0, 96.0, 58.0, |subd|::CREASE_SHARP, 0u8);
+_ = |subd|::subd_eval_to_loft(@cage, 2u32, 0.707f32, @mutable lv[..], @mutable li[..], @mutable cur);
+
+// 4. Polynomial C2 Smooth-Boolean SDF Solid + 2-Slice Watertight Surface Nets (< 40 KB stack):
+mutable prog: |sdf|::SdfProgram = |sdf|::empty_sdf_program();
+_ = |sdf|::add_sdf_box(@mutable prog, |sdf|::OP_UNION, 0.0, 0.0, 0.0, 0.0, 20.0, 12.0, 6.0, 2.0);
+_ = |sdf|::add_sdf_cyl_z(@mutable prog, |sdf|::OP_SMOOTH_UNION, 3.0, 0.0, 0.0, 5.0, 6.0, 5.0);
+_ = |sdf|::extract_sdf_to_loft(@prog, -26.0, -18.0, -10.0, 26.0, 18.0, 14.0, 24u32, 20u32, 20u32, @mutable lv[..], @mutable li[..], @mutable cur);
+
+// 5. Gate 10 `LintProfile::Visual`: welds normal-split seams at 1 um & enforces 0 seam holes + anti-faceting:
+let vrep: |vlint|::VisualLintReport = |vlint|::check_visual_smoothness_loft(@lv[..], cur.vcount, @li[..], cur.icount, |vlint|::visual_profile_strict());
+// `vrep.passed && vrep.open_boundary_edges == 0 && vrep.non_manifold_edges == 0 && vrep.faceted_curve_edges == 0 && vrep.effective_min_cyl_sides >= 36`
+```
+
+### Recipe 11: Shared `CathedralOS/Nostalgia` Workbench Hosting Layer (`workbench_host.omg`, `bundle_html_lib.omg`)
+
+External desktop and browser workbenches (`CathedralOS/Nostalgia`, `CathedralOS/Atlantis`, `samples/concert_piano`) share device-agnostic hosting logic and zero-Python HTML bundling from `source/distribution/desktop/`:
+
+- **`workbench_host.omg`** (`reaches none`, `wasm32_freestanding`-compatible): provides `HostViewportState`, `host_init_viewport`, `host_resize_viewport` (HiDPI `scale_milli`), `host_set_gpu_backend` (`HOST_GPU_CPU`/`WEBGPU`/`METAL`/`WEBGL2`), left-drag orbit / right-or-shift-drag pan / click-threshold state machine (`host_begin_drag`, `host_update_drag`, `host_end_drag`, `host_cancel_drag`), `host_apply_wheel_zoom`, `host_key_to_camera_preset`, `host_usb_to_key`, `host_wasm_button_to_host`, `host_pack_export_meta` / `host_clear_export`, and `host_should_upload_mesh` / `host_should_upload_pcb_tex` / `host_bump_*_gen`.
+- **`bundle_html_lib.omg` & `build/fabrica-bundle-html`**: pure-Omega RFC 4648 Base64 Wasm→HTML bundler (`bundle_wasm_into_html`, `encode_base64`, `base64_encoded_len`) that replaces `<title>...</title>` and injects `.wasm` into `wasm.html.in` (`<script id="module" type="application/wasm">`, `__WASM_BASE64__`, or `FABRICA_WASM_B64`). Build and invoke without shell/Python glue:
+  ```sh
+  make OMEGA="$OMEGA" fabrica-bundle-html test-bundle-html
+  build/fabrica-bundle-html source/distribution/desktop/wasm.html.in my_app.wasm build/my_app.html "My Hardware Workbench"
+  ```
 
 ---
 
