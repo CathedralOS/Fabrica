@@ -1,0 +1,538 @@
+// Pure-Omega Wavefront `.obj` -> Binary STL Unpacker (`ref_obj.omg`).
+// Enables `fabrica-headless ref-stl`, `ref-contours`, and `ref-diff` to consume
+// 1:1 OEM 3D laser scans distributed as `.obj` alongside `.stl` and `.3mf`.
+use {omega}/language/core/float/float.omg as fbits;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {geometry}/ref_diff.omg as refd;
+
+const MAX_OBJ_VERTS: u64 = 16777216u64;
+const MAX_OBJ_STL_BYTES: u64 = 536870912u64;
+
+public machine is_obj_path(
+    path: @[u8]
+) -> bool8 {
+    let n: u64 = path.length;
+    let ok: bool8 = match n >= 4u64 {
+        false -> false,
+        true -> {
+            let b0: u8 = path[n - 4u64];
+            let b1: u8 = path[n - 3u64];
+            let b2: u8 = path[n - 2u64];
+            let b3: u8 = path[n - 1u64];
+            b0 == 46u8 && (b1 == 111u8 || b1 == 79u8) && (b2 == 98u8 || b2 == 66u8) && (b3 == 106u8 || b3 == 74u8)
+        }
+    };
+    ok
+}
+
+machine is_space(
+    b: u8
+) -> bool8 {
+    b == 32u8 || b == 9u8
+}
+
+machine is_eol(
+    b: u8
+) -> bool8 {
+    b == 10u8 || b == 13u8
+}
+
+machine skip_hws(
+    s: @[u8],
+    pos: u64
+) -> u64
+    requires pos <= s.length
+    ensures result <= s.length
+    terminates by s.length - pos
+{
+    let more: bool8 = pos < s.length && is_space(s[pos]);
+    transition more {
+        true -> skip_hws(s, pos + 1u64),
+        false -> pos
+    }
+}
+
+machine skip_to_next_line(
+    s: @[u8],
+    pos: u64
+) -> u64
+    requires pos <= s.length
+    ensures result <= s.length
+    terminates by s.length - pos
+{
+    let nl: u64 = find_eol(s, pos);
+    skip_eol(s, nl)
+
+    machine find_eol(
+        b: @[u8],
+        p: u64
+    ) -> u64
+        requires p <= b.length
+        ensures result <= b.length
+        terminates by b.length - p
+    {
+        let more: bool8 = p < b.length && !is_eol(b[p]);
+        transition more {
+            true -> find_eol(b, p + 1u64),
+            false -> p
+        }
+    }
+
+    machine skip_eol(
+        b: @[u8],
+        p: u64
+    ) -> u64
+        requires p <= b.length
+        ensures result <= b.length
+        terminates by b.length - p
+    {
+        let more: bool8 = p < b.length && is_eol(b[p]);
+        transition more {
+            true -> skip_eol(b, p + 1u64),
+            false -> p
+        }
+    }
+}
+
+machine skip_token(
+    s: @[u8],
+    pos: u64
+) -> u64
+    requires pos <= s.length
+    ensures result <= s.length
+    terminates by s.length - pos
+{
+    let more: bool8 = pos < s.length && !is_space(s[pos]) && !is_eol(s[pos]);
+    transition more {
+        true -> skip_token(s, pos + 1u64),
+        false -> pos
+    }
+}
+
+machine parse_f64_tok(
+    s: @[u8],
+    pos: u64,
+    out_val: @mutable f64
+) -> u64
+    requires pos <= s.length
+    ensures result <= s.length
+{
+    let p0: u64 = skip_hws(s, pos);
+    let neg: bool8 = p0 < s.length && s[p0] == 45u8;
+    let p1: u64 = match p0 < s.length && (s[p0] == 45u8 || s[p0] == 43u8) {
+        true -> p0 + 1u64,
+        false -> p0
+    };
+    mutable acc: f64 = 0.0;
+    let p2: u64 = read_int(s, p1, @mutable acc);
+    let p3: u64 = match p2 < s.length && s[p2] == 46u8 {
+        true -> read_frac(s, p2 + 1u64, 0.1, @mutable acc),
+        false -> p2
+    };
+    let p4: u64 = match p3 < s.length && (s[p3] == 101u8 || s[p3] == 69u8) {
+        true -> {
+            let pe0: u64 = p3 + 1u64;
+            let eneg: bool8 = pe0 < s.length && s[pe0] == 45u8;
+            let pe1: u64 = match pe0 < s.length && (s[pe0] == 45u8 || s[pe0] == 43u8) {
+                true -> pe0 + 1u64,
+                false -> pe0
+            };
+            mutable ev: u64 = 0u64;
+            let pe2: u64 = read_u64_dec(s, pe1, @mutable ev);
+            let clamped: u64 = match ev > 30u64 {
+                true -> 30u64,
+                false -> ev
+            };
+            acc = apply_exp(acc, clamped, eneg);
+            pe2
+        },
+        false -> p3
+    };
+    $out_val = match neg {
+        true -> 0.0 - acc,
+        false -> acc
+    };
+    p4
+
+    machine read_int(
+        b: @[u8],
+        p: u64,
+        a: @mutable f64
+    ) -> u64
+        requires p <= b.length
+        ensures result <= b.length
+        terminates by b.length - p
+    {
+        let dig: bool8 = p < b.length && b[p] >= 48u8 && b[p] <= 57u8;
+        match dig {
+            true -> {
+                $a = ($a) * 10.0 + |floats|::F64::from_u64((b[p] - 48u8) as u64);
+            },
+            false -> {}
+        };
+        transition dig {
+            true -> read_int(b, p + 1u64, a),
+            false -> p
+        }
+    }
+
+    machine read_frac(
+        b: @[u8],
+        p: u64,
+        w: f64,
+        a: @mutable f64
+    ) -> u64
+        requires p <= b.length
+        ensures result <= b.length
+        terminates by b.length - p
+    {
+        let dig: bool8 = p < b.length && b[p] >= 48u8 && b[p] <= 57u8;
+        match dig {
+            true -> {
+                $a = ($a) + |floats|::F64::from_u64((b[p] - 48u8) as u64) * w;
+            },
+            false -> {}
+        };
+        transition dig {
+            true -> read_frac(b, p + 1u64, w * 0.1, a),
+            false -> p
+        }
+    }
+
+    machine read_u64_dec(
+        b: @[u8],
+        p: u64,
+        v: @mutable u64
+    ) -> u64
+        requires p <= b.length
+        ensures result <= b.length
+        terminates by b.length - p
+    {
+        let dig: bool8 = p < b.length && b[p] >= 48u8 && b[p] <= 57u8;
+        match dig {
+            true -> {
+                $v = ($v) *| 10u64 +| ((b[p] - 48u8) as u64);
+            },
+            false -> {}
+        };
+        transition dig {
+            true -> read_u64_dec(b, p + 1u64, v),
+            false -> p
+        }
+    }
+
+    machine apply_exp(
+        x: f64,
+        rem: u64,
+        neg_e: bool8
+    ) -> f64
+        terminates by rem
+    {
+        let next_x: f64 = match neg_e {
+            true -> x * 0.1,
+            false -> x * 10.0
+        };
+        transition rem == 0u64 {
+            true -> x,
+            false -> apply_exp(next_x, rem - 1u64, neg_e)
+        }
+    }
+}
+
+machine parse_face_vert_idx(
+    s: @[u8],
+    pos: u64,
+    vcount: u64,
+    out_idx: @mutable u64,
+    out_ok: @mutable bool8
+) -> u64
+    requires pos <= s.length
+    ensures result <= s.length
+{
+    let p0: u64 = skip_hws(s, pos);
+    let out_pos: u64 = match p0 >= s.length || is_eol(s[p0]) || s[p0] == 35u8 {
+        true -> {
+            $out_ok = false;
+            p0
+        },
+        false -> {
+            let neg: bool8 = s[p0] == 45u8;
+            let p1: u64 = match neg {
+                true -> p0 + 1u64,
+                false -> p0
+            };
+            mutable mag: u64 = 0u64;
+            let p2: u64 = read_digits(s, p1, @mutable mag);
+            let p3: u64 = skip_token(s, p2);
+            let valid: bool8 = p2 > p1 && mag > 0u64 && mag <= vcount;
+            $out_ok = valid;
+            $out_idx = match {
+                !valid -> 0u64,
+                neg -> vcount -| mag,
+                _ -> mag -| 1u64
+            };
+            p3
+        }
+    };
+    out_pos
+
+    machine read_digits(
+        b: @[u8],
+        p: u64,
+        acc: @mutable u64
+    ) -> u64
+        requires p <= b.length
+        ensures result <= b.length
+        terminates by b.length - p
+    {
+        let dig: bool8 = p < b.length && b[p] >= 48u8 && b[p] <= 57u8;
+        match dig {
+            true -> {
+                $acc = ($acc) *| 10u64 +| ((b[p] - 48u8) as u64);
+            },
+            false -> {}
+        };
+        transition dig {
+            true -> read_digits(b, p + 1u64, acc),
+            false -> p
+        }
+    }
+}
+
+machine write_u32_le(
+    dst: @mutable [u8],
+    off: u64,
+    val: u32
+) {
+    match dst.length >= 4u64 && off <= dst.length - 4u64 {
+        true -> {
+            dst[off] = (val & 255u32) as u8;
+            dst[off + 1u64] = ((val >> 8u32) & 255u32) as u8;
+            dst[off + 2u64] = ((val >> 16u32) & 255u32) as u8;
+            dst[off + 3u64] = ((val >> 24u32) & 255u32) as u8;
+        },
+        false -> {}
+    };
+}
+
+machine write_f32_le(
+    dst: @mutable [u8],
+    off: u64,
+    v: f64
+) {
+    write_u32_le(dst, off, |fbits|::to_bits(|floats|::F32::from_f64(v)));
+}
+
+machine count_face_verts_on_line(
+    s: @[u8],
+    pos: u64,
+    cnt: u64
+) -> u64
+    requires pos <= s.length
+    terminates by s.length - pos
+{
+    let p0: u64 = skip_hws(s, pos);
+    let stop: bool8 = p0 >= s.length || is_eol(s[p0]) || s[p0] == 35u8;
+    let p1: u64 = match stop {
+        true -> pos,
+        false -> skip_token(s, p0)
+    };
+    let adv: bool8 = !stop && p1 > pos;
+    transition adv {
+        true -> count_face_verts_on_line(s, p1, cnt +| 1u64),
+        false -> cnt
+    }
+}
+
+machine obj_count(
+    raw: @[u8],
+    pos: u64,
+    vc: @mutable u64,
+    tc: @mutable u64
+)
+    requires pos <= raw.length
+    terminates by raw.length - pos
+{
+    let done: bool8 = pos >= raw.length;
+    let adv: u64 = match done {
+        true -> pos,
+        false -> {
+            let p0: u64 = skip_hws(raw, pos);
+            let has2: bool8 = raw.length >= 2u64 && p0 <= raw.length - 2u64;
+            match {
+                has2 && raw[p0] == 118u8 && is_space(raw[p0 + 1u64]) -> {
+                    $vc = ($vc) +| 1u64;
+                },
+                has2 && raw[p0] == 102u8 && is_space(raw[p0 + 1u64]) -> {
+                    let k: u64 = count_face_verts_on_line(raw, p0 + 2u64, 0u64);
+                    match k >= 3u64 {
+                        true -> {
+                            $tc = ($tc) +| (k - 2u64);
+                        },
+                        false -> {}
+                    };
+                },
+                _ -> {}
+            };
+            let nxt: u64 = skip_to_next_line(raw, p0);
+            match nxt > pos {
+                true -> nxt,
+                false -> pos + 1u64
+            }
+        }
+    };
+    transition done {
+        true -> {},
+        false -> obj_count(raw, adv, vc, tc)
+    }
+}
+
+machine obj_emit_stl(
+    raw: @[u8],
+    pos: u64,
+    vb: @mutable [|refd|::Pt3],
+    v_used: @mutable u64,
+    dst: @mutable [u8],
+    t_used: @mutable u64
+)
+    requires pos <= raw.length
+    terminates by raw.length - pos
+{
+    let done: bool8 = pos >= raw.length;
+    let adv: u64 = match done {
+        true -> pos,
+        false -> {
+            let p0: u64 = skip_hws(raw, pos);
+            let has2: bool8 = raw.length >= 2u64 && p0 <= raw.length - 2u64;
+            match {
+                has2 && raw[p0] == 118u8 && is_space(raw[p0 + 1u64]) -> {
+                    mutable x: f64 = 0.0;
+                    mutable y: f64 = 0.0;
+                    mutable z: f64 = 0.0;
+                    let q1: u64 = parse_f64_tok(raw, p0 + 2u64, @mutable x);
+                    let q2: u64 = parse_f64_tok(raw, q1, @mutable y);
+                    _ = parse_f64_tok(raw, q2, @mutable z);
+                    let vi: u64 = $v_used;
+                    match vi < vb.length {
+                        true -> {
+                            vb[vi] = |refd|::Pt3 { x: x, y: y, z: z };
+                            $v_used = vi +| 1u64;
+                        },
+                        false -> {}
+                    };
+                },
+                has2 && raw[p0] == 102u8 && is_space(raw[p0 + 1u64]) -> {
+                    mutable i0: u64 = 0u64;
+                    mutable ok0: bool8 = false;
+                    let q1: u64 = parse_face_vert_idx(raw, p0 + 2u64, $v_used, @mutable i0, @mutable ok0);
+                    mutable iprev: u64 = 0u64;
+                    mutable ok1: bool8 = false;
+                    let q2: u64 = parse_face_vert_idx(raw, q1, $v_used, @mutable iprev, @mutable ok1);
+                    match ok0 && ok1 {
+                        true -> emit_fan(raw, q2, i0, iprev, vb, $v_used, dst, t_used),
+                        false -> {}
+                    };
+                },
+                _ -> {}
+            };
+            let nxt: u64 = skip_to_next_line(raw, p0);
+            match nxt > pos {
+                true -> nxt,
+                false -> pos + 1u64
+            }
+        }
+    };
+    transition done {
+        true -> {},
+        false -> obj_emit_stl(raw, adv, vb, v_used, dst, t_used)
+    }
+
+    machine emit_fan(
+        s: @[u8],
+        p: u64,
+        v0: u64,
+        vprev: u64,
+        verts: @[|refd|::Pt3],
+        vc: u64,
+        out: @mutable [u8],
+        tc: @mutable u64
+    )
+        requires p <= s.length
+        terminates by s.length - p
+    {
+        mutable vcur: u64 = 0u64;
+        mutable ok: bool8 = false;
+        let q: u64 = parse_face_vert_idx(s, p, vc, @mutable vcur, @mutable ok);
+        let cont: bool8 = ok && q > p;
+        match cont {
+            true -> {
+                let ti: u64 = $tc;
+                let off: u64 = 84u64 +| ti *| 50u64;
+                match v0 < verts.length && vprev < verts.length && vcur < verts.length && out.length >= 50u64 && off <= out.length - 50u64 {
+                    true -> {
+                        let a: |refd|::Pt3 = verts[v0];
+                        let b: |refd|::Pt3 = verts[vprev];
+                        let c: |refd|::Pt3 = verts[vcur];
+                        write_f32_le(out, off +| 12u64, a.x);
+                        write_f32_le(out, off +| 16u64, a.y);
+                        write_f32_le(out, off +| 20u64, a.z);
+                        write_f32_le(out, off +| 24u64, b.x);
+                        write_f32_le(out, off +| 28u64, b.y);
+                        write_f32_le(out, off +| 32u64, b.z);
+                        write_f32_le(out, off +| 36u64, c.x);
+                        write_f32_le(out, off +| 40u64, c.y);
+                        write_f32_le(out, off +| 44u64, c.z);
+                        $tc = ti +| 1u64;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition cont {
+            true -> emit_fan(s, q, v0, vcur, verts, vc, out, tc),
+            false -> {}
+        }
+    }
+}
+
+public machine unpack_obj_into(
+    raw: @[u8],
+    dst: @mutable [u8],
+    probe_only: bool8
+) -> u64
+    reaches |vm|::OsPageMemory
+{
+    mutable vc: u64 = 0u64;
+    mutable tc: u64 = 0u64;
+    obj_count(raw, 0u64, @mutable vc, @mutable tc);
+    let stl_sz: u64 = 84u64 +| tc *| 50u64;
+    let out: u64 = match {
+        vc < 3u64 || tc == 0u64 || vc > MAX_OBJ_VERTS || stl_sz > MAX_OBJ_STL_BYTES -> 0u64,
+        probe_only -> stl_sz,
+        dst.length < stl_sz -> 0u64,
+        _ ->
+            match |pages|::allocate_zeroed::<|refd|::Pt3>(vc) {
+                |pages|::ZeroedAllocation::Failed -> 0u64,
+                |pages|::ZeroedAllocation::Ready { storage as own_v } -> {
+                    mutable vp: |pages|::PageBuffer<|refd|::Pt3> = move own_v;
+                    let vb: @mutable [|refd|::Pt3] = |pages|::as_mut_slice::<|refd|::Pt3>(@mutable vp);
+                    mutable vu: u64 = 0u64;
+                    mutable tu: u64 = 0u64;
+                    obj_emit_stl(raw, 0u64, vb, @mutable vu, dst, @mutable tu);
+                    |pages|::release_plain::<|refd|::Pt3>(move vp);
+                    let final_sz: u64 = 84u64 +| tu *| 50u64;
+                    match tu > 0u64 && final_sz <= dst.length {
+                        true -> {
+                            write_u32_le(dst, 80u64, (tu & 0xFFFF_FFFFu64) as u32);
+                            final_sz
+                        },
+                        false -> 0u64
+                    }
+                }
+            }
+    };
+    out
+}

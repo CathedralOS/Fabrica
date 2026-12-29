@@ -1,0 +1,1195 @@
+// Pure-Omega, zero-heap-allocation (`reaches none`) organic loft-from-contours
+// hollow clamshell engine, curved-flank tapered recessed bezels, and carved
+// molded recessed louvers.
+//
+// Operates directly on multi-station 2D/3D reference contours (including hulls
+// extracted by `ref_extract::StlSliceReport`) and emits watertight, analytical-
+// normal `LoftVertex` geometry in centimetres (1 mm = 0.1 cm).
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use loft.omg;
+use loft_core.omg as core;
+use ref_extract.omg as ref_ex;
+
+public const MAX_CONTOUR_PTS: u64 = 96u64;
+public const MAX_CONTOUR_SLICES: u64 = 24u64;
+
+const PI: f64 = 3.14159265358979324;
+const HALF_PI: f64 = 1.57079632679489662;
+const MM_TO_CM: f64 = 0.1;
+
+public data ContourPoint2D [copy] {
+    x_mm: f64;
+    y_mm: f64;
+}
+
+public data ContourLoop [copy] {
+    count: u64;
+    pts: [ContourPoint2D; 96];
+}
+
+public data ContourSlice [copy] {
+    z_mm: f64;
+    loop: ContourLoop;
+    crease_after: bool8;
+}
+
+data BandCtx [copy] {
+    m: u64;
+    n: u64;
+    u_scale: f64;
+    v_den: f64;
+    cyclic: bool8;
+}
+
+data DomeCtx [copy] {
+    p: [f64; 5];
+    n: u64;
+    is_top: bool8;
+}
+
+data LouverBankCtx [copy] {
+    a: [f64; 7];
+    b: [f64; 6];
+    cnt: u64;
+}
+
+// Math & Low-Level Ring Stitching Helpers
+
+machine sel<T>(
+    c: bool8,
+    a: T,
+    b: T
+) -> T {
+    transition c {
+        true -> a,
+        false -> b
+    }
+}
+
+machine v3_norm(
+    a: |core|::Vec3F,
+    fb: |core|::Vec3F
+) -> |core|::Vec3F {
+    let lsq: f64 = a.x * a.x + a.y * a.y + a.z * a.z;
+    let res: |core|::Vec3F = match lsq > 0.000000000001 {
+        true -> {
+            let inv: f64 = 1.0 / |math|::sqrt_f64(lsq);
+            |core|::Vec3F { x: a.x * inv, y: a.y * inv, z: a.z * inv }
+        },
+        false -> fb
+    };
+    res
+}
+
+machine atan2_f64(
+    y: f64,
+    x: f64
+) -> f64 {
+    let ax: f64 = |core|::abs_f64(x);
+    let ay: f64 = |core|::abs_f64(y);
+    let z: f64 = sel::<f64>(ax == 0.0 && ay == 0.0, 0.0, sel::<f64>(ay <= ax, ay / ax, ax / ay));
+    let z2: f64 = z * z;
+    let au: f64 = (z * (0.9999993329 + z2 * (0.8384776006 + z2 * 0.1466109850))) / (1.0 + z2 * (1.1718109339 + z2 * (0.3709675498 + z2 * 0.0172536830)));
+    let base: f64 = sel::<f64>(ax == 0.0 && ay == 0.0, 0.0, sel::<f64>(ay <= ax, au, HALF_PI - au));
+    let ang: f64 = sel::<f64>(x < 0.0, PI - base, base);
+    sel::<f64>(y < 0.0, 0.0 - ang, ang)
+}
+
+machine stitch_rings(
+    indices: @mutable [u32],
+    cursor: @mutable |loft|::MeshCursor,
+    r0: u32,
+    r1: u32,
+    n: u64
+)
+    requires n >= 3u64 && n <= MAX_CONTOUR_PTS
+{
+    step(indices, cursor, r0, r1, n, 0u64);
+
+    machine step(
+        indices: @mutable [u32],
+        cursor: @mutable |loft|::MeshCursor,
+        r0: u32,
+        r1: u32,
+        n: u64,
+        i: u64
+    )
+        requires n >= 3u64 && n <= MAX_CONTOUR_PTS && i <= n
+        terminates by n - i
+    {
+        match i < n {
+            true -> {
+                let j: u64 = (i + 1u64) % n;
+                let a0: u32 = r0 +| (i as u32);
+                let a1: u32 = r0 +| (j as u32);
+                let b0: u32 = r1 +| (i as u32);
+                let b1: u32 = r1 +| (j as u32);
+                _ = |core|::push_loft_tri(indices, cursor, a0, a1, b1);
+                _ = |core|::push_loft_tri(indices, cursor, a0, b1, b0);
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> step(indices, cursor, r0, r1, n, i + 1u64)
+        }
+    }
+}
+
+// 2D Contour Loop Builders, Orientation, Resampling & Offset Inset
+
+public machine empty_contour_loop(
+) -> ContourLoop {
+    ContourLoop { .. }
+}
+
+public machine add_contour_point(
+    loop: @mutable ContourLoop,
+    x_mm: f64,
+    y_mm: f64
+) -> bool8 {
+    let ok: bool8 = loop.count < MAX_CONTOUR_PTS;
+    match ok {
+        true -> {
+            let idx: u64 = loop.count;
+            loop.pts[idx] = ContourPoint2D { x_mm: x_mm, y_mm: y_mm };
+            loop.count = idx + 1u64;
+        },
+        false -> {}
+    };
+    ok
+}
+
+public machine contour_signed_area(
+    loop: @ContourLoop
+) -> f64 {
+    let n: u64 = |math|::min_u64(loop.count, MAX_CONTOUR_PTS);
+    transition n < 3u64 {
+        true -> 0.0,
+        false -> sum_area(loop, n, 0u64, 0.0)
+    }
+
+    machine sum_area(
+        loop: @ContourLoop,
+        n: u64,
+        i: u64,
+        acc: f64
+    ) -> f64
+        requires n <= MAX_CONTOUR_PTS && i <= n
+        terminates by n - i
+    {
+        let next: f64 = match i < n {
+            true -> {
+                let a: ContourPoint2D = loop.pts[i];
+                let b: ContourPoint2D = loop.pts[(i + 1u64) % n];
+                acc + (a.x_mm * b.y_mm - b.x_mm * a.y_mm)
+            },
+            false -> acc
+        };
+        transition i == n {
+            true -> acc * 0.5,
+            false -> sum_area(loop, n, i + 1u64, next)
+        }
+    }
+}
+
+public machine ensure_ccw_contour(
+    loop: @ContourLoop
+) -> ContourLoop {
+    let n: u64 = |math|::min_u64(loop.count, MAX_CONTOUR_PTS);
+    mutable out: ContourLoop = $loop;
+    out.count = n;
+    match n >= 3u64 && contour_signed_area(loop) < 0.0 {
+        true -> rev_fill(loop, @mutable out, n, 0u64),
+        false -> {}
+    };
+    out
+
+    machine rev_fill(
+        src: @ContourLoop,
+        dst: @mutable ContourLoop,
+        n: u64,
+        i: u64
+    )
+        requires n <= MAX_CONTOUR_PTS && i <= n
+        terminates by n - i
+    {
+        match i < n {
+            true -> {
+                dst.pts[i] = src.pts[n - 1u64 - i];
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> rev_fill(src, dst, n, i + 1u64)
+        }
+    }
+}
+
+public machine contour_centroid(
+    loop: @ContourLoop
+) -> ContourPoint2D {
+    let n: u64 = |math|::min_u64(loop.count, MAX_CONTOUR_PTS);
+    let res: ContourPoint2D = match n == 0u64 {
+        true -> ContourPoint2D { x_mm: 0.0, y_mm: 0.0 },
+        false -> {
+            let s: [f64; 2] = accum(loop, n, 0u64, 0.0, 0.0);
+            let inv: f64 = 1.0 / |floats|::F64::from_u64(n);
+            ContourPoint2D { x_mm: s[0] * inv, y_mm: s[1] * inv }
+        }
+    };
+    res
+
+    machine accum(
+        loop: @ContourLoop,
+        n: u64,
+        i: u64,
+        sx: f64,
+        sy: f64
+    ) -> [f64; 2]
+        requires n <= MAX_CONTOUR_PTS && i <= n
+        terminates by n - i
+    {
+        let p: ContourPoint2D = match i < n {
+            true -> loop.pts[i],
+            false -> ContourPoint2D { .. }
+        };
+        transition i == n {
+            true -> [sx, sy],
+            false -> accum(loop, n, i + 1u64, sx + p.x_mm, sy + p.y_mm)
+        }
+    }
+}
+
+// Convert a 64-bin angular hull from `ref_extract::StlSliceReport` into a CCW ContourLoop.
+public machine contour_loop_from_slice(
+    rep: @|ref_ex|::StlSliceReport
+) -> ContourLoop {
+    mutable raw: ContourLoop = empty_contour_loop();
+    collect(rep, @mutable raw, 0u64);
+    ensure_ccw_contour(@raw)
+
+    machine collect(
+        rep: @|ref_ex|::StlSliceReport,
+        out: @mutable ContourLoop,
+        i: u64
+    )
+        requires i <= 64u64
+        terminates by 64u64 - i
+    {
+        match i < 64u64 && rep.hull_pts[i].valid {
+            true -> {
+                _ = add_contour_point(out, rep.hull_pts[i].u, rep.hull_pts[i].v);
+            },
+            false -> {}
+        };
+        transition i == 64u64 {
+            true -> {},
+            false -> collect(rep, out, i + 1u64)
+        }
+    }
+}
+
+// Uniform arc-length resample of any closed CCW ContourLoop to `target_count` in [3..96].
+public machine resample_contour_loop(
+    src: @ContourLoop,
+    target_count: u64
+) -> ContourLoop {
+    let ccw: ContourLoop = ensure_ccw_contour(src);
+    let n: u64 = |math|::min_u64(ccw.count, MAX_CONTOUR_PTS);
+    let tc: u64 = |math|::min_u64(|math|::max_u64(target_count, 3u64), MAX_CONTOUR_PTS);
+    mutable cum: [f64; 97];
+    let tot: f64 = match n >= 3u64 {
+        true -> build_arc(@ccw, n, @mutable cum, 0u64, 0.0),
+        false -> 0.0
+    };
+    mutable out: ContourLoop = empty_contour_loop();
+    match n >= 3u64 && tot > 0.00001 {
+        true -> {
+            out.count = tc;
+            sample_all(@ccw, n, @cum, tot, tc, @mutable out, 0u64);
+        },
+        false -> {}
+    };
+    out
+
+    machine build_arc(
+        lp: @ContourLoop,
+        n: u64,
+        cum: @mutable [f64; 97],
+        i: u64,
+        acc: f64
+    ) -> f64
+        requires n <= MAX_CONTOUR_PTS && i <= n
+        terminates by n - i
+    {
+        cum[i] = acc;
+        let sd: f64 = match i < n {
+            true -> {
+                let dx: f64 = lp.pts[(i + 1u64) % n].x_mm - lp.pts[i].x_mm;
+                let dy: f64 = lp.pts[(i + 1u64) % n].y_mm - lp.pts[i].y_mm;
+                |math|::sqrt_f64(dx * dx + dy * dy)
+            },
+            false -> 0.0
+        };
+        transition i == n {
+            true -> acc,
+            false -> build_arc(lp, n, cum, i + 1u64, acc + sd)
+        }
+    }
+
+    machine find_seg(
+        cum: @[f64; 97],
+        n: u64,
+        s: f64,
+        k: u64
+    ) -> u64
+        requires n >= 3u64 && n <= MAX_CONTOUR_PTS && k <= n
+        terminates by n - k
+    {
+        let hit: bool8 = k + 1u64 >= n || s <= cum[k + 1u64];
+        let res: u64 = match k < n {
+            true -> k,
+            false -> n - 1u64
+        };
+        transition hit {
+            true -> res,
+            false -> find_seg(cum, n, s, k + 1u64)
+        }
+    }
+
+    machine sample_all(
+        lp: @ContourLoop,
+        n: u64,
+        cum: @[f64; 97],
+        tot: f64,
+        tc: u64,
+        out: @mutable ContourLoop,
+        i: u64
+    )
+        requires n >= 3u64 && n <= MAX_CONTOUR_PTS && tc <= MAX_CONTOUR_PTS && i <= tc
+        terminates by tc - i
+    {
+        match i < tc {
+            true -> {
+                let s: f64 = (|floats|::F64::from_u64(i) / |floats|::F64::from_u64(tc)) * tot;
+                let k: u64 = |math|::min_u64(find_seg(cum, n, s, 0u64), n - 1u64);
+                let s0: f64 = cum[k];
+                let t: f64 = |core|::clamp_range((s - s0) / |math|::max_f64(cum[k + 1u64] - s0, 0.0000001), 0.0, 1.0);
+                let a: ContourPoint2D = lp.pts[k];
+                let b: ContourPoint2D = lp.pts[(k + 1u64) % n];
+                out.pts[i] = ContourPoint2D {
+                    x_mm: a.x_mm + (b.x_mm - a.x_mm) * t,
+                    y_mm: a.y_mm + (b.y_mm - a.y_mm) * t
+                };
+            },
+            false -> {}
+        };
+        transition i == tc {
+            true -> {},
+            false -> sample_all(lp, n, cum, tot, tc, out, i + 1u64)
+        }
+    }
+}
+
+// Uniform miter-clamped inward normal offset (`inset_mm > 0` shrinks inward, `< 0` expands).
+public machine inset_contour_loop(
+    src: @ContourLoop,
+    inset_mm: f64
+) -> ContourLoop {
+    let ccw: ContourLoop = ensure_ccw_contour(src);
+    let n: u64 = |math|::min_u64(ccw.count, MAX_CONTOUR_PTS);
+    mutable out: ContourLoop = ccw;
+    let c: ContourPoint2D = contour_centroid(@ccw);
+    match n >= 3u64 && |core|::abs_f64(inset_mm) > 0.00001 {
+        true -> offset_all(@ccw, c, n, inset_mm, @mutable out, 0u64),
+        false -> {}
+    };
+    out
+
+    machine offset_all(
+        lp: @ContourLoop,
+        c: ContourPoint2D,
+        n: u64,
+        ins: f64,
+        out: @mutable ContourLoop,
+        i: u64
+    )
+        requires n >= 3u64 && n <= MAX_CONTOUR_PTS && i <= n
+        terminates by n - i
+    {
+        match i < n {
+            true -> {
+                let pp: ContourPoint2D = lp.pts[(i + n - 1u64) % n];
+                let pc: ContourPoint2D = lp.pts[i];
+                let pn: ContourPoint2D = lp.pts[(i + 1u64) % n];
+                let e0x: f64 = pc.x_mm - pp.x_mm;
+                let e0y: f64 = pc.y_mm - pp.y_mm;
+                let l0: f64 = |math|::max_f64(|math|::sqrt_f64(e0x * e0x + e0y * e0y), 0.000001);
+                let n0x: f64 = (0.0 - e0y) / l0;
+                let n0y: f64 = e0x / l0;
+                let e1x: f64 = pn.x_mm - pc.x_mm;
+                let e1y: f64 = pn.y_mm - pc.y_mm;
+                let l1: f64 = |math|::max_f64(|math|::sqrt_f64(e1x * e1x + e1y * e1y), 0.000001);
+                let bx: f64 = n0x + (0.0 - e1y) / l1;
+                let by: f64 = n0y + e1x / l1;
+                let bl: f64 = |math|::sqrt_f64(bx * bx + by * by);
+                let ux: f64 = sel::<f64>(bl > 0.0001, bx / bl, n0x);
+                let uy: f64 = sel::<f64>(bl > 0.0001, by / bl, n0y);
+                let miter: f64 = |math|::min_f64(1.0 / |math|::max_f64(ux * n0x + uy * n0y, 0.55), 1.8);
+                let dc: f64 = |math|::sqrt_f64((pc.x_mm - c.x_mm) * (pc.x_mm - c.x_mm) + (pc.y_mm - c.y_mm) * (pc.y_mm - c.y_mm));
+                let eff: f64 = sel::<f64>(ins > 0.0, |math|::min_f64(ins * miter, dc * 0.85), ins * miter);
+                out.pts[i] = ContourPoint2D { x_mm: pc.x_mm + ux * eff, y_mm: pc.y_mm + uy * eff };
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> offset_all(lp, c, n, ins, out, i + 1u64)
+        }
+    }
+}
+
+// G1-continuous curved-flank tapered shield contour (e.g., GBA AGB-001 bezel or
+// tapered handheld shell). Emits exactly `8 * segs_per_side` CCW points so outer
+// and inner loops pair 1-to-1 around all 4 corners and 4 sides with zero twist.
+public machine make_tapered_shield_contour(
+    cx_mm: f64,
+    cy_mm: f64,
+    top_w_mm: f64,
+    bot_w_mm: f64,
+    height_mm: f64,
+    flank_bulge_mm: f64,
+    r_top_mm: f64,
+    r_bot_mm: f64,
+    segs_per_side: u64
+) -> ContourLoop {
+    let s: u64 = |math|::min_u64(|math|::max_u64(segs_per_side, 2u64), 12u64);
+    let hw_t: f64 = |math|::max_f64(top_w_mm * 0.5, 0.5);
+    let hw_b: f64 = |math|::max_f64(bot_w_mm * 0.5, 0.5);
+    let hh: f64 = |math|::max_f64(height_mm * 0.5, 0.5);
+    let rt: f64 = |core|::clamp_range(r_top_mm, 0.1, |math|::min_f64(hw_t * 0.88, hh * 0.88));
+    let rb: f64 = |core|::clamp_range(r_bot_mm, 0.1, |math|::min_f64(hw_b * 0.88, hh * 0.88));
+    let alpha: f64 = |core|::clamp_range(atan2_f64((hw_t - rt) - (hw_b - rb), |math|::max_f64(height_mm - rt - rb, 0.05)), -0.75, 0.75);
+    let ca: f64 = |math|::cos(alpha);
+    let sa: f64 = |math|::sin(alpha);
+    let br_x: f64 = cx_mm + hw_b - rb;
+    let br_y: f64 = cy_mm - hh + rb;
+    let tr_x: f64 = cx_mm + hw_t - rt;
+    let tr_y: f64 = cy_mm + hh - rt;
+    let tl_x: f64 = cx_mm - hw_t + rt;
+    let bl_x: f64 = cx_mm - hw_b + rb;
+    let bx: f64 = flank_bulge_mm * ca;
+    let by: f64 = 0.0 - flank_bulge_mm * sa;
+    let y_bot: f64 = cy_mm - hh;
+    let y_top: f64 = cy_mm + hh;
+    mutable out: ContourLoop = empty_contour_loop();
+    emit_piece(@mutable out, [bl_x, y_bot, br_x, y_bot, 0.0, 0.0], false, s, 0u64);
+    emit_piece(@mutable out, [br_x, br_y, rb, 0.0 - HALF_PI, 0.0 - alpha, 0.0], true, s, 0u64);
+    emit_piece(@mutable out, [br_x + rb * ca, br_y - rb * sa, tr_x + rt * ca, tr_y - rt * sa, bx, by], false, s, 0u64);
+    emit_piece(@mutable out, [tr_x, tr_y, rt, 0.0 - alpha, HALF_PI, 0.0], true, s, 0u64);
+    emit_piece(@mutable out, [tr_x, y_top, tl_x, y_top, 0.0, 0.0], false, s, 0u64);
+    emit_piece(@mutable out, [tl_x, tr_y, rt, HALF_PI, PI + alpha, 0.0], true, s, 0u64);
+    emit_piece(@mutable out, [tl_x - rt * ca, tr_y - rt * sa, bl_x - rb * ca, br_y - rb * sa, 0.0 - bx, by], false, s, 0u64);
+    emit_piece(@mutable out, [bl_x, br_y, rb, PI + alpha, PI + HALF_PI, 0.0], true, s, 0u64);
+    out
+
+    machine emit_piece(
+        out: @mutable ContourLoop,
+        p: [f64; 6],
+        is_arc: bool8,
+        s: u64,
+        i: u64
+    )
+        requires s >= 2u64 && i <= s
+        terminates by s - i
+    {
+        match i < s {
+            true -> {
+                let t: f64 = |floats|::F64::from_u64(i) / |floats|::F64::from_u64(s);
+                match is_arc {
+                    true -> {
+                        let ang: f64 = p[3] + (p[4] - p[3]) * t;
+                        _ = add_contour_point(out, p[0] + p[2] * |math|::cos(ang), p[1] + p[2] * |math|::sin(ang));
+                    },
+                    false -> {
+                        let st: f64 = |math|::sin(PI * t);
+                        let b: f64 = st * st;
+                        _ = add_contour_point(out, p[0] + (p[2] - p[0]) * t + p[4] * b, p[1] + (p[3] - p[1]) * t + p[5] * b);
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition i == s {
+            true -> {},
+            false -> emit_piece(out, p, is_arc, s, i + 1u64)
+        }
+    }
+}
+
+public machine make_rounded_rect_contour(
+    cx_mm: f64,
+    cy_mm: f64,
+    width_mm: f64,
+    height_mm: f64,
+    radius_mm: f64,
+    segs_per_side: u64
+) -> ContourLoop {
+    make_tapered_shield_contour(cx_mm, cy_mm, width_mm, width_mm, height_mm, 0.0, radius_mm, radius_mm, segs_per_side)
+}
+
+// Core Analytical-Normal Ring, Cap & Multi-Station Loft Emitters
+
+machine emit_ring_at(
+    slices: @[ContourSlice],
+    b: BandCtx,
+    ci: u64,
+    pi: u64,
+    ni: u64,
+    v_c: f64,
+    hp: bool8,
+    hn: bool8,
+    verts: @mutable [|loft|::LoftVertex],
+    cursor: @mutable |loft|::MeshCursor
+) -> u32
+    requires b.n >= 3u64 && b.n <= MAX_CONTOUR_PTS && ci < slices.length && pi < slices.length && ni < slices.length
+{
+    let base: u32 = cursor.vcount;
+    let zs: [f64; 5] = [
+        b.u_scale,
+        v_c,
+        slices[ci].z_mm,
+        slices[pi].z_mm,
+        slices[ni].z_mm
+    ];
+    step(@slices[ci].loop, @slices[pi].loop, @slices[ni].loop, b.n, @zs, hp, hn, verts, cursor, 0u64);
+    base
+
+    machine step(
+        cur_lp: @ContourLoop,
+        prev_lp: @ContourLoop,
+        next_lp: @ContourLoop,
+        n: u64,
+        zs: @[f64; 5],
+        hp: bool8,
+        hn: bool8,
+        verts: @mutable [|loft|::LoftVertex],
+        cursor: @mutable |loft|::MeshCursor,
+        i: u64
+    )
+        requires n >= 3u64 && n <= MAX_CONTOUR_PTS && i <= n
+        terminates by n - i
+    {
+        match i < n {
+            true -> {
+                let pm: ContourPoint2D = cur_lp.pts[(i + n - 1u64) % n];
+                let pc: ContourPoint2D = cur_lp.pts[i];
+                let pp: ContourPoint2D = cur_lp.pts[(i + 1u64) % n];
+                let up: |core|::Vec3F = |core|::Vec3F { x: 0.0, y: 0.0, z: 1.0 };
+                let z0: |core|::Vec3F = |core|::Vec3F { x: 0.0, y: 0.0, z: 0.0 };
+                let tu: |core|::Vec3F = v3_norm(|core|::Vec3F { x: pp.x_mm - pm.x_mm, y: pp.y_mm - pm.y_mm, z: 0.0 }, |core|::Vec3F { x: 1.0, y: 0.0, z: 0.0 });
+                let tv_b: |core|::Vec3F = match hp {
+                    true -> v3_norm(|core|::Vec3F { x: pc.x_mm - prev_lp.pts[i].x_mm, y: pc.y_mm - prev_lp.pts[i].y_mm, z: zs[2] - zs[3] }, up),
+                    false -> z0
+                };
+                let tv_f: |core|::Vec3F = match hn {
+                    true -> v3_norm(|core|::Vec3F { x: next_lp.pts[i].x_mm - pc.x_mm, y: next_lp.pts[i].y_mm - pc.y_mm, z: zs[4] - zs[2] }, up),
+                    false -> z0
+                };
+                let tv: |core|::Vec3F = v3_norm(|core|::Vec3F { x: tv_b.x + tv_f.x, y: tv_b.y + tv_f.y, z: tv_b.z + tv_f.z }, up);
+                let cx_n: |core|::Vec3F = |core|::Vec3F {
+                    x: tu.y * tv.z - tu.z * tv.y,
+                    y: tu.z * tv.x - tu.x * tv.z,
+                    z: tu.x * tv.y - tu.y * tv.x
+                };
+                let nm: |core|::Vec3F = v3_norm(cx_n, |core|::Vec3F { x: tu.y, y: 0.0 - tu.x, z: 0.0 });
+                let px: f64 = pc.x_mm * MM_TO_CM;
+                let py: f64 = pc.y_mm * MM_TO_CM;
+                let pz: f64 = zs[2] * MM_TO_CM;
+                let uc: f64 = |floats|::F64::from_u64(i) * zs[0];
+                _ = |core|::push_loft_vertex(verts, cursor, px, py, pz, nm.x, nm.y, nm.z, uc, zs[1]);
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> step(cur_lp, prev_lp, next_lp, n, zs, hp, hn, verts, cursor, i + 1u64)
+        }
+    }
+}
+
+machine emit_end_cap(
+    lp: @ContourLoop,
+    z_mm: f64,
+    crown_mm: f64,
+    is_top: bool8,
+    verts: @mutable [|loft|::LoftVertex],
+    indices: @mutable [u32],
+    cursor: @mutable |loft|::MeshCursor
+)
+    requires lp.count >= 3u64 && lp.count <= MAX_CONTOUR_PTS
+{
+    let n: u64 = lp.count;
+    let c: ContourPoint2D = contour_centroid(lp);
+    let zsign: f64 = sel::<f64>(is_top, 1.0, -1.0);
+    let is_flat: bool8 = |core|::abs_f64(crown_mm) < 0.001;
+    let eff_c: f64 = sel::<f64>(is_flat, 0.0, crown_mm);
+    let dctx: DomeCtx = DomeCtx {
+        p: [c.x_mm, c.y_mm, z_mm, eff_c, zsign],
+        n: n,
+        is_top: is_top
+    };
+    let last_r: u32 = match is_flat {
+        true -> {
+            let rb: u32 = cursor.vcount;
+            push_cap_ring(lp, dctx, 1.0, verts, cursor, 0u64);
+            rb
+        },
+        false -> {
+            let rs: [f64; 5] = [1.0, 0.78, 0.56, 0.34, 0.14];
+            dome_rings(lp, dctx, @rs, 0u32, verts, indices, cursor, 0u64)
+        }
+    };
+    let ai: u32 = |core|::push_loft_vertex(verts, cursor, c.x_mm * MM_TO_CM, c.y_mm * MM_TO_CM, (z_mm + zsign * eff_c) * MM_TO_CM, 0.0, 0.0, zsign, 0.5, 0.5);
+    fan_cap(indices, cursor, ai, last_r, n, is_top, 0u64);
+
+    machine push_cap_ring(
+        lp: @ContourLoop,
+        d: DomeCtx,
+        r: f64,
+        verts: @mutable [|loft|::LoftVertex],
+        cursor: @mutable |loft|::MeshCursor,
+        i: u64
+    )
+        requires d.n >= 3u64 && d.n <= MAX_CONTOUR_PTS && i <= d.n
+        terminates by d.n - i
+    {
+        match i < d.n {
+            true -> {
+                let pt: ContourPoint2D = lp.pts[i];
+                let dx: f64 = pt.x_mm - d.p[0];
+                let dy: f64 = pt.y_mm - d.p[1];
+                let rad: f64 = |math|::max_f64(|math|::sqrt_f64(dx * dx + dy * dy), 0.001);
+                let dz_dr: f64 = (0.0 - 2.0 * d.p[3] * r) / rad;
+                let nx: f64 = (0.0 - dz_dr * dx) / rad;
+                let ny: f64 = (0.0 - dz_dr * dy) / rad;
+                let nm: |core|::Vec3F = v3_norm(|core|::Vec3F { x: nx, y: ny, z: d.p[4] }, |core|::Vec3F { x: 0.0, y: 0.0, z: d.p[4] });
+                let px: f64 = (d.p[0] + dx * r) * MM_TO_CM;
+                let py: f64 = (d.p[1] + dy * r) * MM_TO_CM;
+                let pz: f64 = (d.p[2] + d.p[4] * d.p[3] * (1.0 - r * r)) * MM_TO_CM;
+                _ = |core|::push_loft_vertex(verts, cursor, px, py, pz, nm.x, nm.y, nm.z, 0.5, r);
+            },
+            false -> {}
+        };
+        transition i == d.n {
+            true -> {},
+            false -> push_cap_ring(lp, d, r, verts, cursor, i + 1u64)
+        }
+    }
+
+    machine dome_rings(
+        lp: @ContourLoop,
+        d: DomeCtx,
+        rs: @[f64; 5],
+        prev: u32,
+        verts: @mutable [|loft|::LoftVertex],
+        indices: @mutable [u32],
+        cursor: @mutable |loft|::MeshCursor,
+        k: u64
+    ) -> u32
+        requires d.n >= 3u64 && d.n <= MAX_CONTOUR_PTS && k <= 5u64
+        terminates by 5u64 - k
+    {
+        let cur: u32 = match k < 5u64 {
+            true -> {
+                let rb: u32 = cursor.vcount;
+                push_cap_ring(lp, d, rs[k], verts, cursor, 0u64);
+                match k > 0u64 {
+                    true ->
+                        match d.is_top {
+                            true -> stitch_rings(indices, cursor, prev, rb, d.n),
+                            false -> stitch_rings(indices, cursor, rb, prev, d.n)
+                        },
+                    false -> {}
+                };
+                rb
+            },
+            false -> prev
+        };
+        transition k == 5u64 {
+            true -> prev,
+            false -> dome_rings(lp, d, rs, cur, verts, indices, cursor, k + 1u64)
+        }
+    }
+
+    machine fan_cap(
+        indices: @mutable [u32],
+        cursor: @mutable |loft|::MeshCursor,
+        center: u32,
+        base: u32,
+        n: u64,
+        is_top: bool8,
+        i: u64
+    )
+        requires n >= 3u64 && n <= MAX_CONTOUR_PTS && i <= n
+        terminates by n - i
+    {
+        match i < n {
+            true -> {
+                let a: u32 = base +| (i as u32);
+                let b: u32 = base +| (((i + 1u64) % n) as u32);
+                _ = |core|::push_loft_tri(indices, cursor, center, sel::<u32>(is_top, a, b), sel::<u32>(is_top, b, a));
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> fan_cap(indices, cursor, center, base, n, is_top, i + 1u64)
+        }
+    }
+}
+
+machine slices_uniform_n(
+    slices: @[ContourSlice],
+    m: u64,
+    n: u64,
+    k: u64
+) -> bool8
+    requires m <= slices.length && k <= m
+    terminates by m - k
+{
+    let ok: bool8 = match k < m {
+        true -> slices[k].loop.count == n,
+        false -> true
+    };
+    transition {
+        !ok -> false,
+        k == m -> true,
+        _ -> slices_uniform_n(slices, m, n, k + 1u64)
+    }
+}
+
+machine emit_loft_bands(
+    slices: @[ContourSlice],
+    b: BandCtx,
+    verts: @mutable [|loft|::LoftVertex],
+    indices: @mutable [u32],
+    cursor: @mutable |loft|::MeshCursor
+)
+    requires b.m >= 2u64 && b.m <= slices.length && b.n >= 3u64 && b.n <= MAX_CONTOUR_PTS
+{
+    let wrap_cr: bool8 = !b.cyclic || slices[0].crease_after;
+    let last_i: u64 = b.m - 1u64;
+    let p0_i: u64 = match b.cyclic {
+        true -> last_i,
+        false -> 0u64
+    };
+    let first_r: u32 = emit_ring_at(slices, b, 0u64, p0_i, 1u64, 0.0, !wrap_cr, true, verts, cursor);
+    let last_r: u32 = walk(slices, b, first_r, verts, indices, cursor, 1u64);
+    match b.cyclic {
+        true ->
+            match wrap_cr {
+                true -> stitch_rings(indices, cursor, last_r, emit_ring_at(slices, b, 0u64, last_i, 0u64, 1.0, true, false, verts, cursor), b.n),
+                false -> stitch_rings(indices, cursor, last_r, first_r, b.n)
+            },
+        false -> {}
+    };
+
+    machine walk(
+        slices: @[ContourSlice],
+        b: BandCtx,
+        prev_r: u32,
+        verts: @mutable [|loft|::LoftVertex],
+        indices: @mutable [u32],
+        cursor: @mutable |loft|::MeshCursor,
+        k: u64
+    ) -> u32
+        requires b.m >= 2u64 && b.m <= slices.length && b.n >= 3u64 && b.n <= MAX_CONTOUR_PTS && k >= 1u64 && k <= b.m
+        terminates by b.m - k
+    {
+        let next_prev: u32 = match k < b.m {
+            false -> prev_r,
+            true -> {
+                let is_last: bool8 = !b.cyclic && (k + 1u64 == b.m);
+                let nxt: u64 = match k + 1u64 < b.m {
+                    true -> k + 1u64,
+                    false ->
+                        match b.cyclic {
+                            true -> 0u64,
+                            false -> k
+                        }
+                };
+                let cr: bool8 = slices[k].crease_after && !is_last;
+                let vc: f64 = |floats|::F64::from_u64(k) / b.v_den;
+                let cur_r: u32 = emit_ring_at(slices, b, k, k - 1u64, nxt, vc, true, !is_last && !cr, verts, cursor);
+                stitch_rings(indices, cursor, prev_r, cur_r, b.n);
+                match cr {
+                    true -> emit_ring_at(slices, b, k, k, nxt, vc, false, true, verts, cursor),
+                    false -> cur_r
+                }
+            }
+        };
+        transition k == b.m {
+            true -> prev_r,
+            false -> walk(slices, b, next_prev, verts, indices, cursor, k + 1u64)
+        }
+    }
+}
+
+machine emit_loft_checked(
+    slices: @[ContourSlice],
+    m: u64,
+    crown_bot_mm: f64,
+    crown_top_mm: f64,
+    cap_bot: bool8,
+    cap_top: bool8,
+    cyclic: bool8,
+    verts: @mutable [|loft|::LoftVertex],
+    indices: @mutable [u32],
+    cursor: @mutable |loft|::MeshCursor
+) -> bool8 {
+    let min_m: u64 = match cyclic {
+        true -> 3u64,
+        false -> 2u64
+    };
+    let base_ok: bool8 = !cursor.overflow && m >= min_m && m <= MAX_CONTOUR_SLICES && m <= slices.length;
+    let n: u64 = match base_ok {
+        true -> slices[0].loop.count,
+        false -> 0u64
+    };
+    let valid: bool8 = base_ok && n >= 3u64 && n <= MAX_CONTOUR_PTS && slices_uniform_n(slices, m, n, 0u64);
+    match valid {
+        true -> {
+            let v_steps: u64 = match cyclic {
+                true -> m,
+                false -> m - 1u64
+            };
+            let bc: BandCtx = BandCtx {
+                m: m,
+                n: n,
+                u_scale: 1.0 / |floats|::F64::from_u64(n),
+                v_den: |floats|::F64::from_u64(v_steps),
+                cyclic: cyclic
+            };
+            match !cyclic && cap_bot && slices[0].loop.count >= 3u64 && slices[0].loop.count <= MAX_CONTOUR_PTS {
+                true -> emit_end_cap(@slices[0].loop, slices[0].z_mm, crown_bot_mm, false, verts, indices, cursor),
+                false -> {}
+            };
+            emit_loft_bands(slices, bc, verts, indices, cursor);
+            let li: u64 = m - 1u64;
+            match !cyclic && cap_top && slices[li].loop.count >= 3u64 && slices[li].loop.count <= MAX_CONTOUR_PTS {
+                true -> emit_end_cap(@slices[li].loop, slices[li].z_mm, crown_top_mm, true, verts, indices, cursor),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    valid && !cursor.overflow
+}
+
+public machine emit_contour_loft_solid(
+    slices: @[ContourSlice],
+    slice_count: u64,
+    crown_bot_mm: f64,
+    crown_top_mm: f64,
+    cap_bot: bool8,
+    cap_top: bool8,
+    verts: @mutable [|loft|::LoftVertex],
+    indices: @mutable [u32],
+    cursor: @mutable |loft|::MeshCursor
+) -> bool8 {
+    emit_loft_checked(slices, slice_count, crown_bot_mm, crown_top_mm, cap_bot, cap_top, false, verts, indices, cursor)
+}
+
+public machine emit_contour_closed_ring_loft(
+    slices: @[ContourSlice],
+    slice_count: u64,
+    verts: @mutable [|loft|::LoftVertex],
+    indices: @mutable [u32],
+    cursor: @mutable |loft|::MeshCursor
+) -> bool8 {
+    emit_loft_checked(slices, slice_count, 0.0, 0.0, false, false, true, verts, indices, cursor)
+}
+
+// 2. Hollow Thin-Walled Injection-Molded Clamshell Half
+
+public machine emit_contour_clamshell_half(
+    outer_loop: @ContourLoop,
+    z_parting_mm: f64,
+    height_mm: f64,
+    wall_mm: f64,
+    bevel_w_mm: f64,
+    bevel_h_mm: f64,
+    crown_mm: f64,
+    lip_h_mm: f64,
+    lip_inset_mm: f64,
+    lip_is_tongue: bool8,
+    is_upper: bool8,
+    verts: @mutable [|loft|::LoftVertex],
+    indices: @mutable [u32],
+    cursor: @mutable |loft|::MeshCursor
+) -> bool8 {
+    let outer: ContourLoop = ensure_ccw_contour(outer_loop);
+    let valid: bool8 = !cursor.overflow && outer.count >= 3u64 && height_mm > 1.0 && wall_mm > 0.25 && wall_mm < height_mm * 0.75;
+    let ok: bool8 = match valid {
+        false -> false,
+        true -> {
+            let bw: f64 = |core|::clamp_range(bevel_w_mm, 0.0, height_mm * 0.85);
+            let bh: f64 = |core|::clamp_range(bevel_h_mm, 0.0, height_mm * 0.65);
+            let has_bev: bool8 = bw > 0.05 && bh > 0.05;
+            let has_lip: bool8 = lip_h_mm > 0.05 && lip_inset_mm > 0.1 && lip_inset_mm < wall_mm - 0.1;
+            let lh: f64 = |core|::clamp_range(lip_h_mm, 0.0, height_mm - wall_mm - 0.2);
+            let inner: ContourLoop = inset_contour_loop(@outer, wall_mm);
+            let lip_lp: ContourLoop = inset_contour_loop(@outer, lip_inset_mm);
+            let bev_lp: ContourLoop = inset_contour_loop(@outer, bw);
+            let z_top: f64 = z_parting_mm + height_mm;
+            let z_lip: f64 = sel::<f64>(lip_is_tongue, z_parting_mm - lh, z_parting_mm + lh);
+            let z1: f64 = sel::<f64>(has_lip, z_lip, z_parting_mm);
+            mutable up_sl: [ContourSlice; 8];
+            up_sl[0] = ContourSlice { z_mm: z_top - wall_mm, loop: inner, crease_after: false };
+            up_sl[1] = ContourSlice { z_mm: z1, loop: inner, crease_after: true };
+            let c1: u64 = match has_lip {
+                false -> {
+                    up_sl[2] = ContourSlice { z_mm: z_parting_mm, loop: outer, crease_after: true };
+                    3u64
+                },
+                true -> {
+                    up_sl[2] = ContourSlice { z_mm: z_lip, loop: lip_lp, crease_after: true };
+                    up_sl[3] = ContourSlice { z_mm: z_parting_mm, loop: lip_lp, crease_after: true };
+                    up_sl[4] = ContourSlice { z_mm: z_parting_mm, loop: outer, crease_after: true };
+                    5u64
+                }
+            };
+            up_sl[c1] = ContourSlice {
+                z_mm: sel::<f64>(has_bev, z_top - bh, z_top),
+                loop: outer,
+                crease_after: has_bev
+            };
+            let cnt: u64 = match has_bev {
+                true -> {
+                    up_sl[c1 + 1u64] = ContourSlice { z_mm: z_top, loop: bev_lp, crease_after: false };
+                    c1 + 2u64
+                },
+                false -> c1 + 1u64
+            };
+            let in_crown: f64 = sel::<f64>(crown_mm > 0.1, 0.0 - crown_mm * 0.55, 0.0);
+            match is_upper {
+                true -> emit_contour_loft_solid(@up_sl[..cnt], cnt, in_crown, crown_mm, true, true, verts, indices, cursor),
+                false -> {
+                    mutable lo_sl: [ContourSlice; 8];
+                    mirror_slices(@up_sl, cnt, z_parting_mm, @mutable lo_sl, 0u64);
+                    emit_contour_loft_solid(@lo_sl[..cnt], cnt, crown_mm, in_crown, true, true, verts, indices, cursor)
+                }
+            }
+        }
+    };
+    ok
+
+    machine mirror_slices(
+        src: @[ContourSlice; 8],
+        cnt: u64,
+        z_p: f64,
+        dst: @mutable [ContourSlice; 8],
+        i: u64
+    )
+        requires cnt <= 8u64 && i <= cnt
+        terminates by cnt - i
+    {
+        match i < cnt {
+            true -> {
+                let s: ContourSlice = src[cnt - 1u64 - i];
+                let cr: bool8 = s.crease_after && i > 0u64 && i + 1u64 < cnt;
+                dst[i] = ContourSlice { z_mm: 2.0 * z_p - s.z_mm, loop: s.loop, crease_after: cr };
+            },
+            false -> {}
+        };
+        transition i == cnt {
+            true -> {},
+            false -> mirror_slices(src, cnt, z_p, dst, i + 1u64)
+        }
+    }
+}
+
+// 3. Curved-Flank Tapered Recessed Screen Bezel (`emit_tapered_recessed_bezel`)
+
+public machine emit_tapered_recessed_bezel(
+    cx_mm: f64,
+    cy_mm: f64,
+    z_base_mm: f64,
+    thick_mm: f64,
+    top_w_mm: f64,
+    bot_w_mm: f64,
+    height_mm: f64,
+    flank_bulge_mm: f64,
+    r_top_mm: f64,
+    r_bot_mm: f64,
+    lcd_w_mm: f64,
+    lcd_h_mm: f64,
+    lcd_r_mm: f64,
+    bevel_w_mm: f64,
+    bevel_h_mm: f64,
+    recess_depth_mm: f64,
+    recess_lip_mm: f64,
+    segs_per_side: u64,
+    verts: @mutable [|loft|::LoftVertex],
+    indices: @mutable [u32],
+    cursor: @mutable |loft|::MeshCursor
+) -> bool8 {
+    let min_w: f64 = |math|::min_f64(top_w_mm, bot_w_mm);
+    let valid: bool8 = !cursor.overflow && thick_mm > 0.3 && lcd_w_mm > 2.0 && lcd_h_mm > 2.0 && min_w > lcd_w_mm + 2.0 && height_mm > lcd_h_mm + 2.0;
+    let ok: bool8 = match valid {
+        false -> false,
+        true -> {
+            let s: u64 = |math|::min_u64(|math|::max_u64(segs_per_side, 3u64), 12u64);
+            let outer: ContourLoop = make_tapered_shield_contour(cx_mm, cy_mm, top_w_mm, bot_w_mm, height_mm, flank_bulge_mm, r_top_mm, r_bot_mm, s);
+            let dw: f64 = |math|::min_f64(min_w - lcd_w_mm, height_mm - lcd_h_mm);
+            let bw: f64 = |core|::clamp_range(bevel_w_mm, 0.1, dw * 0.25);
+            let bh: f64 = |core|::clamp_range(bevel_h_mm, 0.1, thick_mm * 0.55);
+            let rd: f64 = |core|::clamp_range(recess_depth_mm, 0.1, thick_mm * 0.65);
+            let rl: f64 = |core|::clamp_range(recess_lip_mm, 0.15, dw * 0.22);
+            let outer_top: ContourLoop = inset_contour_loop(@outer, bw);
+            let lcd_o: ContourLoop = make_rounded_rect_contour(cx_mm, cy_mm, lcd_w_mm + 2.0 * rl, lcd_h_mm + 2.0 * rl, lcd_r_mm + rl * 0.5, s);
+            let lcd_c: ContourLoop = make_rounded_rect_contour(cx_mm, cy_mm, lcd_w_mm + rl, lcd_h_mm + rl, lcd_r_mm + rl * 0.25, s);
+            let lcd_i: ContourLoop = make_rounded_rect_contour(cx_mm, cy_mm, lcd_w_mm, lcd_h_mm, lcd_r_mm, s);
+            let z_top: f64 = z_base_mm + thick_mm;
+            let z_rec: f64 = z_top - rd;
+            let sl: [ContourSlice; 7] = [
+                ContourSlice { z_mm: z_base_mm, loop: outer, crease_after: true },
+                ContourSlice { z_mm: z_top - bh, loop: outer, crease_after: true },
+                ContourSlice { z_mm: z_top, loop: outer_top, crease_after: true },
+                ContourSlice { z_mm: z_top, loop: lcd_o, crease_after: true },
+                ContourSlice { z_mm: z_rec, loop: lcd_c, crease_after: true },
+                ContourSlice { z_mm: z_rec, loop: lcd_i, crease_after: true },
+                ContourSlice { z_mm: z_base_mm, loop: lcd_i, crease_after: true }
+            ];
+            emit_contour_closed_ring_loft(@sl[..], 7u64, verts, indices, cursor)
+        }
+    };
+    ok
+}
+
+// 4. Carved Recessed Molded Louvers (`emit_carved_molded_louvers`)
+
+machine make_stadium_contour(
+    cx_mm: f64,
+    cy_mm: f64,
+    half_flat_mm: f64,
+    rad_mm: f64,
+    ca: f64,
+    sa: f64
+) -> ContourLoop {
+    mutable out: ContourLoop = empty_contour_loop();
+    fill_arc(@mutable out, [cx_mm, cy_mm, half_flat_mm, rad_mm, ca, sa], 0u64);
+    out
+
+    machine fill_arc(
+        out: @mutable ContourLoop,
+        p: [f64; 6],
+        i: u64
+    )
+        requires i <= 32u64
+        terminates by 32u64 - i
+    {
+        match i < 32u64 {
+            true -> {
+                let right: bool8 = i < 16u64;
+                let k: u64 = match right {
+                    true -> i,
+                    false -> i - 16u64
+                };
+                let ang: f64 = sel::<f64>(right, 0.0 - HALF_PI, HALF_PI) + (|floats|::F64::from_u64(k) / 15.0) * PI;
+                let lx: f64 = sel::<f64>(right, p[2], 0.0 - p[2]) + p[3] * |math|::cos(ang);
+                let ly: f64 = p[3] * |math|::sin(ang);
+                _ = add_contour_point(out, p[0] + lx * p[4] - ly * p[5], p[1] + lx * p[5] + ly * p[4]);
+            },
+            false -> {}
+        };
+        transition i == 32u64 {
+            true -> {},
+            false -> fill_arc(out, p, i + 1u64)
+        }
+    }
+}
+
+public machine emit_carved_molded_louvers(
+    cx_mm: f64,
+    cy_mm: f64,
+    z_face_mm: f64,
+    slot_len_mm: f64,
+    slot_w_mm: f64,
+    pitch_mm: f64,
+    count: u64,
+    tilt_rad: f64,
+    depth_mm: f64,
+    bevel_mm: f64,
+    rim_mm: f64,
+    back_thick_mm: f64,
+    verts: @mutable [|loft|::LoftVertex],
+    indices: @mutable [u32],
+    cursor: @mutable |loft|::MeshCursor
+) -> bool8 {
+    let valid: bool8 = !cursor.overflow && count >= 1u64 && count <= 16u64 && slot_len_mm >= slot_w_mm && slot_w_mm > 0.3 && depth_mm > 0.15;
+    let ok: bool8 = match valid {
+        false -> false,
+        true -> {
+            let ro: f64 = slot_w_mm * 0.5;
+            let bev: f64 = |core|::clamp_range(bevel_mm, 0.05, |math|::min_f64(ro * 0.58, depth_mm * 0.6));
+            let z_f: f64 = z_face_mm - depth_mm;
+            let zb: f64 = z_f - |math|::max_f64(back_thick_mm, 0.25);
+            let sh: f64 = |floats|::F64::from_u64(count - 1u64) * pitch_mm * 0.5;
+            let ca: f64 = |math|::cos(tilt_rad);
+            let sa: f64 = |math|::sin(tilt_rad);
+            let hf: f64 = |math|::max_f64((slot_len_mm - slot_w_mm) * 0.5, 0.05);
+            let r_out: f64 = ro + |math|::max_f64(rim_mm, 0.15);
+            let r_ch: f64 = |math|::max_f64(ro - bev, 0.10);
+            let rf: f64 = |math|::max_f64(r_ch - (depth_mm - bev) * 0.12, 0.06);
+            let pa: [f64; 7] = [cx_mm, cy_mm, z_face_mm, hf, r_out, ro, r_ch];
+            let pb: [f64; 6] = [z_f, zb, pitch_mm, sh, ca, sa];
+            let bctx: LouverBankCtx = LouverBankCtx { a: pa, b: pb, cnt: count };
+            emit_bank(bctx, z_face_mm - bev, rf, verts, indices, cursor, 0u64)
+        }
+    };
+    ok && !cursor.overflow
+
+    machine emit_bank(
+        b: LouverBankCtx,
+        z_ch: f64,
+        rf: f64,
+        verts: @mutable [|loft|::LoftVertex],
+        indices: @mutable [u32],
+        cursor: @mutable |loft|::MeshCursor,
+        k: u64
+    ) -> bool8
+        requires k <= b.cnt
+        terminates by b.cnt - k
+    {
+        let step_ok: bool8 = match k < b.cnt {
+            false -> true,
+            true -> {
+                let off: f64 = |floats|::F64::from_u64(k) * b.b[2] - b.b[3];
+                let sx: f64 = b.a[0] - off * b.b[5];
+                let sy: f64 = b.a[1] + off * b.b[4];
+                let lp_out: ContourLoop = make_stadium_contour(sx, sy, b.a[3], b.a[4], b.b[4], b.b[5]);
+                let lp_op: ContourLoop = make_stadium_contour(sx, sy, b.a[3], b.a[5], b.b[4], b.b[5]);
+                let lp_ch: ContourLoop = make_stadium_contour(sx, sy, b.a[3], b.a[6], b.b[4], b.b[5]);
+                let lp_fl: ContourLoop = make_stadium_contour(sx, sy, b.a[3], rf, b.b[4], b.b[5]);
+                let sl: [ContourSlice; 5] = [
+                    ContourSlice { z_mm: b.b[1], loop: lp_out, crease_after: false },
+                    ContourSlice { z_mm: b.a[2], loop: lp_out, crease_after: true },
+                    ContourSlice { z_mm: b.a[2], loop: lp_op, crease_after: true },
+                    ContourSlice { z_mm: z_ch, loop: lp_ch, crease_after: true },
+                    ContourSlice { z_mm: b.b[0], loop: lp_fl, crease_after: false }
+                ];
+                emit_contour_loft_solid(@sl[..], 5u64, 0.0, 0.0, true, true, verts, indices, cursor)
+            }
+        };
+        transition {
+            !step_ok -> false,
+            k == b.cnt -> true,
+            _ -> emit_bank(b, z_ch, rf, verts, indices, cursor, k + 1u64)
+        }
+    }
+}
