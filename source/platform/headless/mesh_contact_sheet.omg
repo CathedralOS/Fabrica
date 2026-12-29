@@ -1,0 +1,441 @@
+// Pure-Omega 8-Panel Studio Orthographic Contact Sheet Renderer for `MeshScene`.
+//
+// Zero OS / filesystem dependencies (`reaches none`), zero heap allocation,
+// compiles cleanly on native targets and `wasm32_freestanding`.
+// Renders `FRONT / BACK / LEFT / RIGHT / TOP / BOTTOM / 3/4 ISO / EXPLODED`.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use {viewport}/camera.omg;
+use {fabrica_rendering}/kinematics.omg as kin;
+use {fabrica_rendering}/math3d.omg as m3;
+use {fabrica_rendering}/mesh_packet.omg as mp;
+use {fabrica_rendering}/mesh_render.omg as mren;
+use {fabrica_rendering}/mesh_scene.omg as ms;
+use contact_sheet.omg as cs;
+use png.omg;
+
+const MAX_PANEL_PIXELS: u64 = 94720u64;
+const VIEW_YAW: [f64; 8] = [
+    0.0, 3.14159265358979324, 1.57079632679489662, -1.57079632679489662, 0.0, 0.0, -0.58, -0.58
+];
+const VIEW_PITCH: [f64; 8] = [0.0, 0.0, 0.0, 0.0, -1.555, 1.555, -0.42, -0.42];
+const VIEW_LENS: [f64; 8] = [2.6, 2.6, 2.6, 2.6, 2.6, 2.6, 1.35, 1.25];
+const VIEW_SCALE: [f64; 8] = [2.6, 2.6, 2.6, 2.6, 2.6, 2.6, 1.38, 1.65];
+
+data SheetGeom [copy] {
+    w: u32;
+    h: u32;
+    hdr: u32;
+    stride: u64;
+    pcb_w: u32;
+    pcb_h: u32;
+    tgt_y: f64;
+    dist: f64;
+}
+
+machine put_mm1_f64(
+    out: @mutable [u8],
+    pos: u64,
+    mm: f64
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let safe: f64 = match mm > 0.0 {
+        true -> mm * 10.0 + 0.5,
+        false -> 0.0
+    };
+    let sat: u32 in |numeric_policy|::Saturating = |floats|::U32::from_f64(safe);
+    let tenths: u32 = sat as - |numeric_policy|::Saturating;
+    let tail: [u8; 2] = [46u8, (48u32 +| (tenths % 10u32)) as u8];
+    let p1: u64 = |cs|::put_u32(out, pos, tenths / 10u32);
+    |cs|::put_bytes(out, p1, @tail[..])
+}
+
+machine clone_mesh_scene(
+    src: @|ms|::MeshScene,
+    dst: @mutable |ms|::MeshScene
+)
+    reaches none
+{
+    dst.vcount = src.vcount;
+    dst.opaque_icount = src.opaque_icount;
+    dst.xray_icount = src.xray_icount;
+    dst.trans_icount = src.trans_icount;
+    dst.overflow = src.overflow;
+    dst.bounds = src.bounds;
+    dst.selected_part = src.selected_part;
+    dst.hover_part = src.hover_part;
+    dst.bg_top = src.bg_top;
+    dst.bg_bottom = src.bg_bottom;
+    dst.xray_enabled = src.xray_enabled;
+    dst.xray_alpha = src.xray_alpha;
+    dst.explode_factor = src.explode_factor;
+    dst.cutaway = src.cutaway;
+    dst.screen_w = src.screen_w;
+    dst.screen_h = src.screen_h;
+    dst.screen_brightness = src.screen_brightness;
+    dst.screen_subpixel = src.screen_subpixel;
+    dst.screen_powered = src.screen_powered;
+    dst.display_profile = src.display_profile;
+    dst.shadows_enabled = src.shadows_enabled;
+    dst.has_pcb_texture = src.has_pcb_texture;
+    _ = |slice|::copy_range::<|kin|::PartJoint>(@src.joints[..], @mutable dst.joints[..], 0u64, 0u64, 128u64);
+    _ = |slice|::copy_range::<|mp|::PartMatrix>(@src.part_mats[..], @mutable dst.part_mats[..], 0u64, 0u64, 128u64);
+}
+
+machine blit_panel_rgba(
+    src: @[u8],
+    dst: @mutable [u8],
+    dst_stride: u64,
+    r: |cs|::PanelRect
+)
+    reaches none
+{
+    copy_rows(src, dst, dst_stride, (r.vx as u64) *| 4u64, r.vy as u64, (r.vw as u64) *| 4u64, 0u64, r.vh as u64)
+
+    machine copy_rows(
+        s: @[u8],
+        d: @mutable [u8],
+        d_stride: u64,
+        vx_b: u64,
+        vy_u: u64,
+        row_b: u64,
+        y: u64,
+        h: u64
+    )
+        requires y <= h
+        terminates by h - y
+        reaches none
+    {
+        let active: bool8 = y < h;
+        let s_off: u64 = y *| row_b;
+        let d_off: u64 = (vy_u +| y) *| d_stride +| vx_b;
+        match active && s_off +| row_b <= s.length && d_off +| row_b <= d.length {
+            true -> {
+                _ = |slice|::copy_range::<u8>(s, d, s_off, d_off, row_b);
+            },
+            false -> {}
+        };
+        transition active {
+            true -> copy_rows(s, d, d_stride, vx_b, vy_u, row_b, y + 1u64, h),
+            false -> {}
+        }
+    }
+}
+
+machine mesh_view_pose(
+    idx: u32,
+    b: |m3|::Bounds,
+    g: SheetGeom,
+    vw: u32,
+    vh: u32
+) -> |camera|::Pose
+    reaches none
+{
+    let ok_b: bool8 = |m3|::bounds_valid(b);
+    let cx: f64 = match ok_b {
+        true -> (b.min_x + b.max_x) * 0.5,
+        false -> 0.0
+    };
+    let cy: f64 = match g.dist > 0.0 || !ok_b {
+        true -> g.tgt_y,
+        false -> (b.min_y + b.max_y) * 0.5
+    };
+    let cz: f64 = match ok_b {
+        true -> (b.min_z + b.max_z) * 0.5,
+        false -> 0.0
+    };
+    let base_d: f64 = match {
+        g.dist > 0.5 -> g.dist,
+        ok_b -> |m3|::max_f64(4.0, |m3|::max_f64(b.max_x - b.min_x, |m3|::max_f64(b.max_y - b.min_y, b.max_z - b.min_z)) * 2.4),
+        _ -> 24.0
+    };
+    let vi: u64 = |cs|::min_u64(idx as u64, 7u64);
+    let want_d: f64 = base_d * VIEW_SCALE[vi];
+    let dist: f64 = |m3|::max_f64(2.0, |m3|::min_f64(240.0, want_d));
+    let lens: f64 = match want_d > 240.0 {
+        true -> |m3|::max_f64(0.5, VIEW_LENS[vi] * (240.0 / want_d)),
+        false -> VIEW_LENS[vi]
+    };
+    let seed: |camera|::Pose = |camera|::Pose {
+        yaw: VIEW_YAW[vi],
+        pitch: VIEW_PITCH[vi],
+        lens: lens,
+        speed: 1.0,
+        ..
+    };
+    |camera|::apply(seed, 0u32, |m3|::focal(vw, vh), cx, cy, cz, dist, 0.0, 0.0)
+}
+
+machine draw_mesh_header(
+    rgba: @mutable [u8],
+    g: SheetGeom,
+    title: @[u8],
+    subtitle: @[u8],
+    bw: f64,
+    bd: f64,
+    bh: f64
+)
+    reaches none
+{
+    |cs|::fill_rect_rgba(rgba, g.stride, g.w, g.h, 0u32, 0u32, g.w, g.hdr, |cs|::COL_HDR_BG);
+    |cs|::fill_rect_rgba(rgba, g.stride, g.w, g.h, 0u32, g.hdr -| 1u32, g.w, 1u32, |cs|::COL_BORDER);
+    let sc: u32 = match g.hdr >= 32u32 && g.w >= 640u32 {
+        true -> 2u32,
+        false -> 1u32
+    };
+    let ty: u32 = (g.hdr -| sc *| 8u32) / 2u32;
+    |cs|::fill_rect_rgba(rgba, g.stride, g.w, g.h, 10u32, ty, 4u32, sc *| 7u32, |cs|::COL_ACCENT);
+
+    mutable lb: [u8; 128];
+    mutable lp: u64 = |cs|::put_bytes(@mutable lb[..], 0u64, title);
+    match subtitle.length > 0u64 {
+        true -> {
+            lp = |cs|::put_bytes(@mutable lb[..], lp, " | ");
+            lp = |cs|::put_bytes(@mutable lb[..], lp, subtitle);
+        },
+        false -> {}
+    };
+    let lp_s: u64 = |cs|::min_u64(lp, lb.length);
+    |cs|::draw_text_rgba(rgba, g.stride, g.w, g.h, 22u32, ty, sc, @lb[..lp_s], |cs|::COL_TEXT_HI);
+
+    mutable db: [u8; 64];
+    mutable dp: u64 = |cs|::put_bytes(@mutable db[..], 0u64, "W=");
+    dp = put_mm1_f64(@mutable db[..], dp, bw);
+    dp = |cs|::put_bytes(@mutable db[..], dp, " X D=");
+    dp = put_mm1_f64(@mutable db[..], dp, bd);
+    dp = |cs|::put_bytes(@mutable db[..], dp, " X H=");
+    dp = put_mm1_f64(@mutable db[..], dp, bh);
+    let dp_s: u64 = |cs|::min_u64(|cs|::put_bytes(@mutable db[..], dp, " MM"), db.length);
+
+    let dim_w: u32 = (dp_s as u32) *| (sc *| 6u32);
+    let rx: u32 = match g.w > dim_w +| 16u32 {
+        true -> g.w -| dim_w -| 16u32,
+        false -> 22u32
+    };
+    match rx > 22u32 +| (lp_s as u32) *| (sc *| 6u32) {
+        true -> |cs|::draw_text_rgba(rgba, g.stride, g.w, g.h, rx, ty, sc, @db[..dp_s], |cs|::COL_TEXT_DIM),
+        false -> {}
+    };
+}
+
+// Parameterized 8-panel `MeshScene` studio contact sheet PNG emitter (zero heap).
+public machine write_mesh_scene_contact_sheet_png_sized(
+    scene: @|ms|::MeshScene,
+    verts: @[|mp|::MeshVertex],
+    opaque_idx: @[u32],
+    xray_idx: @[u32],
+    trans_idx: @[u32],
+    part_mats: @[|mp|::PartMatrix],
+    part_mats_exploded: @[|mp|::PartMatrix],
+    pcb_tex: @[u8],
+    pcb_w: u32,
+    pcb_h: u32,
+    screen_bgr555: @[u16],
+    screen_w: u32,
+    screen_h: u32,
+    title: @[u8],
+    subtitle: @[u8],
+    bbox_w_mm: f64,
+    bbox_d_mm: f64,
+    bbox_h_mm: f64,
+    cam_target_y: f64,
+    cam_dist: f64,
+    sheet_w: u32,
+    sheet_h: u32,
+    header_h: u32,
+    rgba_scratch: @mutable [u8],
+    png_out: @mutable [u8]
+) -> u64
+    reaches none
+{
+    let g: SheetGeom = SheetGeom {
+        w: sheet_w,
+        h: sheet_h,
+        hdr: header_h,
+        stride: (sheet_w as u64) *| 4u64,
+        pcb_w: pcb_w,
+        pcb_h: pcb_h,
+        tgt_y: cam_target_y,
+        dist: cam_dist
+    };
+    let need_rgba: u64 = g.stride *| (sheet_h as u64);
+    let need_png: u64 = |png|::required_bytes(sheet_w, sheet_h);
+    let sr: |cs|::PanelRect = |cs|::panel_rect(sheet_w, sheet_h, header_h, 0u32);
+    let panel_px: u64 = (sr.vw as u64) *| (sr.vh as u64);
+    let ok_dims: bool8 = sheet_w >= 64u32 && sheet_h > header_h +| 32u32 && panel_px > 0u64 && panel_px <= MAX_PANEL_PIXELS && need_png > 0u64
+        && rgba_scratch.length >= need_rgba && png_out.length >= need_png;
+    let written: u64 = match !ok_dims {
+        true -> 0u64,
+        false -> {
+            |cs|::fill_rect_rgba(rgba_scratch, g.stride, g.w, g.h, 0u32, 0u32, g.w, g.h, |cs|::COL_BG);
+            draw_mesh_header(rgba_scratch, g, title, subtitle, bbox_w_mm, bbox_d_mm, bbox_h_mm);
+            mutable ws: |ms|::MeshScene;
+            clone_mesh_scene(scene, @mutable ws);
+            let has_scr: bool8 = screen_w > 0u32 && screen_h > 0u32;
+            ws.screen_w = match has_scr {
+                true -> screen_w,
+                false -> ws.screen_w
+            };
+            ws.screen_h = match has_scr {
+                true -> screen_h,
+                false -> ws.screen_h
+            };
+            ws.has_pcb_texture = ws.has_pcb_texture || (pcb_w > 0u32 && pcb_h > 0u32 && pcb_tex.length >= (pcb_w as u64) *| (pcb_h as u64) *| 4u64);
+            let n_base: u64 = |cs|::min_u64(part_mats.length, 128u64);
+            match n_base > 0u64 {
+                true -> {
+                    _ = |slice|::copy_range::<|mp|::PartMatrix>(part_mats, @mutable ws.part_mats[..], 0u64, 0u64, n_base);
+                },
+                false -> {}
+            };
+            mutable panel_rgba: [u8; 378880];
+            mutable panel_depth: [f32; 94720];
+            let ok: bool8 = render_loop(
+                @mutable ws,
+                verts,
+                opaque_idx,
+                xray_idx,
+                trans_idx,
+                part_mats_exploded,
+                pcb_tex,
+                screen_bgr555,
+                g,
+                rgba_scratch,
+                @mutable panel_rgba[..],
+                @mutable panel_depth[..],
+                0u32
+            );
+            match ok {
+                true -> |png|::encode_rgba(@rgba_scratch[..need_rgba], sheet_w, sheet_h, png_out),
+                false -> 0u64
+            }
+        }
+    };
+    written
+
+    machine render_loop(
+        ws: @mutable |ms|::MeshScene,
+        vs: @[|mp|::MeshVertex],
+        op_i: @[u32],
+        xr_i: @[u32],
+        tr_i: @[u32],
+        exp_mats: @[|mp|::PartMatrix],
+        pcb_rgba: @[u8],
+        scr: @[u16],
+        g: SheetGeom,
+        dst: @mutable [u8],
+        p_rgba: @mutable [u8],
+        p_depth: @mutable [f32],
+        idx: u32
+    ) -> bool8
+        terminates by 8u32 -| idx
+        reaches none
+    {
+        let active: bool8 = idx < 8u32;
+        let ok_step: bool8 = match !active {
+            true -> true,
+            false -> {
+                match idx == 7u32 {
+                    true -> {
+                        let n_exp: u64 = |cs|::min_u64(exp_mats.length, 128u64);
+                        match n_exp > 0u64 {
+                            true -> {
+                                _ = |slice|::copy_range::<|mp|::PartMatrix>(exp_mats, @mutable ws.part_mats[..], 0u64, 0u64, n_exp);
+                            },
+                            false -> |kin|::solve_kinematics(@ws.joints[..], |floats|::F32::from_f64(1.0), @mutable ws.part_mats[..])
+                        };
+                    },
+                    false -> {}
+                };
+                let r: |cs|::PanelRect = |cs|::panel_rect(g.w, g.h, g.hdr, idx);
+                let pose: |camera|::Pose = mesh_view_pose(idx, ws.bounds, g, r.vw, r.vh);
+                let ok_r: bool8 = |mren|::render_mesh_rgba_with_pcb(
+                    ws,
+                    vs,
+                    op_i,
+                    xr_i,
+                    tr_i,
+                    pose,
+                    scr,
+                    pcb_rgba,
+                    g.pcb_w,
+                    g.pcb_h,
+                    p_rgba,
+                    p_depth,
+                    r.vw,
+                    r.vh
+                );
+                match ok_r {
+                    true -> blit_panel_rgba(p_rgba, dst, g.stride, r),
+                    false -> {}
+                };
+                |cs|::render_panel_chrome(dst, g.stride, g.w, g.h, r, idx);
+                ok_r
+            }
+        };
+        transition {
+            !active -> true,
+            !ok_step -> false,
+            _ -> render_loop(ws, vs, op_i, xr_i, tr_i, exp_mats, pcb_rgba, scr, g, dst, p_rgba, p_depth, idx + 1u32)
+        }
+    }
+}
+
+// Standard 1280x680 (40 px header + 4x2 panels) `MeshScene` studio contact sheet PNG emitter.
+public machine write_mesh_scene_contact_sheet_png(
+    scene: @|ms|::MeshScene,
+    verts: @[|mp|::MeshVertex],
+    opaque_idx: @[u32],
+    xray_idx: @[u32],
+    trans_idx: @[u32],
+    part_mats: @[|mp|::PartMatrix],
+    part_mats_exploded: @[|mp|::PartMatrix],
+    pcb_tex: @[u8],
+    pcb_w: u32,
+    pcb_h: u32,
+    screen_bgr555: @[u16],
+    screen_w: u32,
+    screen_h: u32,
+    title: @[u8],
+    subtitle: @[u8],
+    bbox_w_mm: f64,
+    bbox_d_mm: f64,
+    bbox_h_mm: f64,
+    cam_target_y: f64,
+    cam_dist: f64,
+    rgba_scratch: @mutable [u8],
+    png_out: @mutable [u8]
+) -> u64
+    reaches none
+{
+    write_mesh_scene_contact_sheet_png_sized(
+        scene,
+        verts,
+        opaque_idx,
+        xray_idx,
+        trans_idx,
+        part_mats,
+        part_mats_exploded,
+        pcb_tex,
+        pcb_w,
+        pcb_h,
+        screen_bgr555,
+        screen_w,
+        screen_h,
+        title,
+        subtitle,
+        bbox_w_mm,
+        bbox_d_mm,
+        bbox_h_mm,
+        cam_target_y,
+        cam_dist,
+        |cs|::SHEET_W,
+        |cs|::SHEET_H,
+        |cs|::SHEET_HEADER_H,
+        rgba_scratch,
+        png_out
+    )
+}
