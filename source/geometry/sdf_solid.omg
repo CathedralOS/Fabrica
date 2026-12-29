@@ -2,17 +2,18 @@
 // Solid Engine & Watertight Surface Nets Isosurface Extractor.
 //
 // Combines exact Euclidean primitives (`sd_rounded_box`, `sd_cylinder_z`,
-// `sd_cylinder_y`, `sd_capsule`, `sd_sphere`) with polynomial C2 smooth CSG
-// (`smooth_union`, `smooth_subtract`, `smooth_intersect`), Newton surface
-// projection onto `f(p) = 0`, exact analytical SDF gradient normals, and
-// 2-slice streaming Surface Nets (<= 40 KB stack, zero heap, watertight
-// closed 2-manifold by construction).
+// `sd_cylinder_y`, `sd_capsule`, `sd_tapered_capsule`, `sd_sphere`,
+// `sd_ellipsoid`, `sd_octagonal_prism_y`, `sd_stadium_y`) with polynomial C2
+// smooth CSG (`smooth_union`, `smooth_subtract`, `smooth_intersect`) and crisp
+// beveled cuts (`op_chamfer_subtract`), Newton surface projection onto
+// `f(p) = 0`, exact analytical SDF gradient normals, and 2-slice streaming
+// Surface Nets (<= 40 KB stack, zero heap, watertight closed 2-manifold).
 use {omega}/language/core/math/math.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
 use loft.omg;
 use loft_core.omg as core;
 
-public const MAX_SDF_NODES: u32 = 32u32;
+public const MAX_SDF_NODES: u32 = 48u32;
 public const MAX_GRID_XY: u32 = 40u32;
 public const MAX_GRID_Z: u32 = 128u32;
 
@@ -21,6 +22,10 @@ public const SDF_CYL_Z: u32 = 1u32;
 public const SDF_CYL_Y: u32 = 2u32;
 public const SDF_SPHERE: u32 = 3u32;
 public const SDF_CAPSULE: u32 = 4u32;
+public const SDF_ELLIPSOID: u32 = 5u32;
+public const SDF_TAPERED_CAPSULE: u32 = 6u32;
+public const SDF_OCTAGON_Y: u32 = 7u32;
+public const SDF_STADIUM_Y: u32 = 8u32;
 
 public const OP_UNION: u32 = 0u32;
 public const OP_SUBTRACT: u32 = 1u32;
@@ -28,8 +33,13 @@ public const OP_INTERSECT: u32 = 2u32;
 public const OP_SMOOTH_UNION: u32 = 3u32;
 public const OP_SMOOTH_SUBTRACT: u32 = 4u32;
 public const OP_SMOOTH_INTERSECT: u32 = 5u32;
+public const OP_CHAMFER_SUBTRACT: u32 = 6u32;
 
 const MM_TO_CM: f64 = 0.1;
+const INV_SQRT2: f64 = 0.70710678118654752;
+const OCT_TAN: f64 = 0.41421356237309505;
+const OCT_SIN: f64 = 0.38268343236508977;
+const OCT_COS: f64 = 0.92387953251128674;
 
 public data SdfNode [copy] {
     prim: u32;
@@ -42,12 +52,13 @@ public data SdfNode [copy] {
     p4: f64;
     p5: f64;
     p6: f64;
+    p7: f64;
 }
 
 public data SdfProgram [copy] {
     count: u32;
     overflow: bool8;
-    nodes: [SdfNode; 32];
+    nodes: [SdfNode; 48];
 }
 
 data GridSpec [copy] {
@@ -186,6 +197,161 @@ public machine sd_capsule(
     |math|::sqrt_f64(dx * dx + dy * dy + dz * dz) - r
 }
 
+machine sign_f64(
+    v: f64
+) -> f64 {
+    transition {
+        v > 0.0 -> 1.0,
+        v < 0.0 -> -1.0,
+        _ -> 0.0
+    }
+}
+
+// Exact Euclidean tapered capsule / round cone between A (radius r1) and B (radius r2).
+public machine sd_tapered_capsule(
+    px: f64,
+    py: f64,
+    pz: f64,
+    ax: f64,
+    ay: f64,
+    az: f64,
+    bx: f64,
+    by: f64,
+    bz: f64,
+    r1: f64,
+    r2: f64
+) -> f64 {
+    let bax: f64 = bx - ax;
+    let bay: f64 = by -ay;
+    let baz: f64 = bz - az;
+    let l2: f64 = bax * bax + bay * bay + baz * baz;
+    let rr: f64 = r1 - r2;
+    let a2: f64 = l2 - rr * rr;
+    let res: f64 = match l2 <= 0.000000000001 || a2 <= 0.000000000001 {
+        true -> |math|::min_f64(sd_sphere(px, py, pz, ax, ay, az, r1), sd_sphere(px, py, pz, bx, by, bz, r2)),
+        false -> {
+            let il2: f64 = 1.0 / l2;
+            let pax: f64 = px - ax;
+            let pay: f64 = py - ay;
+            let paz: f64 = pz - az;
+            let y: f64 = pax * bax + pay * bay + paz * baz;
+            let z: f64 = y - l2;
+            let xx: f64 = pax * l2 - bax * y;
+            let xy: f64 = pay * l2 - bay * y;
+            let xz: f64 = paz * l2 - baz * y;
+            let x2: f64 = xx * xx + xy * xy + xz * xz;
+            let y2: f64 = y * y * l2;
+            let z2: f64 = z * z * l2;
+            let k: f64 = sign_f64(rr) * rr * rr * x2;
+            match {
+                sign_f64(z) * a2 * z2 > k -> |math|::sqrt_f64(x2 + z2) * il2 - r2,
+                sign_f64(y) * a2 * y2 < k -> |math|::sqrt_f64(x2 + y2) * il2 - r1,
+                _ -> (|math|::sqrt_f64(x2 * a2 * il2) + y * rr) * il2 - r1
+            }
+        }
+    };
+    res
+}
+
+// Smooth unit-surface-gradient ellipsoid centered at (cx, cy, cz) with radii (rx, ry, rz).
+public machine sd_ellipsoid(
+    px: f64,
+    py: f64,
+    pz: f64,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    rx: f64,
+    ry: f64,
+    rz: f64
+) -> f64 {
+    let arx: f64 = |math|::max_f64(rx, 0.0001);
+    let ary: f64 = |math|::max_f64(ry, 0.0001);
+    let arz: f64 = |math|::max_f64(rz, 0.0001);
+    let qx: f64 = (px - cx) / arx;
+    let qy: f64 = (py - cy) / ary;
+    let qz: f64 = (pz - cz) / arz;
+    let k0: f64 = |math|::sqrt_f64(qx * qx + qy * qy + qz * qz);
+    let ux: f64 = qx / arx;
+    let uy: f64 = qy / ary;
+    let uz: f64 = qz / arz;
+    let k1: f64 = |math|::sqrt_f64(ux * ux + uy * uy + uz * uz);
+    let res: f64 = match k0 < 0.000000000001 || k1 < 0.000000000001 {
+        true -> 0.0 - |math|::min_f64(arx, |math|::min_f64(ary, arz)),
+        false -> k0 * (k0 - 1.0) / k1
+    };
+    res
+}
+
+// Exact Euclidean rounded regular octagonal prism extruded along Y (apothem in XZ).
+public machine sd_octagonal_prism_y(
+    px: f64,
+    py: f64,
+    pz: f64,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    apothem_mm: f64,
+    half_h_mm: f64,
+    edge_r: f64
+) -> f64 {
+    let cr: f64 = |core|::clamp_range(edge_r, 0.0, |math|::max_f64(|math|::min_f64(apothem_mm, half_h_mm), 0.0));
+    let r: f64 = |math|::max_f64(apothem_mm - cr, 0.0);
+    let ax: f64 = |core|::abs_f64(px - cx);
+    let az: f64 = |core|::abs_f64(pz - cz);
+    let u0: f64 = |math|::max_f64(ax, az);
+    let v0: f64 = |math|::min_f64(ax, az);
+    let s: f64 = |math|::max_f64(v0 * OCT_COS - u0 * OCT_SIN, 0.0);
+    let dx: f64 = u0 + 2.0 * s * OCT_SIN - r;
+    let dy: f64 = |math|::max_f64(v0 - 2.0 * s * OCT_COS - r * OCT_TAN, 0.0);
+    let d2d: f64 = match dx < 0.0 {
+        true -> dx,
+        false -> |math|::sqrt_f64(dx * dx + dy * dy)
+    };
+    let d_ax: f64 = |core|::abs_f64(py - cy) - |math|::max_f64(half_h_mm - cr, 0.0);
+    let ox: f64 = |math|::max_f64(d2d, 0.0);
+    let oy: f64 = |math|::max_f64(d_ax, 0.0);
+    |math|::sqrt_f64(ox * ox + oy * oy) + |math|::min_f64(|math|::max_f64(d2d, d_ax), 0.0) - cr
+}
+
+// Exact Euclidean rounded stadium / pill prism along X, extruded along Y.
+public machine sd_stadium_y(
+    px: f64,
+    py: f64,
+    pz: f64,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    half_len_x: f64,
+    radius_z: f64,
+    half_h_y: f64,
+    edge_r: f64
+) -> f64 {
+    let cr: f64 = |core|::clamp_range(edge_r, 0.0, |math|::max_f64(|math|::min_f64(radius_z, half_h_y), 0.0));
+    let qx: f64 = |math|::max_f64(|core|::abs_f64(px - cx) - |math|::max_f64(half_len_x, 0.0), 0.0);
+    let qz: f64 = pz - cz;
+    let d2d: f64 = |math|::sqrt_f64(qx * qx + qz * qz) - |math|::max_f64(radius_z - cr, 0.0);
+    let d_ax: f64 = |core|::abs_f64(py - cy) - |math|::max_f64(half_h_y - cr, 0.0);
+    let ox: f64 = |math|::max_f64(d2d, 0.0);
+    let oy: f64 = |math|::max_f64(d_ax, 0.0);
+    |math|::sqrt_f64(ox * ox + oy * oy) + |math|::min_f64(|math|::max_f64(d2d, d_ax), 0.0) - cr
+}
+
+// Crisp 45-degree injection-molded beveled cavity subtraction.
+public machine op_chamfer_subtract(
+    d_base: f64,
+    d_cut: f64,
+    chamfer_mm: f64
+) -> f64 {
+    let neg: f64 = 0.0 - d_cut;
+    let sharp: f64 = |math|::max_f64(d_base, neg);
+    let res: f64 = match chamfer_mm <= 0.000001 {
+        true -> sharp,
+        false -> |math|::max_f64(sharp, (d_base + neg + chamfer_mm) * INV_SQRT2)
+    };
+    res
+}
+
 // Cubic polynomial C2 smooth minimum (continuous value, gradient, and curvature).
 public machine smin_poly(
     a: f64,
@@ -273,7 +439,7 @@ public machine add_sdf_box(
     hz: f64,
     r: f64
 ) -> bool8 {
-    push_sdf_node(prog, SdfNode { prim: SDF_BOX, op: op, k_mm: k_mm, p0: cx, p1: cy, p2: cz, p3: hx, p4: hy, p5: hz, p6: r })
+    push_sdf_node(prog, SdfNode { prim: SDF_BOX, op: op, k_mm: k_mm, p0: cx, p1: cy, p2: cz, p3: hx, p4: hy, p5: hz, p6: r, p7: 0.0 })
 }
 
 public machine add_sdf_cyl_z(
@@ -286,7 +452,7 @@ public machine add_sdf_cyl_z(
     radius: f64,
     half_h: f64
 ) -> bool8 {
-    push_sdf_node(prog, SdfNode { prim: SDF_CYL_Z, op: op, k_mm: k_mm, p0: cx, p1: cy, p2: cz, p3: radius, p4: half_h, p5: 0.0, p6: 0.0 })
+    push_sdf_node(prog, SdfNode { prim: SDF_CYL_Z, op: op, k_mm: k_mm, p0: cx, p1: cy, p2: cz, p3: radius, p4: half_h, p5: 0.0, p6: 0.0, p7: 0.0 })
 }
 
 public machine add_sdf_cyl_y(
@@ -299,7 +465,7 @@ public machine add_sdf_cyl_y(
     radius: f64,
     half_h: f64
 ) -> bool8 {
-    push_sdf_node(prog, SdfNode { prim: SDF_CYL_Y, op: op, k_mm: k_mm, p0: cx, p1: cy, p2: cz, p3: radius, p4: half_h, p5: 0.0, p6: 0.0 })
+    push_sdf_node(prog, SdfNode { prim: SDF_CYL_Y, op: op, k_mm: k_mm, p0: cx, p1: cy, p2: cz, p3: radius, p4: half_h, p5: 0.0, p6: 0.0, p7: 0.0 })
 }
 
 public machine add_sdf_sphere(
@@ -311,7 +477,7 @@ public machine add_sdf_sphere(
     cz: f64,
     radius: f64
 ) -> bool8 {
-    push_sdf_node(prog, SdfNode { prim: SDF_SPHERE, op: op, k_mm: k_mm, p0: cx, p1: cy, p2: cz, p3: radius, p4: 0.0, p5: 0.0, p6: 0.0 })
+    push_sdf_node(prog, SdfNode { prim: SDF_SPHERE, op: op, k_mm: k_mm, p0: cx, p1: cy, p2: cz, p3: radius, p4: 0.0, p5: 0.0, p6: 0.0, p7: 0.0 })
 }
 
 public machine add_sdf_capsule(
@@ -326,7 +492,96 @@ public machine add_sdf_capsule(
     bz: f64,
     radius: f64
 ) -> bool8 {
-    push_sdf_node(prog, SdfNode { prim: SDF_CAPSULE, op: op, k_mm: k_mm, p0: ax, p1: ay, p2: az, p3: bx, p4: by, p5: bz, p6: radius })
+    push_sdf_node(prog, SdfNode { prim: SDF_CAPSULE, op: op, k_mm: k_mm, p0: ax, p1: ay, p2: az, p3: bx, p4: by, p5: bz, p6: radius, p7: 0.0 })
+}
+
+public machine add_sdf_ellipsoid(
+    prog: @mutable SdfProgram,
+    op: u32,
+    k_mm: f64,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    rx: f64,
+    ry: f64,
+    rz: f64
+) -> bool8 {
+    push_sdf_node(prog, SdfNode { prim: SDF_ELLIPSOID, op: op, k_mm: k_mm, p0: cx, p1: cy, p2: cz, p3: rx, p4: ry, p5: rz, p6: 0.0, p7: 0.0 })
+}
+
+public machine add_sdf_tapered_capsule(
+    prog: @mutable SdfProgram,
+    op: u32,
+    k_mm: f64,
+    ax: f64,
+    ay: f64,
+    az: f64,
+    bx: f64,
+    by: f64,
+    bz: f64,
+    r1: f64,
+    r2: f64
+) -> bool8 {
+    push_sdf_node(prog, SdfNode { prim: SDF_TAPERED_CAPSULE, op: op, k_mm: k_mm, p0: ax, p1: ay, p2: az, p3: bx, p4: by, p5: bz, p6: r1, p7: r2 })
+}
+
+public machine add_sdf_octagon_y(
+    prog: @mutable SdfProgram,
+    op: u32,
+    k_mm: f64,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    apothem_mm: f64,
+    half_h_mm: f64,
+    edge_r: f64
+) -> bool8 {
+    push_sdf_node(
+        prog,
+        SdfNode {
+            prim: SDF_OCTAGON_Y,
+            op: op,
+            k_mm: k_mm,
+            p0: cx,
+            p1: cy,
+            p2: cz,
+            p3: apothem_mm,
+            p4: half_h_mm,
+            p5: edge_r,
+            p6: 0.0,
+            p7: 0.0
+        }
+    )
+}
+
+public machine add_sdf_stadium_y(
+    prog: @mutable SdfProgram,
+    op: u32,
+    k_mm: f64,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    half_len_x: f64,
+    radius_z: f64,
+    half_h_y: f64,
+    edge_r: f64
+) -> bool8 {
+    push_sdf_node(
+        prog,
+        SdfNode {
+            prim: SDF_STADIUM_Y,
+            op: op,
+            k_mm: k_mm,
+            p0: cx,
+            p1: cy,
+            p2: cz,
+            p3: half_len_x,
+            p4: radius_z,
+            p5: half_h_y,
+            p6: edge_r,
+            p7: 0.0
+        }
+    )
 }
 
 machine eval_prim(
@@ -340,7 +595,11 @@ machine eval_prim(
         1u32 -> sd_cylinder_z(x, y, z, n.p0, n.p1, n.p2, n.p3, n.p4),
         2u32 -> sd_cylinder_y(x, y, z, n.p0, n.p1, n.p2, n.p3, n.p4),
         3u32 -> sd_sphere(x, y, z, n.p0, n.p1, n.p2, n.p3),
-        _ -> sd_capsule(x, y, z, n.p0, n.p1, n.p2, n.p3, n.p4, n.p5, n.p6)
+        4u32 -> sd_capsule(x, y, z, n.p0, n.p1, n.p2, n.p3, n.p4, n.p5, n.p6),
+        5u32 -> sd_ellipsoid(x, y, z, n.p0, n.p1, n.p2, n.p3, n.p4, n.p5),
+        6u32 -> sd_tapered_capsule(x, y, z, n.p0, n.p1, n.p2, n.p3, n.p4, n.p5, n.p6, n.p7),
+        7u32 -> sd_octagonal_prism_y(x, y, z, n.p0, n.p1, n.p2, n.p3, n.p4, n.p5),
+        _ -> sd_stadium_y(x, y, z, n.p0, n.p1, n.p2, n.p3, n.p4, n.p5, n.p6)
     }
 }
 
@@ -356,7 +615,8 @@ machine combine_op(
         2u32 -> |math|::max_f64(acc, d),
         3u32 -> smooth_union(acc, d, k),
         4u32 -> smooth_subtract(acc, d, k),
-        _ -> smooth_intersect(acc, d, k)
+        5u32 -> smooth_intersect(acc, d, k),
+        _ -> op_chamfer_subtract(acc, d, k)
     }
 }
 
@@ -367,7 +627,7 @@ public machine eval_sdf(
     z: f64
 ) -> f64 {
     let cnt: u64 = match prog.count > MAX_SDF_NODES {
-        true -> 32u64,
+        true -> 48u64,
         false -> prog.count as u64
     };
     let res: f64 = match cnt == 0u64 {
@@ -388,7 +648,7 @@ public machine eval_sdf(
         i: u64,
         acc: f64
     ) -> f64
-        requires cnt <= 32u64 && i <= cnt
+        requires cnt <= 48u64 && i <= cnt
         terminates by cnt - i
     {
         let next: f64 = match i < cnt {
@@ -403,6 +663,15 @@ public machine eval_sdf(
             false -> step(prog, cnt, x, y, z, i + 1u64, next)
         }
     }
+}
+
+public machine eval_sdf_program(
+    prog: @SdfProgram,
+    x: f64,
+    y: f64,
+    z: f64
+) -> f64 {
+    eval_sdf(prog, x, y, z)
 }
 
 machine eval_sdf_grad(
@@ -779,34 +1048,17 @@ public machine extract_sdf_to_loft(
         terminates by gs.ze_cnt - k
     {
         let w: u64 = gs.nx - 1u64;
-        match k < gs.ze_cnt {
-            true -> {
-                let ix: u64 = (k % w) +| 1u64;
-                let iy: u64 = (k / w) +| 1u64;
-                let p: u64 = iy *| gs.sx +| ix;
-                match p < sdf_lo.length && p < sdf_hi.length {
-                    true -> {
-                        let va: f64 = sdf_lo[p];
-                        let vb: f64 = sdf_hi[p];
-                        let ia: bool8 = va < 0.0;
-                        let ib: bool8 = vb < 0.0;
-                        match ia != ib {
-                            true -> {
-                                let c00: u64 = (iy -| 1u64) *| gs.nx +| (ix -| 1u64);
-                                let c10: u64 = c00 +| 1u64;
-                                let c01: u64 = iy *| gs.nx +| (ix -| 1u64);
-                                let c11: u64 = c01 +| 1u64;
-                                match c00 < vid_curr.length && c10 < vid_curr.length && c01 < vid_curr.length && c11 < vid_curr.length {
-                                    true -> push_sn_quad(vid_curr[c00], vid_curr[c10], vid_curr[c11], vid_curr[c01], !ia, indices, cur),
-                                    false -> {}
-                                };
-                            },
-                            false -> {}
-                        };
-                    },
-                    false -> {}
-                };
-            },
+        let ix: u64 = (k % w) +| 1u64;
+        let iy: u64 = (k / w) +| 1u64;
+        let p: u64 = iy *| gs.sx +| ix;
+        let c00: u64 = (iy -| 1u64) *| gs.nx +| (ix -| 1u64);
+        let c10: u64 = c00 +| 1u64;
+        let c01: u64 = iy *| gs.nx +| (ix -| 1u64);
+        let c11: u64 = c01 +| 1u64;
+        let ok: bool8 = k < gs.ze_cnt && p < sdf_lo.length && p < sdf_hi.length && c00 < vid_curr.length && c10 < vid_curr.length && c01 < vid_curr.length
+            && c11 < vid_curr.length;
+        match ok && (sdf_lo[p] < 0.0) != (sdf_hi[p] < 0.0) {
+            true -> push_sn_quad(vid_curr[c00], vid_curr[c10], vid_curr[c11], vid_curr[c01], !(sdf_lo[p] < 0.0), indices, cur),
             false -> {}
         };
         transition k == gs.ze_cnt {
@@ -827,63 +1079,24 @@ public machine extract_sdf_to_loft(
         requires gs.nx >= 4u64 && gs.nx <= 40u64 && gs.ny >= 4u64 && gs.ny <= 40u64 && gs.sx == gs.nx + 1u64 && c <= gs.cell_cnt
         terminates by gs.cell_cnt - c
     {
-        match c < gs.cell_cnt {
-            true -> {
-                let ix: u64 = c % gs.nx;
-                let iy: u64 = c / gs.nx;
-                // Type 2: X-edge (ix, iy, iz) -> (ix+1, iy, iz) for iy >= 1.
-                match iy >= 1u64 {
-                    true -> {
-                        let pa: u64 = iy *| gs.sx +| ix;
-                        let pb: u64 = pa +| 1u64;
-                        match pa < sdf_lo.length && pb < sdf_lo.length {
-                            true -> {
-                                let ia: bool8 = sdf_lo[pa] < 0.0;
-                                let ib: bool8 = sdf_lo[pb] < 0.0;
-                                match ia != ib {
-                                    true -> {
-                                        let c_dn: u64 = (iy -| 1u64) *| gs.nx +| ix;
-                                        let c_up: u64 = iy *| gs.nx +| ix;
-                                        match c_dn < vid_prev.length && c_up < vid_prev.length && c_dn < vid_curr.length && c_up < vid_curr.length {
-                                            true -> push_sn_quad(vid_prev[c_dn], vid_prev[c_up], vid_curr[c_up], vid_curr[c_dn], !ia, indices, cur),
-                                            false -> {}
-                                        };
-                                    },
-                                    false -> {}
-                                };
-                            },
-                            false -> {}
-                        };
-                    },
-                    false -> {}
-                };
-                // Type 3: Y-edge (ix, iy, iz) -> (ix, iy+1, iz) for ix >= 1.
-                match ix >= 1u64 {
-                    true -> {
-                        let pa: u64 = iy *| gs.sx +| ix;
-                        let pb: u64 = pa +| gs.sx;
-                        match pa < sdf_lo.length && pb < sdf_lo.length {
-                            true -> {
-                                let ia: bool8 = sdf_lo[pa] < 0.0;
-                                let ib: bool8 = sdf_lo[pb] < 0.0;
-                                match ia != ib {
-                                    true -> {
-                                        let c_lt: u64 = iy *| gs.nx +| (ix -| 1u64);
-                                        let c_rt: u64 = iy *| gs.nx +| ix;
-                                        match c_lt < vid_prev.length && c_rt < vid_prev.length && c_lt < vid_curr.length && c_rt < vid_curr.length {
-                                            true -> push_sn_quad(vid_prev[c_lt], vid_curr[c_lt], vid_curr[c_rt], vid_prev[c_rt], !ia, indices, cur),
-                                            false -> {}
-                                        };
-                                    },
-                                    false -> {}
-                                };
-                            },
-                            false -> {}
-                        };
-                    },
-                    false -> {}
-                };
-            },
+        let ix: u64 = c % gs.nx;
+        let iy: u64 = c / gs.nx;
+        let pa: u64 = iy *| gs.sx +| ix;
+        let pb_x: u64 = pa +| 1u64;
+        let c_dn: u64 = (iy -| 1u64) *| gs.nx +| ix;
+        let c_up: u64 = iy *| gs.nx +| ix;
+        let ok_x: bool8 = c < gs.cell_cnt && iy >= 1u64 && pa < sdf_lo.length && pb_x < sdf_lo.length && c_dn < vid_prev.length && c_up < vid_prev.length
+            && c_dn < vid_curr.length && c_up < vid_curr.length;
+        match ok_x && (sdf_lo[pa] < 0.0) != (sdf_lo[pb_x] < 0.0) {
+            true -> push_sn_quad(vid_prev[c_dn], vid_prev[c_up], vid_curr[c_up], vid_curr[c_dn], !(sdf_lo[pa] < 0.0), indices, cur),
+            false -> {}
+        };
+        let pb_y: u64 = pa +| gs.sx;
+        let c_lt: u64 = iy *| gs.nx +| (ix -| 1u64);
+        let ok_y: bool8 = c < gs.cell_cnt && ix >= 1u64 && pa < sdf_lo.length && pb_y < sdf_lo.length && c_lt < vid_prev.length && c_up < vid_prev.length
+            && c_lt < vid_curr.length && c_up < vid_curr.length;
+        match ok_y && (sdf_lo[pa] < 0.0) != (sdf_lo[pb_y] < 0.0) {
+            true -> push_sn_quad(vid_prev[c_lt], vid_curr[c_lt], vid_curr[c_up], vid_prev[c_up], !(sdf_lo[pa] < 0.0), indices, cur),
             false -> {}
         };
         transition c == gs.cell_cnt {
