@@ -437,8 +437,15 @@ Consumers building real physical hardware twins (`CathedralOS/Nostalgia` 12-cons
   ```
 - **Scan-Driven Contour Clamshells (`source/geometry/contour_shell.omg`)**: `emit_contour_loft_solid`, `emit_contour_clamshell_half`, `emit_tapered_recessed_bezel`, and `emit_carved_molded_louvers` construct smooth watertight shells directly from extracted contour loops. When authoring custom CW-perimeter lofts rising along `+Z`, ALWAYS compute outward normals as **`tv × tu`** so WebGPU/WebGL2 Fresnel rim lighting renders solid opaque ABS plastic (never inverted/frosted).
 - **Self-Colored Molded Relief & Shared Studio CRT (`source/rendering/`)**:
-  - `decal_mesh.omg`: `emit_molded_etch_text_3d`, `emit_molded_oval_badge_3d`, and `emit_molded_button_glyph_3d` emit true 45°-beveled self-colored injection-molded relief shaded consistently with satin ABS clearcoat and quadratic crevice AO across CPU (`mesh_render.omg`), Metal (`mesh_shader.omg`), WebGPU WGSL, and WebGL2 GLSL (`wasm.html.in`).
+  - `decal_mesh.omg`: `emit_molded_etch_text_3d`, `emit_molded_oval_badge_3d`, and `emit_molded_button_glyph_3d` emit true 45°-beveled self-colored injection-molded relief shaded consistently with calibrated multi-material PBR (`MAT_MATTE_TEXTURED_ABS`, `MAT_SATIN_ABS`, `MAT_SEMI_GLOSS_TRIM`, `MAT_METALLIC_PAINT`, `META_DECAL_BIT`) and quadratic crevice AO across CPU (`mesh_render.omg`), Metal (`mesh_shader.omg`), and the single canonical WebGPU/WebGL2 host bridge (`source/distribution/desktop/scene3d_mesh_gpu.js`).
   - `studio_crt.omg`: `emit_studio_pvm_crt_cm` and `emit_studio_bench_cm` provide a unified grounded `STUDIO PVM-14` broadcast CRT + matte bench for home console workbenches.
+
+### Recipe 13: Analytic CAD + Offline Scan Oracle, Open Vents, PBD Cables & Gates 13–14 (`< 400 ms` Wasm Boot)
+
+- **Offline Scan Oracle Rule**: Never bundle raw or QEM-decimated `.fmesh` laser scans into runtime Wasm/HTML workbenches and never run O(N²) runtime triangle culling (`cull_coplanar_tris_range`). Extract exact 0.1 mm station measurements offline with `fabrica-headless ref-contours` / `ref-diff`, author lightweight Analytic CAD / Creased SubD, and enforce **`app.boot() < 400 ms`** in Node V8 Wasm.
+- **Open Through-Cut Vents (`source/geometry/precision_features.omg`)**: Use `emit_open_waffle_vent_grille_mm` inside real 4-box through-cut wall apertures (no solid backing slab, segmented cross-bars with 0 rib overlap) so cooling grilles open genuinely into interior fans and heatsinks.
+- **Quasistatic PBD Cable Harness (`source/geometry/cable_harness.omg` + `cable_emit.omg`)**: Solve desk-resting controller, A/V, breakaway, and power cords once at setup time (`solve_cable_pbd`, C1 inner-Hermite `sin²` bow, tapered socket gravity, Taubin smoothing, stretch-only inextensibility — zero accordion buckling, zero FPS runtime cost).
+- **Gates 13 & 14 (`source/design/zfight_lint.omg`, `scene_lint.omg`)**: Run `zfight_lint` (`zfights=0`, fixing every overlap at the CAD source) and `scene_lint` (`pinch_tris=0`, `clearance_violations=0`) across the entire assembled studio scene before shipping any workbench PR.
 
 ---
 
