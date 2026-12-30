@@ -140,6 +140,7 @@ struct MeshUniforms {
 @group(0) @binding(6) var shadow_tex: texture_depth_2d;
 @group(0) @binding(7) var backdrop_tex: texture_2d<f32>;
 @group(0) @binding(8) var backdrop_sampler: sampler;
+@group(0) @binding(9) var<storage, read> l2_rgba_words: array<u32>;
 
 struct FullOut {
   @builtin(position) pos: vec4<f32>,
@@ -250,6 +251,17 @@ fn vs_mesh(@builtin(vertex_index) vid: u32) -> MeshVOut {
 }
 
 fn sample_lcd_bgr555(uv: vec2<f32>) -> vec3<f32> {
+  let lw = u.reserved0.x;
+  let lh = u.reserved0.y;
+  if (lw > 0u && lh > 0u) {
+    let sx = min(u32(clamp(uv.x, 0.0, 0.9999) * f32(lw)), lw - 1u);
+    let sy = min(u32(clamp(uv.y, 0.0, 0.9999) * f32(lh)), lh - 1u);
+    let idx = sy * lw + sx;
+    if (idx < arrayLength(&l2_rgba_words)) {
+      let px = l2_rgba_words[idx];
+      return vec3<f32>(f32(px & 255u), f32((px >> 8u) & 255u), f32((px >> 16u) & 255u)) / 255.0;
+    }
+  }
   let sw = u.screen_dims.x;
   let sh = u.screen_dims.y;
   if (sw == 0u || sh == 0u) { return vec3<f32>(0.055, 0.072, 0.064); }
@@ -326,13 +338,15 @@ fn shade_surface(in: MeshVOut, is_front: bool, uv_fw: f32, is_opaque: bool) -> v
     var lcd = vec3<f32>(0.045, 0.060, 0.055);
     if (profile == DISPLAY_OLED) { lcd = vec3<f32>(0.01, 0.01, 0.012); }
     else if (profile == DISPLAY_DMG_OLIVE) { lcd = vec3<f32>(0.32, 0.40, 0.06); }
-    if (powered > 0.5 && (u.umeta.z & UFLAG_HAS_SCREEN) != 0u && u.screen_dims.x > 0u && u.screen_dims.y > 0u) {
+    let eff_sw = select(u.screen_dims.x, u.reserved0.x, u.reserved0.x > 0u && u.reserved0.y > 0u);
+    let eff_sh = select(u.screen_dims.y, u.reserved0.y, u.reserved0.x > 0u && u.reserved0.y > 0u);
+    if (powered > 0.5 && (u.umeta.z & UFLAG_HAS_SCREEN) != 0u && eff_sw > 0u && eff_sh > 0u) {
       let uv = clamp(in.uv, vec2<f32>(0.0), vec2<f32>(0.9999));
       let tex_rgb = sample_lcd_bgr555(uv);
-      let dims = vec2<f32>(f32(u.screen_dims.x), f32(u.screen_dims.y));
+      let dims = vec2<f32>(f32(eff_sw), f32(eff_sh));
       let grid = uv * dims;
       let cell = fract(grid);
-      let px_size = uv_fw * f32(max(u.screen_dims.x, u.screen_dims.y));
+      let px_size = uv_fw * f32(max(eff_sw, eff_sh));
       let zoom_fade = clamp((0.12 - px_size) * 14.0, 0.0, 1.0);
       let eff_sub = sub_str * zoom_fade;
       let row_mask = select(1.0, mix(1.0, 0.80, eff_sub), cell.y > 0.88);
@@ -615,7 +629,8 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
       { binding: 5, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
       { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
       { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-      { binding: 8, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } }
+      { binding: 8, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 9, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } }
     ]
   });
   const shadowLayout = device.createPipelineLayout({ bindGroupLayouts: [shadowBgl] });
@@ -671,6 +686,11 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
   let idxBuf = device.createBuffer({ size: idxCap, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
   let screenCap = 480 * 270 * 2;
   let screenBuf = device.createBuffer({ size: screenCap, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  const dummyL2Buf = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  let activeL2Buf = dummyL2Buf;
+  let activeL2W = 0, activeL2H = 0;
+  let l2BgDirty = false;
+  const uScratch = new Uint32Array(80);
   let pcbW = 1, pcbH = 1;
   let pcbTex = device.createTexture({ size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
   device.queue.writeTexture({ texture: pcbTex }, new Uint8Array([22, 94, 61, 255]), { bytesPerRow: 4, rowsPerImage: 1 }, { width: 1, height: 1 });
@@ -706,7 +726,8 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
         { binding: 5, resource: pcbSampler },
         { binding: 6, resource: shadowTex.createView() },
         { binding: 7, resource: backdropTex.createView() },
-        { binding: 8, resource: backdropSampler }
+        { binding: 8, resource: backdropSampler },
+        { binding: 9, resource: { buffer: activeL2Buf } }
       ]
     });
   }
@@ -721,6 +742,15 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
       const uPtr = Number(app.mesh_uniforms_ptr(state));
       const uView = new Uint32Array(mem, uPtr, 4);
       return uView[0] === 0x464d5348;
+    },
+    setScreenRgbaBuffer: function (buf, w, h) {
+      const nextBuf = (buf && w > 0 && h > 0) ? buf : dummyL2Buf;
+      if (nextBuf !== activeL2Buf) {
+        activeL2Buf = nextBuf;
+        l2BgDirty = true;
+      }
+      activeL2W = (buf && w > 0 && h > 0) ? (w >>> 0) : 0;
+      activeL2H = (buf && w > 0 && h > 0) ? (h >>> 0) : 0;
     },
     resize: function (w, h) {
       const nw = Math.max(1, w), nh = Math.max(1, h);
@@ -737,6 +767,7 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
       try { vertBuf.destroy(); } catch (_) {}
       try { idxBuf.destroy(); } catch (_) {}
       try { screenBuf.destroy(); } catch (_) {}
+      try { dummyL2Buf.destroy(); } catch (_) {}
       try { pcbTex.destroy(); } catch (_) {}
       try { backdropTex.destroy(); } catch (_) {}
       try { shadowTex.destroy(); } catch (_) {}
@@ -748,10 +779,14 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
       const uPtr = Number(app.mesh_uniforms_ptr(state));
       const pPtr = Number(app.mesh_parts_ptr(state));
       const uView = new Uint32Array(mem, uPtr, 80);
-      device.queue.writeBuffer(uniformBuf, 0, new Uint8Array(mem, uPtr, 320));
+      uScratch.set(uView);
+      uScratch[60] = activeL2W;
+      uScratch[61] = activeL2H;
+      device.queue.writeBuffer(uniformBuf, 0, uScratch);
       device.queue.writeBuffer(partsBuf, 0, new Uint8Array(mem, pPtr, 10240));
       const gen = typeof app.mesh_generation === 'function' ? Number(app.mesh_generation(state)) : 0;
-      let bgDirty = false;
+      let bgDirty = l2BgDirty;
+      l2BgDirty = false;
       if (gen !== lastGen) {
         const vCount = Number(app.mesh_verts_count(state));
         const vBytes = Math.max(40, vCount * 40);
@@ -836,7 +871,7 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
           lastBackdropGen = 0;
         }
       }
-      if (typeof app.gpu_screen_ptr === 'function' && typeof app.gpu_screen_len === 'function') {
+      if (activeL2W === 0 && typeof app.gpu_screen_ptr === 'function' && typeof app.gpu_screen_len === 'function') {
         const rawLen = Number(app.gpu_screen_len(state));
         if (rawLen > 0) {
           const sw = uView[40] || 240, sh = uView[41] || 160;
