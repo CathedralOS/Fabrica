@@ -1,0 +1,854 @@
+// Geometry, Ray-Triangle Intersection, Spatial Grid & Exterior Ray Generator Helpers
+// for Gate 15 (`light_leak_lint.omg`).
+// Pure Omega (`reaches none`), zero heap allocation, `wasm32_freestanding`-compatible.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use {fabrica_rendering}/mesh_packet.omg as mp;
+use {fabrica_rendering}/primitives.omg as prim;
+
+public const NONE_U32: u32 = 0xffffffffu32;
+public const GRID_DIM_F64: f64 = 16.0;
+public const GRID_CELLS: u64 = 4096u64;
+public const MAX_CELLS_PER_TRI: u32 = 64u32;
+public const MAX_DDA_STEPS: u32 = 64u32;
+public const HUGE_T: f64 = 1.0e30;
+public const EPS_T: f64 = 1.0e-5;
+const DEG_TO_RAD: f64 = 0.017453292519943295;
+const TWO_PI: f64 = 6.28318530717958648;
+
+public data ApertureBox [copy] {
+    min_x_mm: f32;
+    max_x_mm: f32;
+    min_y_mm: f32;
+    max_y_mm: f32;
+    min_z_mm: f32;
+    max_z_mm: f32;
+}
+
+public data LightLeakProfile [copy] {
+    unit_to_mm: f32;
+    azimuth_steps: u32;
+    standoff_mm: f32;
+    include_trans_occluders: bool8;
+    glass_occludes: bool8;
+    check_seam_grazing: bool8;
+}
+
+public data LightLeakReport [copy] {
+    rays_cast: u32;
+    pcb_hits: u32;
+    worst_hit_part: u32;
+    hit_x_mm: f32;
+    hit_y_mm: f32;
+    hit_z_mm: f32;
+    passed: bool8;
+}
+
+public data PartMask [copy] {
+    lo: u64;
+    hi: u64;
+}
+
+public data Box3 [copy] {
+    valid: bool8;
+    min_x: f64;
+    max_x: f64;
+    min_y: f64;
+    max_y: f64;
+    min_z: f64;
+    max_z: f64;
+}
+
+public data TriW [copy] {
+    valid: bool8;
+    part_id: u32;
+    p0x: f64;
+    p0y: f64;
+    p0z: f64;
+    p1x: f64;
+    p1y: f64;
+    p1z: f64;
+    p2x: f64;
+    p2y: f64;
+    p2z: f64;
+}
+
+public data SceneSpec [copy] {
+    vc: u64;
+    n_op: u32;
+    n_xr: u32;
+    total: u32;
+    scale: f64;
+    prot: PartMask;
+    prof: LightLeakProfile;
+}
+
+public data GridSpec [copy] {
+    min_x: f64;
+    min_y: f64;
+    min_z: f64;
+    max_x: f64;
+    max_y: f64;
+    max_z: f64;
+    dx: f64;
+    dy: f64;
+    dz: f64;
+    inv_dx: f64;
+    inv_dy: f64;
+    inv_dz: f64;
+    big_count: u32;
+    overflow: bool8;
+}
+
+public data Ray3 [copy] {
+    ox: f64;
+    oy: f64;
+    oz: f64;
+    dx: f64;
+    dy: f64;
+    dz: f64;
+}
+
+public data SlabHit [copy] {
+    hit: bool8;
+    t_min: f64;
+    t_max: f64;
+}
+
+public data RayHit [copy] {
+    t: f64;
+    part_id: u32;
+}
+
+public data DdaState [copy] {
+    cx: i32;
+    cy: i32;
+    cz: i32;
+    sx: i32;
+    sy: i32;
+    sz: i32;
+    tmx: f64;
+    tmy: f64;
+    tmz: f64;
+    tdx: f64;
+    tdy: f64;
+    tdz: f64;
+    t_cur: f64;
+}
+
+public machine f64_of(
+    v: f32
+) -> f64
+    reaches none
+{
+    |floats|::F64::from_f32(v)
+}
+
+public machine f32_of(
+    v: f64
+) -> f32
+    reaches none
+{
+    |floats|::F32::from_f64(v)
+}
+
+public machine build_part_mask(
+    ids: @[u32]
+) -> PartMask
+    reaches none
+{
+    walk(ids, 0u64, PartMask { lo: 0u64, hi: 0u64 })
+
+    machine walk(
+        ids: @[u32],
+        i: u64,
+        acc: PartMask
+    ) -> PartMask
+        requires i <= ids.length
+        terminates by ids.length - i
+        reaches none
+    {
+        let next: PartMask = match i < ids.length {
+            false -> acc,
+            true -> {
+                let pid: u32 = ids[i];
+                match {
+                    pid < 64u32 -> PartMask { lo: acc.lo | (1u64 << (pid as u64)), hi: acc.hi },
+                    pid < 128u32 -> PartMask { lo: acc.lo, hi: acc.hi | (1u64 << ((pid - 64u32) as u64)) },
+                    _ -> acc
+                }
+            }
+        };
+        transition i == ids.length {
+            true -> acc,
+            false -> walk(ids, i + 1u64, next)
+        }
+    }
+}
+
+public machine is_protected(
+    pid: u32,
+    mask: PartMask
+) -> bool8
+    reaches none
+{
+    transition {
+        pid < 64u32 -> (mask.lo & (1u64 << (pid as u64))) != 0u64,
+        pid < 128u32 -> (mask.hi & (1u64 << ((pid - 64u32) as u64))) != 0u64,
+        _ -> false
+    }
+}
+
+machine vert_finite(
+    v: |mp|::MeshVertex
+) -> bool8
+    reaches none
+{
+    |floats|::F32::is_finite(v.px) && |floats|::F32::is_finite(v.py) && |floats|::F32::is_finite(v.pz)
+}
+
+machine xform_c(
+    v: |mp|::MeshVertex,
+    pm: @|mp|::PartMatrix,
+    has_mat: bool8,
+    scale: f64,
+    row: u64
+) -> f64
+    requires row < 3u64
+    reaches none
+{
+    let lx: f64 = f64_of(v.px);
+    let ly: f64 = f64_of(v.py);
+    let lz: f64 = f64_of(v.pz);
+    let raw: f64 = match has_mat {
+        true -> f64_of(pm.model[row]) * lx + f64_of(pm.model[row + 4u64]) * ly + f64_of(pm.model[row + 8u64]) * lz + f64_of(pm.model[row + 12u64]),
+        false ->
+            match row {
+                0u64 -> lx,
+                1u64 -> ly,
+                _ -> lz
+            }
+    };
+    raw * scale
+}
+
+public machine fetch_tri(
+    t: u32,
+    ss: @SceneSpec,
+    verts: @[|mp|::MeshVertex],
+    op_idx: @[u32],
+    xr_idx: @[u32],
+    tr_idx: @[u32],
+    part_mats: @[|mp|::PartMatrix]
+) -> TriW
+    reaches none
+{
+    let in_op: bool8 = t < ss.n_op;
+    let op_xr: u32 = ss.n_op +| ss.n_xr;
+    let in_xr: bool8 = !in_op && t < op_xr;
+    let in_tr: bool8 = !in_op && !in_xr && t < ss.total;
+    let lt: u64 = match {
+        in_op -> t as u64,
+        in_xr -> (t -| ss.n_op) as u64,
+        _ -> (t -| op_xr) as u64
+    };
+    let b0: u64 = lt *| 3u64;
+    let b1: u64 = b0 +| 1u64;
+    let b2: u64 = b0 +| 2u64;
+    let ok_i: bool8 = match {
+        in_op -> b0 < op_idx.length && b1 < op_idx.length && b2 < op_idx.length,
+        in_xr -> b0 < xr_idx.length && b1 < xr_idx.length && b2 < xr_idx.length,
+        in_tr -> b0 < tr_idx.length && b1 < tr_idx.length && b2 < tr_idx.length,
+        _ -> false
+    };
+    let res: TriW = match !ok_i {
+        true -> TriW { .. },
+        false -> {
+            let i0: u64 = match {
+                in_op -> op_idx[b0] as u64,
+                in_xr -> xr_idx[b0] as u64,
+                _ -> tr_idx[b0] as u64
+            };
+            let i1: u64 = match {
+                in_op -> op_idx[b1] as u64,
+                in_xr -> xr_idx[b1] as u64,
+                _ -> tr_idx[b1] as u64
+            };
+            let i2: u64 = match {
+                in_op -> op_idx[b2] as u64,
+                in_xr -> xr_idx[b2] as u64,
+                _ -> tr_idx[b2] as u64
+            };
+            match i0 < ss.vc && i1 < ss.vc && i2 < ss.vc && ss.vc <= verts.length {
+                false -> TriW { .. },
+                true -> {
+                    let v0: |mp|::MeshVertex = verts[i0];
+                    let v1: |mp|::MeshVertex = verts[i1];
+                    let v2: |mp|::MeshVertex = verts[i2];
+                    let is_dec: bool8 = |mp|::meta_is_decal(v0.meta) || |mp|::meta_is_decal(v1.meta) || |mp|::meta_is_decal(v2.meta);
+                    let pid: u32 = |mp|::meta_part_id(v0.meta);
+                    let mf: u32 = |mp|::meta_mat_flags(v0.meta);
+                    let prot: bool8 = is_protected(pid, ss.prot);
+                    let is_glass: bool8 = (mf & |prim|::MAT_GLASS) != 0u32;
+                    let has_m: bool8 = (pid as u64) < part_mats.length;
+                    let pm: |mp|::PartMatrix = match has_m {
+                        true -> part_mats[pid as u64],
+                        false -> |mp|::identity_part_matrix()
+                    };
+                    let hid: bool8 = has_m && (pm.flags_pad[0] & |mp|::PART_STATE_HIDDEN) != 0u32;
+                    let skip_trans: bool8 = !prot && in_tr && !ss.prof.include_trans_occluders;
+                    let skip_glass: bool8 = !prot && is_glass && !ss.prof.glass_occludes;
+                    let skip: bool8 = is_dec || hid || skip_trans || skip_glass || !vert_finite(v0) || !vert_finite(v1) || !vert_finite(v2);
+                    match skip {
+                        true -> TriW { .. },
+                        false -> {
+                            let p0x: f64 = xform_c(v0, @pm, has_m, ss.scale, 0u64);
+                            let p0y: f64 = xform_c(v0, @pm, has_m, ss.scale, 1u64);
+                            let p0z: f64 = xform_c(v0, @pm, has_m, ss.scale, 2u64);
+                            let p1x: f64 = xform_c(v1, @pm, has_m, ss.scale, 0u64);
+                            let p1y: f64 = xform_c(v1, @pm, has_m, ss.scale, 1u64);
+                            let p1z: f64 = xform_c(v1, @pm, has_m, ss.scale, 2u64);
+                            let p2x: f64 = xform_c(v2, @pm, has_m, ss.scale, 0u64);
+                            let p2y: f64 = xform_c(v2, @pm, has_m, ss.scale, 1u64);
+                            let p2z: f64 = xform_c(v2, @pm, has_m, ss.scale, 2u64);
+                            let e1x: f64 = p1x - p0x;
+                            let e1y: f64 = p1y - p0y;
+                            let e1z: f64 = p1z - p0z;
+                            let e2x: f64 = p2x - p0x;
+                            let e2y: f64 = p2y - p0y;
+                            let e2z: f64 = p2z - p0z;
+                            let cx: f64 = e1y * e2z - e1z * e2y;
+                            let cy: f64 = e1z * e2x - e1x * e2z;
+                            let cz: f64 = e1x * e2y - e1y * e2x;
+                            match cx * cx + cy * cy + cz * cz < 1.0e-12 {
+                                true -> TriW { .. },
+                                false ->
+                                    TriW {
+                                        valid: true,
+                                        part_id: pid,
+                                        p0x: p0x,
+                                        p0y: p0y,
+                                        p0z: p0z,
+                                        p1x: p1x,
+                                        p1y: p1y,
+                                        p1z: p1z,
+                                        p2x: p2x,
+                                        p2y: p2y,
+                                        p2z: p2z
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+public machine expand_box(
+    b: @mutable Box3,
+    x: f64,
+    y: f64,
+    z: f64
+)
+    reaches none
+{
+    match b.valid {
+        false -> {
+            b.valid = true;
+            b.min_x = x;
+            b.max_x = x;
+            b.min_y = y;
+            b.max_y = y;
+            b.min_z = z;
+            b.max_z = z;
+        },
+        true -> {
+            b.min_x = |math|::min_f64(b.min_x, x);
+            b.max_x = |math|::max_f64(b.max_x, x);
+            b.min_y = |math|::min_f64(b.min_y, y);
+            b.max_y = |math|::max_f64(b.max_y, y);
+            b.min_z = |math|::min_f64(b.min_z, z);
+            b.max_z = |math|::max_f64(b.max_z, z);
+        }
+    };
+}
+
+public machine clamp_cell(
+    v: f64
+) -> i32
+    ensures result >= 0 && result < 16
+    reaches none
+{
+    let sat: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(v);
+    let raw: i64 = sat as - |numeric_policy|::Saturating;
+    let fl: i64 = match |floats|::F64::from_i64(raw) > v {
+        true -> raw -| 1i64,
+        false -> raw
+    };
+    transition {
+        fl < 0i64 -> 0,
+        fl > 15i64 -> 15,
+        _ -> fl as i32
+    }
+}
+
+// Exact double-sided Moller-Trumbore ray-triangle intersection.
+public machine ray_tri_t(
+    r: @Ray3,
+    tw: @TriW,
+    t_max: f64
+) -> f64
+    reaches none
+{
+    let e1x: f64 = tw.p1x - tw.p0x;
+    let e1y: f64 = tw.p1y - tw.p0y;
+    let e1z: f64 = tw.p1z - tw.p0z;
+    let e2x: f64 = tw.p2x - tw.p0x;
+    let e2y: f64 = tw.p2y - tw.p0y;
+    let e2z: f64 = tw.p2z - tw.p0z;
+    let px: f64 = r.dy * e2z - r.dz * e2y;
+    let py: f64 = r.dz * e2x - r.dx * e2z;
+    let pz: f64 = r.dx * e2y - r.dy * e2x;
+    let det: f64 = e1x * px + e1y * py + e1z * pz;
+    let res: f64 = match |math|::abs_f64(det) < 1.0e-10 {
+        true -> HUGE_T,
+        false -> {
+            let inv_det: f64 = 1.0 / det;
+            let tx: f64 = r.ox - tw.p0x;
+            let ty: f64 = r.oy - tw.p0y;
+            let tz: f64 = r.oz - tw.p0z;
+            let u: f64 = (tx * px + ty * py + tz * pz) * inv_det;
+            match u < -1.0e-7 || u > 1.0000001 {
+                true -> HUGE_T,
+                false -> {
+                    let qx: f64 = ty * e1z - tz * e1y;
+                    let qy: f64 = tz * e1x - tx * e1z;
+                    let qz: f64 = tx * e1y - ty * e1x;
+                    let v: f64 = (r.dx * qx + r.dy * qy + r.dz * qz) * inv_det;
+                    match v < -1.0e-7 || u + v > 1.0000001 {
+                        true -> HUGE_T,
+                        false -> {
+                            let t: f64 = (e2x * qx + e2y * qy + e2z * qz) * inv_det;
+                            match t > EPS_T && t < t_max {
+                                true -> t,
+                                false -> HUGE_T
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+machine slab_axis(
+    o: f64,
+    d: f64,
+    bmin: f64,
+    bmax: f64,
+    cur: SlabHit
+) -> SlabHit
+    reaches none
+{
+    let res: SlabHit = match !cur.hit {
+        true -> cur,
+        false ->
+            match |math|::abs_f64(d) < 1.0e-12 {
+                true ->
+                    match o < bmin || o > bmax {
+                        true -> SlabHit { hit: false, t_min: cur.t_min, t_max: cur.t_max },
+                        false -> cur
+                    },
+                false -> {
+                    let inv: f64 = 1.0 / d;
+                    let a: f64 = (bmin - o) * inv;
+                    let b: f64 = (bmax - o) * inv;
+                    let nmin: f64 = |math|::max_f64(cur.t_min, |math|::min_f64(a, b));
+                    let nmax: f64 = |math|::min_f64(cur.t_max, |math|::max_f64(a, b));
+                    SlabHit { hit: nmin <= nmax, t_min: nmin, t_max: nmax }
+                }
+            }
+    };
+    res
+}
+
+public machine ray_aabb_slab(
+    r: @Ray3,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    min_z: f64,
+    max_z: f64
+) -> SlabHit
+    reaches none
+{
+    let s0: SlabHit = SlabHit { hit: true, t_min: 0.0 - HUGE_T, t_max: HUGE_T };
+    let s1: SlabHit = slab_axis(r.ox, r.dx, min_x, max_x, s0);
+    let s2: SlabHit = slab_axis(r.oy, r.dy, min_y, max_y, s1);
+    slab_axis(r.oz, r.dz, min_z, max_z, s2)
+}
+
+public machine ray_hits_any_aperture(
+    r: @Ray3,
+    apertures: @[ApertureBox],
+    best_t: f64
+) -> bool8
+    reaches none
+{
+    walk(r, apertures, best_t, 0u64)
+
+    machine walk(
+        r: @Ray3,
+        aps: @[ApertureBox],
+        best_t: f64,
+        i: u64
+    ) -> bool8
+        requires i <= aps.length
+        terminates by aps.length - i
+        reaches none
+    {
+        let matched: bool8 = match i < aps.length {
+            false -> false,
+            true -> {
+                let ap: ApertureBox = aps[i];
+                let sh: SlabHit = ray_aabb_slab(
+                    r,
+                    f64_of(ap.min_x_mm) - 0.02,
+                    f64_of(ap.max_x_mm) + 0.02,
+                    f64_of(ap.min_y_mm) - 0.02,
+                    f64_of(ap.max_y_mm) + 0.02,
+                    f64_of(ap.min_z_mm) - 0.02,
+                    f64_of(ap.max_z_mm) + 0.02
+                );
+                sh.hit && sh.t_max >= 0.0 && sh.t_min <= best_t + 0.05
+            }
+        };
+        transition {
+            matched -> true,
+            i == aps.length -> false,
+            _ -> walk(r, aps, best_t, i + 1u64)
+        }
+    }
+}
+
+public machine init_dda_state(
+    r: @Ray3,
+    gs: @GridSpec,
+    t0: f64
+) -> DdaState
+    reaches none
+{
+    let p0x: f64 = r.ox + r.dx * t0;
+    let p0y: f64 = r.oy + r.dy * t0;
+    let p0z: f64 = r.oz + r.dz * t0;
+    let cx: i32 = clamp_cell((p0x - gs.min_x) * gs.inv_dx);
+    let cy: i32 = clamp_cell((p0y - gs.min_y) * gs.inv_dy);
+    let cz: i32 = clamp_cell((p0z - gs.min_z) * gs.inv_dz);
+    DdaState {
+        cx: cx,
+        cy: cy,
+        cz: cz,
+        sx: match r.dx >= 0.0 {
+            true -> 1,
+            false -> -1
+        },
+        sy: match r.dy >= 0.0 {
+            true -> 1,
+            false -> -1
+        },
+        sz: match r.dz >= 0.0 {
+            true -> 1,
+            false -> -1
+        },
+        tmx: t0 + axis_tmax(p0x, r.dx, gs.min_x, cx, gs.dx),
+        tmy: t0 + axis_tmax(p0y, r.dy, gs.min_y, cy, gs.dy),
+        tmz: t0 + axis_tmax(p0z, r.dz, gs.min_z, cz, gs.dz),
+        tdx: axis_delta(r.dx, gs.dx),
+        tdy: axis_delta(r.dy, gs.dy),
+        tdz: axis_delta(r.dz, gs.dz),
+        t_cur: t0
+    }
+
+    machine axis_tmax(
+        p0: f64,
+        d: f64,
+        gmin: f64,
+        cell: i32,
+        step_w: f64
+    ) -> f64
+        reaches none
+    {
+        let res: f64 = match |math|::abs_f64(d) < 1.0e-12 {
+            true -> HUGE_T,
+            false -> {
+                let next_c: i32 = match d > 0.0 {
+                    true -> cell +| 1,
+                    false -> cell
+                };
+                (gmin + |floats|::F64::from_i32(next_c) * step_w - p0) / d
+            }
+        };
+        res
+    }
+
+    machine axis_delta(
+        d: f64,
+        step_w: f64
+    ) -> f64
+        reaches none
+    {
+        let res: f64 = match |math|::abs_f64(d) < 1.0e-12 {
+            true -> HUGE_T,
+            false -> |math|::abs_f64(step_w / d)
+        };
+        res
+    }
+}
+
+public machine advance_dda(
+    st: DdaState
+) -> DdaState
+    reaches none
+{
+    let step_x: bool8 = st.tmx <= st.tmy && st.tmx <= st.tmz;
+    let step_y: bool8 = !step_x && st.tmy <= st.tmz;
+    transition {
+        step_x ->
+            DdaState {
+                cx: st.cx +| st.sx,
+                cy: st.cy,
+                cz: st.cz,
+                sx: st.sx,
+                sy: st.sy,
+                sz: st.sz,
+                tmx: st.tmx + st.tdx,
+                tmy: st.tmy,
+                tmz: st.tmz,
+                tdx: st.tdx,
+                tdy: st.tdy,
+                tdz: st.tdz,
+                t_cur: st.tmx
+            },
+        step_y ->
+            DdaState {
+                cx: st.cx,
+                cy: st.cy +| st.sy,
+                cz: st.cz,
+                sx: st.sx,
+                sy: st.sy,
+                sz: st.sz,
+                tmx: st.tmx,
+                tmy: st.tmy + st.tdy,
+                tmz: st.tmz,
+                tdx: st.tdx,
+                tdy: st.tdy,
+                tdz: st.tdz,
+                t_cur: st.tmy
+            },
+        _ ->
+            DdaState {
+                cx: st.cx,
+                cy: st.cy,
+                cz: st.cz +| st.sz,
+                sx: st.sx,
+                sy: st.sy,
+                sz: st.sz,
+                tmx: st.tmx,
+                tmy: st.tmy,
+                tmz: st.tmz + st.tdz,
+                tdx: st.tdx,
+                tdy: st.tdy,
+                tdz: st.tdz,
+                t_cur: st.tmz
+            }
+    }
+}
+
+// Total deterministic exterior rays: spherical rings (7*az + 2*(az/2) + 2 poles) x 7 targets
+// plus optional seam-grazing grid (4 sides x 9 pts x 6 grazing angles + 2 caps x 9 pts = 234 rays).
+public machine total_ray_count(
+    az_n: u32,
+    check_seams: bool8
+) -> u32
+    reaches none
+{
+    let az: u32 = |math|::max_u32(8u32, az_n);
+    let hi_az: u32 = |math|::max_u32(8u32, az / 2u32);
+    let sph_dirs: u32 = az *| 7u32 +| hi_az *| 2u32 +| 2u32;
+    let seam_rays: u32 = match check_seams {
+        true -> 234u32,
+        false -> 0u32
+    };
+    sph_dirs *| 7u32 +| seam_rays
+}
+
+// Deterministic exterior ray generator for flat index `idx in 0..total_ray_count`.
+public machine ray_for_index(
+    idx: u32,
+    az_n: u32,
+    pcb: @Box3,
+    standoff: f64
+) -> Ray3
+    reaches none
+{
+    let az: u32 = |math|::max_u32(8u32, az_n);
+    let hi_az: u32 = |math|::max_u32(8u32, az / 2u32);
+    let sph_dirs: u32 = az *| 7u32 +| hi_az *| 2u32 +| 2u32;
+    let sph_total: u32 = sph_dirs *| 7u32;
+    let cx: f64 = (pcb.min_x + pcb.max_x) * 0.5;
+    let cy: f64 = (pcb.min_y + pcb.max_y) * 0.5;
+    let cz: f64 = (pcb.min_z + pcb.max_z) * 0.5;
+    let res: Ray3 = match idx < sph_total {
+        true -> {
+            let dir_i: u32 = idx / 7u32;
+            let tgt_i: u32 = idx % 7u32;
+            let hx: f64 = (pcb.max_x - pcb.min_x) * 0.40;
+            let hy: f64 = (pcb.max_y - pcb.min_y) * 0.40;
+            let hz: f64 = (pcb.max_z - pcb.min_z) * 0.40;
+            let tx: f64 = match {
+                tgt_i == 1u32 -> cx + hx,
+                tgt_i == 2u32 -> cx - hx,
+                _ -> cx
+            };
+            let ty: f64 = match {
+                tgt_i == 3u32 -> cy + hy,
+                tgt_i == 4u32 -> cy - hy,
+                _ -> cy
+            };
+            let tz: f64 = match {
+                tgt_i == 5u32 -> cz + hz,
+                tgt_i == 6u32 -> cz - hz,
+                _ -> cz
+            };
+            let main_dirs: u32 = az *| 7u32;
+            let d_vec: [f64; 3] = match {
+                dir_i < main_dirs -> {
+                    let ring: u32 = dir_i / az;
+                    let ai: u32 = dir_i % az;
+                    let elevs: [f64; 7] = [-30.0, -15.0, -5.0, 0.0, 5.0, 15.0, 30.0];
+                    let er: f64 = elevs[(ring % 7u32) as u64] * DEG_TO_RAD;
+                    let ce: f64 = |math|::cos(er);
+                    let ar: f64 = (|floats|::F64::from_u32(ai) / |floats|::F64::from_u32(az)) * TWO_PI;
+                    [
+                        0.0 - ce * |math|::cos(ar),
+                        0.0 - |math|::sin(er),
+                        0.0 - ce * |math|::sin(ar)
+                    ]
+                },
+                dir_i < main_dirs +| hi_az *| 2u32 -> {
+                    let rem: u32 = dir_i -| main_dirs;
+                    let elev_deg: f64 = match rem < hi_az {
+                        true -> -60.0,
+                        false -> 60.0
+                    };
+                    let ai: u32 = rem % hi_az;
+                    let er: f64 = elev_deg * DEG_TO_RAD;
+                    let ce: f64 = |math|::cos(er);
+                    let ar: f64 = (|floats|::F64::from_u32(ai) / |floats|::F64::from_u32(hi_az)) * TWO_PI;
+                    [
+                        0.0 - ce * |math|::cos(ar),
+                        0.0 - |math|::sin(er),
+                        0.0 - ce * |math|::sin(ar)
+                    ]
+                },
+                dir_i == main_dirs +| hi_az *| 2u32 -> [0.0, -1.0, 0.0],
+                _ -> [0.0, 1.0, 0.0]
+            };
+            Ray3 {
+                ox: tx - d_vec[0] * standoff,
+                oy: ty - d_vec[1] * standoff,
+                oz: tz - d_vec[2] * standoff,
+                dx: d_vec[0],
+                dy: d_vec[1],
+                dz: d_vec[2]
+            }
+        },
+        false -> {
+            let si: u32 = idx -| sph_total;
+            let fracs: [f64; 3] = [0.15, 0.50, 0.85];
+            match si < 216u32 {
+                true -> {
+                    let side: u32 = si / 54u32;
+                    let rem: u32 = si % 54u32;
+                    let g: u32 = rem / 6u32;
+                    let k: u32 = rem % 6u32;
+                    let fu: f64 = fracs[(g % 3u32) as u64];
+                    let fv: f64 = fracs[(g / 3u32) as u64];
+                    let lx: f64 = pcb.min_x + (pcb.max_x - pcb.min_x) * fu;
+                    let ly: f64 = pcb.min_y + (pcb.max_y - pcb.min_y) * fv;
+                    let lz: f64 = pcb.min_z + (pcb.max_z - pcb.min_z) * fu;
+                    let tx: f64 = (
+                        match {
+                            side == 0u32 -> pcb.max_x,
+                            side == 1u32 -> pcb.min_x,
+                            _ -> lx
+                        } + cx
+                    ) * 0.5;
+                    let ty: f64 = (ly + cy) * 0.5;
+                    let tz: f64 = (
+                        match {
+                            side == 2u32 -> pcb.max_z,
+                            side == 3u32 -> pcb.min_z,
+                            _ -> lz
+                        } + cz
+                    ) * 0.5;
+                    let side_el: [f64; 6] = [-30.0, -15.0, -5.0, 5.0, 15.0, 30.0];
+                    let er: f64 = side_el[k as u64] * DEG_TO_RAD;
+                    let ce: f64 = |math|::cos(er);
+                    let dx: f64 = match {
+                        side == 0u32 -> 0.0 - ce,
+                        side == 1u32 -> ce,
+                        _ -> 0.0
+                    };
+                    let dy: f64 = 0.0 - |math|::sin(er);
+                    let dz: f64 = match {
+                        side == 2u32 -> 0.0 - ce,
+                        side == 3u32 -> ce,
+                        _ -> 0.0
+                    };
+                    Ray3 {
+                        ox: tx - dx * standoff,
+                        oy: ty - dy * standoff,
+                        oz: tz - dz * standoff,
+                        dx: dx,
+                        dy: dy,
+                        dz: dz
+                    }
+                },
+                false -> {
+                    let ci: u32 = si -| 216u32;
+                    let top: bool8 = ci < 9u32;
+                    let g: u32 = ci % 9u32;
+                    let fu: f64 = fracs[(g % 3u32) as u64];
+                    let fv: f64 = fracs[(g / 3u32) as u64];
+                    let tx: f64 = (pcb.min_x + (pcb.max_x - pcb.min_x) * fu + cx) * 0.5;
+                    let tz: f64 = (pcb.min_z + (pcb.max_z - pcb.min_z) * fv + cz) * 0.5;
+                    let ty: f64 = (
+                        match top {
+                            true -> pcb.max_y,
+                            false -> pcb.min_y
+                        } + cy
+                    ) * 0.5;
+                    let dy: f64 = match top {
+                        true -> -1.0,
+                        false -> 1.0
+                    };
+                    Ray3 {
+                        ox: tx,
+                        oy: ty - dy * standoff,
+                        oz: tz,
+                        dx: 0.0,
+                        dy: dy,
+                        dz: 0.0
+                    }
+                }
+            }
+        }
+    };
+    res
+}

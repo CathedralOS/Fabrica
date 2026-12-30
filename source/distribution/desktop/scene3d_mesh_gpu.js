@@ -5,56 +5,110 @@
 // depthBias/polygonOffset + cavity direct-light attenuation + live LCD + 3D PCB).
 
 function partitionMeshIndices(vertsU32, vCount, rawIdxU32, opCount, xrCount, trCount) {
+  const META_DECAL_BIT = 128;
+  const META_XRAY_BIT = 256 << 8;
+  const META_GLACIER_BIT = 1024 << 8;
   const opTriLim = Math.floor(opCount / 3) * 3;
   const xrTriLim = Math.floor(xrCount / 3) * 3;
-  const out = new Uint32Array(opTriLim + xrTriLim + trCount);
-  let opSolid = 0, opDecal = 0;
-  for (let i = 0; i < opTriLim; i += 3) {
-    const i0 = rawIdxU32[i], i1 = rawIdxU32[i + 1], i2 = rawIdxU32[i + 2];
-    const m0 = i0 < vCount ? vertsU32[i0 * 10 + 9] : 0;
-    const m1 = i1 < vCount ? vertsU32[i1 * 10 + 9] : 0;
-    const m2 = i2 < vCount ? vertsU32[i2 * 10 + 9] : 0;
-    if (((m0 | m1 | m2) & 128) !== 0) opDecal += 3;
-    else opSolid += 3;
-  }
-  let opS = 0, opD = opSolid;
-  for (let i = 0; i < opTriLim; i += 3) {
-    const i0 = rawIdxU32[i], i1 = rawIdxU32[i + 1], i2 = rawIdxU32[i + 2];
-    const m0 = i0 < vCount ? vertsU32[i0 * 10 + 9] : 0;
-    const m1 = i1 < vCount ? vertsU32[i1 * 10 + 9] : 0;
-    const m2 = i2 < vCount ? vertsU32[i2 * 10 + 9] : 0;
-    if (((m0 | m1 | m2) & 128) !== 0) {
-      out[opD] = i0; out[opD + 1] = i1; out[opD + 2] = i2; opD += 3;
-    } else {
-      out[opS] = i0; out[opS + 1] = i1; out[opS + 2] = i2; opS += 3;
-    }
-  }
-  let xrSolid = 0, xrDecal = 0;
+  const trTriLim = Math.floor(trCount / 3) * 3;
   const xrBase = opCount;
-  for (let i = 0; i < xrTriLim; i += 3) {
-    const i0 = rawIdxU32[xrBase + i], i1 = rawIdxU32[xrBase + i + 1], i2 = rawIdxU32[xrBase + i + 2];
-    const m0 = i0 < vCount ? vertsU32[i0 * 10 + 9] : 0;
-    const m1 = i1 < vCount ? vertsU32[i1 * 10 + 9] : 0;
-    const m2 = i2 < vCount ? vertsU32[i2 * 10 + 9] : 0;
-    if (((m0 | m1 | m2) & 128) !== 0) xrDecal += 3;
-    else xrSolid += 3;
-  }
-  let xrS = opTriLim, xrD = opTriLim + xrSolid;
-  for (let i = 0; i < xrTriLim; i += 3) {
-    const i0 = rawIdxU32[xrBase + i], i1 = rawIdxU32[xrBase + i + 1], i2 = rawIdxU32[xrBase + i + 2];
-    const m0 = i0 < vCount ? vertsU32[i0 * 10 + 9] : 0;
-    const m1 = i1 < vCount ? vertsU32[i1 * 10 + 9] : 0;
-    const m2 = i2 < vCount ? vertsU32[i2 * 10 + 9] : 0;
-    if (((m0 | m1 | m2) & 128) !== 0) {
-      out[xrD] = i0; out[xrD + 1] = i1; out[xrD + 2] = i2; xrD += 3;
+  const trBase = opCount + xrCount;
+  const out = new Uint32Array(opTriLim + xrTriLim + trTriLim);
+  let nSolidInt = 0, nDecalInt = 0, nDecalSh = 0, nSolidSh = 0, nGlacier = 0, nTransOth = 0;
+
+  for (let i = 0; i < opTriLim; i += 3) {
+    const i0 = rawIdxU32[i], i1 = rawIdxU32[i + 1], i2 = rawIdxU32[i + 2];
+    const m = (i0 < vCount ? vertsU32[i0 * 10 + 9] : 0) | (i1 < vCount ? vertsU32[i1 * 10 + 9] : 0) | (i2 < vCount ? vertsU32[i2 * 10 + 9] : 0);
+    const isDecal = (m & META_DECAL_BIT) !== 0;
+    const isGlacier = (m & META_GLACIER_BIT) !== 0;
+    const isXray = (m & META_XRAY_BIT) !== 0;
+    if (isDecal) {
+      if (isXray || isGlacier) nDecalSh += 3;
+      else nDecalInt += 3;
+    } else if (isGlacier) {
+      nGlacier += 3;
+    } else if (isXray) {
+      nSolidSh += 3;
     } else {
-      out[xrS] = i0; out[xrS + 1] = i1; out[xrS + 2] = i2; xrS += 3;
+      nSolidInt += 3;
     }
   }
-  const trSrcBase = opCount + xrCount;
-  const trDstBase = opTriLim + xrTriLim;
-  for (let i = 0; i < trCount; i++) out[trDstBase + i] = rawIdxU32[trSrcBase + i];
-  return { idx: out, opSolid: opSolid, opDecal: opDecal, opTotal: opTriLim, xrSolid: xrSolid, xrDecal: xrDecal, xrTotal: xrTriLim, trCount: trCount };
+  for (let i = 0; i < xrTriLim; i += 3) {
+    const i0 = rawIdxU32[xrBase + i], i1 = rawIdxU32[xrBase + i + 1], i2 = rawIdxU32[xrBase + i + 2];
+    const m = (i0 < vCount ? vertsU32[i0 * 10 + 9] : 0) | (i1 < vCount ? vertsU32[i1 * 10 + 9] : 0) | (i2 < vCount ? vertsU32[i2 * 10 + 9] : 0);
+    if ((m & META_DECAL_BIT) !== 0) nDecalSh += 3;
+    else if ((m & META_GLACIER_BIT) !== 0) nGlacier += 3;
+    else nSolidSh += 3;
+  }
+  for (let i = 0; i < trTriLim; i += 3) {
+    const i0 = rawIdxU32[trBase + i], i1 = rawIdxU32[trBase + i + 1], i2 = rawIdxU32[trBase + i + 2];
+    const m = (i0 < vCount ? vertsU32[i0 * 10 + 9] : 0) | (i1 < vCount ? vertsU32[i1 * 10 + 9] : 0) | (i2 < vCount ? vertsU32[i2 * 10 + 9] : 0);
+    if ((m & META_GLACIER_BIT) !== 0) nGlacier += 3;
+    else nTransOth += 3;
+  }
+
+  const offSolidInt = 0;
+  const offDecalInt = offSolidInt + nSolidInt;
+  const offDecalSh = offDecalInt + nDecalInt;
+  const offSolidSh = offDecalSh + nDecalSh;
+  const offGlacier = offSolidSh + nSolidSh;
+  const offTransOth = offGlacier + nGlacier;
+  let pSI = offSolidInt, pDI = offDecalInt, pDS = offDecalSh, pSS = offSolidSh, pGL = offGlacier, pTO = offTransOth;
+
+  for (let i = 0; i < opTriLim; i += 3) {
+    const i0 = rawIdxU32[i], i1 = rawIdxU32[i + 1], i2 = rawIdxU32[i + 2];
+    const m = (i0 < vCount ? vertsU32[i0 * 10 + 9] : 0) | (i1 < vCount ? vertsU32[i1 * 10 + 9] : 0) | (i2 < vCount ? vertsU32[i2 * 10 + 9] : 0);
+    const isDecal = (m & META_DECAL_BIT) !== 0;
+    const isGlacier = (m & META_GLACIER_BIT) !== 0;
+    const isXray = (m & META_XRAY_BIT) !== 0;
+    if (isDecal) {
+      if (isXray || isGlacier) { out[pDS] = i0; out[pDS + 1] = i1; out[pDS + 2] = i2; pDS += 3; }
+      else { out[pDI] = i0; out[pDI + 1] = i1; out[pDI + 2] = i2; pDI += 3; }
+    } else if (isGlacier) {
+      out[pGL] = i0; out[pGL + 1] = i1; out[pGL + 2] = i2; pGL += 3;
+    } else if (isXray) {
+      out[pSS] = i0; out[pSS + 1] = i1; out[pSS + 2] = i2; pSS += 3;
+    } else {
+      out[pSI] = i0; out[pSI + 1] = i1; out[pSI + 2] = i2; pSI += 3;
+    }
+  }
+  for (let i = 0; i < xrTriLim; i += 3) {
+    const i0 = rawIdxU32[xrBase + i], i1 = rawIdxU32[xrBase + i + 1], i2 = rawIdxU32[xrBase + i + 2];
+    const m = (i0 < vCount ? vertsU32[i0 * 10 + 9] : 0) | (i1 < vCount ? vertsU32[i1 * 10 + 9] : 0) | (i2 < vCount ? vertsU32[i2 * 10 + 9] : 0);
+    if ((m & META_DECAL_BIT) !== 0) {
+      out[pDS] = i0; out[pDS + 1] = i1; out[pDS + 2] = i2; pDS += 3;
+    } else if ((m & META_GLACIER_BIT) !== 0) {
+      out[pGL] = i0; out[pGL + 1] = i1; out[pGL + 2] = i2; pGL += 3;
+    } else {
+      out[pSS] = i0; out[pSS + 1] = i1; out[pSS + 2] = i2; pSS += 3;
+    }
+  }
+  for (let i = 0; i < trTriLim; i += 3) {
+    const i0 = rawIdxU32[trBase + i], i1 = rawIdxU32[trBase + i + 1], i2 = rawIdxU32[trBase + i + 2];
+    const m = (i0 < vCount ? vertsU32[i0 * 10 + 9] : 0) | (i1 < vCount ? vertsU32[i1 * 10 + 9] : 0) | (i2 < vCount ? vertsU32[i2 * 10 + 9] : 0);
+    if ((m & META_GLACIER_BIT) !== 0) {
+      out[pGL] = i0; out[pGL + 1] = i1; out[pGL + 2] = i2; pGL += 3;
+    } else {
+      out[pTO] = i0; out[pTO + 1] = i1; out[pTO + 2] = i2; pTO += 3;
+    }
+  }
+  return {
+    idx: out,
+    solidInternalOff: offSolidInt,
+    solidInternalCount: nSolidInt,
+    decalInternalOff: offDecalInt,
+    decalInternalCount: nDecalInt,
+    decalShellOff: offDecalSh,
+    decalShellCount: nDecalSh,
+    solidShellOff: offSolidSh,
+    solidShellCount: nSolidSh,
+    glacierShellOff: offGlacier,
+    glacierShellCount: nGlacier,
+    transOtherOff: offTransOth,
+    transOtherCount: nTransOth,
+    xrayGhostOff: offSolidSh,
+    xrayGhostCount: nSolidSh + nGlacier
+  };
 }
 
 function createScene3DWebGPU(device, format) {
@@ -590,6 +644,7 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
   if (!is_front && dot(n, v) < 0.0) { n = -n; }
   let ndv = abs(dot(n, v));
   let fres = pow(1.0 - ndv, 3.0);
+  let xray_on = (u.umeta.z & UFLAG_XRAY) != 0u;
   var eff_a: f32;
   if ((in.mat_flags & MAT_GLASS) != 0u) {
     let key_l = normalize(u.light_dir.xyz);
@@ -597,12 +652,20 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
     let glass_spec = pow(max(0.0, dot(n, h_g)), 160.0) * 0.45;
     rgb = clamp(rgb + vec3<f32>(glass_spec), vec3<f32>(0.0), vec3<f32>(1.0));
     eff_a = clamp(0.06 + fres * 0.32 + glass_spec * 0.50, 0.04, 0.55);
+  } else if ((in.mat_flags & MAT_GLACIER_SHELL) != 0u) {
+    if (xray_on) {
+      rgb = mix(rgb, vec3<f32>(0.58, 0.86, 1.00), 0.18 + fres * 0.42);
+      eff_a = clamp(0.10 + fres * 0.24, 0.08, 0.36);
+    } else {
+      rgb = mix(rgb, vec3<f32>(0.76, 0.88, 0.96), fres * 0.35);
+      eff_a = clamp(0.32 + fres * 0.44, 0.05, 0.92);
+    }
+  } else if (xray_on && ((in.mat_flags & MAT_XRAY) != 0u || (in.state_flags & PART_TRANSLUCENT) != 0u || in.albedo.a > 0.95)) {
+    rgb = mix(rgb, vec3<f32>(0.58, 0.86, 1.00), 0.14 + fres * 0.38);
+    eff_a = clamp(0.14 + fres * 0.30, 0.12, 0.44);
   } else {
     var base_a = in.albedo.a;
-    if ((in.mat_flags & MAT_GLACIER_SHELL) != 0u) {
-      base_a = 0.32;
-      rgb = mix(rgb, vec3<f32>(0.76, 0.88, 0.96), fres * 0.35);
-    } else if (((u.umeta.z & UFLAG_XRAY) != 0u && (in.mat_flags & MAT_XRAY) != 0u) || ((in.state_flags & PART_TRANSLUCENT) != 0u)) {
+    if ((in.state_flags & PART_TRANSLUCENT) != 0u) {
       base_a = u.viewport_wh_flags.z;
     }
     eff_a = clamp(base_a + fres * 0.44, 0.05, 0.92);
@@ -734,8 +797,15 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
   let shadowBindGroup = makeShadowBG();
   let bindGroup = makeBG();
   let lastGen = -1, lastPcbGen = -1, pcbUploadedOnce = false;
-  let cachedOpSolid = 0, cachedOpDecal = 0, cachedOpTotal = 0;
-  let cachedXrSolid = 0, cachedXrDecal = 0, cachedXrTotal = 0, cachedTr = 0;
+  let cachedPart = {
+    solidInternalOff: 0, solidInternalCount: 0,
+    decalInternalOff: 0, decalInternalCount: 0,
+    decalShellOff: 0, decalShellCount: 0,
+    solidShellOff: 0, solidShellCount: 0,
+    glacierShellOff: 0, glacierShellCount: 0,
+    transOtherOff: 0, transOtherCount: 0,
+    xrayGhostOff: 0, xrayGhostCount: 0
+  };
 
   return {
     isActive: function (app, state, mem) {
@@ -804,13 +874,7 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
         const vertsU32 = vCount > 0 ? new Uint32Array(mem, Number(app.mesh_verts_ptr(state)), vCount * 10) : new Uint32Array(0);
         const rawIdxU32 = rawTotal > 0 ? new Uint32Array(mem, Number(app.mesh_indices_ptr(state)), rawTotal) : new Uint32Array(0);
         const part = partitionMeshIndices(vertsU32, vCount, rawIdxU32, rawOp, rawXr, rawTr);
-        cachedOpSolid = part.opSolid;
-        cachedOpDecal = part.opDecal;
-        cachedOpTotal = part.opTotal;
-        cachedXrSolid = part.xrSolid;
-        cachedXrDecal = part.xrDecal;
-        cachedXrTotal = part.xrTotal;
-        cachedTr = part.trCount;
+        cachedPart = part;
         const totalIdx = part.idx.length;
         const iBytes = Math.max(4, totalIdx * 4);
         if (iBytes > idxCap) {
@@ -894,10 +958,12 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
       }
       const xrayOn = (uView[2] & 2) !== 0;
       const shadowsOn = (uView[2] & 32) !== 0;
-      const hasSolidDraw = cachedOpSolid > 0 || (!xrayOn && cachedXrSolid > 0);
-      const hasDecalDraw = cachedOpDecal > 0 || (!xrayOn && cachedXrDecal > 0);
-      const trFirst = xrayOn ? cachedOpTotal : (cachedOpTotal + cachedXrTotal);
-      const trDraw = xrayOn ? (cachedXrTotal + cachedTr) : cachedTr;
+      const hasSolidDraw = cachedPart.solidInternalCount > 0 || (!xrayOn && cachedPart.solidShellCount > 0);
+      const decalDraw = xrayOn ? cachedPart.decalInternalCount : (cachedPart.decalInternalCount + cachedPart.decalShellCount);
+      const trFirst = xrayOn ? cachedPart.solidShellOff : cachedPart.glacierShellOff;
+      const trDraw = xrayOn
+        ? (cachedPart.solidShellCount + cachedPart.glacierShellCount + cachedPart.transOtherCount)
+        : (cachedPart.glacierShellCount + cachedPart.transOtherCount);
       if (shadowsOn && hasSolidDraw) {
         const spass = encoder.beginRenderPass({
           colorAttachments: [],
@@ -911,8 +977,8 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
         spass.setPipeline(shadowPipeline);
         spass.setBindGroup(0, shadowBindGroup);
         spass.setIndexBuffer(idxBuf, 'uint32');
-        if (cachedOpSolid > 0) spass.drawIndexed(cachedOpSolid, 1, 0, 0, 0);
-        if (!xrayOn && cachedXrSolid > 0) spass.drawIndexed(cachedXrSolid, 1, cachedOpTotal, 0, 0);
+        if (cachedPart.solidInternalCount > 0) spass.drawIndexed(cachedPart.solidInternalCount, 1, cachedPart.solidInternalOff, 0, 0);
+        if (!xrayOn && cachedPart.solidShellCount > 0) spass.drawIndexed(cachedPart.solidShellCount, 1, cachedPart.solidShellOff, 0, 0);
         spass.end();
       }
       const pass = encoder.beginRenderPass({
@@ -937,15 +1003,14 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
         pass.setPipeline(opaquePipeline);
         pass.setBindGroup(0, bindGroup);
         pass.setIndexBuffer(idxBuf, 'uint32');
-        if (cachedOpSolid > 0) pass.drawIndexed(cachedOpSolid, 1, 0, 0, 0);
-        if (!xrayOn && cachedXrSolid > 0) pass.drawIndexed(cachedXrSolid, 1, cachedOpTotal, 0, 0);
+        if (cachedPart.solidInternalCount > 0) pass.drawIndexed(cachedPart.solidInternalCount, 1, cachedPart.solidInternalOff, 0, 0);
+        if (!xrayOn && cachedPart.solidShellCount > 0) pass.drawIndexed(cachedPart.solidShellCount, 1, cachedPart.solidShellOff, 0, 0);
       }
-      if (hasDecalDraw) {
+      if (decalDraw > 0) {
         pass.setPipeline(decalPipeline);
         pass.setBindGroup(0, bindGroup);
         pass.setIndexBuffer(idxBuf, 'uint32');
-        if (cachedOpDecal > 0) pass.drawIndexed(cachedOpDecal, 1, cachedOpSolid, 0, 0);
-        if (!xrayOn && cachedXrDecal > 0) pass.drawIndexed(cachedXrDecal, 1, cachedOpTotal + cachedXrSolid, 0, 0);
+        pass.drawIndexed(decalDraw, 1, cachedPart.decalInternalOff, 0, 0);
       }
       if (trDraw > 0) {
         pass.setPipeline(transPipeline);
@@ -1413,18 +1478,27 @@ void main() {
   if (!gl_FrontFacing && dot(n, v) < 0.0) n = -n;
   float ndv = abs(dot(n, v));
   float fres = pow(1.0 - ndv, 3.0);
+  bool xray_on = (u_meta.z & UFLAG_XRAY) != 0u;
   float eff_a;
   if ((v_mat_flags & MAT_GLASS) != 0u) {
     vec3 key_l = normalize(u_light_dir.xyz);
     float glass_spec = pow(max(0.0, dot(n, normalize(key_l + v))), 160.0) * 0.45;
     rgb = clamp(rgb + vec3(glass_spec), 0.0, 1.0);
     eff_a = clamp(0.06 + fres * 0.32 + glass_spec * 0.50, 0.04, 0.55);
+  } else if ((v_mat_flags & MAT_GLACIER_SHELL) != 0u) {
+    if (xray_on) {
+      rgb = mix(rgb, vec3(0.58, 0.86, 1.00), 0.18 + fres * 0.42);
+      eff_a = clamp(0.10 + fres * 0.24, 0.08, 0.36);
+    } else {
+      rgb = mix(rgb, vec3(0.76, 0.88, 0.96), fres * 0.35);
+      eff_a = clamp(0.32 + fres * 0.44, 0.05, 0.92);
+    }
+  } else if (xray_on && ((v_mat_flags & MAT_XRAY) != 0u || (v_state_flags & PART_TRANSLUCENT) != 0u || v_albedo.a > 0.95)) {
+    rgb = mix(rgb, vec3(0.58, 0.86, 1.00), 0.14 + fres * 0.38);
+    eff_a = clamp(0.14 + fres * 0.30, 0.12, 0.44);
   } else {
     float base_a = v_albedo.a;
-    if ((v_mat_flags & MAT_GLACIER_SHELL) != 0u) {
-      base_a = 0.32;
-      rgb = mix(rgb, vec3(0.76, 0.88, 0.96), fres * 0.35);
-    } else if (((u_meta.z & UFLAG_XRAY) != 0u && (v_mat_flags & MAT_XRAY) != 0u) || ((v_state_flags & PART_TRANSLUCENT) != 0u)) {
+    if ((v_state_flags & PART_TRANSLUCENT) != 0u) {
       base_a = u_viewport_wh_flags.z;
     }
     eff_a = clamp(base_a + fres * 0.44, 0.05, 0.92);
@@ -1572,8 +1646,15 @@ void main() {
   }
 
   let lastGen = -1, lastPcbGen = -1, pcbUploadedOnce = false;
-  let cachedOpSolid = 0, cachedOpDecal = 0, cachedOpTotal = 0;
-  let cachedXrSolid = 0, cachedXrDecal = 0, cachedXrTotal = 0, cachedTr = 0;
+  let cachedPart = {
+    solidInternalOff: 0, solidInternalCount: 0,
+    decalInternalOff: 0, decalInternalCount: 0,
+    decalShellOff: 0, decalShellCount: 0,
+    solidShellOff: 0, solidShellCount: 0,
+    glacierShellOff: 0, glacierShellCount: 0,
+    transOtherOff: 0, transOtherCount: 0,
+    xrayGhostOff: 0, xrayGhostCount: 0
+  };
 
   return {
     isActive: function (app, state, mem) {
@@ -1606,13 +1687,7 @@ void main() {
         const vertsU32 = vCount > 0 ? new Uint32Array(mem, Number(app.mesh_verts_ptr(state)), vCount * 10) : new Uint32Array(0);
         const rawIdxU32 = rawTotal > 0 ? new Uint32Array(mem, Number(app.mesh_indices_ptr(state)), rawTotal) : new Uint32Array(0);
         const part = partitionMeshIndices(vertsU32, vCount, rawIdxU32, rawOp, rawXr, rawTr);
-        cachedOpSolid = part.opSolid;
-        cachedOpDecal = part.opDecal;
-        cachedOpTotal = part.opTotal;
-        cachedXrSolid = part.xrSolid;
-        cachedXrDecal = part.xrDecal;
-        cachedXrTotal = part.xrTotal;
-        cachedTr = part.trCount;
+        cachedPart = part;
         gl.bindVertexArray(meshVao);
         if (vCount > 0) {
           gl.bindBuffer(gl.ARRAY_BUFFER, vertBuf);
@@ -1696,10 +1771,12 @@ void main() {
 
       const xrayOn = (uView[2] & 2) !== 0;
       const shadowsOn = (uView[2] & 32) !== 0;
-      const hasSolidDraw = cachedOpSolid > 0 || (!xrayOn && cachedXrSolid > 0);
-      const hasDecalDraw = cachedOpDecal > 0 || (!xrayOn && cachedXrDecal > 0);
-      const trFirst = xrayOn ? cachedOpTotal : (cachedOpTotal + cachedXrTotal);
-      const trDraw = xrayOn ? (cachedXrTotal + cachedTr) : cachedTr;
+      const hasSolidDraw = cachedPart.solidInternalCount > 0 || (!xrayOn && cachedPart.solidShellCount > 0);
+      const decalDraw = xrayOn ? cachedPart.decalInternalCount : (cachedPart.decalInternalCount + cachedPart.decalShellCount);
+      const trFirst = xrayOn ? cachedPart.solidShellOff : cachedPart.glacierShellOff;
+      const trDraw = xrayOn
+        ? (cachedPart.solidShellCount + cachedPart.glacierShellCount + cachedPart.transOtherCount)
+        : (cachedPart.glacierShellCount + cachedPart.transOtherCount);
 
       if (shadowFboOk && shadowsOn && hasSolidDraw) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFbo);
@@ -1715,8 +1792,8 @@ void main() {
         gl.polygonOffset(1.5, 1.0);
         gl.useProgram(shadowProg);
         gl.bindVertexArray(meshVao);
-        if (cachedOpSolid > 0) gl.drawElements(gl.TRIANGLES, cachedOpSolid, gl.UNSIGNED_INT, 0);
-        if (!xrayOn && cachedXrSolid > 0) gl.drawElements(gl.TRIANGLES, cachedXrSolid, gl.UNSIGNED_INT, cachedOpTotal * 4);
+        if (cachedPart.solidInternalCount > 0) gl.drawElements(gl.TRIANGLES, cachedPart.solidInternalCount, gl.UNSIGNED_INT, cachedPart.solidInternalOff * 4);
+        if (!xrayOn && cachedPart.solidShellCount > 0) gl.drawElements(gl.TRIANGLES, cachedPart.solidShellCount, gl.UNSIGNED_INT, cachedPart.solidShellOff * 4);
         gl.disable(gl.POLYGON_OFFSET_FILL);
         gl.bindVertexArray(null);
       }
@@ -1748,20 +1825,19 @@ void main() {
       gl.bindVertexArray(meshVao);
       gl.enable(gl.DEPTH_TEST);
       gl.depthFunc(gl.LEQUAL);
-      if (hasSolidDraw || hasDecalDraw) {
+      if (hasSolidDraw || decalDraw > 0) {
         gl.depthMask(true);
         gl.disable(gl.BLEND);
         gl.useProgram(opProg);
         if (hasSolidDraw) {
           gl.disable(gl.POLYGON_OFFSET_FILL);
-          if (cachedOpSolid > 0) gl.drawElements(gl.TRIANGLES, cachedOpSolid, gl.UNSIGNED_INT, 0);
-          if (!xrayOn && cachedXrSolid > 0) gl.drawElements(gl.TRIANGLES, cachedXrSolid, gl.UNSIGNED_INT, cachedOpTotal * 4);
+          if (cachedPart.solidInternalCount > 0) gl.drawElements(gl.TRIANGLES, cachedPart.solidInternalCount, gl.UNSIGNED_INT, cachedPart.solidInternalOff * 4);
+          if (!xrayOn && cachedPart.solidShellCount > 0) gl.drawElements(gl.TRIANGLES, cachedPart.solidShellCount, gl.UNSIGNED_INT, cachedPart.solidShellOff * 4);
         }
-        if (hasDecalDraw) {
+        if (decalDraw > 0) {
           gl.enable(gl.POLYGON_OFFSET_FILL);
           gl.polygonOffset(-1.5, -1.0);
-          if (cachedOpDecal > 0) gl.drawElements(gl.TRIANGLES, cachedOpDecal, gl.UNSIGNED_INT, cachedOpSolid * 4);
-          if (!xrayOn && cachedXrDecal > 0) gl.drawElements(gl.TRIANGLES, cachedXrDecal, gl.UNSIGNED_INT, (cachedOpTotal + cachedXrSolid) * 4);
+          gl.drawElements(gl.TRIANGLES, decalDraw, gl.UNSIGNED_INT, cachedPart.decalInternalOff * 4);
           gl.disable(gl.POLYGON_OFFSET_FILL);
         }
       }
