@@ -304,23 +304,16 @@ fn vs_mesh(@builtin(vertex_index) vid: u32) -> MeshVOut {
   return o;
 }
 
-fn sample_lcd_bgr555(uv: vec2<f32>) -> vec3<f32> {
-  let lw = u.reserved0.x;
-  let lh = u.reserved0.y;
-  if (lw > 0u && lh > 0u) {
-    let sx = min(u32(clamp(uv.x, 0.0, 0.9999) * f32(lw)), lw - 1u);
-    let sy = min(u32(clamp(uv.y, 0.0, 0.9999) * f32(lh)), lh - 1u);
-    let idx = sy * lw + sx;
-    if (idx < arrayLength(&l2_rgba_words)) {
-      let px = l2_rgba_words[idx];
-      return vec3<f32>(f32(px & 255u), f32((px >> 8u) & 255u), f32((px >> 16u) & 255u)) / 255.0;
-    }
+fn fetch_l2_rgba(sx: u32, sy: u32, lw: u32, lh: u32) -> vec3<f32> {
+  let idx = sy * lw + sx;
+  if (idx < arrayLength(&l2_rgba_words)) {
+    let px = l2_rgba_words[idx];
+    return vec3<f32>(f32(px & 255u), f32((px >> 8u) & 255u), f32((px >> 16u) & 255u)) / 255.0;
   }
-  let sw = u.screen_dims.x;
-  let sh = u.screen_dims.y;
-  if (sw == 0u || sh == 0u) { return vec3<f32>(0.055, 0.072, 0.064); }
-  let sx = min(u32(clamp(uv.x, 0.0, 0.9999) * f32(sw)), sw - 1u);
-  let sy = min(u32(clamp(uv.y, 0.0, 0.9999) * f32(sh)), sh - 1u);
+  return vec3<f32>(0.01, 0.01, 0.012);
+}
+
+fn fetch_lcd_bgr555(sx: u32, sy: u32, sw: u32, sh: u32) -> vec3<f32> {
   let idx = sy * sw + sx;
   let widx = idx >> 1u;
   if (widx >= arrayLength(&lcd_words)) { return vec3<f32>(0.01, 0.01, 0.012); }
@@ -330,6 +323,71 @@ fn sample_lcd_bgr555(uv: vec2<f32>) -> vec3<f32> {
   let g5 = (pix >> 5u) & 31u;
   let b5 = (pix >> 10u) & 31u;
   return vec3<f32>(f32((r5 << 3u) | (r5 >> 2u)), f32((g5 << 3u) | (g5 >> 2u)), f32((b5 << 3u) | (b5 >> 2u))) / 255.0;
+}
+
+fn sample_lcd_bgr555(uv: vec2<f32>, duv: vec2<f32>) -> vec3<f32> {
+  let lw = u.reserved0.x;
+  let lh = u.reserved0.y;
+  if (lw > 0u && lh > 0u) {
+    let fpx = duv.x * f32(lw);
+    let fpy = duv.y * f32(lh);
+    let fp = max(fpx, fpy);
+    if (fp <= 1.05) {
+      let sx = min(u32(clamp(uv.x, 0.0, 0.9999) * f32(lw)), lw - 1u);
+      let sy = min(u32(clamp(uv.y, 0.0, 0.9999) * f32(lh)), lh - 1u);
+      return fetch_l2_rgba(sx, sy, lw, lh);
+    }
+    if (fp <= 2.35) {
+      let ox = duv.x * 0.25;
+      let oy = duv.y * 0.25;
+      var acc = vec3<f32>(0.0);
+      for (var j: i32 = 0; j < 2; j = j + 1) {
+        let vy = clamp(uv.y + select(-oy, oy, j == 1), 0.0, 0.9999);
+        let sy = min(u32(vy * f32(lh)), lh - 1u);
+        for (var i: i32 = 0; i < 2; i = i + 1) {
+          let vx = clamp(uv.x + select(-ox, ox, i == 1), 0.0, 0.9999);
+          let sx = min(u32(vx * f32(lw)), lw - 1u);
+          acc += fetch_l2_rgba(sx, sy, lw, lh);
+        }
+      }
+      return acc * 0.25;
+    }
+    let ox = duv.x * 0.34;
+    let oy = duv.y * 0.34;
+    var acc = vec3<f32>(0.0);
+    for (var j: i32 = -1; j <= 1; j = j + 1) {
+      let vy = clamp(uv.y + f32(j) * oy, 0.0, 0.9999);
+      let sy = min(u32(vy * f32(lh)), lh - 1u);
+      for (var i: i32 = -1; i <= 1; i = i + 1) {
+        let vx = clamp(uv.x + f32(i) * ox, 0.0, 0.9999);
+        let sx = min(u32(vx * f32(lw)), lw - 1u);
+        acc += fetch_l2_rgba(sx, sy, lw, lh);
+      }
+    }
+    return acc * (1.0 / 9.0);
+  }
+  let sw = u.screen_dims.x;
+  let sh = u.screen_dims.y;
+  if (sw == 0u || sh == 0u) { return vec3<f32>(0.055, 0.072, 0.064); }
+  let fp = max(duv.x * f32(sw), duv.y * f32(sh));
+  if (fp <= 1.05) {
+    let sx = min(u32(clamp(uv.x, 0.0, 0.9999) * f32(sw)), sw - 1u);
+    let sy = min(u32(clamp(uv.y, 0.0, 0.9999) * f32(sh)), sh - 1u);
+    return fetch_lcd_bgr555(sx, sy, sw, sh);
+  }
+  let ox = duv.x * 0.25;
+  let oy = duv.y * 0.25;
+  var acc = vec3<f32>(0.0);
+  for (var j: i32 = 0; j < 2; j = j + 1) {
+    let vy = clamp(uv.y + select(-oy, oy, j == 1), 0.0, 0.9999);
+    let sy = min(u32(vy * f32(sh)), sh - 1u);
+    for (var i: i32 = 0; i < 2; i = i + 1) {
+      let vx = clamp(uv.x + select(-ox, ox, i == 1), 0.0, 0.9999);
+      let sx = min(u32(vx * f32(sw)), sw - 1u);
+      acc += fetch_lcd_bgr555(sx, sy, sw, sh);
+    }
+  }
+  return acc * 0.25;
 }
 
 fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
@@ -375,7 +433,8 @@ fn sample_shadow_pcf(world_pos: vec3<f32>, n: vec3<f32>, ndl: f32) -> f32 {
   return mix(0.28, 1.0, lit_sum / 9.0);
 }
 
-fn shade_surface(in: MeshVOut, is_front: bool, uv_fw: f32, is_opaque: bool) -> vec3<f32> {
+fn shade_surface(in: MeshVOut, is_front: bool, uv_duv: vec2<f32>, is_opaque: bool) -> vec3<f32> {
+  let uv_fw = max(uv_duv.x, uv_duv.y);
   let eye = u.cam_pos.xyz;
   let v = normalize(eye - in.world_pos);
   var n = normalize(in.world_nrm);
@@ -396,7 +455,7 @@ fn shade_surface(in: MeshVOut, is_front: bool, uv_fw: f32, is_opaque: bool) -> v
     let eff_sh = select(u.screen_dims.y, u.reserved0.y, u.reserved0.x > 0u && u.reserved0.y > 0u);
     if (powered > 0.5 && (u.umeta.z & UFLAG_HAS_SCREEN) != 0u && eff_sw > 0u && eff_sh > 0u) {
       let uv = clamp(in.uv, vec2<f32>(0.0), vec2<f32>(0.9999));
-      let tex_rgb = sample_lcd_bgr555(uv);
+      let tex_rgb = sample_lcd_bgr555(uv, uv_duv);
       let dims = vec2<f32>(f32(eff_sw), f32(eff_sh));
       let grid = uv * dims;
       let cell = fract(grid);
@@ -629,16 +688,16 @@ fn check_cutaway(in: MeshVOut) -> bool {
 
 @fragment
 fn fs_opaque(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
-  let uv_fw = max(fwidth(in.uv.x), fwidth(in.uv.y));
+  let uv_duv = fwidth(in.uv);
   if (check_cutaway(in)) { discard; }
-  return vec4<f32>(shade_surface(in, is_front, uv_fw, true), 1.0);
+  return vec4<f32>(shade_surface(in, is_front, uv_duv, true), 1.0);
 }
 
 @fragment
 fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
-  let uv_fw = max(fwidth(in.uv.x), fwidth(in.uv.y));
+  let uv_duv = fwidth(in.uv);
   if (check_cutaway(in)) { discard; }
-  var rgb = shade_surface(in, is_front, uv_fw, false);
+  var rgb = shade_surface(in, is_front, uv_duv, false);
   let v = normalize(u.cam_pos.xyz - in.world_pos);
   var n = normalize(in.world_nrm);
   if (!is_front && dot(n, v) < 0.0) { n = -n; }
@@ -1576,13 +1635,15 @@ void main() {
   const lcdTex = gl.createTexture();
   let lcdW = 240, lcdH = 160;
   let lcdRgba = new Uint8Array(lcdW * lcdH * 4);
+  const uScratchGl = new Uint32Array(80);
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, lcdTex);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, lcdW, lcdH, 0, gl.RGBA, gl.UNSIGNED_BYTE, lcdRgba);
+  gl.generateMipmap(gl.TEXTURE_2D);
 
   const pcbTex = gl.createTexture();
   let pcbW = 1, pcbH = 1;
@@ -1670,8 +1731,18 @@ void main() {
       const uPtr = Number(app.mesh_uniforms_ptr(state));
       const pPtr = Number(app.mesh_parts_ptr(state));
       const uView = new Uint32Array(mem, uPtr, 80);
+      uScratchGl.set(uView);
+      const usePs1FullVram = typeof app.l2_kind === 'function' && Number(app.l2_kind(state)) === 1 &&
+        typeof app.l2_ready === 'function' && Number(app.l2_ready(state)) !== 0 &&
+        typeof app.l2_vram_ptr === 'function';
+      if (usePs1FullVram) {
+        const dw = Math.max(1, Math.min(640, Number(app.l2_disp_w(state))));
+        const dh = Math.max(1, Math.min(480, Number(app.l2_disp_h(state))));
+        uScratchGl[40] = dw;
+        uScratchGl[41] = dh;
+      }
       gl.bindBuffer(gl.UNIFORM_BUFFER, uniformBuf);
-      gl.bufferSubData(gl.UNIFORM_BUFFER, 0, new Uint8Array(mem, uPtr, 320));
+      gl.bufferSubData(gl.UNIFORM_BUFFER, 0, uScratchGl);
       gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, uniformBuf);
       gl.bindBuffer(gl.UNIFORM_BUFFER, partsBuf);
       gl.bufferSubData(gl.UNIFORM_BUFFER, 0, new Uint8Array(mem, pPtr, 10240));
@@ -1741,7 +1812,54 @@ void main() {
         }
       }
 
-      if (typeof app.gpu_screen_ptr === 'function' && typeof app.gpu_screen_len === 'function') {
+      if (usePs1FullVram) {
+        const dx = Number(app.l2_disp_x(state)) & 1023;
+        const dy = Number(app.l2_disp_y(state)) & 511;
+        const dw = Math.max(1, Math.min(640, Number(app.l2_disp_w(state))));
+        const dh = Math.max(1, Math.min(480, Number(app.l2_disp_h(state))));
+        const mode24 = typeof app.l2_mode24 === 'function' ? Number(app.l2_mode24(state)) : 0;
+        const pixCount = dw * dh;
+        if (dw !== lcdW || dh !== lcdH) {
+          lcdW = dw; lcdH = dh;
+          lcdRgba = new Uint8Array(pixCount * 4);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, lcdTex);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, lcdW, lcdH, 0, gl.RGBA, gl.UNSIGNED_BYTE, lcdRgba);
+        }
+        const vramPtr = Number(app.l2_vram_ptr(state));
+        if (mode24 !== 0) {
+          const vramU8 = new Uint8Array(mem, vramPtr, 1048576);
+          let o = 0;
+          for (let y = 0; y < dh; y++) {
+            const rowBase = (((dy + y) & 511) << 11);
+            for (let x = 0; x < dw; x++, o += 4) {
+              const bx = (dx * 2) + (x * 3);
+              lcdRgba[o] = vramU8[rowBase + (bx & 2047)];
+              lcdRgba[o + 1] = vramU8[rowBase + ((bx + 1) & 2047)];
+              lcdRgba[o + 2] = vramU8[rowBase + ((bx + 2) & 2047)];
+              lcdRgba[o + 3] = 255;
+            }
+          }
+        } else {
+          const vram16 = new Uint16Array(mem, vramPtr, 524288);
+          let o = 0;
+          for (let y = 0; y < dh; y++) {
+            const rowBase = (((dy + y) & 511) << 10);
+            for (let x = 0; x < dw; x++, o += 4) {
+              const p = vram16[rowBase | ((dx + x) & 1023)];
+              const r5 = p & 31, g5 = (p >> 5) & 31, b5 = (p >> 10) & 31;
+              lcdRgba[o] = (r5 << 3) | (r5 >> 2);
+              lcdRgba[o + 1] = (g5 << 3) | (g5 >> 2);
+              lcdRgba[o + 2] = (b5 << 3) | (b5 >> 2);
+              lcdRgba[o + 3] = 255;
+            }
+          }
+        }
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, lcdTex);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, lcdW, lcdH, gl.RGBA, gl.UNSIGNED_BYTE, lcdRgba);
+        gl.generateMipmap(gl.TEXTURE_2D);
+      } else if (typeof app.gpu_screen_ptr === 'function' && typeof app.gpu_screen_len === 'function') {
         const sw = uView[40] || 240, sh = uView[41] || 160;
         const pixCount = sw * sh;
         const rawLen = Number(app.gpu_screen_len(state));
@@ -1766,6 +1884,7 @@ void main() {
           gl.activeTexture(gl.TEXTURE0);
           gl.bindTexture(gl.TEXTURE_2D, lcdTex);
           gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, lcdW, lcdH, gl.RGBA, gl.UNSIGNED_BYTE, lcdRgba);
+          gl.generateMipmap(gl.TEXTURE_2D);
         }
       }
 
