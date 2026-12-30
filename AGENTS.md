@@ -59,12 +59,17 @@ rollback                                        # restore latest checkpoint
 ```
 Semantic selectors for `| select(...)`: `top`, `bottom`, `front`, `back`, `left`, `right`, `vertical`, `bevel`, `hole`, `top_rim`.
 
-## 4. Scan-Driven CAD, Molded Relief PBR, STEP AP214 & Shared Workbench Host APIs
-- **Reference Scan Extraction & Proof (`source/geometry/ref_extract.omg`, `ref_diff.omg`, `contour_shell.omg`)**: Parse binary/ASCII `.stl`, `.3mf` (ZIP/DEFLATE), and Wavefront `.obj` laser scans up to 512 MiB (`ref-stl`, `ref-contours`, `ref-diff`), and build multi-station watertight clamshells, tapered recessed bezels, and carved molded louvers directly from extracted cross-section loops (`emit_contour_loft_solid`, `emit_contour_clamshell_half`, `emit_tapered_recessed_bezel`, `emit_carved_molded_louvers`).
+## 4. Analytic CAD + Offline Scan Oracle, Multi-Material PBR, Open Vents, PBD Cables & Host Bridge
+- **Analytic CAD + Offline Scan Oracle (ZERO Runtime Scan Blobs & ZERO Runtime Culling)**:
+  - Use 1:1 OEM `.stl`/`.3mf`/`.obj` laser scans strictly **offline** (`ref-stl`, `ref-contours`, `ref-diff` in `source/geometry/ref_extract.omg` & `ref_diff.omg`) to extract 0.1 mm caliper stations, cross-sections, and feature centroids, and author lightweight, genuinely 3MF/STEP-manufacturable **Analytic CAD / Creased SubD** (`contour_shell.omg`, `subd.omg`, `tessellate.omg`, `precision_features.omg`).
+  - NEVER ship decimated raw laser-scan `.fmesh` blobs at runtime and NEVER hide coplanar z-fights with O(N²) runtime triangle culling (`cull_coplanar_tris_range`). Fix every Gate-13 z-fight at the CAD source so Wasm `app.boot()` stays **< 400 ms** (typically 35–90 ms).
 - **CW-Perimeter Outward Normal Rule**: When lofting any shell or controller whose 2D perimeter parameter `u` walks clockwise in XY and `v` rises along `+Z`, ALWAYS orient vertex normals outward via **`tv × tu`** (never `tu × tv`, which points inward and turns WebGPU/WebGL2 Fresnel shading frosted/translucent!).
-- **Smooth Streaming Solids & Molded PBR (`source/geometry/`, `source/rendering/`)**: `tessellate.omg` (`chordal_circle_segments` ≥ 36 sides), `subd.omg` (creased Catmull-Clark), `sdf_solid.omg` (C2 smooth CSG + watertight Surface Nets), `decal_mesh.omg` (true self-colored 45°-beveled injection-molded relief `emit_molded_etch_text_3d`, `emit_molded_oval_badge_3d`, `emit_molded_button_glyph_3d`), satin-molded ABS clearcoat PBR + quadratic crevice AO across CPU/Metal/WebGPU/WebGL2, and shared grounded `studio_crt::emit_studio_pvm_crt_cm` + `emit_studio_bench_cm`.
+- **Multi-Material Plastic PBR, Decals & Open Through-Cut Vents (`source/geometry/`, `source/rendering/`, `source/distribution/desktop/`)**:
+  - Calibrated plastic finishes synced across CPU (`mesh_render.omg`), Metal (`mesh_shader.omg`), and the canonical WebGPU/WebGL2 bridge (`source/distribution/desktop/scene3d_mesh_gpu.js`): `MAT_MATTE_TEXTURED_ABS` (bead-blasted charcoal roughness ~0.74, ZERO wet clearcoat), `MAT_SATIN_ABS` (~0.46), `MAT_SEMI_GLOSS_TRIM` (~0.20 glossy badges/buttons), `MAT_METALLIC_PAINT` (~0.30 metallic lacquer), and `META_DECAL_BIT` (`MAT_FLAG_DECAL_BIASED` hardware `0.00002` depth bias for flush labels & typography).
+  - Use `precision_features::emit_open_waffle_vent_grille_mm` inside genuine 4-box through-cut wall openings so cooling grilles show real interior fans/heatsinks with 0 Gate-13 rib overlap.
+  - Route bench cables with deterministic setup-time PBD relaxation (`source/geometry/cable_harness.omg` + `cable_emit.omg`: C1 inner-Hermite bow, tapered socket gravity, Taubin smoothing, stretch-only inextensibility, ferrite chokes, breakaway dongles).
 - **Smooth Connectors & Analytic STEP**: `parts_connectors_3d.omg` renders 36–48 side smooth circular collars (48-side Neutrik XLR, 40-side 1/4" & 3.5 mm TRS / MIDI DIN5, 36-side RCA / DC barrel); `step_ap214.omg` supports analytic `TOROIDAL_SURFACE` fillet rings (`add_fillet_ring`, `toroidal_surface_count`).
-- **Shared Workbench Hosting (`source/distribution/desktop/`)**: `workbench_host.omg` (3-tab `3D / PCB / Power` Studio Chrome, viewport/HiDPI/GPU backend, orbit/pan/zoom, camera presets, export slot & texture upload guards) + `bundle_html_lib.omg` & `build/fabrica-bundle-html` (pure-Omega offline HTML+Base64 Wasm bundler for `CathedralOS/Nostalgia` and samples).
+- **Shared Workbench Hosting (`source/distribution/desktop/`)**: `scene3d_mesh_gpu.js` (single canonical WebGPU/WebGL2 3D mesh PBR bridge consumed directly by external repos so consumers stay 100% pure Omega), `workbench_host.omg`, and `bundle_html_lib.omg` / `fabrica-bundle-html`.
 
 ## 5. Headless CLI Quick Reference (`fabrica-headless` & `fabrica-bundle-html`)
 Build with `make OMEGA="$OMEGA" fabrica-headless fabrica-bundle-html`:
@@ -84,8 +89,8 @@ build/fabrica-headless interconnect-check
 build/fabrica-bundle-html source/distribution/desktop/wasm.html.in <app.wasm> <out.html> "<Title>"
 ```
 
-## 6. 12-Gate Hardware Release Audit Checklist (`device_audit.omg` & `reference_spec.omg`)
-Every shippable hardware assembly must pass Gates 1–10 (`device_audit::run_10gate_device_audit`) plus Reference Envelope & Scan Parity (Gates 11–12):
+## 6. 14-Gate Hardware Release Audit Checklist (`device_audit.omg`, `zfight_lint.omg`, `scene_lint.omg`)
+Every shippable hardware assembly must pass Gates 1–10 (`device_audit::run_10gate_device_audit`), Reference Parity (Gates 11–12), and Full-Scene Visual Quality Gates 13–14:
 1. **`audit_netlist_ok`** — `.fab` / `SchematicSpec` → `pcb::Board` parity (0 missing ICs/pins, 0 phantom nets).
 2. **`audit_drc_ok`** — Exact integer-geometry PCB DRC (0 clearance/trace/drill violations).
 3. **`audit_connectivity_ok`** — Exact copper continuity (0 opens, 0 shorts across all layers/planes).
@@ -98,6 +103,8 @@ Every shippable hardware assembly must pass Gates 1–10 (`device_audit::run_10g
 10. **`audit_visual_ok`** — Gate 10 `LintProfile::Visual` (`visual_lint::visual_profile_strict()`): 0 open boundary seam holes, 0 non-manifold edges, 0 faceted curve edges (≤ 12° curved dihedral step, ≥ 32–36+ effective cylinder sides; emits compact `VISUAL ...` summary).
 11. **`audit_reference_ok`** — Gate 11 `HardwareReferenceSpec` (`reference_spec.omg`): outer caliper envelope & key feature coordinate parity plus zero internal PCB/shield bleed-through.
 12. **`audit_ref_diff_ok`** — Gate 12 `ref-diff` (`ref_diff.omg`): bidirectional point-to-triangle surface distance (median / p95 / max mm) and 3-axis orthographic silhouette IoU against 1:1 OEM `.stl`/`.obj` scans, paired with mandatory `[BEFORE | AFTER | REAL]` visual audit via `compare-sheet`.
+13. **`zfight_lint` (Gate 13)** — Spatial-hash coplanar overlap detector (`source/design/zfight_lint.omg`) across the entire assembled scene (`zfights=0`; fix every hit at the CAD source, NEVER via runtime culling).
+14. **`scene_lint` (Gate 14)** — Full-scene polar-pinch detector (`pinch_tris=0`), part/console/CRT clearance enforcement (`clearance_violations=0`), and smooth-curve dihedral verification (`source/design/scene_lint.omg`), paired with a hard `< 400 ms` Wasm `app.boot()` budget.
 
 ## 7. Key Verification Targets
 ```sh
