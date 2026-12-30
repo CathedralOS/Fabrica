@@ -6,7 +6,7 @@
 
 function s3dShader(id) {
   const el = document.getElementById(id);
-  return el ? el.textContent : '';
+  return el ? el.textContent.trimStart() : '';
 }
 
 function readPrepartitionedRanges(uView, rawOp, rawXr, rawTr) {
