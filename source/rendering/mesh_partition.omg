@@ -1,0 +1,228 @@
+// Pure-Omega Triangle-Index Pass Partitioner (`reaches none`, zero `Unsafe`).
+//
+// Pre-partitions a `MeshScene`'s opaque, x-ray, and translucent triangle indices
+// into 6 contiguous draw ranges stored in `MeshScene.part_ranges[0..12]` and
+// serialized into `MeshUniforms.reserved[4..15]` (`uView[64..75]`):
+//   0..1 : solidInternal (off, count)
+//   2..3 : decalInternal (off, count)
+//   4..5 : decalShell    (off, count)
+//   6..7 : solidShell    (off, count)
+//   8..9 : glacierShell  (off, count)
+//  10..11: transOther    (off, count)
+//
+// Eliminates the JS `partitionMeshIndices` triangle-classification loop from
+// `scene3d_mesh_gpu.js` so WebGPU and WebGL 2 simply upload `gpu_indices` as-is.
+use mesh_packet.omg as mp;
+use mesh_scene.omg as ms;
+
+const META_DECAL_BIT: u32 = 128u32;
+const META_XRAY_BIT: u32 = 65536u32;       // 256 << 8
+const META_GLACIER_BIT: u32 = 262144u32;   // 1024 << 8
+
+machine tri_meta(
+    verts: @[|mp|::MeshVertex],
+    vcount: u64,
+    i0: u32,
+    i1: u32,
+    i2: u32
+) -> u32
+    reaches none
+{
+    let a: u64 = i0 as u64;
+    let b: u64 = i1 as u64;
+    let c: u64 = i2 as u64;
+    let m0: u32 = match (a < vcount) && (a < verts.length) { true -> verts[a].meta, false -> 0u32 };
+    let m1: u32 = match (b < vcount) && (b < verts.length) { true -> verts[b].meta, false -> 0u32 };
+    let m2: u32 = match (c < vcount) && (c < verts.length) { true -> verts[c].meta, false -> 0u32 };
+    m0 | m1 | m2
+}
+
+// Bucket IDs: 0=solidInt, 1=decalInt, 2=decalSh, 3=solidSh, 4=glacier, 5=transOth
+machine classify_opaque(m: u32) -> u64
+    reaches none
+{
+    let is_decal: bool8 = (m & META_DECAL_BIT) != 0u32;
+    let is_glacier: bool8 = (m & META_GLACIER_BIT) != 0u32;
+    let is_xray: bool8 = (m & META_XRAY_BIT) != 0u32;
+    transition {
+        is_decal && (is_xray || is_glacier) -> 2u64,
+        is_decal -> 1u64,
+        is_glacier -> 4u64,
+        is_xray -> 3u64,
+        _ -> 0u64
+    }
+}
+
+machine classify_xray(m: u32) -> u64
+    reaches none
+{
+    let is_decal: bool8 = (m & META_DECAL_BIT) != 0u32;
+    let is_glacier: bool8 = (m & META_GLACIER_BIT) != 0u32;
+    transition {
+        is_decal -> 2u64,
+        is_glacier -> 4u64,
+        _ -> 3u64
+    }
+}
+
+machine classify_trans(m: u32) -> u64
+    reaches none
+{
+    transition (m & META_GLACIER_BIT) != 0u32 {
+        true -> 4u64,
+        false -> 5u64
+    }
+}
+
+public machine partition_scene_indices(
+    s: @mutable |ms|::MeshScene,
+    verts: @[|mp|::MeshVertex],
+    opaque_idx: @[u32],
+    xray_idx: @[u32],
+    trans_idx: @[u32],
+    out_gpu: @mutable [u32]
+)
+    reaches none
+{
+    let vc: u64 = s.vcount as u64;
+    let op_lim: u64 = match (s.opaque_icount as u64) <= opaque_idx.length { true -> s.opaque_icount as u64, false -> opaque_idx.length };
+    let xr_lim: u64 = match (s.xray_icount as u64) <= xray_idx.length { true -> s.xray_icount as u64, false -> xray_idx.length };
+    let tr_lim: u64 = match (s.trans_icount as u64) <= trans_idx.length { true -> s.trans_icount as u64, false -> trans_idx.length };
+
+    mutable counts: [u32; 6];
+    count_pass(verts, vc, opaque_idx, op_lim, 0u64, 0u32, @mutable counts);
+    count_pass(verts, vc, xray_idx, xr_lim, 0u64, 1u32, @mutable counts);
+    count_pass(verts, vc, trans_idx, tr_lim, 0u64, 2u32, @mutable counts);
+
+    let off0: u32 = 0u32;
+    let off1: u32 = off0 +| counts[0u64];
+    let off2: u32 = off1 +| counts[1u64];
+    let off3: u32 = off2 +| counts[2u64];
+    let off4: u32 = off3 +| counts[3u64];
+    let off5: u32 = off4 +| counts[4u64];
+
+    mutable cursors: [u32; 6] = [off0, off1, off2, off3, off4, off5];
+    write_pass(verts, vc, opaque_idx, op_lim, 0u64, 0u32, @mutable cursors, out_gpu);
+    write_pass(verts, vc, xray_idx, xr_lim, 0u64, 1u32, @mutable cursors, out_gpu);
+    write_pass(verts, vc, trans_idx, tr_lim, 0u64, 2u32, @mutable cursors, out_gpu);
+
+    s.part_ranges[0u64] = off0;
+    s.part_ranges[1u64] = counts[0u64];
+    s.part_ranges[2u64] = off1;
+    s.part_ranges[3u64] = counts[1u64];
+    s.part_ranges[4u64] = off2;
+    s.part_ranges[5u64] = counts[2u64];
+    s.part_ranges[6u64] = off3;
+    s.part_ranges[7u64] = counts[3u64];
+    s.part_ranges[8u64] = off4;
+    s.part_ranges[9u64] = counts[4u64];
+    s.part_ranges[10u64] = off5;
+    s.part_ranges[11u64] = counts[5u64];
+    s.prepartitioned = true;
+
+    machine count_pass(
+        verts: @[|mp|::MeshVertex],
+        vc: u64,
+        src: @[u32],
+        lim: u64,
+        i: u64,
+        kind: u32,
+        counts: @mutable [u32; 6]
+    )
+        requires lim <= src.length && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        transition (lim >= 3u64) && (i <= lim - 3u64) {
+            false -> {},
+            true -> step_count(verts, vc, src, lim, i, kind, counts)
+        }
+    }
+
+    machine step_count(
+        verts: @[|mp|::MeshVertex],
+        vc: u64,
+        src: @[u32],
+        lim: u64,
+        i: u64,
+        kind: u32,
+        counts: @mutable [u32; 6]
+    )
+        requires lim <= src.length && lim >= 3u64 && i <= lim - 3u64
+        terminates by lim - i
+        reaches none
+    {
+        let m: u32 = tri_meta(verts, vc, src[i], src[i + 1u64], src[i + 2u64]);
+        let b: u64 = match kind {
+            0u32 -> classify_opaque(m),
+            1u32 -> classify_xray(m),
+            _ -> classify_trans(m)
+        };
+        match b < 6u64 {
+            true -> { counts[b] = counts[b] +| 3u32; },
+            false -> {}
+        };
+        count_pass(verts, vc, src, lim, i + 3u64, kind, counts);
+    }
+
+    machine write_pass(
+        verts: @[|mp|::MeshVertex],
+        vc: u64,
+        src: @[u32],
+        lim: u64,
+        i: u64,
+        kind: u32,
+        cursors: @mutable [u32; 6],
+        out_gpu: @mutable [u32]
+    )
+        requires lim <= src.length && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        transition (lim >= 3u64) && (i <= lim - 3u64) {
+            false -> {},
+            true -> step_write(verts, vc, src, lim, i, kind, cursors, out_gpu)
+        }
+    }
+
+    machine step_write(
+        verts: @[|mp|::MeshVertex],
+        vc: u64,
+        src: @[u32],
+        lim: u64,
+        i: u64,
+        kind: u32,
+        cursors: @mutable [u32; 6],
+        out_gpu: @mutable [u32]
+    )
+        requires lim <= src.length && lim >= 3u64 && i <= lim - 3u64
+        terminates by lim - i
+        reaches none
+    {
+        let i0: u32 = src[i];
+        let i1: u32 = src[i + 1u64];
+        let i2: u32 = src[i + 2u64];
+        let m: u32 = tri_meta(verts, vc, i0, i1, i2);
+        let b: u64 = match kind {
+            0u32 -> classify_opaque(m),
+            1u32 -> classify_xray(m),
+            _ -> classify_trans(m)
+        };
+        match b < 6u64 {
+            true -> {
+                let dst: u64 = cursors[b] as u64;
+                match (out_gpu.length >= 3u64) && (dst <= out_gpu.length - 3u64) {
+                    true -> {
+                        out_gpu[dst] = i0;
+                        out_gpu[dst + 1u64] = i1;
+                        out_gpu[dst + 2u64] = i2;
+                        cursors[b] = cursors[b] +| 3u32;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        write_pass(verts, vc, src, lim, i + 3u64, kind, cursors, out_gpu);
+    }
+}
