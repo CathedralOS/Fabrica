@@ -1,0 +1,1084 @@
+// Pure-Omega, zero-heap-allocation (`reaches none`) C2 clamped cubic B-spline
+// resampler (Cox-de Boor degree 3), minimum-bend-radius curvature enforcer,
+// and floor/obstacle projector for PBD cable harnesses.
+//
+// Coordinates and radii are in millimetres (mm). Produces 64..96 C2-continuous
+// stations with locked straight strain-relief exit tangents at both plugs,
+// minimum bend radius R_min >= 4.0 * wire_radius, max inter-segment turning
+// angle <= 6.0 deg, and bench floor clearance y >= floor_y + wire_radius + 0.05 mm.
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+
+public const MAX_SPLINE_STATIONS: u32 = 96u32;
+public const MIN_SPLINE_STATIONS: u32 = 64u32;
+public const DEFAULT_SPLINE_STATIONS: u32 = 80u32;
+
+const RAD_TO_DEG: f64 = 57.2957795130823209;
+const DEG_TO_RAD: f64 = 0.017453292519943295;
+const TARGET_MAX_TURN_DEG: f64 = 4.2;
+const CTRL_SMOOTH_PASSES: u32 = 16u32;
+const OBS_OUTER_PASSES: u32 = 4u32;
+const FB_MARCH_PASSES: u32 = 24u32;
+
+public data CableSplineSolution [copy] {
+    pts: [f32; 288];
+    tans: [f32; 288];
+    count: u32;
+    final_length_mm: f32;
+    min_floor_clearance_mm: f32;
+    max_turn_deg: f32;
+    min_bend_radius_mm: f32;
+    obstacle_penetrations: u32;
+}
+
+public data SplineObstacleBox [copy] {
+    min_x: f32;
+    min_y: f32;
+    min_z: f32;
+    max_x: f32;
+    max_y: f32;
+    max_z: f32;
+}
+
+data V3 [copy] {
+    x: f64;
+    y: f64;
+    z: f64;
+}
+
+data CtrlNet32 [copy] {
+    x: [f64; 32];
+    y: [f64; 32];
+    z: [f64; 32];
+}
+
+data SplineWork96 [copy] {
+    x: [f64; 96];
+    y: [f64; 96];
+    z: [f64; 96];
+}
+
+data SplineCtx [copy] {
+    m: u64;
+    s_cnt: u64;
+    radius: f64;
+    r_min: f64;
+    floor_base: f64;
+    floor_lim: f64;
+    pad: f64;
+    sn: V3;
+    en: V3;
+    p0: V3;
+    p1: V3;
+    p2: V3;
+    p_prev2: V3;
+    p_prev: V3;
+    p_last: V3;
+    obs_cnt: u64;
+}
+
+machine f64_of(
+    v: f32
+) -> f64
+    reaches none
+{
+    |floats|::F64::from_f32(v)
+}
+
+machine f32_of(
+    v: f64
+) -> f32
+    reaches none
+{
+    |floats|::F32::from_f64(v)
+}
+
+machine abs_f64(
+    v: f64
+) -> f64
+    reaches none
+{
+    transition v < 0.0 {
+        true -> 0.0 - v,
+        false -> v
+    }
+}
+
+machine v3(
+    x: f64,
+    y: f64,
+    z: f64
+) -> V3
+    reaches none
+{
+    V3 { x: x, y: y, z: z }
+}
+
+machine v3_add(
+    a: V3,
+    b: V3
+) -> V3
+    reaches none
+{
+    V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+machine v3_sub(
+    a: V3,
+    b: V3
+) -> V3
+    reaches none
+{
+    V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+machine v3_scale(
+    a: V3,
+    s: f64
+) -> V3
+    reaches none
+{
+    V3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+machine v3_dot(
+    a: V3,
+    b: V3
+) -> f64
+    reaches none
+{
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+machine v3_len(
+    a: V3
+) -> f64
+    reaches none
+{
+    |math|::sqrt_f64(v3_dot(a, a))
+}
+
+machine v3_norm(
+    a: V3,
+    fb: V3
+) -> V3
+    reaches none
+{
+    let len: f64 = v3_len(a);
+    transition len > 0.000001 {
+        true -> V3 { x: a.x / len, y: a.y / len, z: a.z / len },
+        false -> fb
+    }
+}
+
+machine acos_f64(
+    c: f64
+) -> f64
+    reaches none
+{
+    let cl: f64 = |math|::clamp_f64(c, -1.0, 1.0);
+    let ax: f64 = abs_f64(cl);
+    let root: f64 = |math|::sqrt_f64(|math|::clamp_f64(1.0 - ax, 0.0, 1.0));
+    let poly: f64 = 1.5707288 + ax * (-0.2121144 + ax * (0.0742610 - 0.0187293 * ax));
+    let ang: f64 = root * poly;
+    transition cl < 0.0 {
+        true -> 3.14159265358979324 - ang,
+        false -> ang
+    }
+}
+
+// Clamp vector `v` so its angle from unit axis `axis` never exceeds `max_ang_rad`.
+machine clamp_cone_vec(
+    v: V3,
+    axis: V3,
+    max_ang_rad: f64
+) -> V3
+    reaches none
+{
+    let len: f64 = v3_len(v);
+    let min_cos: f64 = |math|::cos(max_ang_rad);
+    let res: V3 = match len <= 0.000001 {
+        true -> v,
+        false -> {
+            let par: f64 = v3_dot(v, axis);
+            let cos_a: f64 = par / len;
+            match cos_a >= min_cos {
+                true -> v,
+                false -> {
+                    let perp: V3 = v3_sub(v, v3_scale(axis, par));
+                    let perp_u: V3 = v3_norm(perp, v3(0.0, 0.0, 0.0));
+                    let max_sin: f64 = |math|::sin(max_ang_rad);
+                    v3_add(v3_scale(axis, len * min_cos), v3_scale(perp_u, len * max_sin))
+                }
+            }
+        }
+    };
+    res
+}
+
+// Open-uniform clamped cubic knot value U[idx] for `m` control points (`m >= 6`).
+// Domain is `[0, m - 3]`, with 4-fold clamped multiplicity at both ends.
+machine clamped_knot(
+    m: u64,
+    idx: u64
+) -> f64
+    requires m >= 6u64 && m <= 32u64
+    reaches none
+{
+    let n_seg: u64 = m - 3u64;
+    let val: f64 = match {
+        idx <= 3u64 -> 0.0,
+        idx >= m -> |floats|::F64::from_u64(n_seg),
+        _ -> |floats|::F64::from_u64(idx - 3u64)
+    };
+    val
+}
+
+// Evaluate open-uniform clamped C2 cubic B-spline at parameter `u` in `[0, m - 3]`
+// using Cox-de Boor recursion (zero heap allocation, convex-hull preserving).
+machine eval_bspline_pt(
+    ctrl: @CtrlNet32,
+    m: u64,
+    u_in: f64
+) -> V3
+    requires m >= 6u64 && m <= 32u64
+    reaches none
+{
+    let n_seg: u64 = m - 3u64;
+    let u_max: f64 = |floats|::F64::from_u64(n_seg);
+    let u: f64 = |math|::min_f64(|math|::max_f64(u_in, 0.0), u_max);
+    let span: u64 = find_span(m, u, 3u64);
+    // Cox-de Boor basis N[0..4] for indices (span - 3) .. span.
+    let k0: f64 = clamped_knot(m, span);
+    let k1: f64 = clamped_knot(m, span + 1u64);
+    let km1: f64 = clamped_knot(m, span - 1u64);
+    let k2: f64 = clamped_knot(m, span + 2u64);
+    let km2: f64 = clamped_knot(m, span - 2u64);
+    let k3: f64 = clamped_knot(m, span + 3u64);
+
+    // Degree 1 (2 non-zero functions: b1_0 at span-1, b1_1 at span)
+    let d1: f64 = |math|::max_f64(0.000001, k1 - k0);
+    let b1_1: f64 = (u - k0) / d1;
+    let b1_0: f64 = (k1 - u) / d1;
+
+    // Degree 2 (3 non-zero functions: b2_0, b2_1, b2_2)
+    let d2_a: f64 = |math|::max_f64(0.000001, k1 - km1);
+    let d2_b: f64 = |math|::max_f64(0.000001, k2 - k0);
+    let b2_0: f64 = ((k1 - u) / d2_a) * b1_0;
+    let b2_1: f64 = ((u - km1) / d2_a) * b1_0 + ((k2 - u) / d2_b) * b1_1;
+    let b2_2: f64 = ((u - k0) / d2_b) * b1_1;
+
+    // Degree 3 (4 non-zero functions: b3_0..b3_3 for ctrl[span-3 .. span])
+    let d3_a: f64 = |math|::max_f64(0.000001, k1 - km2);
+    let d3_b: f64 = |math|::max_f64(0.000001, k2 - km1);
+    let d3_c: f64 = |math|::max_f64(0.000001, k3 - k0);
+    let b3_0: f64 = ((k1 - u) / d3_a) * b2_0;
+    let b3_1: f64 = ((u - km2) / d3_a) * b2_0 + ((k2 - u) / d3_b) * b2_1;
+    let b3_2: f64 = ((u - km1) / d3_b) * b2_1 + ((k3 - u) / d3_c) * b2_2;
+    let b3_3: f64 = ((u - k0) / d3_c) * b2_2;
+
+    let i0: u64 = span - 3u64;
+    let i1: u64 = span - 2u64;
+    let i2: u64 = span - 1u64;
+    let i3: u64 = span;
+    v3(
+        b3_0 * ctrl.x[i0] + b3_1 * ctrl.x[i1] + b3_2 * ctrl.x[i2] + b3_3 * ctrl.x[i3],
+        b3_0 * ctrl.y[i0] + b3_1 * ctrl.y[i1] + b3_2 * ctrl.y[i2] + b3_3 * ctrl.y[i3],
+        b3_0 * ctrl.z[i0] + b3_1 * ctrl.z[i1] + b3_2 * ctrl.z[i2] + b3_3 * ctrl.z[i3]
+    )
+
+    machine find_span(
+        m: u64,
+        u: f64,
+        s: u64
+    ) -> u64
+        requires m >= 6u64 && m <= 32u64 && s >= 3u64 && s <= m - 1u64
+        ensures result >= 3u64 && result <= m - 1u64
+        terminates by m - s
+        reaches none
+    {
+        let at_last: bool8 = s == m - 1u64;
+        let hit: bool8 = at_last || u < clamped_knot(m, s + 1u64);
+        transition hit {
+            true -> s,
+            false -> find_span(m, u, s + 1u64)
+        }
+    }
+}
+
+machine push_out_box(
+    p: V3,
+    ob: @SplineObstacleBox,
+    pad: f64,
+    floor_lim: f64
+) -> V3
+    reaches none
+{
+    let x0: f64 = f64_of(ob.min_x) - pad;
+    let y0: f64 = f64_of(ob.min_y) - pad;
+    let z0: f64 = f64_of(ob.min_z) - pad;
+    let x1: f64 = f64_of(ob.max_x) + pad;
+    let y1: f64 = f64_of(ob.max_y) + pad;
+    let z1: f64 = f64_of(ob.max_z) + pad;
+    let inside: bool8 = p.x > x0 && p.x < x1 && p.y > y0 && p.y < y1 && p.z > z0 && p.z < z1;
+    let res: V3 = match !inside {
+        true -> p,
+        false -> {
+            let dx0: f64 = p.x - x0;
+            let dx1: f64 = x1 - p.x;
+            let dy0: f64 = match y0 < floor_lim {
+                true -> 1000000.0,
+                false -> p.y - y0
+            };
+            let dy1: f64 = y1 - p.y;
+            let dz0: f64 = p.z - z0;
+            let dz1: f64 = z1 - p.z;
+            let best_all: f64 = |math|::min_f64(|math|::min_f64(dx0, dx1), |math|::min_f64(|math|::min_f64(dy0, dy1), |math|::min_f64(dz0, dz1)));
+            match {
+                best_all == dx0 -> v3(x0, p.y, p.z),
+                best_all == dx1 -> v3(x1, p.y, p.z),
+                best_all == dz0 -> v3(p.x, p.y, z0),
+                best_all == dz1 -> v3(p.x, p.y, z1),
+                best_all == dy1 -> v3(p.x, y1, p.z),
+                _ -> v3(p.x, |math|::max_f64(floor_lim, y0), p.z)
+            }
+        }
+    };
+    res
+}
+
+machine project_obs_pt(
+    p: V3,
+    obs: @[SplineObstacleBox],
+    obs_cnt: u64,
+    pad: f64,
+    floor_lim: f64,
+    k: u64
+) -> V3
+    requires obs_cnt <= obs.length && k <= obs_cnt
+    terminates by obs_cnt - k
+    reaches none
+{
+    let next_p: V3 = match k < obs_cnt {
+        true -> push_out_box(p, @obs[k], pad, floor_lim),
+        false -> p
+    };
+    transition k == obs_cnt {
+        true -> p,
+        false -> project_obs_pt(next_p, obs, obs_cnt, pad, floor_lim, k + 1u64)
+    }
+}
+
+// Resample a solved PBD polyline `raw_pts[0..raw_count)` (in mm) through a C2
+// clamped cubic B-spline with locked plug-exit tangents `(sn, en)`, minimum bend
+// radius `R_min >= 4.0 * wire_radius`, max inter-segment turning angle <= 6.0 deg,
+// floor clearance `y >= floor_y + wire_radius + 0.05 mm`, and obstacle clearance.
+public machine build_c2_cable_spline(
+    raw_pts: @[f32; 96],
+    raw_count: u32,
+    sn_in: [f32; 3],
+    en_in: [f32; 3],
+    wire_radius_mm: f32,
+    floor_y_mm: f32,
+    obstacles: @[SplineObstacleBox],
+    obstacle_count: u32,
+    stations: u32
+) -> CableSplineSolution
+    reaches none
+{
+    let m: u64 = match {
+        raw_count > 32u32 -> 32u64,
+        raw_count < 6u32 -> 6u64,
+        _ -> raw_count as u64
+    };
+    let s_cnt: u64 = match {
+        stations < MIN_SPLINE_STATIONS -> MIN_SPLINE_STATIONS as u64,
+        stations > MAX_SPLINE_STATIONS -> MAX_SPLINE_STATIONS as u64,
+        _ -> stations as u64
+    };
+    let sn: V3 = v3_norm(v3(f64_of(sn_in[0]), f64_of(sn_in[1]), f64_of(sn_in[2])), v3(0.0, 0.0, 1.0));
+    let en: V3 = v3_norm(v3(f64_of(en_in[0]), f64_of(en_in[1]), f64_of(en_in[2])), v3(0.0, 0.0, -1.0));
+    let rad: f64 = |math|::max_f64(0.5, f64_of(wire_radius_mm));
+    let r_min: f64 = 4.0 * rad;
+    let floor_base: f64 = f64_of(floor_y_mm) + rad;
+    let floor_lim: f64 = floor_base + 0.06;
+    let obs_cap: u64 = match (obstacle_count as u64) > obstacles.length {
+        true -> obstacles.length,
+        false -> obstacle_count as u64
+    };
+
+    mutable ctrl: CtrlNet32 = CtrlNet32 { .. };
+    load_ctrl(raw_pts, m, floor_lim, @mutable ctrl, 0u64);
+    let last_k: u64 = m - 1u64;
+    let p0: V3 = v3(ctrl.x[0], ctrl.y[0], ctrl.z[0]);
+    let p_last: V3 = v3(ctrl.x[last_k], ctrl.y[last_k], ctrl.z[last_k]);
+    let d_s: f64 = |math|::max_f64(2.0, v3_len(v3(ctrl.x[1] - p0.x, ctrl.y[1] - p0.y, ctrl.z[1] - p0.z)));
+    let d_e: f64 = |math|::max_f64(2.0, v3_len(v3(ctrl.x[last_k - 1u64] - p_last.x, ctrl.y[last_k - 1u64] - p_last.y, ctrl.z[last_k - 1u64] - p_last.z)));
+    // Collinear C0, C1, C2 along `sn` and C_{m-1}, C_{m-2}, C_{m-3} along `en`
+    // guarantee exact clamped plug-exit tangents (dot >= 0.999) AND zero curvature
+    // at both strain-relief boots (zero sharp elbows!).
+    let p1: V3 = v3_add(p0, v3_scale(sn, d_s * 0.65));
+    let p2: V3 = v3_add(p0, v3_scale(sn, d_s * 1.35));
+    let p_prev: V3 = v3_add(p_last, v3_scale(en, d_e * 0.65));
+    let p_prev2: V3 = v3_add(p_last, v3_scale(en, d_e * 1.35));
+    let ctx: SplineCtx = SplineCtx {
+        m: m,
+        s_cnt: s_cnt,
+        radius: rad,
+        r_min: r_min,
+        floor_base: floor_base,
+        floor_lim: floor_lim,
+        pad: rad + 1.15,
+        sn: sn,
+        en: en,
+        p0: p0,
+        p1: p1,
+        p2: v3(p2.x, |math|::max_f64(floor_lim, p2.y), p2.z),
+        p_prev2: v3(p_prev2.x, |math|::max_f64(floor_lim, p_prev2.y), p_prev2.z),
+        p_prev: p_prev,
+        p_last: p_last,
+        obs_cnt: obs_cap
+    };
+    pin_ctrl(@mutable ctrl, @ctx);
+    smooth_ctrl_loop(@mutable ctrl, @ctx, obstacles, 0u32);
+
+    mutable w: SplineWork96 = SplineWork96 { .. };
+    eval_and_avoid_loop(@mutable ctrl, @mutable w, @ctx, obstacles, 0u32);
+    fb_cone_march_loop(@mutable w, @ctx, obstacles, 0u32);
+
+    mutable sol: CableSplineSolution = CableSplineSolution { count: s_cnt as u32, min_bend_radius_mm: f32_of(100000.0), .. };
+    pack_spline(@w, @ctx, obstacles, @mutable sol, 0u64);
+    sol
+
+    machine load_ctrl(
+        raw_pts: @[f32; 96],
+        m: u64,
+        floor_lim: f64,
+        ctrl: @mutable CtrlNet32,
+        i: u64
+    )
+        requires m >= 6u64 && m <= 32u64 && i <= m
+        terminates by m - i
+        reaches none
+    {
+        match i < m {
+            true -> {
+                let b: u64 = i * 3u64;
+                ctrl.x[i] = f64_of(raw_pts[b]);
+                let raw_y: f64 = f64_of(raw_pts[b + 1u64]);
+                ctrl.y[i] = match i >= 2u64 && i + 2u64 < m {
+                    true -> |math|::max_f64(floor_lim, raw_y),
+                    false -> raw_y
+                };
+                ctrl.z[i] = f64_of(raw_pts[b + 2u64]);
+            },
+            false -> {}
+        };
+        transition i == m {
+            true -> {},
+            false -> load_ctrl(raw_pts, m, floor_lim, ctrl, i + 1u64)
+        }
+    }
+
+    machine pin_ctrl(
+        ctrl: @mutable CtrlNet32,
+        ctx: @SplineCtx
+    )
+        requires ctx.m >= 6u64 && ctx.m <= 32u64
+        reaches none
+    {
+        let last: u64 = ctx.m - 1u64;
+        let p1: u64 = ctx.m - 2u64;
+        let p2: u64 = ctx.m - 3u64;
+        ctrl.x[0] = ctx.p0.x;
+        ctrl.y[0] = ctx.p0.y;
+        ctrl.z[0] = ctx.p0.z;
+        ctrl.x[1] = ctx.p1.x;
+        ctrl.y[1] = ctx.p1.y;
+        ctrl.z[1] = ctx.p1.z;
+        ctrl.x[2] = ctx.p2.x;
+        ctrl.y[2] = ctx.p2.y;
+        ctrl.z[2] = ctx.p2.z;
+        ctrl.x[p2] = ctx.p_prev2.x;
+        ctrl.y[p2] = ctx.p_prev2.y;
+        ctrl.z[p2] = ctx.p_prev2.z;
+        ctrl.x[p1] = ctx.p_prev.x;
+        ctrl.y[p1] = ctx.p_prev.y;
+        ctrl.z[p1] = ctx.p_prev.z;
+        ctrl.x[last] = ctx.p_last.x;
+        ctrl.y[last] = ctx.p_last.y;
+        ctrl.z[last] = ctx.p_last.z;
+    }
+
+    machine smooth_ctrl_loop(
+        ctrl: @mutable CtrlNet32,
+        ctx: @SplineCtx,
+        obs: @[SplineObstacleBox],
+        it: u32
+    )
+        requires ctx.m >= 6u64 && ctx.m <= 32u64 && ctx.obs_cnt <= obs.length && it <= CTRL_SMOOTH_PASSES
+        terminates by CTRL_SMOOTH_PASSES - it
+        reaches none
+    {
+        match it < CTRL_SMOOTH_PASSES {
+            true -> {
+                let snap: CtrlNet32 = $ctrl;
+                step_ctrl(ctrl, @snap, ctx, obs, 3u64);
+                pin_ctrl(ctrl, ctx);
+            },
+            false -> {}
+        };
+        transition it == CTRL_SMOOTH_PASSES {
+            true -> {},
+            false -> smooth_ctrl_loop(ctrl, ctx, obs, it + 1u32)
+        }
+    }
+
+    machine step_ctrl(
+        ctrl: @mutable CtrlNet32,
+        snap: @CtrlNet32,
+        ctx: @SplineCtx,
+        obs: @[SplineObstacleBox],
+        i: u64
+    )
+        requires ctx.m >= 6u64 && ctx.m <= 32u64 && ctx.obs_cnt <= obs.length && i >= 3u64 && i <= ctx.m - 3u64
+        terminates by ctx.m - i
+        reaches none
+    {
+        match i < ctx.m - 3u64 {
+            true -> {
+                let mx: f64 = 0.5 * (snap.x[i - 1u64] + snap.x[i + 1u64]);
+                let my: f64 = 0.5 * (snap.y[i - 1u64] + snap.y[i + 1u64]);
+                let mz: f64 = 0.5 * (snap.z[i - 1u64] + snap.z[i + 1u64]);
+                let cand: V3 = v3(
+                    snap.x[i] + (mx - snap.x[i]) * 0.35,
+                    |math|::max_f64(ctx.floor_lim, snap.y[i] + (my - snap.y[i]) * 0.35),
+                    snap.z[i] + (mz - snap.z[i]) * 0.35
+                );
+                let out_p: V3 = project_obs_pt(cand, obs, ctx.obs_cnt, ctx.pad, ctx.floor_lim, 0u64);
+                ctrl.x[i] = out_p.x;
+                ctrl.y[i] = |math|::max_f64(ctx.floor_lim, out_p.y);
+                ctrl.z[i] = out_p.z;
+            },
+            false -> {}
+        };
+        transition i == ctx.m - 3u64 {
+            true -> {},
+            false -> step_ctrl(ctrl, snap, ctx, obs, i + 1u64)
+        }
+    }
+
+    machine sample_bspline_all(
+        ctrl: @CtrlNet32,
+        ctx: @SplineCtx,
+        w: @mutable SplineWork96,
+        i: u64
+    )
+        requires ctx.m >= 6u64 && ctx.m <= 32u64 && ctx.s_cnt >= 64u64 && ctx.s_cnt <= 96u64 && i <= ctx.s_cnt
+        terminates by ctx.s_cnt - i
+        reaches none
+    {
+        match i < ctx.s_cnt {
+            true -> {
+                let u_max: f64 = |floats|::F64::from_u64(ctx.m - 3u64);
+                let u: f64 = (|floats|::F64::from_u64(i) / |floats|::F64::from_u64(ctx.s_cnt - 1u64)) * u_max;
+                let p: V3 = eval_bspline_pt(ctrl, ctx.m, u);
+                w.x[i] = p.x;
+                w.y[i] = match i >= 2u64 && i + 2u64 < ctx.s_cnt {
+                    true -> |math|::max_f64(ctx.floor_lim, p.y),
+                    false -> p.y
+                };
+                w.z[i] = p.z;
+            },
+            false -> {}
+        };
+        transition i == ctx.s_cnt {
+            true -> {},
+            false -> sample_bspline_all(ctrl, ctx, w, i + 1u64)
+        }
+    }
+
+    // Evaluate B-spline; if any sampled station enters an obstacle, push the
+    // nearest interior control point outward and re-evaluate so the final curve
+    // stays both C2 smooth AND obstacle-free.
+    machine eval_and_avoid_loop(
+        ctrl: @mutable CtrlNet32,
+        w: @mutable SplineWork96,
+        ctx: @SplineCtx,
+        obs: @[SplineObstacleBox],
+        pass: u32
+    )
+        requires ctx.m >= 6u64 && ctx.m <= 32u64 && ctx.s_cnt >= 64u64 && ctx.s_cnt <= 96u64 && ctx.obs_cnt <= obs.length && pass <= OBS_OUTER_PASSES
+        terminates by OBS_OUTER_PASSES - pass
+        reaches none
+    {
+        match pass < OBS_OUTER_PASSES {
+            true -> {
+                sample_bspline_all(ctrl, ctx, w, 0u64);
+                match ctx.obs_cnt > 0u64 && pass + 1u32 < OBS_OUTER_PASSES {
+                    true -> {
+                        push_ctrl_from_hits(ctrl, w, ctx, obs, 2u64);
+                        pin_ctrl(ctrl, ctx);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition pass == OBS_OUTER_PASSES {
+            true -> {},
+            false -> eval_and_avoid_loop(ctrl, w, ctx, obs, pass + 1u32)
+        }
+    }
+
+    machine push_ctrl_from_hits(
+        ctrl: @mutable CtrlNet32,
+        w: @SplineWork96,
+        ctx: @SplineCtx,
+        obs: @[SplineObstacleBox],
+        i: u64
+    )
+        requires ctx.m >= 6u64 && ctx.m <= 32u64 && ctx.s_cnt >= 64u64 && ctx.s_cnt <= 96u64 && ctx.obs_cnt <= obs.length && i >= 2u64 && i <= ctx.s_cnt - 2u64
+        terminates by ctx.s_cnt - i
+        reaches none
+    {
+        match i < ctx.s_cnt - 2u64 {
+            true -> {
+                let pt: V3 = v3(w.x[i], w.y[i], w.z[i]);
+                let pushed: V3 = project_obs_pt(pt, obs, ctx.obs_cnt, ctx.radius + 0.55, ctx.floor_lim, 0u64);
+                let dp: V3 = v3_sub(pushed, pt);
+                match v3_len(dp) > 0.01 {
+                    true -> {
+                        let k_raw: u64 = (i * (ctx.m - 1u64)) / (ctx.s_cnt - 1u64);
+                        let k: u64 = match {
+                            k_raw < 3u64 -> 3u64,
+                            k_raw > ctx.m - 4u64 -> ctx.m - 4u64,
+                            _ -> k_raw
+                        };
+                        match k < 32u64 {
+                            true -> {
+                                ctrl.x[k] = ctrl.x[k] + dp.x * 0.75;
+                                ctrl.y[k] = |math|::max_f64(ctx.floor_lim, ctrl.y[k] + dp.y * 0.75);
+                                ctrl.z[k] = ctrl.z[k] + dp.z * 0.75;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == ctx.s_cnt - 2u64 {
+            true -> {},
+            false -> push_ctrl_from_hits(ctrl, w, ctx, obs, i + 1u64)
+        }
+    }
+
+    // Bidirectional tangent-cone march + quintic smootherstep blend:
+    // eliminates boundary kinks near both strain-relief boots in O(1) passes
+    // by propagating <= TARGET_MAX_TURN_DEG & >= 1.15 * R_min curvature limits
+    // across the full spline length from both locked plug exits.
+    machine fb_cone_march_loop(
+        w: @mutable SplineWork96,
+        ctx: @SplineCtx,
+        obs: @[SplineObstacleBox],
+        it: u32
+    )
+        requires ctx.s_cnt >= 64u64 && ctx.s_cnt <= 96u64 && ctx.obs_cnt <= obs.length && it <= FB_MARCH_PASSES
+        terminates by FB_MARCH_PASSES - it
+        reaches none
+    {
+        match it < FB_MARCH_PASSES {
+            true -> {
+                mutable fwd: SplineWork96 = $w;
+                mutable bwd: SplineWork96 = $w;
+                march_fwd(w, @mutable fwd, ctx, 1u64);
+                march_bwd(w, @mutable bwd, ctx, ctx.s_cnt - 2u64);
+                let obs_pad: f64 = match it < 12u32 {
+                    true -> ctx.radius + 2.0,
+                    false -> ctx.radius + 0.15
+                };
+                blend_fb(w, @fwd, @bwd, ctx, obs, obs_pad, 2u64);
+            },
+            false -> {}
+        };
+        transition it == FB_MARCH_PASSES {
+            true -> {},
+            false -> fb_cone_march_loop(w, ctx, obs, it + 1u32)
+        }
+    }
+
+    machine march_fwd(
+        src: @SplineWork96,
+        dst: @mutable SplineWork96,
+        ctx: @SplineCtx,
+        i: u64
+    )
+        requires ctx.s_cnt >= 64u64 && ctx.s_cnt <= 96u64 && i >= 1u64 && i <= ctx.s_cnt - 1u64
+        terminates by ctx.s_cnt - i
+        reaches none
+    {
+        match i < ctx.s_cnt - 1u64 {
+            true -> {
+                let p_prev: V3 = v3(dst.x[i - 1u64], dst.y[i - 1u64], dst.z[i - 1u64]);
+                let p_cur: V3 = v3(dst.x[i], dst.y[i], dst.z[i]);
+                let v1: V3 = v3_sub(p_cur, p_prev);
+                let step: V3 = v3(src.x[i + 1u64] - src.x[i], src.y[i + 1u64] - src.y[i], src.z[i + 1u64] - src.z[i]);
+                let ds: f64 = |math|::max_f64(0.4, 0.5 * (v3_len(v1) + v3_len(step)));
+                let ang_lim: f64 = |math|::min_f64(ds / (ctx.r_min * 1.15), TARGET_MAX_TURN_DEG * DEG_TO_RAD);
+                let axis: V3 = v3_norm(v1, ctx.sn);
+                let nxt: V3 = v3_add(p_cur, clamp_cone_vec(step, axis, ang_lim));
+                dst.x[i + 1u64] = nxt.x;
+                dst.y[i + 1u64] = |math|::max_f64(ctx.floor_lim, nxt.y);
+                dst.z[i + 1u64] = nxt.z;
+            },
+            false -> {}
+        };
+        transition i == ctx.s_cnt - 1u64 {
+            true -> {},
+            false -> march_fwd(src, dst, ctx, i + 1u64)
+        }
+    }
+
+    machine march_bwd(
+        src: @SplineWork96,
+        dst: @mutable SplineWork96,
+        ctx: @SplineCtx,
+        i: u64
+    )
+        requires ctx.s_cnt >= 64u64 && ctx.s_cnt <= 96u64 && i <= ctx.s_cnt - 2u64
+        terminates by i
+        reaches none
+    {
+        match i >= 1u64 {
+            true -> {
+                let p_prev: V3 = v3(dst.x[i + 1u64], dst.y[i + 1u64], dst.z[i + 1u64]);
+                let p_cur: V3 = v3(dst.x[i], dst.y[i], dst.z[i]);
+                let v1: V3 = v3_sub(p_cur, p_prev);
+                let step: V3 = v3(src.x[i - 1u64] - src.x[i], src.y[i - 1u64] - src.y[i], src.z[i - 1u64] - src.z[i]);
+                let ds: f64 = |math|::max_f64(0.4, 0.5 * (v3_len(v1) + v3_len(step)));
+                let ang_lim: f64 = |math|::min_f64(ds / (ctx.r_min * 1.15), TARGET_MAX_TURN_DEG * DEG_TO_RAD);
+                let axis: V3 = v3_norm(v1, ctx.en);
+                let nxt: V3 = v3_add(p_cur, clamp_cone_vec(step, axis, ang_lim));
+                dst.x[i - 1u64] = nxt.x;
+                dst.y[i - 1u64] = |math|::max_f64(ctx.floor_lim, nxt.y);
+                dst.z[i - 1u64] = nxt.z;
+            },
+            false -> {}
+        };
+        transition i == 0u64 {
+            true -> {},
+            false -> march_bwd(src, dst, ctx, i - 1u64)
+        }
+    }
+
+    machine blend_fb(
+        w: @mutable SplineWork96,
+        fwd: @SplineWork96,
+        bwd: @SplineWork96,
+        ctx: @SplineCtx,
+        obs: @[SplineObstacleBox],
+        obs_pad: f64,
+        i: u64
+    )
+        requires ctx.s_cnt >= 64u64 && ctx.s_cnt <= 96u64 && ctx.obs_cnt <= obs.length && i >= 2u64 && i <= ctx.s_cnt - 2u64
+        terminates by ctx.s_cnt - i
+        reaches none
+    {
+        match i < ctx.s_cnt - 2u64 {
+            true -> {
+                let t: f64 = |floats|::F64::from_u64(i - 1u64) / |floats|::F64::from_u64(ctx.s_cnt - 3u64);
+                let a: f64 = t * t * t * (t * (6.0 * t - 15.0) + 10.0);
+                let pt: V3 = v3(fwd.x[i] + (bwd.x[i] - fwd.x[i]) * a, fwd.y[i] + (bwd.y[i] - fwd.y[i]) * a, fwd.z[i] + (bwd.z[i] - fwd.z[i]) * a);
+                let safe: V3 = project_obs_pt(v3(pt.x, |math|::max_f64(ctx.floor_lim, pt.y), pt.z), obs, ctx.obs_cnt, obs_pad, ctx.floor_lim, 0u64);
+                w.x[i] = safe.x;
+                w.y[i] = |math|::max_f64(ctx.floor_lim, safe.y);
+                w.z[i] = safe.z;
+            },
+            false -> {}
+        };
+        transition i == ctx.s_cnt - 2u64 {
+            true -> {},
+            false -> blend_fb(w, fwd, bwd, ctx, obs, obs_pad, i + 1u64)
+        }
+    }
+
+    machine check_obs_hit(
+        p: V3,
+        obs: @[SplineObstacleBox],
+        obs_cnt: u64,
+        r_tol: f64,
+        k: u64
+    ) -> bool8
+        requires obs_cnt <= obs.length && k <= obs_cnt
+        terminates by obs_cnt - k
+        reaches none
+    {
+        let hit: bool8 = match k < obs_cnt {
+            false -> false,
+            true -> {
+                let ob: SplineObstacleBox = obs[k];
+                p.x > f64_of(ob.min_x) - r_tol && p.x < f64_of(ob.max_x) + r_tol && p.y > f64_of(ob.min_y) - r_tol && p.y < f64_of(ob.max_y) + r_tol
+                    && p.z > f64_of(ob.min_z) - r_tol && p.z < f64_of(ob.max_z) + r_tol
+            }
+        };
+        transition {
+            hit -> true,
+            k == obs_cnt -> false,
+            _ -> check_obs_hit(p, obs, obs_cnt, r_tol, k + 1u64)
+        }
+    }
+
+    machine pack_spline(
+        w: @SplineWork96,
+        ctx: @SplineCtx,
+        obs: @[SplineObstacleBox],
+        sol: @mutable CableSplineSolution,
+        i: u64
+    )
+        requires ctx.s_cnt >= 64u64 && ctx.s_cnt <= 96u64 && ctx.obs_cnt <= obs.length && i <= ctx.s_cnt
+        terminates by ctx.s_cnt - i
+        reaches none
+    {
+        match i < ctx.s_cnt {
+            true -> {
+                let b: u64 = i * 3u64;
+                sol.pts[b] = f32_of(w.x[i]);
+                sol.pts[b + 1u64] = f32_of(w.y[i]);
+                sol.pts[b + 2u64] = f32_of(w.z[i]);
+                let tan: V3 = match {
+                    i == 0u64 -> ctx.sn,
+                    i + 1u64 == ctx.s_cnt -> v3_scale(ctx.en, -1.0),
+                    _ -> v3_norm(v3(w.x[i + 1u64] - w.x[i - 1u64], w.y[i + 1u64] - w.y[i - 1u64], w.z[i + 1u64] - w.z[i - 1u64]), ctx.sn)
+                };
+                sol.tans[b] = f32_of(tan.x);
+                sol.tans[b + 1u64] = f32_of(tan.y);
+                sol.tans[b + 2u64] = f32_of(tan.z);
+                let clr: f64 = w.y[i] - ctx.floor_base;
+                match i == 0u64 || clr < f64_of(sol.min_floor_clearance_mm) {
+                    true -> {
+                        sol.min_floor_clearance_mm = f32_of(clr);
+                    },
+                    false -> {}
+                };
+                match i > 0u64 {
+                    true -> {
+                        let d: V3 = v3(w.x[i] - w.x[i - 1u64], w.y[i] - w.y[i - 1u64], w.z[i] - w.z[i - 1u64]);
+                        sol.final_length_mm = f32_of(f64_of(sol.final_length_mm) + v3_len(d));
+                    },
+                    false -> {}
+                };
+                match i >= 1u64 && i + 1u64 < ctx.s_cnt {
+                    true -> {
+                        let d1: V3 = v3(w.x[i] - w.x[i - 1u64], w.y[i] - w.y[i - 1u64], w.z[i] - w.z[i - 1u64]);
+                        let d2: V3 = v3(w.x[i + 1u64] - w.x[i], w.y[i + 1u64] - w.y[i], w.z[i + 1u64] - w.z[i]);
+                        let l1: f64 = v3_len(d1);
+                        let l2: f64 = v3_len(d2);
+                        match l1 > 0.001 && l2 > 0.001 {
+                            true -> {
+                                let ang_rad: f64 = acos_f64(v3_dot(d1, d2) / (l1 * l2));
+                                let deg: f64 = ang_rad * RAD_TO_DEG;
+                                match deg > f64_of(sol.max_turn_deg) {
+                                    true -> {
+                                        sol.max_turn_deg = f32_of(deg);
+                                    },
+                                    false -> {}
+                                };
+                                match ang_rad > 0.0005 {
+                                    true -> {
+                                        let r_loc: f64 = (0.5 * (l1 + l2)) / ang_rad;
+                                        match r_loc < f64_of(sol.min_bend_radius_mm) {
+                                            true -> {
+                                                sol.min_bend_radius_mm = f32_of(r_loc);
+                                            },
+                                            false -> {}
+                                        };
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                match i >= 2u64 && i < ctx.s_cnt - 2u64 {
+                    true -> {
+                        let r_tol: f64 = |math|::max_f64(0.0, ctx.radius - 0.05);
+                        match check_obs_hit(v3(w.x[i], w.y[i], w.z[i]), obs, ctx.obs_cnt, r_tol, 0u64) {
+                            true -> {
+                                sol.obstacle_penetrations = sol.obstacle_penetrations +| 1u32;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == ctx.s_cnt {
+            true -> {},
+            false -> pack_spline(w, ctx, obs, sol, i + 1u64)
+        }
+    }
+}
+
+public machine spline_point(
+    sol: @CableSplineSolution,
+    idx: u32
+) -> [f32; 3]
+    reaches none
+{
+    let lim: u32 = match sol.count > MAX_SPLINE_STATIONS {
+        true -> MAX_SPLINE_STATIONS,
+        false -> sol.count
+    };
+    let clamped: u64 = match {
+        lim == 0u32 -> 0u64,
+        idx >= lim -> (lim - 1u32) as u64,
+        _ -> idx as u64
+    };
+    let b: u64 = clamped * 3u64;
+    [sol.pts[b], sol.pts[b + 1u64], sol.pts[b + 2u64]]
+}
+
+public machine spline_tangent(
+    sol: @CableSplineSolution,
+    idx: u32
+) -> [f32; 3]
+    reaches none
+{
+    let lim: u32 = match sol.count > MAX_SPLINE_STATIONS {
+        true -> MAX_SPLINE_STATIONS,
+        false -> sol.count
+    };
+    let clamped: u64 = match {
+        lim == 0u32 -> 0u64,
+        idx >= lim -> (lim - 1u32) as u64,
+        _ -> idx as u64
+    };
+    let b: u64 = clamped * 3u64;
+    [sol.tans[b], sol.tans[b + 1u64], sol.tans[b + 2u64]]
+}
+
+// Sample position and unit tangent along a C2 spline cable at normalized arc
+// parameter `t` in [0, 1].
+public machine sample_spline_point_tangent(
+    sol: @CableSplineSolution,
+    t: f32,
+    out_pos: @mutable [f32; 3],
+    out_tan: @mutable [f32; 3]
+) -> bool8
+    reaches none
+{
+    let n: u64 = match sol.count > MAX_SPLINE_STATIONS {
+        true -> MAX_SPLINE_STATIONS as u64,
+        false -> sol.count as u64
+    };
+    let ok: bool8 = n >= 2u64;
+    match ok {
+        false -> {
+            out_pos[0] = f32_of(0.0);
+            out_pos[1] = f32_of(0.0);
+            out_pos[2] = f32_of(0.0);
+            out_tan[0] = f32_of(0.0);
+            out_tan[1] = f32_of(0.0);
+            out_tan[2] = f32_of(1.0);
+        },
+        true -> {
+            let total: f64 = |math|::max_f64(0.0001, measure_len(sol, n, 0u64, 0.0));
+            let target_s: f64 = |math|::clamp_f64(f64_of(t), 0.0, 1.0) * total;
+            walk_arc(sol, n, target_s, 0u64, 0.0, out_pos, out_tan);
+        }
+    };
+    ok
+
+    machine measure_len(
+        sol: @CableSplineSolution,
+        n: u64,
+        i: u64,
+        acc: f64
+    ) -> f64
+        requires n >= 2u64 && n <= 96u64 && i <= n - 1u64
+        terminates by n - i
+        reaches none
+    {
+        let next: f64 = match i + 1u64 < n {
+            false -> acc,
+            true -> {
+                let b0: u64 = i * 3u64;
+                let b1: u64 = (i + 1u64) * 3u64;
+                acc + v3_len(v3(
+                    f64_of(sol.pts[b1]) - f64_of(sol.pts[b0]),
+                    f64_of(sol.pts[b1 + 1u64]) - f64_of(sol.pts[b0 + 1u64]),
+                    f64_of(sol.pts[b1 + 2u64]) - f64_of(sol.pts[b0 + 2u64])
+                ))
+            }
+        };
+        transition i == n - 1u64 {
+            true -> acc,
+            false -> measure_len(sol, n, i + 1u64, next)
+        }
+    }
+
+    machine walk_arc(
+        sol: @CableSplineSolution,
+        n: u64,
+        target_s: f64,
+        i: u64,
+        acc: f64,
+        out_pos: @mutable [f32; 3],
+        out_tan: @mutable [f32; 3]
+    )
+        requires n >= 2u64 && n <= 96u64 && i <= n - 1u64
+        terminates by n - i
+        reaches none
+    {
+        let b0: u64 = i * 3u64;
+        let b1: u64 = (i + 1u64) * 3u64;
+        let valid_seg: bool8 = i + 1u64 < n;
+        let done: bool8 = match valid_seg {
+            false -> true,
+            true -> {
+                let p0: V3 = v3(f64_of(sol.pts[b0]), f64_of(sol.pts[b0 + 1u64]), f64_of(sol.pts[b0 + 2u64]));
+                let p1: V3 = v3(f64_of(sol.pts[b1]), f64_of(sol.pts[b1 + 1u64]), f64_of(sol.pts[b1 + 2u64]));
+                let d: V3 = v3_sub(p1, p0);
+                let slen: f64 = v3_len(d);
+                let is_last: bool8 = i + 2u64 >= n;
+                match acc + slen >= target_s || is_last {
+                    false -> false,
+                    true -> {
+                        let frac: f64 = match slen > 0.000001 {
+                            true -> |math|::clamp_f64((target_s - acc) / slen, 0.0, 1.0),
+                            false -> 0.0
+                        };
+                        let pos: V3 = v3_add(p0, v3_scale(d, frac));
+                        let tan: V3 = v3_norm(d, v3(0.0, 0.0, 1.0));
+                        out_pos[0] = f32_of(pos.x);
+                        out_pos[1] = f32_of(pos.y);
+                        out_pos[2] = f32_of(pos.z);
+                        out_tan[0] = f32_of(tan.x);
+                        out_tan[1] = f32_of(tan.y);
+                        out_tan[2] = f32_of(tan.z);
+                        true
+                    }
+                }
+            }
+        };
+        let next_acc: f64 = match valid_seg && !done {
+            false -> acc,
+            true ->
+                acc + v3_len(v3(
+                    f64_of(sol.pts[b1]) - f64_of(sol.pts[b0]),
+                    f64_of(sol.pts[b1 + 1u64]) - f64_of(sol.pts[b0 + 1u64]),
+                    f64_of(sol.pts[b1 + 2u64]) - f64_of(sol.pts[b0 + 2u64])
+                ))
+        };
+        transition done || i == n - 1u64 {
+            true -> {},
+            false -> walk_arc(sol, n, target_s, i + 1u64, next_acc, out_pos, out_tan)
+        }
+    }
+}

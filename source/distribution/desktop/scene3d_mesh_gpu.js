@@ -1,7 +1,61 @@
 // Canonical Hardware 3D Triangle-Mesh PBR Renderer (WebGPU + WebGL 2) for Fabrica scenes.
 // Owned by CathedralOS/Fabrica (`source/distribution/desktop/scene3d_mesh_gpu.js`) and
 // consumed by zero-DOM CathedralOS/Gui web bootloaders (1024x1024 PCF shadow map +
-// 4x MSAA calibrated multi-material PBR + 0.00002 decal depth bias + live LCD + 3D PCB).
+// 4x MSAA calibrated multi-material PBR + view-space adaptive decal pull + slope-scaled
+// depthBias/polygonOffset + cavity direct-light attenuation + live LCD + 3D PCB).
+
+function partitionMeshIndices(vertsU32, vCount, rawIdxU32, opCount, xrCount, trCount) {
+  const opTriLim = Math.floor(opCount / 3) * 3;
+  const xrTriLim = Math.floor(xrCount / 3) * 3;
+  const out = new Uint32Array(opTriLim + xrTriLim + trCount);
+  let opSolid = 0, opDecal = 0;
+  for (let i = 0; i < opTriLim; i += 3) {
+    const i0 = rawIdxU32[i], i1 = rawIdxU32[i + 1], i2 = rawIdxU32[i + 2];
+    const m0 = i0 < vCount ? vertsU32[i0 * 10 + 9] : 0;
+    const m1 = i1 < vCount ? vertsU32[i1 * 10 + 9] : 0;
+    const m2 = i2 < vCount ? vertsU32[i2 * 10 + 9] : 0;
+    if (((m0 | m1 | m2) & 128) !== 0) opDecal += 3;
+    else opSolid += 3;
+  }
+  let opS = 0, opD = opSolid;
+  for (let i = 0; i < opTriLim; i += 3) {
+    const i0 = rawIdxU32[i], i1 = rawIdxU32[i + 1], i2 = rawIdxU32[i + 2];
+    const m0 = i0 < vCount ? vertsU32[i0 * 10 + 9] : 0;
+    const m1 = i1 < vCount ? vertsU32[i1 * 10 + 9] : 0;
+    const m2 = i2 < vCount ? vertsU32[i2 * 10 + 9] : 0;
+    if (((m0 | m1 | m2) & 128) !== 0) {
+      out[opD] = i0; out[opD + 1] = i1; out[opD + 2] = i2; opD += 3;
+    } else {
+      out[opS] = i0; out[opS + 1] = i1; out[opS + 2] = i2; opS += 3;
+    }
+  }
+  let xrSolid = 0, xrDecal = 0;
+  const xrBase = opCount;
+  for (let i = 0; i < xrTriLim; i += 3) {
+    const i0 = rawIdxU32[xrBase + i], i1 = rawIdxU32[xrBase + i + 1], i2 = rawIdxU32[xrBase + i + 2];
+    const m0 = i0 < vCount ? vertsU32[i0 * 10 + 9] : 0;
+    const m1 = i1 < vCount ? vertsU32[i1 * 10 + 9] : 0;
+    const m2 = i2 < vCount ? vertsU32[i2 * 10 + 9] : 0;
+    if (((m0 | m1 | m2) & 128) !== 0) xrDecal += 3;
+    else xrSolid += 3;
+  }
+  let xrS = opTriLim, xrD = opTriLim + xrSolid;
+  for (let i = 0; i < xrTriLim; i += 3) {
+    const i0 = rawIdxU32[xrBase + i], i1 = rawIdxU32[xrBase + i + 1], i2 = rawIdxU32[xrBase + i + 2];
+    const m0 = i0 < vCount ? vertsU32[i0 * 10 + 9] : 0;
+    const m1 = i1 < vCount ? vertsU32[i1 * 10 + 9] : 0;
+    const m2 = i2 < vCount ? vertsU32[i2 * 10 + 9] : 0;
+    if (((m0 | m1 | m2) & 128) !== 0) {
+      out[xrD] = i0; out[xrD + 1] = i1; out[xrD + 2] = i2; xrD += 3;
+    } else {
+      out[xrS] = i0; out[xrS + 1] = i1; out[xrS + 2] = i2; xrS += 3;
+    }
+  }
+  const trSrcBase = opCount + xrCount;
+  const trDstBase = opTriLim + xrTriLim;
+  for (let i = 0; i < trCount; i++) out[trDstBase + i] = rawIdxU32[trSrcBase + i];
+  return { idx: out, opSolid: opSolid, opDecal: opDecal, opTotal: opTriLim, xrSolid: xrSolid, xrDecal: xrDecal, xrTotal: xrTriLim, trCount: trCount };
+}
 
 function createScene3DWebGPU(device, format) {
   const MESH_WGSL = /* wgsl */ `
@@ -182,9 +236,17 @@ fn vs_mesh(@builtin(vertex_index) vid: u32) -> MeshVOut {
   o.world_pos = wp;
   let nlen = length(wn);
   o.world_nrm = select(vec3<f32>(0.0, 0.0, 1.0), wn / nlen, nlen > 1e-6);
-  var clip = u.vp0 * wp.x + u.vp1 * wp.y + u.vp2 * wp.z + u.vp3;
-  if (is_decal) { clip.z = max(0.0, clip.z - 0.00002 * clip.w); }
-  o.pos = clip;
+  var wp_proj = wp;
+  if (is_decal) {
+    let to_cam = u.cam_pos.xyz - wp;
+    let dist_cm = length(to_cam);
+    if (dist_cm > 1e-4) {
+      let view_dir = to_cam / dist_cm;
+      let pull_cm = min(clamp(0.012 + 0.00045 * dist_cm, 0.012, 0.065), dist_cm * 0.25);
+      wp_proj = wp + view_dir * pull_cm;
+    }
+  }
+  o.pos = u.vp0 * wp_proj.x + u.vp1 * wp_proj.y + u.vp2 * wp_proj.z + u.vp3;
   return o;
 }
 
@@ -418,14 +480,16 @@ fn shade_surface(in: MeshVOut, is_front: bool, uv_fw: f32, is_opaque: bool) -> v
   let ndl_key = max(0.0, dot(n, key_l));
   let alpha_ao = select((1.0), (clamp(in.albedo.a, 0.28, 1.0)), is_opaque);
   let ao = alpha_ao * clamp(in.v_ao, 0.06, 1.0);
-  let spec_ao = clamp(ao * (0.22 + 0.78 * ao), 0.04, 1.0);
+  let cavity_vis = smoothstep(0.25, 0.72, ao);
+  let direct_vis = mix(0.08, 1.0, cavity_vis);
+  let spec_ao = clamp(ao * (0.22 + 0.78 * ao), 0.04, 1.0) * mix(0.12, 1.0, cavity_vis);
   let sh_vis = select((1.0), (sample_shadow_pcf(in.world_pos, n, ndl_key)), is_opaque);
   let fill_l = normalize(vec3<f32>(-0.72, 0.42, 0.56));
   let rim_l = normalize(vec3<f32>(-0.38, 0.64, -0.66));
   let c_key = eval_ggx(n, v, key_l, base, f0, a2, k_diff, ndv, vec3<f32>(2.62, 2.54, 2.40));
   let c_fill = eval_ggx(n, v, fill_l, base, f0, a2, k_diff, ndv, vec3<f32>(0.88, 0.99, 1.16));
   let c_rim = eval_ggx(n, v, rim_l, base, f0, a2, k_diff, ndv, vec3<f32>(1.32, 1.38, 1.50));
-  var lit = c_key * mix(0.36, 1.0, ao) * sh_vis + (c_fill + c_rim) * ao;
+  var lit = c_key * mix(0.36, 1.0, ao) * direct_vis * sh_vis + (c_fill + c_rim) * (ao * direct_vis);
   if (is_glass) {
     let h_cc = normalize(key_l + v);
     lit += vec3<f32>(pow(max(0.0, dot(n, h_cc)), 160.0) * 0.45);
@@ -578,7 +642,7 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
   const shadowPipeline = device.createRenderPipeline({
     layout: shadowLayout,
     vertex: { module: module, entryPoint: 'vs_shadow' },
-    depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less-equal' },
+    depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less-equal', depthBias: 1, depthBiasSlopeScale: 1.5 },
     primitive: { topology: 'triangle-list', cullMode: 'none' }
   });
   const bgPipeline = device.createRenderPipeline({
@@ -594,6 +658,14 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
     vertex: { module: module, entryPoint: 'vs_mesh' },
     fragment: { module: module, entryPoint: 'fs_opaque', targets: [{ format: format }] },
     depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less-equal' },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    multisample: { count: 4 }
+  });
+  const decalPipeline = device.createRenderPipeline({
+    layout: layout,
+    vertex: { module: module, entryPoint: 'vs_mesh' },
+    fragment: { module: module, entryPoint: 'fs_opaque', targets: [{ format: format }] },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less-equal', depthBias: -1, depthBiasSlopeScale: -1.5 },
     primitive: { topology: 'triangle-list', cullMode: 'none' },
     multisample: { count: 4 }
   });
@@ -662,7 +734,8 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
   let shadowBindGroup = makeShadowBG();
   let bindGroup = makeBG();
   let lastGen = -1, lastPcbGen = -1, pcbUploadedOnce = false;
-  let cachedOp = 0, cachedXr = 0, cachedTr = 0;
+  let cachedOpSolid = 0, cachedOpDecal = 0, cachedOpTotal = 0;
+  let cachedXrSolid = 0, cachedXrDecal = 0, cachedXrTotal = 0, cachedTr = 0;
 
   return {
     isActive: function (app, state, mem) {
@@ -724,17 +797,28 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
           bgDirty = true;
         }
         if (vCount > 0) device.queue.writeBuffer(vertBuf, 0, new Uint8Array(mem, Number(app.mesh_verts_ptr(state)), vCount * 40));
-        cachedOp = Number(app.mesh_opaque_count(state));
-        cachedXr = Number(app.mesh_xray_count(state));
-        cachedTr = Number(app.mesh_trans_count(state));
-        const totalIdx = cachedOp + cachedXr + cachedTr;
+        const rawOp = Number(app.mesh_opaque_count(state));
+        const rawXr = Number(app.mesh_xray_count(state));
+        const rawTr = Number(app.mesh_trans_count(state));
+        const rawTotal = rawOp + rawXr + rawTr;
+        const vertsU32 = vCount > 0 ? new Uint32Array(mem, Number(app.mesh_verts_ptr(state)), vCount * 10) : new Uint32Array(0);
+        const rawIdxU32 = rawTotal > 0 ? new Uint32Array(mem, Number(app.mesh_indices_ptr(state)), rawTotal) : new Uint32Array(0);
+        const part = partitionMeshIndices(vertsU32, vCount, rawIdxU32, rawOp, rawXr, rawTr);
+        cachedOpSolid = part.opSolid;
+        cachedOpDecal = part.opDecal;
+        cachedOpTotal = part.opTotal;
+        cachedXrSolid = part.xrSolid;
+        cachedXrDecal = part.xrDecal;
+        cachedXrTotal = part.xrTotal;
+        cachedTr = part.trCount;
+        const totalIdx = part.idx.length;
         const iBytes = Math.max(4, totalIdx * 4);
         if (iBytes > idxCap) {
           idxBuf.destroy();
           idxCap = Math.max(iBytes, idxCap * 2);
           idxBuf = device.createBuffer({ size: idxCap, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
         }
-        if (totalIdx > 0) device.queue.writeBuffer(idxBuf, 0, new Uint8Array(mem, Number(app.mesh_indices_ptr(state)), totalIdx * 4));
+        if (totalIdx > 0) device.queue.writeBuffer(idxBuf, 0, part.idx);
         lastGen = gen;
       }
       if (typeof app.mesh_pcb_tex_ptr === 'function' && typeof app.mesh_pcb_tex_w === 'function' && typeof app.mesh_pcb_tex_h === 'function') {
@@ -810,10 +894,11 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
       }
       const xrayOn = (uView[2] & 2) !== 0;
       const shadowsOn = (uView[2] & 32) !== 0;
-      const opDraw = xrayOn ? cachedOp : (cachedOp + cachedXr);
-      const trFirst = opDraw;
-      const trDraw = xrayOn ? (cachedXr + cachedTr) : cachedTr;
-      if (shadowsOn && opDraw > 0) {
+      const hasSolidDraw = cachedOpSolid > 0 || (!xrayOn && cachedXrSolid > 0);
+      const hasDecalDraw = cachedOpDecal > 0 || (!xrayOn && cachedXrDecal > 0);
+      const trFirst = xrayOn ? cachedOpTotal : (cachedOpTotal + cachedXrTotal);
+      const trDraw = xrayOn ? (cachedXrTotal + cachedTr) : cachedTr;
+      if (shadowsOn && hasSolidDraw) {
         const spass = encoder.beginRenderPass({
           colorAttachments: [],
           depthStencilAttachment: {
@@ -826,7 +911,8 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
         spass.setPipeline(shadowPipeline);
         spass.setBindGroup(0, shadowBindGroup);
         spass.setIndexBuffer(idxBuf, 'uint32');
-        spass.drawIndexed(opDraw, 1, 0, 0, 0);
+        if (cachedOpSolid > 0) spass.drawIndexed(cachedOpSolid, 1, 0, 0, 0);
+        if (!xrayOn && cachedXrSolid > 0) spass.drawIndexed(cachedXrSolid, 1, cachedOpTotal, 0, 0);
         spass.end();
       }
       const pass = encoder.beginRenderPass({
@@ -847,11 +933,19 @@ fn fs_translucent(in: MeshVOut, @builtin(front_facing) is_front: bool) -> @locat
       pass.setPipeline(bgPipeline);
       pass.setBindGroup(0, bindGroup);
       pass.draw(3, 1, 0, 0);
-      if (opDraw > 0) {
+      if (hasSolidDraw) {
         pass.setPipeline(opaquePipeline);
         pass.setBindGroup(0, bindGroup);
         pass.setIndexBuffer(idxBuf, 'uint32');
-        pass.drawIndexed(opDraw, 1, 0, 0, 0);
+        if (cachedOpSolid > 0) pass.drawIndexed(cachedOpSolid, 1, 0, 0, 0);
+        if (!xrayOn && cachedXrSolid > 0) pass.drawIndexed(cachedXrSolid, 1, cachedOpTotal, 0, 0);
+      }
+      if (hasDecalDraw) {
+        pass.setPipeline(decalPipeline);
+        pass.setBindGroup(0, bindGroup);
+        pass.setIndexBuffer(idxBuf, 'uint32');
+        if (cachedOpDecal > 0) pass.drawIndexed(cachedOpDecal, 1, cachedOpSolid, 0, 0);
+        if (!xrayOn && cachedXrDecal > 0) pass.drawIndexed(cachedXrDecal, 1, cachedOpTotal + cachedXrSolid, 0, 0);
       }
       if (trDraw > 0) {
         pass.setPipeline(transPipeline);
@@ -1002,8 +1096,17 @@ void main() {
   v_world_pos = wp;
   float nlen = length(wn);
   v_world_nrm = (nlen > 1e-6) ? (wn / nlen) : vec3(0.0, 0.0, 1.0);
-  vec4 clip = u_vp0 * wp.x + u_vp1 * wp.y + u_vp2 * wp.z + u_vp3;
-  if (is_decal) { clip.z = max(0.0, clip.z - 0.00002 * clip.w); }
+  vec3 wp_proj = wp;
+  if (is_decal) {
+    vec3 to_cam = u_cam_pos.xyz - wp;
+    float dist_cm = length(to_cam);
+    if (dist_cm > 1e-4) {
+      vec3 view_dir = to_cam / dist_cm;
+      float pull_cm = min(clamp(0.012 + 0.00045 * dist_cm, 0.012, 0.065), dist_cm * 0.25);
+      wp_proj = wp + view_dir * pull_cm;
+    }
+  }
+  vec4 clip = u_vp0 * wp_proj.x + u_vp1 * wp_proj.y + u_vp2 * wp_proj.z + u_vp3;
   clip.z = 2.0 * clip.z - clip.w;
   gl_Position = clip;
 }`;
@@ -1220,14 +1323,16 @@ vec3 shade_surface(float uv_fw, bool is_opaque) {
   float ndl_key = max(0.0, dot(n, key_l));
   float alpha_ao = is_opaque ? clamp(v_albedo.a, 0.28, 1.0) : 1.0;
   float ao = alpha_ao * clamp(v_ao, 0.06, 1.0);
-  float spec_ao = clamp(ao * (0.22 + 0.78 * ao), 0.04, 1.0);
+  float cavity_vis = smoothstep(0.25, 0.72, ao);
+  float direct_vis = mix(0.08, 1.0, cavity_vis);
+  float spec_ao = clamp(ao * (0.22 + 0.78 * ao), 0.04, 1.0) * mix(0.12, 1.0, cavity_vis);
   float sh_vis = is_opaque ? sample_shadow_pcf(v_world_pos, n, ndl_key) : 1.0;
   vec3 fill_l = normalize(vec3(-0.72, 0.42, 0.56));
   vec3 rim_l = normalize(vec3(-0.38, 0.64, -0.66));
   vec3 c_key = eval_ggx(n, v, key_l, base, f0, a2, k_diff, ndv, vec3(2.62, 2.54, 2.40));
   vec3 c_fill = eval_ggx(n, v, fill_l, base, f0, a2, k_diff, ndv, vec3(0.88, 0.99, 1.16));
   vec3 c_rim = eval_ggx(n, v, rim_l, base, f0, a2, k_diff, ndv, vec3(1.32, 1.38, 1.50));
-  vec3 lit = c_key * mix(0.36, 1.0, ao) * sh_vis + (c_fill + c_rim) * ao;
+  vec3 lit = c_key * mix(0.36, 1.0, ao) * direct_vis * sh_vis + (c_fill + c_rim) * (ao * direct_vis);
   if (is_glass) {
     vec3 h_cc = normalize(key_l + v);
     lit += vec3(pow(max(0.0, dot(n, h_cc)), 160.0) * 0.45);
@@ -1467,7 +1572,8 @@ void main() {
   }
 
   let lastGen = -1, lastPcbGen = -1, pcbUploadedOnce = false;
-  let cachedOp = 0, cachedXr = 0, cachedTr = 0;
+  let cachedOpSolid = 0, cachedOpDecal = 0, cachedOpTotal = 0;
+  let cachedXrSolid = 0, cachedXrDecal = 0, cachedXrTotal = 0, cachedTr = 0;
 
   return {
     isActive: function (app, state, mem) {
@@ -1493,18 +1599,28 @@ void main() {
       const gen = typeof app.mesh_generation === 'function' ? Number(app.mesh_generation(state)) : 0;
       if (gen !== lastGen) {
         const vCount = Number(app.mesh_verts_count(state));
-        cachedOp = Number(app.mesh_opaque_count(state));
-        cachedXr = Number(app.mesh_xray_count(state));
-        cachedTr = Number(app.mesh_trans_count(state));
-        const totalIdx = cachedOp + cachedXr + cachedTr;
+        const rawOp = Number(app.mesh_opaque_count(state));
+        const rawXr = Number(app.mesh_xray_count(state));
+        const rawTr = Number(app.mesh_trans_count(state));
+        const rawTotal = rawOp + rawXr + rawTr;
+        const vertsU32 = vCount > 0 ? new Uint32Array(mem, Number(app.mesh_verts_ptr(state)), vCount * 10) : new Uint32Array(0);
+        const rawIdxU32 = rawTotal > 0 ? new Uint32Array(mem, Number(app.mesh_indices_ptr(state)), rawTotal) : new Uint32Array(0);
+        const part = partitionMeshIndices(vertsU32, vCount, rawIdxU32, rawOp, rawXr, rawTr);
+        cachedOpSolid = part.opSolid;
+        cachedOpDecal = part.opDecal;
+        cachedOpTotal = part.opTotal;
+        cachedXrSolid = part.xrSolid;
+        cachedXrDecal = part.xrDecal;
+        cachedXrTotal = part.xrTotal;
+        cachedTr = part.trCount;
         gl.bindVertexArray(meshVao);
         if (vCount > 0) {
           gl.bindBuffer(gl.ARRAY_BUFFER, vertBuf);
           gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(mem, Number(app.mesh_verts_ptr(state)), vCount * 40), gl.STATIC_DRAW);
         }
-        if (totalIdx > 0) {
+        if (part.idx.length > 0) {
           gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
-          gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint8Array(mem, Number(app.mesh_indices_ptr(state)), totalIdx * 4), gl.STATIC_DRAW);
+          gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, part.idx, gl.STATIC_DRAW);
         }
         gl.bindVertexArray(null);
         lastGen = gen;
@@ -1580,11 +1696,12 @@ void main() {
 
       const xrayOn = (uView[2] & 2) !== 0;
       const shadowsOn = (uView[2] & 32) !== 0;
-      const opDraw = xrayOn ? cachedOp : (cachedOp + cachedXr);
-      const trFirst = opDraw;
-      const trDraw = xrayOn ? (cachedXr + cachedTr) : cachedTr;
+      const hasSolidDraw = cachedOpSolid > 0 || (!xrayOn && cachedXrSolid > 0);
+      const hasDecalDraw = cachedOpDecal > 0 || (!xrayOn && cachedXrDecal > 0);
+      const trFirst = xrayOn ? cachedOpTotal : (cachedOpTotal + cachedXrTotal);
+      const trDraw = xrayOn ? (cachedXrTotal + cachedTr) : cachedTr;
 
-      if (shadowFboOk && shadowsOn && opDraw > 0) {
+      if (shadowFboOk && shadowsOn && hasSolidDraw) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFbo);
         gl.viewport(0, 0, 1024, 1024);
         gl.disable(gl.BLEND);
@@ -1594,9 +1711,13 @@ void main() {
         gl.depthMask(true);
         gl.clearDepth(1.0);
         gl.clear(gl.DEPTH_BUFFER_BIT);
+        gl.enable(gl.POLYGON_OFFSET_FILL);
+        gl.polygonOffset(1.5, 1.0);
         gl.useProgram(shadowProg);
         gl.bindVertexArray(meshVao);
-        gl.drawElements(gl.TRIANGLES, opDraw, gl.UNSIGNED_INT, 0);
+        if (cachedOpSolid > 0) gl.drawElements(gl.TRIANGLES, cachedOpSolid, gl.UNSIGNED_INT, 0);
+        if (!xrayOn && cachedXrSolid > 0) gl.drawElements(gl.TRIANGLES, cachedXrSolid, gl.UNSIGNED_INT, cachedOpTotal * 4);
+        gl.disable(gl.POLYGON_OFFSET_FILL);
         gl.bindVertexArray(null);
       }
 
@@ -1627,13 +1748,22 @@ void main() {
       gl.bindVertexArray(meshVao);
       gl.enable(gl.DEPTH_TEST);
       gl.depthFunc(gl.LEQUAL);
-      if (opDraw > 0) {
+      if (hasSolidDraw || hasDecalDraw) {
         gl.depthMask(true);
         gl.disable(gl.BLEND);
-        gl.useProgram(bgProg);
-  gl.uniform1i(gl.getUniformLocation(bgProg, 'u_backdrop_tex'), 4);
-  gl.useProgram(opProg);
-        gl.drawElements(gl.TRIANGLES, opDraw, gl.UNSIGNED_INT, 0);
+        gl.useProgram(opProg);
+        if (hasSolidDraw) {
+          gl.disable(gl.POLYGON_OFFSET_FILL);
+          if (cachedOpSolid > 0) gl.drawElements(gl.TRIANGLES, cachedOpSolid, gl.UNSIGNED_INT, 0);
+          if (!xrayOn && cachedXrSolid > 0) gl.drawElements(gl.TRIANGLES, cachedXrSolid, gl.UNSIGNED_INT, cachedOpTotal * 4);
+        }
+        if (hasDecalDraw) {
+          gl.enable(gl.POLYGON_OFFSET_FILL);
+          gl.polygonOffset(-1.5, -1.0);
+          if (cachedOpDecal > 0) gl.drawElements(gl.TRIANGLES, cachedOpDecal, gl.UNSIGNED_INT, cachedOpSolid * 4);
+          if (!xrayOn && cachedXrDecal > 0) gl.drawElements(gl.TRIANGLES, cachedXrDecal, gl.UNSIGNED_INT, (cachedOpTotal + cachedXrSolid) * 4);
+          gl.disable(gl.POLYGON_OFFSET_FILL);
+        }
       }
       if (trDraw > 0) {
         gl.depthMask(false);
