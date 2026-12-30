@@ -1,0 +1,905 @@
+// Pure-Omega, zero-heap (`reaches none`) deterministic 3-point convex-hull
+// resting-plane solver (`seat_on_bench_plane`) for naturally grounding consoles,
+// handhelds, and sculpted controllers onto a flat horizontal desk at `y = 0.0`.
+//
+// Rotation convention (`apply_bench_rest_pose_mm`):
+//   1. Rotate around X by `rx_rad`
+//   2. Rotate around Z by `rz_rad`
+//   3. Translate Y by `+dy_mm`
+// All lengths are in millimetres (mm); `LoftVertex` helpers automatically convert
+// between centimetres (1 cm = 10 mm) and millimetres.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use loft.omg;
+use loft_core.omg as core;
+use ref_extract.omg as refx;
+
+const CM_TO_MM: f64 = 10.0;
+const MM_TO_CM: f64 = 0.1;
+const TAU: f64 = 6.28318530717958648;
+const HUGE_F64: f64 = 1.0e30;
+const MAX_CANDS: u64 = 32u64;
+const HULL_TOL_MM: f64 = 0.02;
+const CONTACT_TOL_MM: f64 = 0.08;
+const MIN_UP_NY: f64 = 0.25;
+
+public data BenchRestPose [copy] {
+    dy_mm: f64;
+    rx_rad: f64;
+    rz_rad: f64;
+    contact_count: u32;
+    min_y_after_mm: f64;
+    com_height_mm: f64;
+    p0: |core|::Vec3F;
+    p1: |core|::Vec3F;
+    p2: |core|::Vec3F;
+    stable: bool8;
+    ok: bool8;
+}
+
+data FacetChoice [copy] {
+    found: bool8;
+    stable: bool8;
+    energy: f64;
+    score_tie: f64;
+    u: |core|::Vec3F;
+    a: |core|::Vec3F;
+    b: |core|::Vec3F;
+    c: |core|::Vec3F;
+}
+
+machine v3_len(
+    a: |core|::Vec3F
+) -> f64
+    reaches none
+{
+    |math|::sqrt_f64(|core|::v3_dot(a, a))
+}
+
+machine v3_norm_fb(
+    a: |core|::Vec3F,
+    fb: |core|::Vec3F
+) -> |core|::Vec3F
+    reaches none
+{
+    let lsq: f64 = |core|::v3_dot(a, a);
+    let res: |core|::Vec3F = match lsq > 1.0e-12 {
+        true -> {
+            let inv: f64 = 1.0 / |math|::sqrt_f64(lsq);
+            |core|::v3(a.x * inv, a.y * inv, a.z * inv)
+        },
+        false -> fb
+    };
+    res
+}
+
+machine rot_rx_rz(
+    p: |core|::Vec3F,
+    rx_rad: f64,
+    rz_rad: f64
+) -> |core|::Vec3F
+    reaches none
+{
+    let cx: f64 = |math|::cos(rx_rad);
+    let sx: f64 = |math|::sin(rx_rad);
+    let cz: f64 = |math|::cos(rz_rad);
+    let sz: f64 = |math|::sin(rz_rad);
+    let y1: f64 = p.y * cx - p.z * sx;
+    let z1: f64 = p.y * sx + p.z * cx;
+    let x2: f64 = p.x * cz - y1 * sz;
+    let y2: f64 = p.x * sz + y1 * cz;
+    |core|::v3(x2, y2, z1)
+}
+
+// Compute `(rx_rad, rz_rad)` such that `Rz(rz) * Rx(rx) * u == (0, 1, 0)` for `u.y > 0`.
+machine normal_to_rx_rz(
+    u: |core|::Vec3F,
+    rx_out: @mutable f64,
+    rz_out: @mutable f64
+)
+    reaches none
+{
+    let un: |core|::Vec3F = v3_norm_fb(u, |core|::v3(0.0, 1.0, 0.0));
+    let rx: f64 = |refx|::atan2_f64(0.0 - un.z, un.y);
+    let r_yz: f64 = |math|::sqrt_f64(un.y * un.y + un.z * un.z);
+    let rz: f64 = |refx|::atan2_f64(un.x, r_yz);
+    $rx_out = rx;
+    $rz_out = rz;
+}
+
+public machine apply_bench_rest_pose_mm(
+    x: f64,
+    y: f64,
+    z: f64,
+    pose: @BenchRestPose
+) -> |core|::Vec3F
+    reaches none
+{
+    let r: |core|::Vec3F = rot_rx_rz(|core|::v3(x, y, z), pose.rx_rad, pose.rz_rad);
+    |core|::v3(r.x, r.y + pose.dy_mm, r.z)
+}
+
+public machine apply_bench_rest_pose_to_loft(
+    verts: @mutable [|loft|::LoftVertex],
+    vcount: u32,
+    pose: @BenchRestPose
+)
+    reaches none
+{
+    let n: u64 = |math|::min_u64(vcount as u64, verts.length);
+    step(verts, n, pose, 0u64);
+
+    machine step(
+        verts: @mutable [|loft|::LoftVertex],
+        n: u64,
+        pose: @BenchRestPose,
+        i: u64
+    )
+        requires n <= verts.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n {
+            true -> {
+                let v: |loft|::LoftVertex = verts[i];
+                let pm: |core|::Vec3F = apply_bench_rest_pose_mm(
+                    |core|::f64_of(v.px) * CM_TO_MM,
+                    |core|::f64_of(v.py) * CM_TO_MM,
+                    |core|::f64_of(v.pz) * CM_TO_MM,
+                    pose
+                );
+                let nm: |core|::Vec3F = v3_norm_fb(
+                    rot_rx_rz(|core|::v3(|core|::f64_of(v.nx), |core|::f64_of(v.ny), |core|::f64_of(v.nz)), pose.rx_rad, pose.rz_rad),
+                    |core|::v3(0.0, 1.0, 0.0)
+                );
+                verts[i] = |loft|::LoftVertex {
+                    px: |core|::f32_of(pm.x * MM_TO_CM),
+                    py: |core|::f32_of(pm.y * MM_TO_CM),
+                    pz: |core|::f32_of(pm.z * MM_TO_CM),
+                    nx: |core|::f32_of(nm.x),
+                    ny: |core|::f32_of(nm.y),
+                    nz: |core|::f32_of(nm.z),
+                    u: v.u,
+                    v: v.v
+                };
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> step(verts, n, pose, i + 1u64)
+        }
+    }
+}
+
+// Push a unique candidate point (deduplicated within 0.25 mm) into `cands[0..*cnt]`.
+machine push_cand(
+    p: |core|::Vec3F,
+    cands: @mutable [|core|::Vec3F; 32],
+    cnt: @mutable u64
+)
+    reaches none
+{
+    let n: u64 = $cnt;
+    let dup: bool8 = n >= MAX_CANDS || has_near(p, @cands[..], n, 0u64);
+    match !dup && n < MAX_CANDS {
+        true -> {
+            cands[n] = p;
+            $cnt = n + 1u64;
+        },
+        false -> {}
+    };
+
+    machine has_near(
+        p: |core|::Vec3F,
+        cs: @[|core|::Vec3F],
+        n: u64,
+        i: u64
+    ) -> bool8
+        requires i <= n && n <= cs.length
+        terminates by n - i
+        reaches none
+    {
+        let hit: bool8 = i < n && v3_len(|core|::v3_sub(p, cs[i])) <= 0.25;
+        transition {
+            hit -> true,
+            i == n -> false,
+            _ -> has_near(p, cs, n, i + 1u64)
+        }
+    }
+}
+
+// Find the index minimizing `dot(pts[i], u)` across `pts[0..n]`.
+machine argmin_dot(
+    pts: @[|core|::Vec3F],
+    u: |core|::Vec3F
+) -> u64
+    requires pts.length > 0u64
+    ensures result < pts.length
+    reaches none
+{
+    scan(pts, u, 0u64, 0u64, HUGE_F64)
+
+    machine scan(
+        pts: @[|core|::Vec3F],
+        u: |core|::Vec3F,
+        i: u64,
+        best_i: u64,
+        best_d: f64
+    ) -> u64
+        requires i <= pts.length && best_i < pts.length
+        ensures result < pts.length
+        terminates by pts.length - i
+        reaches none
+    {
+        let d: f64 = match i < pts.length {
+            true -> |core|::v3_dot(pts[i], u),
+            false -> HUGE_F64
+        };
+        let better: bool8 = i < pts.length && d < best_d;
+        let ni: u64 = match better {
+            true -> i,
+            false -> best_i
+        };
+        let nd: f64 = match better {
+            true -> d,
+            false -> best_d
+        };
+        transition i == pts.length {
+            true -> best_i,
+            false -> scan(pts, u, i + 1u64, ni, nd)
+        }
+    }
+}
+
+// Collect lower-envelope extremal vertices across tilt rings and bottom-plane extremes.
+machine collect_lower_candidates(
+    pts: @[|core|::Vec3F],
+    cands: @mutable [|core|::Vec3F; 32],
+    cnt: @mutable u64
+)
+    requires pts.length > 0u64
+    reaches none
+{
+    // 1. Straight-down global minimum Y point.
+    let i_min: u64 = argmin_dot(pts, |core|::v3(0.0, 1.0, 0.0));
+    let min_y: f64 = pts[i_min].y;
+    push_cand(pts[i_min], cands, cnt);
+
+    // 2. Extreme XZ corners among points resting near `min_y` (handles flat bases).
+    add_bottom_extremes(pts, min_y + 0.15, cands, cnt, 0u64);
+
+    // 3. Tilted upward-normal directions spanning 8 azimuths x 3 polar angles (12..58 deg).
+    let tilts: [f64; 3] = [0.22, 0.55, 1.00];
+    sample_rings(pts, @tilts, cands, cnt, 0u64);
+
+    machine add_bottom_extremes(
+        pts: @[|core|::Vec3F],
+        y_lim: f64,
+        cands: @mutable [|core|::Vec3F; 32],
+        cnt: @mutable u64,
+        k: u64
+    )
+        requires k <= 8u64
+        terminates by 8u64 - k
+        reaches none
+    {
+        match k < 8u64 {
+            true -> {
+                let ang: f64 = (|floats|::F64::from_u64(k) * TAU) / 8.0;
+                let dx: f64 = |math|::cos(ang);
+                let dz: f64 = |math|::sin(ang);
+                let idx: u64 = best_flat_dir(pts, y_lim, dx, dz, 0u64, 0u64, 0.0 - HUGE_F64, false);
+                match idx < pts.length && pts[idx].y <= y_lim {
+                    true -> push_cand(pts[idx], cands, cnt),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition k == 8u64 {
+            true -> {},
+            false -> add_bottom_extremes(pts, y_lim, cands, cnt, k + 1u64)
+        }
+    }
+
+    machine best_flat_dir(
+        pts: @[|core|::Vec3F],
+        y_lim: f64,
+        dx: f64,
+        dz: f64,
+        i: u64,
+        bi: u64,
+        bs: f64,
+        found: bool8
+    ) -> u64
+        requires i <= pts.length
+        terminates by pts.length - i
+        reaches none
+    {
+        let ok: bool8 = i < pts.length && pts[i].y <= y_lim;
+        let sc: f64 = match ok {
+            true -> pts[i].x * dx + pts[i].z * dz,
+            false -> 0.0 - HUGE_F64
+        };
+        let beat: bool8 = ok && (!found || sc > bs);
+        let ni: u64 = match beat {
+            true -> i,
+            false -> bi
+        };
+        let ns: f64 = match beat {
+            true -> sc,
+            false -> bs
+        };
+        transition i == pts.length {
+            true -> bi,
+            false -> best_flat_dir(pts, y_lim, dx, dz, i + 1u64, ni, ns, found || beat)
+        }
+    }
+
+    machine sample_rings(
+        pts: @[|core|::Vec3F],
+        tilts: @[f64; 3],
+        cands: @mutable [|core|::Vec3F; 32],
+        cnt: @mutable u64,
+        r: u64
+    )
+        requires pts.length > 0u64 && r <= 3u64
+        terminates by 3u64 - r
+        reaches none
+    {
+        match r < 3u64 {
+            true -> {
+                let st: f64 = |math|::sin(tilts[r]);
+                let ct: f64 = |math|::cos(tilts[r]);
+                sample_az(pts, st, ct, cands, cnt, 0u64);
+            },
+            false -> {}
+        };
+        transition r == 3u64 {
+            true -> {},
+            false -> sample_rings(pts, tilts, cands, cnt, r + 1u64)
+        }
+    }
+
+    machine sample_az(
+        pts: @[|core|::Vec3F],
+        st: f64,
+        ct: f64,
+        cands: @mutable [|core|::Vec3F; 32],
+        cnt: @mutable u64,
+        a: u64
+    )
+        requires pts.length > 0u64 && a <= 8u64
+        terminates by 8u64 - a
+        reaches none
+    {
+        match a < 8u64 {
+            true -> {
+                let ang: f64 = (|floats|::F64::from_u64(a) * TAU) / 8.0;
+                let u: |core|::Vec3F = |core|::v3(st * |math|::cos(ang), ct, st * |math|::sin(ang));
+                let idx: u64 = argmin_dot(pts, u);
+                push_cand(pts[idx], cands, cnt);
+            },
+            false -> {}
+        };
+        transition a == 8u64 {
+            true -> {},
+            false -> sample_az(pts, st, ct, cands, cnt, a + 1u64)
+        }
+    }
+}
+
+// Check if projected CoM lies inside triangle `(a, b, c)` (projected along plane normal `u`).
+// Returns signed min-barycentric margin (`>= -1e-4` means inside/on boundary).
+machine com_in_tri_margin(
+    a: |core|::Vec3F,
+    b: |core|::Vec3F,
+    c: |core|::Vec3F,
+    u: |core|::Vec3F,
+    com: |core|::Vec3F
+) -> f64
+    reaches none
+{
+    let h: f64 = |core|::v3_dot(|core|::v3_sub(com, a), u);
+    let q: |core|::Vec3F = |core|::v3(com.x - u.x * h, com.y - u.y * h, com.z - u.z * h);
+    let v0: |core|::Vec3F = |core|::v3_sub(b, a);
+    let v1: |core|::Vec3F = |core|::v3_sub(c, a);
+    let v2: |core|::Vec3F = |core|::v3_sub(q, a);
+    let d00: f64 = |core|::v3_dot(v0, v0);
+    let d01: f64 = |core|::v3_dot(v0, v1);
+    let d11: f64 = |core|::v3_dot(v1, v1);
+    let d20: f64 = |core|::v3_dot(v2, v0);
+    let d21: f64 = |core|::v3_dot(v2, v1);
+    let denom: f64 = d00 * d11 - d01 * d01;
+    let margin: f64 = match |core|::abs_f64(denom) > 1.0e-10 {
+        true -> {
+            let inv: f64 = 1.0 / denom;
+            let wb: f64 = (d11 * d20 - d01 * d21) * inv;
+            let wc: f64 = (d00 * d21 - d01 * d20) * inv;
+            let wa: f64 = 1.0 - wb - wc;
+            |math|::min_f64(wa, |math|::min_f64(wb, wc))
+        },
+        false -> -1.0
+    };
+    margin
+}
+
+// Verify that all points `pts[0..n]` satisfy `dot(u, pts[i] - a) >= -tol`.
+// If violated, records the deepest violating vertex index in `worst_out`.
+machine verify_lower_plane(
+    pts: @[|core|::Vec3F],
+    a: |core|::Vec3F,
+    u: |core|::Vec3F,
+    tol: f64,
+    worst_out: @mutable u64
+) -> bool8
+    reaches none
+{
+    let min_signed: f64 = scan(pts, a, u, 0u64, 0.0, worst_out);
+    min_signed >= (0.0 - tol)
+
+    machine scan(
+        pts: @[|core|::Vec3F],
+        a: |core|::Vec3F,
+        u: |core|::Vec3F,
+        i: u64,
+        worst_d: f64,
+        worst_idx: @mutable u64
+    ) -> f64
+        requires i <= pts.length
+        terminates by pts.length - i
+        reaches none
+    {
+        let d: f64 = match i < pts.length {
+            true -> |core|::v3_dot(|core|::v3_sub(pts[i], a), u),
+            false -> 0.0
+        };
+        let worse: bool8 = i < pts.length && d < worst_d;
+        match worse {
+            true -> {
+                $worst_idx = i;
+            },
+            false -> {}
+        };
+        let nw: f64 = match worse {
+            true -> d,
+            false -> worst_d
+        };
+        transition i == pts.length {
+            true -> worst_d,
+            false -> scan(pts, a, u, i + 1u64, nw, worst_idx)
+        }
+    }
+}
+
+// Search candidate triples `(i, j, k)` for the lowest-energy statically stable
+// lower convex-hull support triangle (with fallback to best valid facet if CoM
+// lies outside every facet).
+machine find_best_facet(
+    pts: @[|core|::Vec3F],
+    cands: @mutable [|core|::Vec3F; 32],
+    cnt: @mutable u64,
+    com: |core|::Vec3F
+) -> FacetChoice
+    reaches none
+{
+    refine(pts, cands, cnt, com, 0u32)
+
+    machine refine(
+        pts: @[|core|::Vec3F],
+        cands: @mutable [|core|::Vec3F; 32],
+        cnt: @mutable u64,
+        com: |core|::Vec3F,
+        round: u32
+    ) -> FacetChoice
+        requires round <= 6u32
+        terminates by 6u32 - round
+        reaches none
+    {
+        let m: u64 = |math|::min_u64($cnt, MAX_CANDS);
+        mutable best: FacetChoice = FacetChoice { energy: HUGE_F64, score_tie: 0.0 - HUGE_F64, .. };
+        mutable added_violator: bool8 = false;
+        search_i(@cands[..], m, com, @mutable best, 0u64);
+        match best.found {
+            true -> {
+                mutable bad_idx: u64 = 0u64;
+                let ok_all: bool8 = verify_lower_plane(pts, best.a, best.u, HULL_TOL_MM * 2.5, @mutable bad_idx);
+                match !ok_all && bad_idx < pts.length && $cnt < MAX_CANDS {
+                    true -> {
+                        let prev_cnt: u64 = $cnt;
+                        push_cand(pts[bad_idx], cands, cnt);
+                        added_violator = $cnt > prev_cnt;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition added_violator && round < 5u32 {
+            true -> refine(pts, cands, cnt, com, round + 1u32),
+            false -> best
+        }
+    }
+
+    machine search_i(
+        cs: @[|core|::Vec3F],
+        m: u64,
+        com: |core|::Vec3F,
+        best: @mutable FacetChoice,
+        i: u64
+    )
+        requires m <= cs.length && i <= m
+        terminates by m - i
+        reaches none
+    {
+        match m >= 2u64 && i < m - 2u64 {
+            true -> search_j(cs, m, com, best, i, i + 1u64),
+            false -> {}
+        };
+        transition i == m {
+            true -> {},
+            false -> search_i(cs, m, com, best, i + 1u64)
+        }
+    }
+
+    machine search_j(
+        cs: @[|core|::Vec3F],
+        m: u64,
+        com: |core|::Vec3F,
+        best: @mutable FacetChoice,
+        i: u64,
+        j: u64
+    )
+        requires m <= cs.length && i < m && j <= m
+        terminates by m - j
+        reaches none
+    {
+        match m >= 1u64 && j < m - 1u64 {
+            true -> search_k(cs, m, com, best, i, j, j + 1u64),
+            false -> {}
+        };
+        transition j == m {
+            true -> {},
+            false -> search_j(cs, m, com, best, i, j + 1u64)
+        }
+    }
+
+    machine search_k(
+        cs: @[|core|::Vec3F],
+        m: u64,
+        com: |core|::Vec3F,
+        best: @mutable FacetChoice,
+        i: u64,
+        j: u64,
+        k: u64
+    )
+        requires m <= cs.length && i < m && j < m && k <= m
+        terminates by m - k
+        reaches none
+    {
+        match k < m {
+            true -> {
+                let a: |core|::Vec3F = cs[i];
+                let b: |core|::Vec3F = cs[j];
+                let c: |core|::Vec3F = cs[k];
+                let cr: |core|::Vec3F = |core|::v3_cross(|core|::v3_sub(b, a), |core|::v3_sub(c, a));
+                let area2: f64 = v3_len(cr);
+                match area2 > 1.0e-3 {
+                    true -> {
+                        let inv: f64 = 1.0 / area2;
+                        let u_raw: |core|::Vec3F = |core|::v3(cr.x * inv, cr.y * inv, cr.z * inv);
+                        let u: |core|::Vec3F = match u_raw.y < 0.0 {
+                            true -> |core|::v3(0.0 - u_raw.x, 0.0 - u_raw.y, 0.0 - u_raw.z),
+                            false -> u_raw
+                        };
+                        match u.y >= MIN_UP_NY {
+                            true -> {
+                                // Fast filter on CoM containment + energy BEFORE checking all candidates!
+                                let margin: f64 = com_in_tri_margin(a, b, c, u, com);
+                                let is_stable: bool8 = margin >= -1.0e-4;
+                                let energy: f64 = |core|::v3_dot(|core|::v3_sub(com, a), u);
+                                let tie: f64 = margin * 10.0 + u.y;
+                                let better_cand: bool8 = !best.found || (is_stable && !best.stable) || (is_stable == best.stable && (energy < best.energy - 0.01
+                                    || (|core|::abs_f64(energy - best.energy) <= 0.01 && tie > best.score_tie)));
+                                match better_cand {
+                                    true -> {
+                                        mutable dummy_w: u64 = 0u64;
+                                        let cands_ok: bool8 = verify_lower_plane(@cs[..m], a, u, HULL_TOL_MM, @mutable dummy_w);
+                                        match cands_ok {
+                                            true -> {
+                                                $best = FacetChoice {
+                                                    found: true,
+                                                    stable: is_stable,
+                                                    energy: energy,
+                                                    score_tie: tie,
+                                                    u: u,
+                                                    a: a,
+                                                    b: b,
+                                                    c: c
+                                                };
+                                            },
+                                            false -> {}
+                                        };
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition k == m {
+            true -> {},
+            false -> search_k(cs, m, com, best, i, j, k + 1u64)
+        }
+    }
+}
+
+machine compute_centroid(
+    pts: @[|core|::Vec3F]
+) -> |core|::Vec3F
+    requires pts.length > 0u64
+    reaches none
+{
+    let acc: |core|::Vec3F = sum(pts, 0u64, |core|::v3(0.0, 0.0, 0.0));
+    let inv: f64 = 1.0 / |floats|::F64::from_u64(pts.length);
+    |core|::v3(acc.x * inv, acc.y * inv, acc.z * inv)
+
+    machine sum(
+        pts: @[|core|::Vec3F],
+        i: u64,
+        acc: |core|::Vec3F
+    ) -> |core|::Vec3F
+        requires i <= pts.length
+        terminates by pts.length - i
+        reaches none
+    {
+        let na: |core|::Vec3F = match i < pts.length {
+            true -> |core|::v3(acc.x + pts[i].x, acc.y + pts[i].y, acc.z + pts[i].z),
+            false -> acc
+        };
+        transition i == pts.length {
+            true -> acc,
+            false -> sum(pts, i + 1u64, na)
+        }
+    }
+}
+
+machine min_rotated_y(
+    pts: @[|core|::Vec3F],
+    rx_rad: f64,
+    rz_rad: f64
+) -> f64
+    requires pts.length > 0u64
+    reaches none
+{
+    scan(pts, rx_rad, rz_rad, 0u64, HUGE_F64)
+
+    machine scan(
+        pts: @[|core|::Vec3F],
+        rx: f64,
+        rz: f64,
+        i: u64,
+        best: f64
+    ) -> f64
+        requires i <= pts.length
+        terminates by pts.length - i
+        reaches none
+    {
+        let ry: f64 = match i < pts.length {
+            true -> rot_rx_rz(pts[i], rx, rz).y,
+            false -> HUGE_F64
+        };
+        let nb: f64 = match i < pts.length && ry < best {
+            true -> ry,
+            false -> best
+        };
+        transition i == pts.length {
+            true -> best,
+            false -> scan(pts, rx, rz, i + 1u64, nb)
+        }
+    }
+}
+
+machine count_distinct_contacts(
+    pts: @[|core|::Vec3F],
+    pose: @BenchRestPose
+) -> u32
+    reaches none
+{
+    mutable seen: [|core|::Vec3F; 3];
+    mutable scnt: u32 = 0u32;
+    scan(pts, pose, @mutable seen, @mutable scnt, 0u64);
+    scnt
+
+    machine scan(
+        pts: @[|core|::Vec3F],
+        pose: @BenchRestPose,
+        seen: @mutable [|core|::Vec3F; 3],
+        scnt: @mutable u32,
+        i: u64
+    )
+        requires i <= pts.length
+        terminates by pts.length - i
+        reaches none
+    {
+        match i < pts.length && $scnt < 3u32 {
+            true -> {
+                let rp: |core|::Vec3F = apply_bench_rest_pose_mm(pts[i].x, pts[i].y, pts[i].z, pose);
+                match |core|::abs_f64(rp.y) <= CONTACT_TOL_MM {
+                    true -> {
+                        let c: u32 = $scnt;
+                        let dup0: bool8 = c >= 1u32 && v3_len(|core|::v3_sub(rp, seen[0])) <= 0.20;
+                        let dup1: bool8 = c >= 2u32 && v3_len(|core|::v3_sub(rp, seen[1])) <= 0.20;
+                        match !dup0 && !dup1 && (c as u64) < 3u64 {
+                            true -> {
+                                seen[c as u64] = rp;
+                                $scnt = c +| 1u32;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == pts.length || $scnt >= 3u32 {
+            true -> {},
+            false -> scan(pts, pose, seen, scnt, i + 1u64)
+        }
+    }
+}
+
+// Primary entry point: solve the physically stable 3-point resting pose on `y = 0.0`
+// for a point cloud in millimetres (`pts_mm`). When `has_com == false`, the
+// geometric centroid of `pts_mm` is used as the center of mass.
+public machine seat_on_bench_plane(
+    pts_mm: @[|core|::Vec3F],
+    has_com: bool8,
+    com_x_mm: f64,
+    com_y_mm: f64,
+    com_z_mm: f64
+) -> BenchRestPose
+    reaches none
+{
+    mutable pose: BenchRestPose;
+    match pts_mm.length > 0u64 {
+        true -> {
+            let com: |core|::Vec3F = match has_com {
+                true -> |core|::v3(com_x_mm, com_y_mm, com_z_mm),
+                false -> compute_centroid(pts_mm)
+            };
+            mutable cands: [|core|::Vec3F; 32];
+            mutable cnt: u64 = 0u64;
+            collect_lower_candidates(pts_mm, @mutable cands, @mutable cnt);
+            let fc: FacetChoice = find_best_facet(pts_mm, @mutable cands, @mutable cnt, com);
+            mutable rx: f64 = 0.0;
+            mutable rz: f64 = 0.0;
+            match fc.found {
+                true -> normal_to_rx_rz(fc.u, @mutable rx, @mutable rz),
+                false -> {}
+            };
+            let min_y_rot: f64 = min_rotated_y(pts_mm, rx, rz);
+            let dy: f64 = 0.0 - min_y_rot;
+            let com_after: |core|::Vec3F = rot_rx_rz(com, rx, rz);
+            pose = BenchRestPose {
+                dy_mm: dy,
+                rx_rad: rx,
+                rz_rad: rz,
+                contact_count: 0u32,
+                min_y_after_mm: min_y_rot + dy,
+                com_height_mm: com_after.y + dy,
+                p0: fc.a,
+                p1: fc.b,
+                p2: fc.c,
+                stable: fc.found && fc.stable,
+                ok: true
+            };
+            let min_after: f64 = min_rotated_y(pts_mm, rx, rz) + dy;
+            pose.min_y_after_mm = min_after;
+            pose.contact_count = count_distinct_contacts(pts_mm, @pose);
+        },
+        false -> {}
+    };
+    pose
+}
+
+// Convenience wrapper accepting a `LoftVertex` mesh (coordinates in cm -> mm).
+public machine seat_loft_on_bench_plane(
+    verts: @[|loft|::LoftVertex],
+    vcount: u32,
+    has_com: bool8,
+    com_x_mm: f64,
+    com_y_mm: f64,
+    com_z_mm: f64
+) -> BenchRestPose
+    reaches none
+{
+    let n_raw: u64 = |math|::min_u64(vcount as u64, verts.length);
+    let stride: u64 = match n_raw > 1024u64 {
+        true -> (n_raw +| 1023u64) / 1024u64,
+        false -> 1u64
+    };
+    mutable pts: [|core|::Vec3F; 1024];
+    mutable pcnt: u64 = 0u64;
+    pack(verts, n_raw, stride, @mutable pts, @mutable pcnt, 0u64);
+    let pc: u64 = |math|::min_u64(pcnt, 1024u64);
+    let base: BenchRestPose = seat_on_bench_plane(@pts[..pc], has_com, com_x_mm, com_y_mm, com_z_mm);
+    // Re-evaluate exact `dy_mm` across ALL vertices in `verts[..n_raw]` so zero
+    // subsampled vertices penetrate below `y = 0.0`!
+    mutable out: BenchRestPose = base;
+    match base.ok && n_raw > 0u64 {
+        true -> {
+            let exact_min: f64 = min_loft_rot_y(verts, n_raw, base.rx_rad, base.rz_rad, 0u64, HUGE_F64);
+            out.dy_mm = 0.0 - exact_min;
+            out.min_y_after_mm = exact_min + out.dy_mm;
+        },
+        false -> {}
+    };
+    out
+
+    machine pack(
+        verts: @[|loft|::LoftVertex],
+        n: u64,
+        stride: u64,
+        dst: @mutable [|core|::Vec3F; 1024],
+        cnt: @mutable u64,
+        i: u64
+    )
+        requires n <= verts.length && stride >= 1u64 && i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n && $cnt < 1024u64 {
+            true -> {
+                let v: |loft|::LoftVertex = verts[i];
+                dst[$cnt] = |core|::v3(|core|::f64_of(v.px) * CM_TO_MM, |core|::f64_of(v.py) * CM_TO_MM, |core|::f64_of(v.pz) * CM_TO_MM);
+                $cnt = $cnt + 1u64;
+            },
+            false -> {}
+        };
+        let nxt: u64 = match n - i > stride {
+            true -> i + stride,
+            false -> n
+        };
+        transition i == n || $cnt >= 1024u64 {
+            true -> {},
+            false -> pack(verts, n, stride, dst, cnt, nxt)
+        }
+    }
+
+    machine min_loft_rot_y(
+        verts: @[|loft|::LoftVertex],
+        n: u64,
+        rx: f64,
+        rz: f64,
+        i: u64,
+        best: f64
+    ) -> f64
+        requires n <= verts.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        let ry: f64 = match i < n {
+            true -> {
+                let v: |loft|::LoftVertex = verts[i];
+                rot_rx_rz(|core|::v3(|core|::f64_of(v.px) * CM_TO_MM, |core|::f64_of(v.py) * CM_TO_MM, |core|::f64_of(v.pz) * CM_TO_MM), rx, rz).y
+            },
+            false -> HUGE_F64
+        };
+        let nb: f64 = match i < n && ry < best {
+            true -> ry,
+            false -> best
+        };
+        transition i == n {
+            true -> best,
+            false -> min_loft_rot_y(verts, n, rx, rz, i + 1u64, nb)
+        }
+    }
+}

@@ -16,6 +16,7 @@ use {gpu}/recording.omg;
 use {gpu}/submission.omg;
 use {gpu}/contracts/commands.omg;
 use {fabrica_rendering}/mesh_packet.omg as mp;
+use {fabrica_rendering}/primitives.omg as prim;
 use mesh_shader.omg as ms_sh;
 
 public const SHADOW_MAP_SIZE: u32 = 1024u32;
@@ -145,37 +146,122 @@ public machine close(
     r.opened = false;
 }
 
-machine copy_u32_slice(
-    src: @[u32],
-    count: u64,
-    dst: @mutable [u32],
-    dst_offset: u64,
-    i: u64
-)
-    requires count <= src.length && i <= count
-    terminates by count - i
+machine tri_bucket(
+    verts: @[|mp|::MeshVertex],
+    vc: u64,
+    i0: u32,
+    i1: u32,
+    i2: u32,
+    src_bucket: u32
+) -> u32
+    ensures result < 3u32
 {
-    match i < count {
+    let m0: u32 = match (i0 as u64) < vc && (i0 as u64) < verts.length {
+        true -> |mp|::meta_mat_flags(verts[i0 as u64].meta),
+        false -> 0u32
+    };
+    let m1: u32 = match (i1 as u64) < vc && (i1 as u64) < verts.length {
+        true -> |mp|::meta_mat_flags(verts[i1 as u64].meta),
+        false -> 0u32
+    };
+    let m2: u32 = match (i2 as u64) < vc && (i2 as u64) < verts.length {
+        true -> |mp|::meta_mat_flags(verts[i2 as u64].meta),
+        false -> 0u32
+    };
+    let m: u32 = m0 | m1 | m2;
+    let is_gl: bool8 = (m & |prim|::MAT_GLACIER_SHELL) != 0u32;
+    let is_xr: bool8 = (m & |prim|::MAT_XRAY) != 0u32;
+    transition {
+        src_bucket == 2u32 || is_gl -> 2u32,
+        src_bucket == 1u32 || is_xr -> 1u32,
+        _ -> 0u32
+    }
+}
+
+machine count_stream_buckets(
+    verts: @[|mp|::MeshVertex],
+    vc: u64,
+    src: @[u32],
+    tri_count: u64,
+    src_bucket: u32,
+    counts: @mutable [u32; 3],
+    t: u64
+)
+    requires tri_count *| 3u64 <= src.length && t <= tri_count
+    terminates by tri_count - t
+{
+    match t < tri_count {
         true -> {
-            let d: u64 = dst_offset +| i;
-            match d < dst.length {
+            let k0: u64 = t *| 3u64;
+            let k1: u64 = k0 +| 1u64;
+            let k2: u64 = k0 +| 2u64;
+            match k0 < src.length && k1 < src.length && k2 < src.length {
                 true -> {
-                    dst[d] = src[i];
+                    let b: u64 = tri_bucket(verts, vc, src[k0], src[k1], src[k2], src_bucket) as u64;
+                    counts[b] = counts[b] +| 3u32;
                 },
                 false -> {}
             };
         },
         false -> {}
     };
-    transition i == count {
+    transition t == tri_count {
         true -> {},
-        false -> copy_u32_slice(src, count, dst, dst_offset, i + 1u64)
+        false -> count_stream_buckets(verts, vc, src, tri_count, src_bucket, counts, t + 1u64)
     }
 }
 
-// Upload static MeshVertex array and concatenated [opaque | xray | trans] 32-bit
-// index buffer once to GPU-resident buffers. Caller provides `scratch_words`
-// with length >= max(vcount * 10, opaque_icount + xray_icount + trans_icount).
+machine scatter_stream_buckets(
+    verts: @[|mp|::MeshVertex],
+    vc: u64,
+    src: @[u32],
+    tri_count: u64,
+    src_bucket: u32,
+    dst: @mutable [u32],
+    cursors: @mutable [u32; 3],
+    t: u64
+)
+    requires tri_count *| 3u64 <= src.length && t <= tri_count
+    terminates by tri_count - t
+{
+    match t < tri_count {
+        true -> {
+            let k0: u64 = t *| 3u64;
+            let k1: u64 = k0 +| 1u64;
+            let k2: u64 = k0 +| 2u64;
+            match k0 < src.length && k1 < src.length && k2 < src.length {
+                true -> {
+                    let i0: u32 = src[k0];
+                    let i1: u32 = src[k1];
+                    let i2: u32 = src[k2];
+                    let b: u64 = tri_bucket(verts, vc, i0, i1, i2, src_bucket) as u64;
+                    let d0: u64 = cursors[b] as u64;
+                    let d1: u64 = d0 +| 1u64;
+                    let d2: u64 = d0 +| 2u64;
+                    match d0 < dst.length && d1 < dst.length && d2 < dst.length {
+                        true -> {
+                            dst[d0] = i0;
+                            dst[d1] = i1;
+                            dst[d2] = i2;
+                            cursors[b] = cursors[b] +| 3u32;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition t == tri_count {
+        true -> {},
+        false -> scatter_stream_buckets(verts, vc, src, tri_count, src_bucket, dst, cursors, t + 1u64)
+    }
+}
+
+// Upload static MeshVertex array and partitioned [solid_internal | xray_shell | trans] 32-bit
+// index buffer once to GPU-resident buffers so `MAT_XRAY` / `MAT_GLACIER_SHELL` triangles
+// emitted into `opaque_idx` toggle X-Ray cleanly alongside `xray_idx`.
 public machine upload_mesh(
     r: @mutable MetalMeshRenderer,
     device: @|gpu|::Device,
@@ -192,9 +278,12 @@ public machine upload_mesh(
     reaches |unsafe|::ForeignCodeExecution
 {
     let v_words: u64 = (vcount as u64) *| |mp|::MESH_VERTEX_WORDS;
-    let oc: u64 = opaque_icount as u64;
-    let xc: u64 = xray_icount as u64;
-    let tc: u64 = trans_icount as u64;
+    let oc_t: u64 = (opaque_icount as u64) / 3u64;
+    let xc_t: u64 = (xray_icount as u64) / 3u64;
+    let tc_t: u64 = (trans_icount as u64) / 3u64;
+    let oc: u64 = oc_t *| 3u64;
+    let xc: u64 = xc_t *| 3u64;
+    let tc: u64 = tc_t *| 3u64;
     let total_idx: u64 = oc +| xc +| tc;
     let valid: bool8 = r.opened && vcount > 0u32 && total_idx > 0u64 && (vcount as u64) <= verts.length && oc <= opaque_idx.length && xc <= xray_idx.length
         && tc <= trans_idx.length && v_words <= scratch_words.length && total_idx <= scratch_words.length;
@@ -204,11 +293,16 @@ public machine upload_mesh(
             let packed_v: bool8 = |mp|::pack_mesh_vertices_words(verts, vcount, scratch_words);
             |resources|::destroy_buffer(@mutable r.vertex_buf);
             let vbuf_ok: bool8 = packed_v && |resources|::create_buffer(device, @mutable r.vertex_buf, @scratch_words[..v_words]);
+            mutable counts: [u32; 3] = [0u32, 0u32, 0u32];
             match vbuf_ok {
                 true -> {
-                    copy_u32_slice(opaque_idx, oc, scratch_words, 0u64, 0u64);
-                    copy_u32_slice(xray_idx, xc, scratch_words, oc, 0u64);
-                    copy_u32_slice(trans_idx, tc, scratch_words, oc +| xc, 0u64);
+                    count_stream_buckets(verts, vcount as u64, opaque_idx, oc_t, 0u32, @mutable counts, 0u64);
+                    count_stream_buckets(verts, vcount as u64, xray_idx, xc_t, 1u32, @mutable counts, 0u64);
+                    count_stream_buckets(verts, vcount as u64, trans_idx, tc_t, 2u32, @mutable counts, 0u64);
+                    mutable cursors: [u32; 3] = [0u32, counts[0], counts[0] +| counts[1]];
+                    scatter_stream_buckets(verts, vcount as u64, opaque_idx, oc_t, 0u32, scratch_words, @mutable cursors, 0u64);
+                    scatter_stream_buckets(verts, vcount as u64, xray_idx, xc_t, 1u32, scratch_words, @mutable cursors, 0u64);
+                    scatter_stream_buckets(verts, vcount as u64, trans_idx, tc_t, 2u32, scratch_words, @mutable cursors, 0u64);
                 },
                 false -> {}
             };
@@ -217,9 +311,9 @@ public machine upload_mesh(
             match ibuf_ok {
                 true -> {
                     r.vertex_count = vcount;
-                    r.opaque_count = opaque_icount;
-                    r.xray_count = xray_icount;
-                    r.trans_count = trans_icount;
+                    r.opaque_count = counts[0];
+                    r.xray_count = counts[1];
+                    r.trans_count = counts[2];
                     r.mesh_ready = true;
                 },
                 false -> {

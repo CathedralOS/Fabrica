@@ -1,0 +1,717 @@
+// Gate 14 Closed-State Pairwise Interference Checker (`source/design/scene_interference.omg`).
+//
+// Pure Omega (`reaches none`), zero heap allocation, `wasm32_freestanding`-compatible.
+// Companion module to `scene_lint.omg`: checks pairwise world-space AABB clearance AND
+// exact 3D triangle-triangle piercing intersection between closed-state parts:
+//   - Clearance rules (e.g., `PART_CONTROLLER` vs `PART_CONSOLE >= 20.0 mm`)
+//   - Zero-penetration rules (e.g., `PART_CARTRIDGE` vs `PART_SHELL`, `PART_LID` vs
+//     `PART_UPPER_SHELL` where AABBs legitimately overlap when seated/closed, while
+//     actual wall penetration is caught via exact edge-vs-triangle piercing with
+//     configurable flush-contact tolerance `touch_tol_mm`).
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {fabrica_rendering}/mesh_packet.omg as mp;
+
+public const MAX_INTERFERENCE_VIOLATIONS: u64 = 16u64;
+
+public data ClosedPartInterferenceRule [copy] {
+    part_a: u32;
+    part_b: u32;
+    min_clearance_mm: f32;
+    check_tri_overlap: bool8;
+    touch_tol_mm: f32;
+}
+
+public data ClosedInterferenceViolation [copy] {
+    part_a: u32;
+    part_b: u32;
+    aabb_clearance_mm: f32;
+    required_mm: f32;
+    shortfall_mm: f32;
+    tri_overlaps: u32;
+}
+
+public data ClosedInterferenceReport [copy] {
+    passed: bool8;
+    rules_checked: u32;
+    violations_count: u32;
+    tri_overlap_pairs: u32;
+    worst_shortfall_mm: f32;
+    violations: [ClosedInterferenceViolation; 16];
+}
+
+data Box3 [copy] {
+    valid: bool8;
+    min_x: f64;
+    max_x: f64;
+    min_y: f64;
+    max_y: f64;
+    min_z: f64;
+    max_z: f64;
+}
+
+data Tri3 [copy] {
+    valid: bool8;
+    part_id: u32;
+    p0x: f64;
+    p0y: f64;
+    p0z: f64;
+    p1x: f64;
+    p1y: f64;
+    p1z: f64;
+    p2x: f64;
+    p2y: f64;
+    p2z: f64;
+    nx: f64;
+    ny: f64;
+    nz: f64;
+    min_x: f64;
+    max_x: f64;
+    min_y: f64;
+    max_y: f64;
+    min_z: f64;
+    max_z: f64;
+}
+
+data SceneBufSpec [copy] {
+    vc: u64;
+    n_op: u32;
+    n_xr: u32;
+    total: u32;
+    scale: f64;
+}
+
+machine f64_of(
+    v: f32
+) -> f64
+    reaches none
+{
+    |floats|::F64::from_f32(v)
+}
+
+machine f32_of(
+    v: f64
+) -> f32
+    reaches none
+{
+    |floats|::F32::from_f64(v)
+}
+
+// Convenience constructor for zero-overlap closed-state mating parts
+// (e.g., `PART_CARTRIDGE` vs `PART_SHELL`, `PART_LID` vs `PART_UPPER_SHELL`).
+public machine make_no_overlap_rule(
+    part_a: u32,
+    part_b: u32
+) -> ClosedPartInterferenceRule
+    reaches none
+{
+    ClosedPartInterferenceRule {
+        part_a: part_a,
+        part_b: part_b,
+        min_clearance_mm: f32_of(0.0),
+        check_tri_overlap: true,
+        touch_tol_mm: f32_of(0.05)
+    }
+}
+
+// Convenience constructor for separated closed-state parts
+// (e.g., `PART_CONTROLLER` vs `PART_CONSOLE` with `min_clearance_mm >= 20.0`).
+public machine make_clearance_rule(
+    part_a: u32,
+    part_b: u32,
+    min_clearance_mm: f64
+) -> ClosedPartInterferenceRule
+    reaches none
+{
+    ClosedPartInterferenceRule {
+        part_a: part_a,
+        part_b: part_b,
+        min_clearance_mm: f32_of(min_clearance_mm),
+        check_tri_overlap: true,
+        touch_tol_mm: f32_of(0.05)
+    }
+}
+
+machine vert_finite(
+    v: |mp|::MeshVertex
+) -> bool8
+    reaches none
+{
+    |floats|::F32::is_finite(v.px) && |floats|::F32::is_finite(v.py) && |floats|::F32::is_finite(v.pz)
+}
+
+machine xform_x(
+    v: |mp|::MeshVertex,
+    pm: @|mp|::PartMatrix,
+    has_mat: bool8,
+    scale: f64
+) -> f64
+    reaches none
+{
+    let lx: f64 = f64_of(v.px);
+    let ly: f64 = f64_of(v.py);
+    let lz: f64 = f64_of(v.pz);
+    let res: f64 = match has_mat {
+        true -> (f64_of(pm.model[0]) * lx + f64_of(pm.model[4]) * ly + f64_of(pm.model[8]) * lz + f64_of(pm.model[12])) * scale,
+        false -> lx * scale
+    };
+    res
+}
+
+machine xform_y(
+    v: |mp|::MeshVertex,
+    pm: @|mp|::PartMatrix,
+    has_mat: bool8,
+    scale: f64
+) -> f64
+    reaches none
+{
+    let lx: f64 = f64_of(v.px);
+    let ly: f64 = f64_of(v.py);
+    let lz: f64 = f64_of(v.pz);
+    let res: f64 = match has_mat {
+        true -> (f64_of(pm.model[1]) * lx + f64_of(pm.model[5]) * ly + f64_of(pm.model[9]) * lz + f64_of(pm.model[13])) * scale,
+        false -> ly * scale
+    };
+    res
+}
+
+machine xform_z(
+    v: |mp|::MeshVertex,
+    pm: @|mp|::PartMatrix,
+    has_mat: bool8,
+    scale: f64
+) -> f64
+    reaches none
+{
+    let lx: f64 = f64_of(v.px);
+    let ly: f64 = f64_of(v.py);
+    let lz: f64 = f64_of(v.pz);
+    let res: f64 = match has_mat {
+        true -> (f64_of(pm.model[2]) * lx + f64_of(pm.model[6]) * ly + f64_of(pm.model[10]) * lz + f64_of(pm.model[14])) * scale,
+        false -> lz * scale
+    };
+    res
+}
+
+machine fetch_tri_part(
+    t: u32,
+    want_part: u32,
+    filter_part: bool8,
+    sb: @SceneBufSpec,
+    verts: @[|mp|::MeshVertex],
+    op_idx: @[u32],
+    xr_idx: @[u32],
+    tr_idx: @[u32],
+    part_mats: @[|mp|::PartMatrix]
+) -> Tri3
+    reaches none
+{
+    let in_op: bool8 = t < sb.n_op;
+    let op_xr: u32 = sb.n_op +| sb.n_xr;
+    let in_xr: bool8 = !in_op && t < op_xr;
+    let in_tr: bool8 = !in_op && !in_xr && t < sb.total;
+    let lt: u64 = match {
+        in_op -> t as u64,
+        in_xr -> (t -| sb.n_op) as u64,
+        _ -> (t -| op_xr) as u64
+    };
+    let b0: u64 = lt *| 3u64;
+    let b1: u64 = b0 +| 1u64;
+    let b2: u64 = b0 +| 2u64;
+    let ok_i: bool8 = match {
+        in_op -> b0 < op_idx.length && b1 < op_idx.length && b2 < op_idx.length,
+        in_xr -> b0 < xr_idx.length && b1 < xr_idx.length && b2 < xr_idx.length,
+        in_tr -> b0 < tr_idx.length && b1 < tr_idx.length && b2 < tr_idx.length,
+        _ -> false
+    };
+    let res: Tri3 = match !ok_i {
+        true -> Tri3 { .. },
+        false -> {
+            let i0: u64 = match {
+                in_op -> op_idx[b0] as u64,
+                in_xr -> xr_idx[b0] as u64,
+                _ -> tr_idx[b0] as u64
+            };
+            let i1: u64 = match {
+                in_op -> op_idx[b1] as u64,
+                in_xr -> xr_idx[b1] as u64,
+                _ -> tr_idx[b1] as u64
+            };
+            let i2: u64 = match {
+                in_op -> op_idx[b2] as u64,
+                in_xr -> xr_idx[b2] as u64,
+                _ -> tr_idx[b2] as u64
+            };
+            match i0 < sb.vc && i1 < sb.vc && i2 < sb.vc && sb.vc <= verts.length {
+                false -> Tri3 { .. },
+                true -> {
+                    let v0: |mp|::MeshVertex = verts[i0];
+                    let pid: u32 = |mp|::meta_part_id(v0.meta);
+                    match filter_part && pid != want_part {
+                        true -> Tri3 { .. },
+                        false -> {
+                            let v1: |mp|::MeshVertex = verts[i1];
+                            let v2: |mp|::MeshVertex = verts[i2];
+                            let is_dec: bool8 = |mp|::meta_is_decal(v0.meta) || |mp|::meta_is_decal(v1.meta) || |mp|::meta_is_decal(v2.meta);
+                            let has_m: bool8 = (pid as u64) < part_mats.length;
+                            let pm: |mp|::PartMatrix = match has_m {
+                                true -> part_mats[pid as u64],
+                                false -> |mp|::identity_part_matrix()
+                            };
+                            let hid: bool8 = has_m && (pm.flags_pad[0] & |mp|::PART_STATE_HIDDEN) != 0u32;
+                            match is_dec || hid || !vert_finite(v0) || !vert_finite(v1) || !vert_finite(v2) {
+                                true -> Tri3 { .. },
+                                false -> {
+                                    let p0x: f64 = xform_x(v0, @pm, has_m, sb.scale);
+                                    let p0y: f64 = xform_y(v0, @pm, has_m, sb.scale);
+                                    let p0z: f64 = xform_z(v0, @pm, has_m, sb.scale);
+                                    let p1x: f64 = xform_x(v1, @pm, has_m, sb.scale);
+                                    let p1y: f64 = xform_y(v1, @pm, has_m, sb.scale);
+                                    let p1z: f64 = xform_z(v1, @pm, has_m, sb.scale);
+                                    let p2x: f64 = xform_x(v2, @pm, has_m, sb.scale);
+                                    let p2y: f64 = xform_y(v2, @pm, has_m, sb.scale);
+                                    let p2z: f64 = xform_z(v2, @pm, has_m, sb.scale);
+                                    let e1x: f64 = p1x - p0x;
+                                    let e1y: f64 = p1y - p0y;
+                                    let e1z: f64 = p1z - p0z;
+                                    let e2x: f64 = p2x - p0x;
+                                    let e2y: f64 = p2y - p0y;
+                                    let e2z: f64 = p2z - p0z;
+                                    let cx: f64 = e1y * e2z - e1z * e2y;
+                                    let cy: f64 = e1z * e2x - e1x * e2z;
+                                    let cz: f64 = e1x * e2y - e1y * e2x;
+                                    let l2: f64 = cx * cx + cy * cy + cz * cz;
+                                    match l2 < 1.0e-12 {
+                                        true -> Tri3 { .. },
+                                        false -> {
+                                            let inv: f64 = 1.0 / |math|::sqrt_f64(l2);
+                                            Tri3 {
+                                                valid: true,
+                                                part_id: pid,
+                                                p0x: p0x,
+                                                p0y: p0y,
+                                                p0z: p0z,
+                                                p1x: p1x,
+                                                p1y: p1y,
+                                                p1z: p1z,
+                                                p2x: p2x,
+                                                p2y: p2y,
+                                                p2z: p2z,
+                                                nx: cx * inv,
+                                                ny: cy * inv,
+                                                nz: cz * inv,
+                                                min_x: |math|::min_f64(p0x, |math|::min_f64(p1x, p2x)),
+                                                max_x: |math|::max_f64(p0x, |math|::max_f64(p1x, p2x)),
+                                                min_y: |math|::min_f64(p0y, |math|::min_f64(p1y, p2y)),
+                                                max_y: |math|::max_f64(p0y, |math|::max_f64(p1y, p2y)),
+                                                min_z: |math|::min_f64(p0z, |math|::min_f64(p1z, p2z)),
+                                                max_z: |math|::max_f64(p0z, |math|::max_f64(p1z, p2z))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+machine expand_box3(
+    b: @mutable Box3,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    min_z: f64,
+    max_z: f64
+)
+    reaches none
+{
+    match b.valid {
+        false -> {
+            b.valid = true;
+            b.min_x = min_x;
+            b.max_x = max_x;
+            b.min_y = min_y;
+            b.max_y = max_y;
+            b.min_z = min_z;
+            b.max_z = max_z;
+        },
+        true -> {
+            b.min_x = |math|::min_f64(b.min_x, min_x);
+            b.max_x = |math|::max_f64(b.max_x, max_x);
+            b.min_y = |math|::min_f64(b.min_y, min_y);
+            b.max_y = |math|::max_f64(b.max_y, max_y);
+            b.min_z = |math|::min_f64(b.min_z, min_z);
+            b.max_z = |math|::max_f64(b.max_z, max_z);
+        }
+    };
+}
+
+machine box_signed_dist_mm(
+    a: @Box3,
+    b: @Box3
+) -> f64
+    reaches none
+{
+    let gx: f64 = |math|::max_f64(a.min_x - b.max_x, b.min_x - a.max_x);
+    let gy: f64 = |math|::max_f64(a.min_y - b.max_y, b.min_y - a.max_y);
+    let gz: f64 = |math|::max_f64(a.min_z - b.max_z, b.min_z - a.max_z);
+    let res: f64 = match gx > 0.0 || gy > 0.0 || gz > 0.0 {
+        true -> {
+            let dx: f64 = |math|::max_f64(0.0, gx);
+            let dy: f64 = |math|::max_f64(0.0, gy);
+            let dz: f64 = |math|::max_f64(0.0, gz);
+            |math|::sqrt_f64(dx * dx + dy * dy + dz * dz)
+        },
+        false -> |math|::max_f64(gx, |math|::max_f64(gy, gz))
+    };
+    res
+}
+
+machine tri_overlaps_box(
+    tr: @Tri3,
+    b: @Box3
+) -> bool8
+    reaches none
+{
+    tr.max_x >= b.min_x && tr.min_x <= b.max_x && tr.max_y >= b.min_y && tr.min_y <= b.max_y && tr.max_z >= b.min_z && tr.min_z <= b.max_z
+}
+
+machine tris_aabb_overlap(
+    a: @Tri3,
+    b: @Tri3
+) -> bool8
+    reaches none
+{
+    a.max_x >= b.min_x && a.min_x <= b.max_x && a.max_y >= b.min_y && a.min_y <= b.max_y && a.max_z >= b.min_z && a.min_z <= b.max_z
+}
+
+// Test whether a point `h` lying in triangle `tr`'s plane falls inside `tr` (including edges).
+machine point_in_tri(
+    hx: f64,
+    hy: f64,
+    hz: f64,
+    tr: @Tri3
+) -> bool8
+    reaches none
+{
+    let v0x: f64 = tr.p1x - tr.p0x;
+    let v0y: f64 = tr.p1y - tr.p0y;
+    let v0z: f64 = tr.p1z - tr.p0z;
+    let v1x: f64 = tr.p2x - tr.p0x;
+    let v1y: f64 = tr.p2y - tr.p0y;
+    let v1z: f64 = tr.p2z - tr.p0z;
+    let v2x: f64 = hx - tr.p0x;
+    let v2y: f64 = hy - tr.p0y;
+    let v2z: f64 = hz - tr.p0z;
+    let d00: f64 = v0x * v0x + v0y * v0y + v0z * v0z;
+    let d01: f64 = v0x * v1x + v0y * v1y + v0z * v1z;
+    let d11: f64 = v1x * v1x + v1y * v1y + v1z * v1z;
+    let d20: f64 = v2x * v0x + v2y * v0y + v2z * v0z;
+    let d21: f64 = v2x * v1x + v2y * v1y + v2z * v1z;
+    let denom: f64 = d00 * d11 - d01 * d01;
+    let res: bool8 = match |math|::abs_f64(denom) < 1.0e-12 {
+        true -> false,
+        false -> {
+            let inv: f64 = 1.0 / denom;
+            let u: f64 = (d11 * d20 - d01 * d21) * inv;
+            let v: f64 = (d00 * d21 - d01 * d20) * inv;
+            u > 1.0e-4 && v > 1.0e-4 && u + v < 0.9999
+        }
+    };
+    res
+}
+
+// Strict edge-vs-triangle piercing test: requires endpoints on opposite sides of `tr`'s plane
+// by strictly more than `tol` mm so flush resting mating faces (`0.0 mm`) never false-positive.
+machine edge_pierces_tri(
+    px: f64,
+    py: f64,
+    pz: f64,
+    qx: f64,
+    qy: f64,
+    qz: f64,
+    tr: @Tri3,
+    tol: f64
+) -> bool8
+    reaches none
+{
+    let dp: f64 = (px - tr.p0x) * tr.nx + (py - tr.p0y) * tr.ny + (pz - tr.p0z) * tr.nz;
+    let dq: f64 = (qx - tr.p0x) * tr.nx + (qy - tr.p0y) * tr.ny + (qz - tr.p0z) * tr.nz;
+    let crosses: bool8 = (dp > tol && dq < 0.0 - tol) || (dp < 0.0 - tol && dq > tol);
+    let res: bool8 = match !crosses {
+        true -> false,
+        false -> {
+            let t: f64 = dp / (dp - dq);
+            let hx: f64 = px + (qx - px) * t;
+            let hy: f64 = py + (qy - py) * t;
+            let hz: f64 = pz + (qz - pz) * t;
+            point_in_tri(hx, hy, hz, tr)
+        }
+    };
+    res
+}
+
+// Symmetric exact 3D triangle-triangle solid piercing test with flush tolerance `tol`.
+machine tri_tri_pierce(
+    a: @Tri3,
+    b: @Tri3,
+    tol: f64
+) -> bool8
+    reaches none
+{
+    let res: bool8 = match !tris_aabb_overlap(a, b) {
+        true -> false,
+        false ->
+            edge_pierces_tri(a.p0x, a.p0y, a.p0z, a.p1x, a.p1y, a.p1z, b, tol) || edge_pierces_tri(a.p1x, a.p1y, a.p1z, a.p2x, a.p2y, a.p2z, b, tol)
+                || edge_pierces_tri(a.p2x, a.p2y, a.p2z, a.p0x, a.p0y, a.p0z, b, tol) || edge_pierces_tri(b.p0x, b.p0y, b.p0z, b.p1x, b.p1y, b.p1z, a, tol)
+                || edge_pierces_tri(b.p1x, b.p1y, b.p1z, b.p2x, b.p2y, b.p2z, a, tol) || edge_pierces_tri(b.p2x, b.p2y, b.p2z, b.p0x, b.p0y, b.p0z, a, tol)
+    };
+    res
+}
+
+// Full closed-state pairwise interference check across `opaque_idx`, `xray_idx`, and `trans_idx`.
+public machine check_closed_state_interference_full(
+    verts: @[|mp|::MeshVertex],
+    vcount: u32,
+    opaque_idx: @[u32],
+    opaque_icount: u32,
+    xray_idx: @[u32],
+    xray_icount: u32,
+    trans_idx: @[u32],
+    trans_icount: u32,
+    part_mats: @[|mp|::PartMatrix],
+    rules: @[ClosedPartInterferenceRule],
+    unit_to_mm: f32
+) -> ClosedInterferenceReport
+    reaches none
+{
+    let n_op: u32 = opaque_icount / 3u32;
+    let n_xr: u32 = xray_icount / 3u32;
+    let n_tr: u32 = trans_icount / 3u32;
+    let total: u32 = n_op +| n_xr +| n_tr;
+    let sb: SceneBufSpec = SceneBufSpec {
+        vc: vcount as u64,
+        n_op: n_op,
+        n_xr: n_xr,
+        total: total,
+        scale: |math|::max_f64(1.0e-4, f64_of(unit_to_mm))
+    };
+    mutable boxes: [Box3; 128];
+    build_boxes(0u32, @sb, verts, opaque_idx, xray_idx, trans_idx, part_mats, @mutable boxes[..]);
+    mutable rep: ClosedInterferenceReport = ClosedInterferenceReport { passed: true, .. };
+    eval_rules(0u64, rules, @boxes[..], @sb, verts, opaque_idx, xray_idx, trans_idx, part_mats, @mutable rep);
+    rep.passed = rep.violations_count == 0u32;
+    rep
+
+    machine build_boxes(
+        t: u32,
+        sb: @SceneBufSpec,
+        verts: @[|mp|::MeshVertex],
+        op_idx: @[u32],
+        xr_idx: @[u32],
+        tr_idx: @[u32],
+        part_mats: @[|mp|::PartMatrix],
+        boxes: @mutable [Box3]
+    )
+        requires t <= sb.total
+        terminates by sb.total - t
+        reaches none
+    {
+        match t < sb.total {
+            true -> {
+                let tr: Tri3 = fetch_tri_part(t, 0u32, false, sb, verts, op_idx, xr_idx, tr_idx, part_mats);
+                match tr.valid && (tr.part_id as u64) < boxes.length {
+                    true -> expand_box3(@mutable boxes[tr.part_id as u64], tr.min_x, tr.max_x, tr.min_y, tr.max_y, tr.min_z, tr.max_z),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition t == sb.total {
+            true -> {},
+            false -> build_boxes(t + 1u32, sb, verts, op_idx, xr_idx, tr_idx, part_mats, boxes)
+        }
+    }
+
+    machine count_tri_overlaps(
+        ta: u32,
+        pa: u32,
+        pb: u32,
+        ov: @Box3,
+        tol: f64,
+        sb: @SceneBufSpec,
+        verts: @[|mp|::MeshVertex],
+        op_idx: @[u32],
+        xr_idx: @[u32],
+        tr_idx: @[u32],
+        part_mats: @[|mp|::PartMatrix],
+        acc: u32
+    ) -> u32
+        requires ta <= sb.total
+        terminates by sb.total - ta
+        reaches none
+    {
+        let next_acc: u32 = match ta < sb.total {
+            false -> acc,
+            true -> {
+                let a: Tri3 = fetch_tri_part(ta, pa, true, sb, verts, op_idx, xr_idx, tr_idx, part_mats);
+                match a.valid && tri_overlaps_box(@a, ov) {
+                    false -> acc,
+                    true -> scan_b(0u32, @a, pb, ov, tol, sb, verts, op_idx, xr_idx, tr_idx, part_mats, acc)
+                }
+            }
+        };
+        transition ta == sb.total {
+            true -> acc,
+            false -> count_tri_overlaps(ta + 1u32, pa, pb, ov, tol, sb, verts, op_idx, xr_idx, tr_idx, part_mats, next_acc)
+        }
+    }
+
+    machine scan_b(
+        tb: u32,
+        a: @Tri3,
+        pb: u32,
+        ov: @Box3,
+        tol: f64,
+        sb: @SceneBufSpec,
+        verts: @[|mp|::MeshVertex],
+        op_idx: @[u32],
+        xr_idx: @[u32],
+        tr_idx: @[u32],
+        part_mats: @[|mp|::PartMatrix],
+        acc: u32
+    ) -> u32
+        requires tb <= sb.total
+        terminates by sb.total - tb
+        reaches none
+    {
+        let next_acc: u32 = match tb < sb.total {
+            false -> acc,
+            true -> {
+                let b: Tri3 = fetch_tri_part(tb, pb, true, sb, verts, op_idx, xr_idx, tr_idx, part_mats);
+                match b.valid && tri_overlaps_box(@b, ov) && tri_tri_pierce(a, @b, tol) {
+                    true -> acc +| 1u32,
+                    false -> acc
+                }
+            }
+        };
+        transition tb == sb.total {
+            true -> acc,
+            false -> scan_b(tb + 1u32, a, pb, ov, tol, sb, verts, op_idx, xr_idx, tr_idx, part_mats, next_acc)
+        }
+    }
+
+    machine eval_rules(
+        i: u64,
+        rules: @[ClosedPartInterferenceRule],
+        boxes: @[Box3],
+        sb: @SceneBufSpec,
+        verts: @[|mp|::MeshVertex],
+        op_idx: @[u32],
+        xr_idx: @[u32],
+        tr_idx: @[u32],
+        part_mats: @[|mp|::PartMatrix],
+        rep: @mutable ClosedInterferenceReport
+    )
+        requires i <= rules.length
+        terminates by rules.length - i
+        reaches none
+    {
+        match i < rules.length {
+            true -> {
+                let r: ClosedPartInterferenceRule = rules[i];
+                let pa: u64 = r.part_a as u64;
+                let pb: u64 = r.part_b as u64;
+                match pa < boxes.length && pb < boxes.length && boxes[pa].valid && boxes[pb].valid {
+                    false -> {},
+                    true -> {
+                        rep.rules_checked = rep.rules_checked +| 1u32;
+                        let ba: Box3 = boxes[pa];
+                        let bb: Box3 = boxes[pb];
+                        let aabb_mm: f64 = box_signed_dist_mm(@ba, @bb);
+                        let req_mm: f64 = f64_of(r.min_clearance_mm);
+                        let tol_mm: f64 = |math|::max_f64(0.001, f64_of(r.touch_tol_mm));
+                        let tri_hits: u32 = match r.check_tri_overlap && aabb_mm < 0.01 {
+                            false -> 0u32,
+                            true -> {
+                                let ov: Box3 = Box3 {
+                                    valid: true,
+                                    min_x: |math|::max_f64(ba.min_x, bb.min_x) - 0.02,
+                                    max_x: |math|::min_f64(ba.max_x, bb.max_x) + 0.02,
+                                    min_y: |math|::max_f64(ba.min_y, bb.min_y) - 0.02,
+                                    max_y: |math|::min_f64(ba.max_y, bb.max_y) + 0.02,
+                                    min_z: |math|::max_f64(ba.min_z, bb.min_z) - 0.02,
+                                    max_z: |math|::min_f64(ba.max_z, bb.max_z) + 0.02
+                                };
+                                count_tri_overlaps(0u32, r.part_a, r.part_b, @ov, tol_mm, sb, verts, op_idx, xr_idx, tr_idx, part_mats, 0u32)
+                            }
+                        };
+                        let need_aabb_sep: bool8 = req_mm > 1.0e-4 || !r.check_tri_overlap;
+                        let shortfall: f64 = match need_aabb_sep {
+                            true -> |math|::max_f64(0.0, req_mm - aabb_mm),
+                            false -> 0.0
+                        };
+                        let failed: bool8 = (need_aabb_sep && (req_mm - aabb_mm) > 1.0e-4) || tri_hits > 0u32;
+                        match failed {
+                            false -> {},
+                            true -> {
+                                rep.tri_overlap_pairs = rep.tri_overlap_pairs +| tri_hits;
+                                match shortfall > f64_of(rep.worst_shortfall_mm) {
+                                    true -> {
+                                        rep.worst_shortfall_mm = f32_of(shortfall);
+                                    },
+                                    false -> {}
+                                };
+                                let vc_u64: u64 = rep.violations_count as u64;
+                                match vc_u64 < MAX_INTERFERENCE_VIOLATIONS {
+                                    true -> {
+                                        rep.violations[vc_u64] = ClosedInterferenceViolation {
+                                            part_a: r.part_a,
+                                            part_b: r.part_b,
+                                            aabb_clearance_mm: f32_of(aabb_mm),
+                                            required_mm: r.min_clearance_mm,
+                                            shortfall_mm: f32_of(shortfall),
+                                            tri_overlaps: tri_hits
+                                        };
+                                    },
+                                    false -> {}
+                                };
+                                rep.violations_count = rep.violations_count +| 1u32;
+                            }
+                        };
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition i == rules.length {
+            true -> {},
+            false -> eval_rules(i + 1u64, rules, boxes, sb, verts, op_idx, xr_idx, tr_idx, part_mats, rep)
+        }
+    }
+}
+
+// Primary Gate 14 closed-state pairwise interference entry point (`opaque_idx` + optional `trans_idx`).
+public machine check_closed_state_interference(
+    verts: @[|mp|::MeshVertex],
+    vcount: u32,
+    opaque_idx: @[u32],
+    opaque_icount: u32,
+    trans_idx: @[u32],
+    trans_icount: u32,
+    part_mats: @[|mp|::PartMatrix],
+    rules: @[ClosedPartInterferenceRule],
+    unit_to_mm: f32
+) -> ClosedInterferenceReport
+    reaches none
+{
+    let empty_xr: [u32; 1] = [0u32];
+    check_closed_state_interference_full(verts, vcount, opaque_idx, opaque_icount, @empty_xr[..0], 0u32, trans_idx, trans_icount, part_mats, rules, unit_to_mm)
+}
