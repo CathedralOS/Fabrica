@@ -66,12 +66,14 @@ rollback                                        # restore latest checkpoint
 Semantic selectors for `| select(...)`: `top`, `bottom`, `front`, `back`, `left`, `right`, `vertical`, `bevel`, `hole`, `top_rim`.
 
 ## 4. Analytic CAD + Offline Scan Oracle, Multi-Material PBR, Open Vents, PBD Cables & Host Bridge
-- **Analytic CAD + Offline Scan Oracle (ZERO Runtime Scan Blobs & ZERO Runtime Culling)**:
-  - Use 1:1 OEM `.stl`/`.3mf`/`.obj` laser scans strictly **offline** (`ref-stl`, `ref-contours`, `ref-diff` in `source/geometry/ref_extract.omg` & `ref_diff.omg`) to extract 0.1 mm caliper stations, cross-sections, and feature centroids, and author lightweight, genuinely 3MF/STEP-manufacturable **Analytic CAD / 2-Half Creased SubD Clamshells** (`clamshell_subd.omg`, `screw_well.omg`, `port_shroud.omg`, `contour_shell.omg`, `subd.omg`, `tessellate.omg`, `precision_features.omg`).
+- **Analytic CAD + Offline Scan-to-SubD Fitter (ZERO Runtime Scan Blobs & ZERO Runtime Culling)**:
+  - Use 1:1 OEM `.stl`/`.3mf`/`.obj` laser scans strictly **offline** (`ref-stl`, `ref-contours`, `ref-diff --fail-p95 --fail-iou`, and `fit-subd` in `source/geometry/subd_fit.omg`, `ref_extract.omg`, `ref_diff.omg`) to fit symmetric pure-quad Catmull-Clark SubD cages (`p95 <= 1.5 mm`, 3-axis silhouette `IoU >= 0.92`) and emit compact `.omg` vertex tables — authoring lightweight, genuinely 3MF/STEP-manufacturable **Analytic CAD / 2-Half Creased SubD Clamshells** (`clamshell_subd.omg`, `overlap_lip.omg`, `desk_ground.omg`, `screw_well.omg`, `port_shroud.omg`, `contour_shell.omg`, `subd.omg`, `tessellate.omg`, `precision_features.omg`).
   - NEVER ship decimated raw laser-scan `.fmesh` blobs at runtime and NEVER hide coplanar z-fights with O(N²) runtime triangle culling (`cull_coplanar_tris_range`). Fix every Gate-13 z-fight (both close-up and far-zoom) at the CAD source so Wasm `app.boot()` stays **< 400 ms** and idle `tick() + paint()` stays **< 4.0 ms/frame** (60 FPS smooth before any ROM is loaded).
-- **2-Half Clamshells, Exact Cutouts, Watertight Port Shrouds & C² Spline Cables (`source/geometry/`, `source/rendering/`)**:
+- **2-Half Clamshells, Stepped Overlap Lips, Desk Grounding & C² Spline Cables (`source/geometry/`, `source/rendering/`)**:
   - **2-Half Hollow SubD Clamshells**: Author ergonomic controllers & clamshells with `clamshell_subd::emit_subd_clamshell_pair` / `split_clamshell_v_groove` (`0.25–0.30 mm` V-groove parting seam, `0.40 mm` interlocking lip clearance, hollow interior housing a real routed controller `pcb::Board` via `pcba_mesh::emit_pcba_from_board`) + `screw_well::emit_recessed_screw_boss_well` (Phillips & Tri-Wing counterbored rear screw wells).
-  - **Exact-Contour Cutouts & Watertight Port Shrouds**: Never depress coarse heightfield grid vertices to form button/switch wells. Use `port_shroud::emit_exact_button_well_cutout` for crisp flush-seated deck buttons, `port_shroud::emit_port_recess_shroud` (5-sided watertight baffle collars) behind every punched I/O port so grazing angles never see open holes to the PCB, and `port_shroud::emit_dark_vent_mesh_baffle` behind exterior waffle/slotted vents that must read authentically dark externally while opening in X-Ray/Explode/Cutaway.
+  - **3-Point Physical Desk Grounding (`desk_ground.omg`)**: Always seat desk-resting controllers via `desk_ground::seat_on_bench_plane` / `seat_loft_on_bench_plane` (`y_min == 0.0`, 3-point stable tripod contact — zero floating or unnaturally tilted controllers) and keep lower shells at `explode_y = 0.0` so exploded assemblies stack upward above the desk.
+  - **Stepped Internal Overlap Lips & Per-Jack Bulkhead Collars (`overlap_lip.omg`, `port_shroud.omg`)**: Never rely on edge-to-edge butt joints on shell parting seams, circular disc lids, or battery doors. Use `overlap_lip::emit_shell_overlap_lip` (`>= 1.5 mm` internal skirt), `build_circular_seat_loop_xz`, `build_trapezoid_ledge_loop_xz`, `emit_jack_bulkhead_collar`, `port_shroud::emit_exact_button_well_cutout`, `emit_port_recess_shroud`, and `emit_dark_vent_mesh_baffle` so closed enclosures pass Gate 15 (`pcb_hits == 0`).
+  - **Universal X-Ray (`scene3d_mesh_gpu.js`, `mesh_render.omg`, `mesh_shader.omg`)**: Tag EVERY outer console & controller shell wall (including translucent `MAT_GLACIER_SHELL` bodies) with `|prim|::MAT_XRAY` while keeping internal PCBs, shields, optical drives, batteries, and rumble motors opaque (`~MAT_XRAY`); `partitionMeshIndices` automatically ghosts all `MAT_XRAY` triangles cleanly across WebGPU, WebGL2, Metal, and CPU.
   - **80-Station C² Spline Rubber Cables**: Solve bench cables with `cable_harness::solve_cable_c2_spline` + `cable_emit::emit_cable_spline_cm` (clamped Cox-de Boor C² cubic B-spline with locked plug-exit tangents `dot >= 0.99`, `R_min >= 4 * r_wire`, `max_turn_deg <= 6°`, ferrite chokes, breakaway dongles; `emit_cable_solution_cm` & `emit_cable_bundle_rca_cm` automatically resample via C² spline).
 - **CW-Perimeter Outward Normal Rule**: When lofting any shell or controller whose 2D perimeter parameter `u` walks clockwise in XY and `v` rises along `+Z`, ALWAYS orient vertex normals outward via **`tv × tu`** (never `tu × tv`, which points inward and turns WebGPU/WebGL2 Fresnel shading frosted/translucent!).
 - **Multi-Material Plastic PBR, View-Space Far-Zoom Decal Pull & Cavity Shading (`source/rendering/`, `source/distribution/desktop/`)**:
@@ -84,7 +86,8 @@ Build with `make OMEGA="$OMEGA" fabrica-headless fabrica-bundle-html`:
 ```sh
 build/fabrica-headless ref-stl       <scan.stl|3mf|obj>
 build/fabrica-headless ref-contours  <scan.stl|3mf|obj> [x|y|z] [n] [--omega]
-build/fabrica-headless ref-diff      <gen.stl|3mf> <ref.stl|obj> [--align-axes] [--ref-rot-x/y/z <deg>] [--target-w/d/h <mm>]
+build/fabrica-headless ref-diff      <gen.stl|3mf> <ref.stl|obj> [--align-axes] [--fail-p95 <mm>] [--fail-iou <f>]
+build/fabrica-headless fit-subd      <cage.omg> <scan.stl|obj> <out.omg> [--iters <n>] [--levels <1|2>]
 build/fabrica-headless compare-sheet <before.png> <after.png> <ref.png> <out.png> [title]
 build/fabrica-headless lint          <flashlight|handheld|ags_sp|concert_piano|part.fpart>  # includes VISUAL ...
 build/fabrica-headless draw          <flashlight|handheld|ags_sp|concert_piano|part.fpart> <out.svg>
@@ -97,8 +100,8 @@ build/fabrica-headless interconnect-check
 build/fabrica-bundle-html source/distribution/desktop/wasm.html.in <app.wasm> <out.html> "<Title>"
 ```
 
-## 6. 14-Gate Hardware Release Audit Checklist (`device_audit.omg`, `zfight_lint.omg`, `scene_lint.omg`)
-Every shippable hardware assembly must pass Gates 1–10 (`device_audit::run_10gate_device_audit`), Reference Parity (Gates 11–12), and Full-Scene Visual Quality Gates 13–14:
+## 6. 15-Gate Hardware Release Audit Checklist (`device_audit.omg`, `zfight_lint.omg`, `scene_lint.omg`, `light_leak_lint.omg`)
+Every shippable hardware assembly must pass Gates 1–10 (`device_audit::run_10gate_device_audit`), Reference Parity (Gates 11–12), and Full-Scene Visual, Smoothness, Interference & Light-Leak Gates 13–15:
 1. **`audit_netlist_ok`** — `.fab` / `SchematicSpec` → `pcb::Board` parity (0 missing ICs/pins, 0 phantom nets).
 2. **`audit_drc_ok`** — Exact integer-geometry PCB DRC (0 clearance/trace/drill violations).
 3. **`audit_connectivity_ok`** — Exact copper continuity (0 opens, 0 shorts across all layers/planes).
@@ -112,7 +115,8 @@ Every shippable hardware assembly must pass Gates 1–10 (`device_audit::run_10g
 11. **`audit_reference_ok`** — Gate 11 `HardwareReferenceSpec` (`reference_spec.omg`): outer caliper envelope & key feature coordinate parity plus zero internal PCB/shield bleed-through.
 12. **`audit_ref_diff_ok`** — Gate 12 `ref-diff` (`ref_diff.omg`): bidirectional point-to-triangle surface distance (median / p95 / max mm) and 3-axis orthographic silhouette IoU against 1:1 OEM `.stl`/`.obj` scans, paired with mandatory `[BEFORE | AFTER | REAL]` visual audit via `compare-sheet`.
 13. **`zfight_lint` (Gate 13 — Close & Far-Zoom)** — Spatial-hash coplanar overlap detector (`source/design/zfight_lint.omg`, `check_scene_far_zoom_zfight_buffers`) across the entire assembled scene at BOTH close-up and `z_view = 100 cm` far zoom (`zfights=0`, `far_zoom_zfights=0`; fix every hit at the CAD source, NEVER via runtime culling).
-14. **`scene_lint` (Gate 14)** — Full-scene polar-pinch detector (`pinch_tris=0`), part/console/CRT clearance enforcement (`clearance_violations=0`), and smooth-curve dihedral verification (`source/design/scene_lint.omg`), paired with hard **`app.boot() < 400 ms`** and **idle `tick() + paint() < 4.0 ms/frame`** Node V8 Wasm performance budgets.
+14. **`scene_lint` & `scene_interference` (Strict Gate 14)** — Hard-failing curved smoothness (`strict_smoothness_profile_cm()`, `assert_gate14_strict`, `faceted_edges == 0`, curved dihedral `<= 12°`), polar-pinch detector (`pinch_tris == 0`), part/console/CRT clearance enforcement (`clearance_violations == 0`), and full closed-state pairwise interference (`scene_interference::check_closed_state_interference`: controller-vs-console `>= 20 mm`, 0 cartridge/lid/trigger overlap), paired with hard **`app.boot() < 400 ms`** and **idle `tick() + paint() < 4.0 ms/frame`** Node V8 Wasm performance budgets.
+15. **`light_leak_lint` (Gate 15 — Exterior PCB Light-Leak Raycast)** — Casts grazing exterior rays across all closed shell parting seams, battery doors, disc lids, vents, and rear/side port bezels (`source/design/light_leak_lint.omg::check_scene_pcb_light_leaks_cm_buffers`); hard-fails if ANY exterior ray hits an internal PCB (`pcb_hits == 0`).
 
 ## 7. Key Verification Targets
 ```sh
