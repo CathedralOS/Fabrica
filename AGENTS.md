@@ -11,7 +11,8 @@
   export OMEGA_LIBRARY_ROOT=/Users/zcanann/Documents/Projects/Omega/source/library
   "$OMEGA" source format <paths...>
   ```
-- **Single Source of Truth**: Derive 3D PCBAs from `pcb::Board` (`pcba_mesh::emit_pcba_from_board`), derive enclosure bosses from board holes (`enclosure_mates::extract_board_mounts` + `emit_pcb_driven_bosses`), emit smooth curved solids (`tessellate.omg`, `subd.omg`, `sdf_solid.omg`, smooth `sculpt.omg`, 36–48 side smooth connectors), and verify every export (`verify_step_ap214` w/ `toroidal_surface_count`, `verify_svg_blueprint`, `verify_binary_stl`).
+- **Single Source of Truth**: Author enclosures and mechanical hardware on the unified guaranteed-2-manifold **Solid Modeling Kernel** (`source/geometry/solid_kernel/`: `Sketch2D -> Extrude/Revolve/Loft/Sweep -> Fillet/Chamfer -> Hollow Shell -> Boolean Union/Subtract -> Parting Split`) so the 3D viewport (`solid_to_loft_mesh`) and exported `.3mf` / `.stl` (`solid_to_stl_bytes`) / analytic STEP AP214 (`solid_step.omg`) come from the EXACT same watertight `Solid`. Derive 3D PCBAs from `pcb::Board` (`pcba_mesh::emit_pcba_from_board`), derive enclosure bosses from board holes (`enclosure_mates::extract_board_mounts` + `emit_pcb_driven_bosses`), and verify every export (`verify_step_ap214`, `verify_svg_blueprint`, `verify_binary_stl`).
+- **Hard Ban on Fake Geometry**: NEVER use heightfield-grid decks (terrain ripples), disconnected wall slabs with air cracks, dark flat boxes glued onto solid walls to fake vents/ports, coarse SubD blobs, or runtime `.fmesh` scan blobs. Every shell half MUST be a single watertight 2-manifold solid (`0` open boundary edges, `0` non-manifold edges).
 
 ## Finding and extending geometry
 
@@ -66,9 +67,10 @@ rollback                                        # restore latest checkpoint
 Semantic selectors for `| select(...)`: `top`, `bottom`, `front`, `back`, `left`, `right`, `vertical`, `bevel`, `hole`, `top_rim`.
 
 ## 4. Analytic CAD + Offline Scan Oracle, Multi-Material PBR, Open Vents, PBD Cables & Host Bridge
-- **Analytic CAD + Offline Scan-to-SubD Fitter (ZERO Runtime Scan Blobs & ZERO Runtime Culling)**:
-  - Use 1:1 OEM `.stl`/`.3mf`/`.obj` laser scans strictly **offline** (`ref-stl`, `ref-contours`, `ref-diff --fail-p95 --fail-iou`, and `fit-subd` in `source/geometry/subd_fit.omg`, `ref_extract.omg`, `ref_diff.omg`) to fit symmetric pure-quad Catmull-Clark SubD cages (`p95 <= 1.5 mm`, 3-axis silhouette `IoU >= 0.92`) and emit compact `.omg` vertex tables — authoring lightweight, genuinely 3MF/STEP-manufacturable **Analytic CAD / 2-Half Creased SubD Clamshells** (`clamshell_subd.omg`, `overlap_lip.omg`, `desk_ground.omg`, `screw_well.omg`, `port_shroud.omg`, `contour_shell.omg`, `subd.omg`, `tessellate.omg`, `precision_features.omg`).
-  - NEVER ship decimated raw laser-scan `.fmesh` blobs at runtime and NEVER hide coplanar z-fights with O(N²) runtime triangle culling (`cull_coplanar_tris_range`). Fix every Gate-13 z-fight (both close-up and far-zoom) at the CAD source so Wasm `app.boot()` stays **< 400 ms** and idle `tick() + paint()` stays **< 4.0 ms/frame** (60 FPS smooth before any ROM is loaded).
+- **Unified Solid Kernel (`source/geometry/solid_kernel/`) + Offline Scan Oracle (ZERO Runtime Scan Blobs & ZERO Runtime Culling)**:
+  - Use 1:1 OEM `.stl`/`.3mf`/`.obj` laser scans strictly **offline** (`ref-stl`, `ref-contours`, `ref-diff --fail-p95 --fail-iou --fail-normal-p95`, and `fit-subd`) to extract exact mm contours and verify both surface distance and 3D surface normals (plus worst-patch XYZ diagnostics).
+  - Author watertight, 3D-printable enclosures & controllers on `source/geometry/solid_kernel/` (`sketch2d.omg`, `solid_prims.omg`, `solid_sweep.omg`, `solid_bevel.omg`, `solid_shell.omg`, `boolean3.omg`, `solid_export.omg`, `source/manufacturing/solid_step.omg`) alongside `desk_ground.omg`, `overlap_lip.omg`, `port_shroud.omg`, `screw_well.omg`, and `tessellate.omg`.
+  - NEVER ship decimated raw laser-scan blobs at runtime and NEVER hide coplanar z-fights with O(N²) runtime triangle culling (`cull_coplanar_tris_range`). Fix every Gate-13 z-fight (both close-up and far-zoom) at the CAD source so Wasm `app.boot()` stays **< 400 ms** and idle `tick() + paint()` stays **< 4.0 ms/frame** (60 FPS smooth before any ROM is loaded).
 - **2-Half Clamshells, Stepped Overlap Lips, Desk Grounding & C² Spline Cables (`source/geometry/`, `source/rendering/`)**:
   - **2-Half Hollow SubD Clamshells**: Author ergonomic controllers & clamshells with `clamshell_subd::emit_subd_clamshell_pair` / `split_clamshell_v_groove` (`0.25–0.30 mm` V-groove parting seam, `0.40 mm` interlocking lip clearance, hollow interior housing a real routed controller `pcb::Board` via `pcba_mesh::emit_pcba_from_board`) + `screw_well::emit_recessed_screw_boss_well` (Phillips & Tri-Wing counterbored rear screw wells).
   - **3-Point Physical Desk Grounding (`desk_ground.omg`)**: Always seat desk-resting controllers via `desk_ground::seat_on_bench_plane` / `seat_loft_on_bench_plane` (`y_min == 0.0`, 3-point stable tripod contact — zero floating or unnaturally tilted controllers) and keep lower shells at `explode_y = 0.0` so exploded assemblies stack upward above the desk.
@@ -86,7 +88,7 @@ Build with `make OMEGA="$OMEGA" fabrica-headless fabrica-bundle-html`:
 ```sh
 build/fabrica-headless ref-stl       <scan.stl|3mf|obj>
 build/fabrica-headless ref-contours  <scan.stl|3mf|obj> [x|y|z] [n] [--omega]
-build/fabrica-headless ref-diff      <gen.stl|3mf> <ref.stl|obj> [--align-axes] [--fail-p95 <mm>] [--fail-iou <f>]
+build/fabrica-headless ref-diff      <gen.stl|3mf> <ref.stl|obj> [--align-axes] [--fail-p95 <mm>] [--fail-iou <f>] [--fail-normal-p95 <deg>]
 build/fabrica-headless fit-subd      <cage.omg> <scan.stl|obj> <out.omg> [--iters <n>] [--levels <1|2>]
 build/fabrica-headless compare-sheet <before.png> <after.png> <ref.png> <out.png> [title]
 build/fabrica-headless lint          <flashlight|handheld|ags_sp|concert_piano|part.fpart>  # includes VISUAL ...

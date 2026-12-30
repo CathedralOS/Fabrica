@@ -7,9 +7,18 @@
 use {omega}/language/core/math/math.omg;
 use {omega}/language/core/float/float.omg as fbits;
 use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg;
 use loft_core.omg as lc;
+use mesh.omg;
 use solid_kernel/types.omg as ty;
 use solid_kernel/solid_core.omg as core;
+use solid_kernel/collider.omg as bvh;
+use solid_kernel/solid_prims.omg as prims;
+use solid_kernel/selectors.omg as sel;
+use solid_kernel/boolean3.omg as b3;
+use solid_kernel/boolean_edges.omg as be;
+use solid_kernel/boolean_result.omg as br;
+use solid_kernel/solid_shell.omg as sh;
 
 const MM_TO_CM: f64 = 0.1;
 const STL_HDR_BYTES: u64 = 84u64;
@@ -469,4 +478,274 @@ public machine solid_to_stl_bytes(
             false -> {}
         }
     }
+}
+
+// === Direct Solid -> Legacy Fixed-Capacity `TriMesh` (for `part_dsl.omg` bridge) ===
+
+machine mm_to_um_i32(
+    mm_val: f64
+) -> i32
+    reaches none
+{
+    let sc: f64 = mm_val * 1000.0;
+    let adj: f64 = match sc >= 0.0 {
+        true -> sc + 0.5,
+        false -> sc - 0.5
+    };
+    let sat: i32 in |numeric_policy|::Saturating = |floats|::I32::from_f64(adj);
+    sat as - |numeric_policy|::Saturating
+}
+
+public machine solid_to_trimesh(
+    hdr: @|ty|::SolidHeader,
+    verts: @[|ty|::Vec3],
+    hes: @[|ty|::HalfEdge],
+    out: @mutable |mesh|::TriMesh
+) -> bool8
+    reaches none
+{
+    out.vcount = 0u32;
+    out.tcount = 0u32;
+    out.overflow = false;
+    let ok: bool8 = !hdr.overflow && hdr.vcount >= 4u32 && hdr.tcount >= 4u32 && hdr.vcount <= |mesh|::MAX_MESH_VERTS && hdr.tcount <= |mesh|::MAX_MESH_TRIS;
+    match ok {
+        true -> {
+            copy_v(hdr.vcount, verts, out, 0u32);
+            copy_t(hdr.tcount, hes, out, 0u32);
+        },
+        false -> {
+            out.overflow = true;
+        }
+    };
+    ok && !out.overflow
+
+    machine copy_v(
+        nv: u32,
+        verts: @[|ty|::Vec3],
+        out: @mutable |mesh|::TriMesh,
+        i: u32
+    )
+        reaches none
+        terminates by nv -| i
+    {
+        let act: bool8 = i < nv && (i as u64) < verts.length;
+        match act {
+            true -> {
+                let p: |ty|::Vec3 = verts[i as u64];
+                _ = |mesh|::push_vert(out, mm_to_um_i32(p.x), mm_to_um_i32(p.y), mm_to_um_i32(p.z));
+            },
+            false -> {}
+        };
+        transition act {
+            true -> copy_v(nv, verts, out, i + 1u32),
+            false -> {}
+        }
+    }
+
+    machine copy_t(
+        nt: u32,
+        hes: @[|ty|::HalfEdge],
+        out: @mutable |mesh|::TriMesh,
+        t: u32
+    )
+        reaches none
+        terminates by nt -| t
+    {
+        let h0: u64 = (t as u64) *| 3u64;
+        let h1: u64 = h0 +| 1u64;
+        let h2: u64 = h0 +| 2u64;
+        let act: bool8 = t < nt && h0 < hes.length && h1 < hes.length && h2 < hes.length;
+        match act {
+            true -> {
+                _ = |mesh|::push_tri(out, hes[h0].start_vert, hes[h1].start_vert, hes[h2].start_vert);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> copy_t(nt, hes, out, t + 1u32),
+            false -> {}
+        }
+    }
+}
+
+public machine solid_hollow_box_to_trimesh(
+    org: [f64; 3],
+    dim: [f64; 3],
+    wall_mm: f64,
+    out: @mutable |mesh|::TriMesh
+) -> bool8
+    reaches none
+{
+    mutable ah: |ty|::SolidHeader;
+    mutable av: [|ty|::Vec3; 32];
+    mutable ahe: [|ty|::HalfEdge; 96];
+    mutable at: [|ty|::TriMeta; 32];
+    mutable as_s: [|ty|::SurfaceSpec; 16];
+    mutable ht: [|ty|::EdgeHashSlot; 512];
+    |prims|::make_box(
+        @mutable ah,
+        @mutable av[..],
+        @mutable ahe[..],
+        @mutable at[..],
+        @mutable as_s[..],
+        |ty|::v3(org[0], org[1], org[2] + 0.5 * dim[2]),
+        |ty|::v3(dim[0], dim[1], dim[2]),
+        0u16
+    );
+    let ra: |ty|::SolidVerifyReport = |core|::build_halfedge_pairs(@mutable ah, @av[..], @mutable ahe[..], @mutable at[..], @mutable ht[..]);
+    mutable mask: [u8; 32];
+    _ = |sel|::select_faces(@ah, @av[..], @ahe[..], @at[..], |sel|::fsel_kind(|sel|::FSEL_FRONT), @mutable mask[..]);
+    mutable oh: |ty|::SolidHeader;
+    mutable ov: [|ty|::Vec3; 128];
+    mutable ohe: [|ty|::HalfEdge; 384];
+    mutable ot: [|ty|::TriMeta; 128];
+    mutable os: [|ty|::SurfaceSpec; 32];
+    mutable vn: [|ty|::Vec3; 32];
+    mutable vw: [f64; 32];
+    mutable von: [|ty|::Vec3; 32];
+    mutable vho: [u8; 32];
+    mutable vk: [u8; 32];
+    mutable vom: [u32; 32];
+    mutable vim: [u32; 32];
+    let r: |ty|::SolidVerifyReport = |sh|::solid_shell(
+        @ah,
+        @av[..],
+        @ahe[..],
+        @at[..],
+        @as_s[..],
+        wall_mm,
+        @mask[..],
+        @mutable oh,
+        @mutable ov[..],
+        @mutable ohe[..],
+        @mutable ot[..],
+        @mutable os[..],
+        @mutable vn[..],
+        @mutable vw[..],
+        @mutable von[..],
+        @mutable vho[..],
+        @mutable vk[..],
+        @mutable vom[..],
+        @mutable vim[..],
+        @mutable ht[..]
+    );
+    ra.ok && r.ok && solid_to_trimesh(@oh, @ov[..], @ohe[..], out)
+}
+
+public machine solid_bool_boxes_to_trimesh(
+    org_a: [f64; 3],
+    dim_a: [f64; 3],
+    ctr_b: [f64; 3],
+    dim_b: [f64; 3],
+    is_union: bool8,
+    out: @mutable |mesh|::TriMesh
+) -> bool8
+    reaches none
+{
+    mutable ah: |ty|::SolidHeader;
+    mutable av: [|ty|::Vec3; 32];
+    mutable ahe: [|ty|::HalfEdge; 96];
+    mutable at: [|ty|::TriMeta; 32];
+    mutable as_s: [|ty|::SurfaceSpec; 16];
+    mutable bh: |ty|::SolidHeader;
+    mutable bv: [|ty|::Vec3; 32];
+    mutable bhe: [|ty|::HalfEdge; 96];
+    mutable bt: [|ty|::TriMeta; 32];
+    mutable bs_s: [|ty|::SurfaceSpec; 16];
+    mutable ht: [|ty|::EdgeHashSlot; 1024];
+    |prims|::make_box(
+        @mutable ah,
+        @mutable av[..],
+        @mutable ahe[..],
+        @mutable at[..],
+        @mutable as_s[..],
+        |ty|::v3(org_a[0], org_a[1], org_a[2] + 0.5 * dim_a[2]),
+        |ty|::v3(dim_a[0], dim_a[1], dim_a[2]),
+        0u16
+    );
+    _ = |core|::build_halfedge_pairs(@mutable ah, @av[..], @mutable ahe[..], @mutable at[..], @mutable ht[..]);
+    |prims|::make_box(
+        @mutable bh,
+        @mutable bv[..],
+        @mutable bhe[..],
+        @mutable bt[..],
+        @mutable bs_s[..],
+        |ty|::v3(ctr_b[0], ctr_b[1], ctr_b[2]),
+        |ty|::v3(dim_b[0], dim_b[1], dim_b[2]),
+        0u16
+    );
+    _ = |core|::build_halfedge_pairs(@mutable bh, @bv[..], @mutable bhe[..], @mutable bt[..], @mutable ht[..]);
+
+    mutable oh: |ty|::SolidHeader;
+    mutable ov: [|ty|::Vec3; 256];
+    mutable ohe: [|ty|::HalfEdge; 1536];
+    mutable ot: [|ty|::TriMeta; 512];
+    mutable os: [|ty|::SurfaceSpec; 32];
+    mutable dp: [|ty|::Vec3; 256];
+    mutable dq: [|ty|::Vec3; 256];
+    mutable pn0: [|ty|::Vec3; 256];
+    mutable pn1: [|ty|::Vec3; 256];
+    mutable pn2: [|ty|::Vec3; 256];
+    mutable pcnt: [i8; 256];
+    mutable la: [|bvh|::BvhLeaf; 256];
+    mutable na: [|bvh|::BvhNode; 256];
+    mutable lb: [|bvh|::BvhLeaf; 256];
+    mutable nb: [|bvh|::BvhNode; 256];
+    mutable ix12: [|b3|::Ix12; 256];
+    mutable ix21: [|b3|::Ix12; 256];
+    mutable uf_par: [u32; 256];
+    mutable w03: [i32; 256];
+    mutable w30: [i32; 256];
+    mutable vp2r: [u32; 256];
+    mutable vq2r: [u32; 256];
+    mutable whole_p: [u8; 512];
+    mutable whole_q: [u8; 512];
+    mutable nev: [|be|::NewEdgeVert; 512];
+    mutable fhe: [|be|::FaceHalfEdge; 1024];
+
+    let op: u32 = match is_union {
+        true -> |b3|::BOOL_UNION,
+        false -> |b3|::BOOL_SUBTRACT
+    };
+    let r: |ty|::SolidVerifyReport = |br|::solid_boolean(
+        @ah,
+        @av[..],
+        @ahe[..],
+        @at[..],
+        @as_s[..],
+        @bh,
+        @bv[..],
+        @bhe[..],
+        @bt[..],
+        @bs_s[..],
+        op,
+        @mutable oh,
+        @mutable ov[..],
+        @mutable ohe[..],
+        @mutable ot[..],
+        @mutable os[..],
+        @mutable dp[..],
+        @mutable dq[..],
+        @mutable pn0[..],
+        @mutable pn1[..],
+        @mutable pn2[..],
+        @mutable pcnt[..],
+        @mutable la[..],
+        @mutable na[..],
+        @mutable lb[..],
+        @mutable nb[..],
+        @mutable ix12[..],
+        @mutable ix21[..],
+        @mutable uf_par[..],
+        @mutable w03[..],
+        @mutable w30[..],
+        @mutable vp2r[..],
+        @mutable vq2r[..],
+        @mutable whole_p[..],
+        @mutable whole_q[..],
+        @mutable nev[..],
+        @mutable fhe[..],
+        @mutable ht[..]
+    );
+    r.ok && solid_to_trimesh(@oh, @ov[..], @ohe[..], out)
 }
