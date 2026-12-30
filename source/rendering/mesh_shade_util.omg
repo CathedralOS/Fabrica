@@ -1,0 +1,255 @@
+// Pure-Omega CPU shading helpers (ACES tonemap, GGX microfacet evaluation,
+// display optical profile sampling, and PCB RGBA8 texture lookup) shared by
+// `mesh_render.omg`. Zero heap allocation, `reaches none`, `wasm32_freestanding`.
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use math3d.omg as m3;
+use mesh_packet.omg as mp;
+use mesh_scene.omg as ms;
+
+const PI_F64: f64 = 3.14159265358979323;
+
+machine f64_of(
+    v: f32
+) -> f64
+    reaches none
+{
+    |floats|::F64::from_f32(v)
+}
+
+machine floor_i64(
+    v: f64
+) -> i64
+    reaches none
+{
+    let n: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(v);
+    let t: i64 = n as - |numeric_policy|::Saturating;
+    let tf: f64 = |floats|::F64::from_i64(t);
+    transition tf > v {
+        true -> t -| 1i64,
+        false -> t
+    }
+}
+
+machine lerp(
+    a: f64,
+    b: f64,
+    t: f64
+) -> f64
+    reaches none
+{
+    a + (b - a) * t
+}
+
+machine sel_f(
+    c: bool8,
+    a: f64,
+    b: f64
+) -> f64
+    reaches none
+{
+    transition c {
+        true -> a,
+        false -> b
+    }
+}
+
+machine rgb01(
+    r: f64,
+    g: f64,
+    b: f64
+) -> |m3|::Vec3
+    reaches none
+{
+    |m3|::vec3(|m3|::clamp01(r), |m3|::clamp01(g), |m3|::clamp01(b))
+}
+
+machine clamp_u64_hi(
+    v: i64,
+    hi: i64
+) -> u64
+    requires hi >= 0i64
+    reaches none
+{
+    let c: i64 = match {
+        v < 0i64 -> 0i64,
+        v > hi -> hi,
+        _ -> v
+    };
+    c as u64
+}
+
+public machine aces_ch(
+    x: f64
+) -> f64
+    reaches none
+{
+    let num: f64 = x * (2.51 * x + 0.03);
+    let den: f64 = x * (2.43 * x + 0.59) + 0.14;
+    |m3|::clamp01(num / den)
+}
+
+public machine sample_rgba_nearest(
+    tex: @[u8],
+    tw: u32,
+    th: u32,
+    u: f64,
+    v: f64
+) -> [f64; 4]
+    reaches none
+{
+    let valid: bool8 = tw > 0u32 && th > 0u32 && tex.length >= (tw as u64) *| (th as u64) *| 4u64;
+    let res: [f64; 4] = match valid {
+        false -> [0.08, 0.37, 0.24, 1.0],
+        true -> {
+            let ix: u64 = clamp_u64_hi(floor_i64(|m3|::clamp01(u) * |floats|::F64::from_u32(tw)), (tw - 1u32) as i64);
+            let iy: u64 = clamp_u64_hi(floor_i64(|m3|::clamp01(v) * |floats|::F64::from_u32(th)), (th - 1u32) as i64);
+            let off: u64 = (iy *| (tw as u64) +| ix) *| 4u64;
+            let o1: u64 = off +| 1u64;
+            let o2: u64 = off +| 2u64;
+            let o3: u64 = off +| 3u64;
+            match off < tex.length && o1 < tex.length && o2 < tex.length && o3 < tex.length {
+                true ->
+                    [
+                        |floats|::F64::from_u8(tex[off]) / 255.0,
+                        |floats|::F64::from_u8(tex[o1]) / 255.0,
+                        |floats|::F64::from_u8(tex[o2]) / 255.0,
+                        |floats|::F64::from_u8(tex[o3]) / 255.0
+                    ],
+                false -> [0.08, 0.37, 0.24, 1.0]
+            }
+        }
+    };
+    res
+}
+
+public machine sample_screen_profile(
+    screen_u16: @[u16],
+    s: @|ms|::MeshScene,
+    u: f64,
+    v: f64,
+    ndl_key: f64
+) -> |m3|::Vec3
+    reaches none
+{
+    let sw: u32 = s.screen_w;
+    let sh: u32 = s.screen_h;
+    let brightness: f64 = f64_of(s.screen_brightness);
+    let sub_str: f64 = f64_of(s.screen_subpixel);
+    let profile: u32 = s.display_profile;
+    let valid: bool8 = s.screen_powered && sw > 0u32 && sh > 0u32 && screen_u16.length > 0u64;
+    let off_col: |m3|::Vec3 = match profile {
+        |mp|::DISPLAY_OLED -> |m3|::vec3(0.01, 0.01, 0.012),
+        |mp|::DISPLAY_DMG_OLIVE -> |m3|::vec3(0.32, 0.40, 0.06),
+        _ -> |m3|::vec3(0.045, 0.060, 0.055)
+    };
+    let col: |m3|::Vec3 = match valid {
+        false -> off_col,
+        true -> {
+            let fx: f64 = |m3|::clamp01(u) * |floats|::F64::from_u32(sw);
+            let fy: f64 = |m3|::clamp01(v) * |floats|::F64::from_u32(sh);
+            let ix_raw: i64 = floor_i64(fx);
+            let iy_raw: i64 = floor_i64(fy);
+            let pidx: u64 = clamp_u64_hi(iy_raw, (sh - 1u32) as i64) *| (sw as u64) +| clamp_u64_hi(ix_raw, (sw - 1u32) as i64);
+            let raw: u16 = match pidx < screen_u16.length {
+                true -> screen_u16[pidx],
+                false -> 0u16
+            };
+            let r5: f64 = |floats|::F64::from_u32((raw as u32) & 31u32) / 31.0;
+            let g5: f64 = |floats|::F64::from_u32(((raw as u32) >> 5u8) & 31u32) / 31.0;
+            let b5: f64 = |floats|::F64::from_u32(((raw as u32) >> 10u8) & 31u32) / 31.0;
+            let sub_x: f64 = fx - |floats|::F64::from_i64(ix_raw);
+            let sub_y: f64 = fy - |floats|::F64::from_i64(iy_raw);
+            let row_m: f64 = sel_f(sub_y > 0.88, lerp(1.0, 0.80, sub_str), 1.0);
+            let rm: f64 = lerp(1.0, sel_f(sub_x < 0.333, 1.15, 0.80), sub_str) * row_m;
+            let gm: f64 = lerp(1.0, sel_f(sub_x >= 0.333 && sub_x < 0.666, 1.15, 0.80), sub_str) * row_m;
+            let bm: f64 = lerp(1.0, sel_f(sub_x >= 0.666, 1.15, 0.80), sub_str) * row_m;
+            let luma: f64 = 0.299 * r5 + 0.587 * g5 + 0.114 * b5;
+            match profile {
+                |mp|::DISPLAY_AGB_REFLECTIVE -> {
+                    let rl: f64 = (0.36 + 0.78 * |m3|::max_f64(0.12, ndl_key)) * |math|::clamp_f64(brightness, 0.65, 1.15);
+                    rgb01(
+                        lerp(luma, r5, 0.78) * 0.96 * rm * rl + 0.025,
+                        lerp(luma, g5, 0.78) * 0.99 * gm * rl + 0.032,
+                        lerp(luma, b5, 0.78) * 0.88 * bm * rl + 0.022
+                    )
+                },
+                |mp|::DISPLAY_DMG_OLIVE -> {
+                    let q: |m3|::Vec3 = match {
+                        luma > 0.72 -> |m3|::vec3(0.608, 0.737, 0.059),
+                        luma > 0.45 -> |m3|::vec3(0.545, 0.675, 0.059),
+                        luma > 0.20 -> |m3|::vec3(0.188, 0.384, 0.188),
+                        _ -> |m3|::vec3(0.059, 0.220, 0.059)
+                    };
+                    let gap: bool8 = sub_x > 0.86 || sub_y > 0.86;
+                    let dl: f64 = (0.48 + 0.62 * |m3|::max_f64(0.15, ndl_key)) * |math|::clamp_f64(brightness, 0.70, 1.15);
+                    rgb01(
+                        sel_f(gap, lerp(q.x, 0.608, 0.35), q.x) * dl,
+                        sel_f(gap, lerp(q.y, 0.737, 0.35), q.y) * dl,
+                        sel_f(gap, lerp(q.z, 0.059, 0.35), q.z) * dl
+                    )
+                },
+                |mp|::DISPLAY_OLED -> {
+                    let or: f64 = |m3|::clamp01(r5 * (r5 * 0.28 + 0.82)) * lerp(1.0, rm, 0.25) * brightness;
+                    let og: f64 = |m3|::clamp01(g5 * (g5 * 0.28 + 0.82)) * lerp(1.0, gm, 0.25) * brightness;
+                    let ob: f64 = |m3|::clamp01(b5 * (b5 * 0.28 + 0.82)) * lerp(1.0, bm, 0.25) * brightness;
+                    rgb01(or, og, ob)
+                },
+                _ -> rgb01(r5 * rm * brightness, g5 * gm * brightness, b5 * bm * brightness)
+            }
+        }
+    };
+    col
+}
+
+public machine pow_spec(
+    x: f64,
+    p: f64
+) -> f64
+    reaches none
+{
+    let x2: f64 = x * x;
+    let x4: f64 = x2 * x2;
+    let x8: f64 = x4 * x4;
+    let x16: f64 = x8 * x8;
+    let x32: f64 = x16 * x16;
+    let x64: f64 = x32 * x32;
+    transition {
+        p >= 128.0 -> x64 * x64,
+        p >= 64.0 -> x64,
+        p >= 32.0 -> x32,
+        _ -> x16
+    }
+}
+
+public machine eval_ggx_light(
+    n: |m3|::Vec3,
+    view: |m3|::Vec3,
+    l: |m3|::Vec3,
+    base_rgb: |m3|::Vec3,
+    f0: |m3|::Vec3,
+    lp: [f64; 3],
+    lc: |m3|::Vec3
+) -> |m3|::Vec3
+    reaches none
+{
+    let ndl: f64 = |m3|::max_f64(0.0, |m3|::dot(n, l));
+    let res: |m3|::Vec3 = match ndl <= 0.0001 {
+        true -> |m3|::vec3(0.0, 0.0, 0.0),
+        false -> {
+            let h: |m3|::Vec3 = |m3|::normalize(|m3|::add(l, view));
+            let ndh: f64 = |m3|::max_f64(0.0, |m3|::dot(n, h));
+            let om: f64 = 1.0 - |m3|::max_f64(0.0, |m3|::dot(h, view));
+            let om5: f64 = om * om * om * om * om;
+            let denom: f64 = ndh * ndh * (lp[0] - 1.0) + 1.0;
+            let st: f64 = (lp[0] / (PI_F64 * denom * denom + 0.0001)) * (0.25 / (lp[2] * ndl + 0.14));
+            |m3|::vec3(
+                (lp[1] * base_rgb.x + (f0.x + (1.0 - f0.x) * om5) * st) * lc.x * ndl,
+                (lp[1] * base_rgb.y + (f0.y + (1.0 - f0.y) * om5) * st) * lc.y * ndl,
+                (lp[1] * base_rgb.z + (f0.z + (1.0 - f0.z) * om5) * st) * lc.z * ndl
+            )
+        }
+    };
+    res
+}
