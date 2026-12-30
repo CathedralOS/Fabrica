@@ -12,9 +12,9 @@ Every core Fabrica library package is pure Omega with **zero heap allocation**, 
 
 | Package (`build.omg` name) | Path | Primary Entry Points | Responsibilities | `wasm32_freestanding` & `reaches none` |
 | :--- | :--- | :--- | :--- | :--- |
-| `geometry` | `source/geometry/` | `tessellate.omg`, `subd.omg`, `subd_fit.omg`, `desk_ground.omg`, `overlap_lip.omg`, `clamshell_subd.omg`, `port_shroud.omg`, `screw_well.omg`, `cable_harness.omg`, `sdf_solid.omg`, `sculpt.omg`, `aperture.omg`, `fits.omg`, `fasteners_cad.omg`, `enclosure_mates.omg`, `part_dsl.omg`, `profiles.omg`, `loft.omg`, `hinge.omg`, `normals.omg`, `dfm_print.omg`, `structural.omg`, `statics.omg` | Curvature-adaptive chordal tessellator, creased Catmull-Clark SubD & offline Scan-to-SubD fitter (`subd_fit.omg`), 3-point physical desk grounding solver (`desk_ground.omg`), stepped internal shell overlap lips & per-jack bulkhead collars (`overlap_lip.omg`), 2-half V-groove clamshells, watertight 5-sided port shrouds & dark vent baffles, 80-station C² spline rubber cables, smooth-Boolean SDFs, process-aware hole fits, ISO M1.6–M6 bosses, `Fabrica-Pipe` DSL, and 3D statics. | Yes (`reaches none`, zero alloc) |
+| `geometry` | `source/geometry/` | `solid_kernel/` (`kernel.omg`, `sketch2d.omg`, `solid_prims.omg`, `solid_sweep.omg`, `solid_bevel.omg`, `solid_shell.omg`, `boolean3.omg`, `solid_export.omg`), `tessellate.omg`, `subd.omg`, `subd_fit.omg`, `desk_ground.omg`, `overlap_lip.omg`, `clamshell_subd.omg`, `port_shroud.omg`, `screw_well.omg`, `cable_harness.omg`, `sculpt.omg`, `aperture.omg`, `fits.omg`, `fasteners_cad.omg`, `enclosure_mates.omg`, `part_dsl.omg`, `profiles.omg`, `loft.omg`, `hinge.omg`, `normals.omg`, `dfm_print.omg`, `structural.omg`, `statics.omg` | Unified guaranteed-2-manifold double-precision `Solid` CAD kernel (`Sketch2D`, extrude/revolve/loft/sweep, sector chamfer & G1 conic fillet, hollow shell & parting split, exact 3D booleans, analytic surface tags, direct `LoftVertex`/STL export), chordal tessellator, creased Catmull-Clark SubD & offline Scan-to-SubD fitter, 3-point desk grounding, stepped internal overlap lips & bulkhead collars, watertight port shrouds, 80-station C² spline cables, process-aware hole fits, ISO M1.6–M6 bosses, `Fabrica-Pipe` DSL, and 3D statics. | Yes (`reaches none`, zero alloc) |
 | `fabrica_design` | `source/design/` | `device_audit.omg`, `visual_lint.omg`, `zfight_lint.omg`, `scene_lint.omg`, `scene_interference.omg`, `light_leak_lint.omg`, `fit_verify.omg`, `assembly.omg`, `constraints.omg`, `socket.omg` | Unified **15-gate** hardware release audit: Gates 1–10 (`run_10gate_device_audit`), Gates 11–12 (`HardwareReferenceSpec` + `ref-diff`), Gate 13 (`zfight_lint` close + far-zoom `z_view = 100 cm`), Strict Gate 14 (`strict_smoothness_profile_cm()` `faceted_edges == 0` + `scene_interference::check_closed_state_interference`), and Gate 15 (`light_leak_lint::check_scene_pcb_light_leaks_cm_buffers` `pcb_hits == 0`). | Yes (`reaches none`, zero alloc) |
-| `fabrica_manufacturing` | `source/manufacturing/` | `step_ap214.omg`, `svg_blueprint.omg`, `plate_3mf.omg`, `three_mf.omg`, `stl.omg`, `obj.omg`, `fab_pack.omg`, `zip32.omg`, `crc32.omg` | ISO 10303-21 **STEP AP214** analytic plate (`CYLINDRICAL_SURFACE`/`TOROIDAL_SURFACE`/`PLANE`, `add_fillet_ring`, `toroidal_surface_count`) & `TriMesh` `MANIFOLD_SOLID_BREP` exporter + 2-pass zero-dangling-ref validator, dimensioned 4-quadrant orthographic + cross-section & PCB-to-enclosure **SVG blueprint** exporter + structural validator, multi-part auto-nested `.3mf` build plates, IEEE-754 binary `.stl` (+ `verify_binary_stl`), Wavefront `.obj`, and 11-file (2L) / 13-file (4L) JLCPCB/PCBWay `gerbers.zip` packager. | Yes (`reaches none`, zero alloc) |
+| `fabrica_manufacturing` | `source/manufacturing/` | `solid_step.omg`, `step_ap214.omg`, `svg_blueprint.omg`, `plate_3mf.omg`, `three_mf.omg`, `stl.omg`, `obj.omg`, `fab_pack.omg`, `zip32.omg`, `crc32.omg` | Direct zero-cap `solid_kernel::Solid` ISO 10303-21 **STEP AP214** exporter (`solid_step.omg` emitting analytic `PLANE`/`CYLINDRICAL_SURFACE`/`CONICAL_SURFACE`/`SPHERICAL_SURFACE`/`TOROIDAL_SURFACE`) + legacy `step_ap214.omg` & 2-pass zero-dangling-ref validator, dimensioned 4-quadrant orthographic + cross-section & PCB-to-enclosure **SVG blueprint** exporter + structural validator, multi-part auto-nested `.3mf` build plates, IEEE-754 binary `.stl` (+ `verify_binary_stl`), Wavefront `.obj`, and 11-file (2L) / 13-file (4L) JLCPCB/PCBWay `gerbers.zip` packager. | Yes (`reaches none`, zero alloc) |
 | `fabrica_pcb` | `source/pcb/` | `netlist_bind.omg`, `board.omg`, `packages.omg`, `router.omg`, `interconnect.omg`, `drc.omg`, `connectivity.omg`, `gerber.omg`, `gerber_verify.omg`, `kicad.omg`, `silk_font.omg`, `layouts.omg`, `concert_boards.omg` | `.fab` / `circuit::Circuit` → `pcb::Board` netlist compiler & 6-category verifier, 2L/4L PCB model (`In1.Cu`/`In2.Cu` `CopperZone` planes), 26 JEDEC/IPC-7351 packages, MST + Lee auto-router, cross-board connector verifier, DRC, connectivity, Gerber X2 / Excellon emitter + self-verifier, KiCad 8 codec, handheld & concert reference PCBs. | Yes (`reaches none`, zero alloc) |
 | `electrical` | `source/electrical/` | `power_tree.omg`, `concert_power.omg`, `dc_solver.omg`, `network.omg`, `contacts.omg` | Multi-rail DC/DC & LDO power tree solver (`SRC_AA_2X`/`4X`, `SRC_LIION_1S`, `SRC_USB_5V`, `SRC_STUDIO_24V`; `TOPO_BUCK`/`BOOST`/`INVERTING`/`LDO`/`LED_DRIVER`) with junction thermal estimation ($T_j$), runtime, brownout flags, and 6-rail isolated studio/OLED power model. | Yes (`reaches none`, zero alloc) |
 | `fabrica_rendering` | `source/rendering/` | `pcba_mesh.omg`, `parts_3d.omg`, `parts_connectors_3d.omg`, `mesh_packet.omg`, `kinematics.omg`, `mesh_scene.omg`, `mesh_render.omg`, `pcb_texture.omg`, `primitives.omg`, `math3d.omg` | Procedural `pcb::Board` → 3D populated PCBA generator (`emit_pcba_from_board`), standardized 3D IC/passive/connector parts library with **36–48 side smooth circular collars** (48-side Neutrik XLR, 40-side 1/4" & 3.5 mm TRS, 40-side MIDI DIN5, 36-side RCA & DC barrel, plus QFP/BGA/DIP/SOIC, electrolytics, TO-220 heatsinks, USB-B/C, HDMI, DP, TOSLINK, IEC C14 + mains rocker, Multi-Out, 7-pin Nintendo ports, cart slots), binary GPU PBR contract (`MeshVertex` 40 B w/ crevice AO bits `24..31`, `PartMatrix[128]` 10,240 B, `MeshUniforms` 320 B, `480×270` 16:9 display support), 128-part `mat4` kinematics, micro-grain ABS / brushed metal / satin wood / anti-glare OLED shaders, live RGBA8 3D PCB baker. | Yes (`reaches none`, zero alloc) |
@@ -377,38 +377,35 @@ let step_rep: |step|::StepAuditReport = |step|::verify_step_ap214(@step_buf[..st
 // Also: |step|::write_trimesh_step_ap214(@tri_mesh, "TRUNNION_YOKE", @mutable step_buf[..])
 ```
 
-### Recipe 10: High-Res Smooth Geometry (`tessellate.omg`, `subd.omg`, `sdf_solid.omg`, `sculpt.omg`) & Gate 10 `visual_lint.omg`
+### Recipe 10: Unified 2-Manifold `Solid` Kernel (`solid_kernel/`) & Gate 10 `visual_lint.omg`
 
-All smooth streaming emitters bypass the 512-vertex `TriMesh` cap and stream directly into caller `LoftVertex` pools (`reaches none`, zero heap):
+Author watertight, 3D-printable enclosures and mechanical parts directly on `source/geometry/solid_kernel/` (double-precision halfedge `Solid`, no 512-vertex `TriMesh` cap, analytic surface tags, `reaches none`, zero heap):
 
 ```omega
-use {geometry}/tessellate.omg;
-use {geometry}/subd.omg;
-use {geometry}/sdf_solid.omg as sdf;
-use {geometry}/sculpt.omg;
+use {geometry}/solid_kernel/types.omg as skt;
+use {geometry}/solid_kernel/solid_prims.omg as skp;
+use {geometry}/solid_kernel/solid_bevel.omg as skb;
+use {geometry}/solid_kernel/solid_shell.omg as sks;
+use {geometry}/solid_kernel/boolean3.omg as skbool;
+use {geometry}/solid_kernel/solid_export.omg as ske;
+use {fabrica_manufacturing}/solid_step.omg as sstep;
 use {fabrica_design}/visual_lint.omg as vlint;
 
-// 1. Curvature-adaptive chordal smooth cylinder (>= 36 sides), 12-edge/8-corner filleted box, and toroidal ring:
-_ = |tessellate|::emit_smooth_cylinder(0, 0, 0, 13000, 12000, 18000, 1u32, |tessellate|::SAGITTA_CAD_MM, false, true, @mutable lv[..], @mutable li[..], @mutable cur);
-_ = |tessellate|::emit_smooth_filleted_box(0, 0, 20000, 244000, 142000, 40000, 2000, 0.003, @mutable lv[..], @mutable li[..], @mutable cur);
-_ = |tessellate|::emit_smooth_torus_ring(0, 0, 0, 14000, 2500, 2u32, |tessellate|::SAGITTA_PREVIEW_MM, @mutable lv[..], @mutable li[..], @mutable cur);
+// 1. Build a solid, apply G1 rational conic edge fillets, hollow to 2.2 mm wall, and boolean-cut a vent slot:
+let raw: |skt|::Solid = |skp|::solid_box(80.0, 24.0, 50.0);
+let filleted: |skt|::Solid = |skb|::solid_fillet_edges(@raw, @edge_sel[..], 3.0, 6u32);
+let hollow: |skt|::Solid = |sks|::solid_shell(@filleted, 2.2, 0u64, 0u32);
+let slot_tool: |skt|::Solid = |skp|::solid_box(18.0, 12.0, 3.0);
+let vented: |skt|::Solid = |skbool|::solid_boolean(@hollow, @slot_tool, |skt|::BOOL_SUBTRACT);
 
-// 2. Smooth multi-station streaming loft (up to 128 ring segs, analytical smooth side normals + split caps):
-_ = |sculpt|::loft_multi_station_smooth(@stations[..], 4u32, 48u32, |tessellate|::SAGITTA_PREVIEW_MM, true, true, @mutable lv[..], @mutable li[..], @mutable cur);
+// 2. Single-source-of-truth output: render via LoftVertex AND export identical binary STL + analytic STEP AP214:
+_ = |ske|::solid_to_loft_mesh(@vented, 35.0, @mutable lv[..], @mutable li[..], @mutable cur);
+let stl_len: u64 = |ske|::solid_to_stl_bytes(@vented, "ENCLOSURE_HALF", @mutable stl_buf[..]);
+let step_len: u64 = |sstep|::write_solid_step_ap214(@vented, "ENCLOSURE_HALF", @mutable step_buf[..]);
 
-// 3. Creased Catmull-Clark Subdivision (DeRose-Kass-Truong, 1..3 levels, sharp base + smooth dome):
-let cage: |subd|::SubdCage = |subd|::make_subd_box_cage(268.0, 96.0, 58.0, |subd|::CREASE_SHARP, 0u8);
-_ = |subd|::subd_eval_to_loft(@cage, 2u32, 0.707f32, @mutable lv[..], @mutable li[..], @mutable cur);
-
-// 4. Polynomial C2 Smooth-Boolean SDF Solid + 2-Slice Watertight Surface Nets (< 40 KB stack):
-mutable prog: |sdf|::SdfProgram = |sdf|::empty_sdf_program();
-_ = |sdf|::add_sdf_box(@mutable prog, |sdf|::OP_UNION, 0.0, 0.0, 0.0, 0.0, 20.0, 12.0, 6.0, 2.0);
-_ = |sdf|::add_sdf_cyl_z(@mutable prog, |sdf|::OP_SMOOTH_UNION, 3.0, 0.0, 0.0, 5.0, 6.0, 5.0);
-_ = |sdf|::extract_sdf_to_loft(@prog, -26.0, -18.0, -10.0, 26.0, 18.0, 14.0, 24u32, 20u32, 20u32, @mutable lv[..], @mutable li[..], @mutable cur);
-
-// 5. Gate 10 `LintProfile::Visual`: welds normal-split seams at 1 um & enforces 0 seam holes + anti-faceting:
+// 3. Gate 10 `LintProfile::Visual`: welds normal-split seams at 1 um & enforces 0 seam holes + anti-faceting:
 let vrep: |vlint|::VisualLintReport = |vlint|::check_visual_smoothness_loft(@lv[..], cur.vcount, @li[..], cur.icount, |vlint|::visual_profile_strict());
-// `vrep.passed && vrep.open_boundary_edges == 0 && vrep.non_manifold_edges == 0 && vrep.faceted_curve_edges == 0 && vrep.effective_min_cyl_sides >= 36`
+// `vrep.passed && vrep.open_boundary_edges == 0 && vrep.non_manifold_edges == 0 && vrep.faceted_curve_edges == 0`
 ```
 
 ### Recipe 11: Shared `CathedralOS/Nostalgia` Workbench Hosting Layer (`workbench_host.omg`, `bundle_html_lib.omg`)
@@ -442,7 +439,7 @@ Consumers building real physical hardware twins (`CathedralOS/Nostalgia` 12-cons
 
 ### Recipe 13: Analytic CAD + Offline Scan Oracle, 2-Half Clamshells, Port Shrouds, C² Spline Cables & Gates 13–14 (`< 400 ms` Boot, `< 4.0 ms` Idle Frame)
 
-- **Offline Scan Oracle & 60 FPS Idle Rule**: Never bundle raw or QEM-decimated `.fmesh` laser scans into runtime Wasm/HTML workbenches and never run O(N²) runtime triangle culling (`cull_coplanar_tris_range`). Extract exact 0.1 mm station measurements offline with `fabrica-headless ref-contours` / `ref-diff`, author lightweight Analytic CAD / Creased SubD, and enforce **`app.boot() < 400 ms`** AND **idle `tick() + paint() < 4.0 ms/frame`** in Node V8 Wasm (avoid stepping full CPU/GPU software emulation loops at idle before a user ROM is loaded).
+- **Offline Scan Oracle & 60 FPS Idle Rule**: Never bundle raw or QEM-decimated laser scans into runtime Wasm/HTML workbenches and never run O(N²) runtime triangle culling (`cull_coplanar_tris_range`). Extract exact 0.1 mm station measurements offline with `fabrica-headless ref-contours` / `ref-diff --fail-normal-p95`, author lightweight watertight `solid_kernel/` CAD, and enforce **`app.boot() < 400 ms`** AND **idle `tick() + paint() < 4.0 ms/frame`** in Node V8 Wasm (avoid stepping full CPU/GPU software emulation loops at idle before a user ROM is loaded).
 - **2-Half Hollow Creased SubD Clamshells & Controller PCBs (`source/geometry/clamshell_subd.omg`, `screw_well.omg`)**:
   - Use `clamshell_subd::emit_subd_clamshell_pair` / `split_clamshell_v_groove` to split closed ergonomic control cages into genuine hollow Upper + Lower shells with a crisp `0.25–0.30 mm` V-groove parting seam and `0.40 mm` interlocking lip clearance, plus `screw_well::emit_recessed_screw_boss_well` for recessed Phillips #1 and Y0 Tri-Wing rear screw wells.
   - Populate a real routed controller `pcb::Board` (0 DRC, verified Gerber ZIP) inside every 2-half controller clamshell via `pcba_mesh::emit_pcba_from_board`, exposing it in BOTH 3D Explode/X-Ray and the workbench `PCB` tab board switcher.
