@@ -13,6 +13,12 @@
   ```
 - **Single Source of Truth**: Derive 3D PCBAs from `pcb::Board` (`pcba_mesh::emit_pcba_from_board`), derive enclosure bosses from board holes (`enclosure_mates::extract_board_mounts` + `emit_pcb_driven_bosses`), emit smooth curved solids (`tessellate.omg`, `subd.omg`, `sdf_solid.omg`, smooth `sculpt.omg`, 36–48 side smooth connectors), and verify every export (`verify_step_ap214` w/ `toroidal_surface_count`, `verify_svg_blueprint`, `verify_binary_stl`).
 
+## Finding and extending geometry
+
+Start with the [geometry map](source/geometry/README.md). Keep the public entry point stable and put new generators beside related shapes. Give each module a short route back to its caller. Name dimensions, offsets and indices by role, reuse numeric domains for recurring bounds and register checks in the geometry build plan.
+
+Keep [reference comparisons](source/geometry/ref_diff.omg) separate from [cutout generation](source/geometry/loft/cutouts/). For a new reference metric, reuse the transformed mesh reader and add a matching and a mismatching case to the [reference tests](source/geometry/tests/ref_extract_test.omg).
+
 ## 2. `fabrica-mcp` JSON-RPC 2.0 Server Setup
 Build the native stdio MCP binary once:
 ```sh

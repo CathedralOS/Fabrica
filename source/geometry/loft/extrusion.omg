@@ -1,0 +1,546 @@
+// Called from loft.omg. Shared mesh emission lives in loft_core.omg.
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use sketch.omg;
+use domains.omg;
+use loft_core.omg as core;
+
+// Compute a miter-clamped inward-offset 2D profile for beveled extrusion.
+machine inset_profile(
+    profile: @|sketch|::Profile2D,
+    inset_um: i32
+) -> |sketch|::Profile2D {
+    let point_count: u64 = profile.count as u64;
+    mutable out: |sketch|::Profile2D = |sketch|::Profile2D { count: profile.count, .. };
+    let ins_f: f64 = |floats|::F64::from_i32(inset_um);
+    match point_count >= 3u64 && point_count <= 32u64 && inset_um > 0 {
+        true -> step(profile, @mutable out, point_count, ins_f, 0u64),
+        false -> {
+            out = $profile;
+        }
+    };
+    out
+
+    machine step(
+        profile: @|sketch|::Profile2D,
+        out: @mutable |sketch|::Profile2D,
+        point_count: u64,
+        ins_f: f64,
+        point_index: u64
+    )
+        requires point_count in |domains|::ExtrusionPointCount && point_index <= point_count
+        terminates by point_count - point_index
+    {
+        match point_index < point_count {
+            true -> {
+                let prev_i: u64 = match point_index == 0u64 {
+                    true -> point_count - 1u64,
+                    false -> point_index - 1u64
+                };
+                let next_i: u64 = match point_index + 1u64 == point_count {
+                    true -> 0u64,
+                    false -> point_index + 1u64
+                };
+                let previous_point: |sketch|::Point2D = profile.points[prev_i];
+                let point: |sketch|::Point2D = profile.points[point_index];
+                let next_point: |sketch|::Point2D = profile.points[next_i];
+                let e0x: f64 = |floats|::F64::from_i32(point.x -| previous_point.x);
+                let e0y: f64 = |floats|::F64::from_i32(point.y -| previous_point.y);
+                let l0: f64 = |math|::sqrt_f64(e0x * e0x + e0y * e0y);
+                let n0x: f64 = match l0 > 0.001 {
+                    true -> (0.0 - e0y) / l0,
+                    false -> 0.0
+                };
+                let n0y: f64 = match l0 > 0.001 {
+                    true -> e0x / l0,
+                    false -> 0.0
+                };
+                let e1x: f64 = |floats|::F64::from_i32(next_point.x -| point.x);
+                let e1y: f64 = |floats|::F64::from_i32(next_point.y -| point.y);
+                let l1: f64 = |math|::sqrt_f64(e1x * e1x + e1y * e1y);
+                let n1x: f64 = match l1 > 0.001 {
+                    true -> (0.0 - e1y) / l1,
+                    false -> 0.0
+                };
+                let n1y: f64 = match l1 > 0.001 {
+                    true -> e1x / l1,
+                    false -> 0.0
+                };
+                let bx: f64 = n0x + n1x;
+                let by: f64 = n0y + n1y;
+                let blen: f64 = |math|::sqrt_f64(bx * bx + by * by);
+                let safe_blen: f64 = match blen > 0.001 {
+                    true -> blen,
+                    false -> 1.0
+                };
+                let denom: f64 = n0x * (bx / safe_blen) + n0y * (by / safe_blen);
+                let miter_max: f64 = ins_f * 1.42;
+                let scale: f64 = match blen > 0.001 && denom > 0.5 {
+                    true -> |core|::clamp_range(ins_f / denom, 0.0, miter_max) / blen,
+                    false ->
+                        match blen > 0.001 {
+                            true -> ins_f / blen,
+                            false -> 0.0
+                        }
+                };
+                out.points[point_index] = |sketch|::Point2D {
+                    x: point.x +| |core|::round_i32(bx * scale),
+                    y: point.y +| |core|::round_i32(by * scale)
+                };
+            },
+            false -> {}
+        };
+        transition point_index == point_count {
+            true -> {},
+            false -> step(profile, out, point_count, ins_f, point_index + 1u64)
+        }
+    }
+}
+
+// Extrude any closed CCW 2D polygon (`sketch::Profile2D`, including non-convex
+// L/R trigger levers and D-pad crosses) from `z0_um` to `z1_um` with optional
+// chamfered top/bottom bevels (`bevel_um`).
+public machine append_extruded_polygon(
+    profile: @|sketch|::Profile2D,
+    z0_um: i32,
+    z1_um: i32,
+    bevel_um: i32,
+    verts: @mutable [|core|::LoftVertex],
+    indices: @mutable [u32],
+    cursor: @mutable |core|::MeshCursor
+) -> bool8 {
+    let valid: bool8 = !cursor.overflow && z1_um > z0_um && |sketch|::valid_profile(profile);
+    let point_count: u64 = profile.count as u64;
+    let dz: i32 = z1_um -| z0_um;
+    let try_bevel: bool8 = valid && bevel_um > 0 && (bevel_um as i64) *| 2i64 < (dz as i64);
+    let inset: |sketch|::Profile2D = match try_bevel {
+        true -> inset_profile(profile, bevel_um),
+        false -> $profile
+    };
+    let use_bevel: bool8 = try_bevel && |sketch|::valid_profile(@inset);
+    mutable tri_buf: [u32; 96];
+    let cap_prof: |sketch|::Profile2D = match use_bevel {
+        true -> inset,
+        false -> $profile
+    };
+    let t_cnt: u32 = match valid {
+        true -> |sketch|::triangulate_profile(@cap_prof, @mutable tri_buf),
+        false -> 0u32
+    };
+    let ok: bool8 = valid && point_count >= 3u64 && point_count <= 32u64 && (t_cnt as u64) + 2u64 == point_count;
+    match ok {
+        true -> {
+            let z0: f64 = |core|::um_to_cm_f64(z0_um);
+            let z1: f64 = |core|::um_to_cm_f64(z1_um);
+            let zb0: f64 = match use_bevel {
+                true -> |core|::um_to_cm_f64(z0_um +| bevel_um),
+                false -> z0
+            };
+            let zb1: f64 = match use_bevel {
+                true -> |core|::um_to_cm_f64(z1_um -| bevel_um),
+                false -> z1
+            };
+            emit_poly_cap(@cap_prof, @tri_buf, point_count, t_cnt as u64, z0, false, verts, indices, cursor);
+            emit_poly_cap(@cap_prof, @tri_buf, point_count, t_cnt as u64, z1, true, verts, indices, cursor);
+            emit_quad_strip(profile, profile, point_count, zb0, zb1, verts, indices, cursor, 0u64);
+            match use_bevel {
+                true -> {
+                    emit_quad_strip(@inset, profile, point_count, z0, zb0, verts, indices, cursor, 0u64);
+                    emit_quad_strip(profile, @inset, point_count, zb1, z1, verts, indices, cursor, 0u64);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    ok && !cursor.overflow
+
+    machine emit_poly_cap(
+        prof: @|sketch|::Profile2D,
+        tri_buf: @[u32; 96],
+        point_count: u64,
+        t_cnt: u64,
+        z: f64,
+        is_top: bool8,
+        verts: @mutable [|core|::LoftVertex],
+        indices: @mutable [u32],
+        cursor: @mutable |core|::MeshCursor
+    )
+        requires point_count in |domains|::ExtrusionPointCount && t_cnt <= 30u64
+    {
+        let nz: f64 = match is_top {
+            true -> 1.0,
+            false -> -1.0
+        };
+        let base: u32 = cursor.vcount;
+        emit_cap_verts(prof, point_count, z, nz, verts, cursor, 0u64);
+        emit_cap_tris(tri_buf, t_cnt, base, is_top, indices, cursor, 0u64);
+    }
+
+    machine emit_cap_verts(
+        prof: @|sketch|::Profile2D,
+        point_count: u64,
+        z: f64,
+        nz: f64,
+        verts: @mutable [|core|::LoftVertex],
+        cursor: @mutable |core|::MeshCursor,
+        point_index: u64
+    )
+        requires point_count <= 32u64 && point_index <= point_count
+        terminates by point_count - point_index
+    {
+        match point_index < point_count {
+            true -> {
+                let pt: |sketch|::Point2D = prof.points[point_index];
+                let px: f64 = |core|::um_to_cm_f64(pt.x);
+                let py: f64 = |core|::um_to_cm_f64(pt.y);
+                _ = |core|::push_loft_vertex(verts, cursor, px, py, z, 0.0, 0.0, nz, px * 0.1, py * 0.1);
+            },
+            false -> {}
+        };
+        transition point_index == point_count {
+            true -> {},
+            false -> emit_cap_verts(prof, point_count, z, nz, verts, cursor, point_index + 1u64)
+        }
+    }
+
+    machine emit_cap_tris(
+        tri_buf: @[u32; 96],
+        t_cnt: u64,
+        base: u32,
+        is_top: bool8,
+        indices: @mutable [u32],
+        cursor: @mutable |core|::MeshCursor,
+        point_index: u64
+    )
+        requires t_cnt <= 30u64 && point_index <= t_cnt
+        terminates by t_cnt - point_index
+    {
+        match point_index < t_cnt {
+            true -> {
+                let triangle_offset: u64 = point_index * 3u64;
+                let first_vertex: u32 = base +| tri_buf[triangle_offset];
+                let second_vertex: u32 = base +| tri_buf[triangle_offset + 1u64];
+                let third_vertex: u32 = base +| tri_buf[triangle_offset + 2u64];
+                match is_top {
+                    true -> {
+                        _ = |core|::push_loft_tri(indices, cursor, first_vertex, second_vertex, third_vertex);
+                    },
+                    false -> {
+                        _ = |core|::push_loft_tri(indices, cursor, first_vertex, third_vertex, second_vertex);
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition point_index == t_cnt {
+            true -> {},
+            false -> emit_cap_tris(tri_buf, t_cnt, base, is_top, indices, cursor, point_index + 1u64)
+        }
+    }
+
+    machine emit_quad_strip(
+        bot: @|sketch|::Profile2D,
+        top: @|sketch|::Profile2D,
+        point_count: u64,
+        zb: f64,
+        zt: f64,
+        verts: @mutable [|core|::LoftVertex],
+        indices: @mutable [u32],
+        cursor: @mutable |core|::MeshCursor,
+        point_index: u64
+    )
+        requires point_count in |domains|::ExtrusionPointCount && point_index <= point_count
+        terminates by point_count - point_index
+    {
+        match point_index < point_count {
+            true -> {
+                let next_index: u64 = match point_index + 1u64 == point_count {
+                    true -> 0u64,
+                    false -> point_index + 1u64
+                };
+                let b0: |sketch|::Point2D = bot.points[point_index];
+                let b1: |sketch|::Point2D = bot.points[next_index];
+                let t1: |sketch|::Point2D = top.points[next_index];
+                let t0: |sketch|::Point2D = top.points[point_index];
+                let p0: |core|::Vec3F = |core|::v3(|core|::um_to_cm_f64(b0.x), |core|::um_to_cm_f64(b0.y), zb);
+                let p1: |core|::Vec3F = |core|::v3(|core|::um_to_cm_f64(b1.x), |core|::um_to_cm_f64(b1.y), zb);
+                let p2: |core|::Vec3F = |core|::v3(|core|::um_to_cm_f64(t1.x), |core|::um_to_cm_f64(t1.y), zt);
+                let p3: |core|::Vec3F = |core|::v3(|core|::um_to_cm_f64(t0.x), |core|::um_to_cm_f64(t0.y), zt);
+                let nrm: |core|::Vec3F = |core|::v3_norm(|core|::v3_cross(|core|::v3_sub(p1, p0), |core|::v3_sub(p3, p0)));
+                |core|::push_flat_quad(verts, indices, cursor, p0, p1, p2, p3, nrm);
+            },
+            false -> {}
+        };
+        transition point_index == point_count {
+            true -> {},
+            false -> emit_quad_strip(bot, top, point_count, zb, zt, verts, indices, cursor, point_index + 1u64)
+        }
+    }
+}
+
+// Extrude any closed CCW 2D polygon (`sketch::Profile2D`, up to 32 points,
+// including non-convex L/R shoulder triggers & D-pad crosses) from `z0_um` to
+// `z1_um` with a 4-ring quarter-circle top & bottom fillet (`fillet_um`) and
+// smooth analytical vertex normals around curved edges (sharp corners < ~55 deg
+// automatically keep crisp creases!).
+public machine append_smooth_extruded_polygon(
+    profile: @|sketch|::Profile2D,
+    z0_um: i32,
+    z1_um: i32,
+    fillet_um: i32,
+    verts: @mutable [|core|::LoftVertex],
+    indices: @mutable [u32],
+    cursor: @mutable |core|::MeshCursor
+) -> bool8 {
+    let valid: bool8 = !cursor.overflow && z1_um > z0_um && |sketch|::valid_profile(profile);
+    let point_count: u64 = profile.count as u64;
+    let dz: i32 = z1_um -| z0_um;
+    let max_r: i32 = (dz *| 45) / 100;
+    let fillet_radius: i32 = |core|::clamp_i32(fillet_um, 0, max_r);
+    let try_fillet: bool8 = valid && fillet_radius >= 120;
+    // Quarter-circle radial insets at 0, 30, 60, 90 deg: r, 0.50*r, 0.134*r, 0.
+    let p_in0: |sketch|::Profile2D = match try_fillet {
+        true -> inset_profile(profile, fillet_radius),
+        false -> $profile
+    };
+    let p_in1: |sketch|::Profile2D = match try_fillet {
+        true -> inset_profile(profile, fillet_radius / 2),
+        false -> $profile
+    };
+    let p_in2: |sketch|::Profile2D = match try_fillet {
+        true -> inset_profile(profile, (fillet_radius *| 134) / 1000),
+        false -> $profile
+    };
+    let use_fillet: bool8 = try_fillet && |sketch|::valid_profile(@p_in0) && |sketch|::valid_profile(@p_in1) && |sketch|::valid_profile(@p_in2);
+    let cap_prof: |sketch|::Profile2D = match use_fillet {
+        true -> p_in0,
+        false -> $profile
+    };
+    mutable tri_buf: [u32; 96];
+    let t_cnt: u32 = match valid {
+        true -> |sketch|::triangulate_profile(@cap_prof, @mutable tri_buf),
+        false -> 0u32
+    };
+    let ok: bool8 = valid && point_count >= 3u64 && point_count <= 32u64 && (t_cnt as u64) + 2u64 == point_count;
+    match ok {
+        true -> {
+            let z0: f64 = |core|::um_to_cm_f64(z0_um);
+            let z1: f64 = |core|::um_to_cm_f64(z1_um);
+            emit_smooth_cap(@cap_prof, @tri_buf, point_count, t_cnt as u64, z0, false, verts, indices, cursor);
+            emit_smooth_cap(@cap_prof, @tri_buf, point_count, t_cnt as u64, z1, true, verts, indices, cursor);
+            match use_fillet {
+                true -> {
+                    let dz1: i32 = (fillet_radius *| 134) / 1000;
+                    let dz2: i32 = fillet_radius / 2;
+                    let zb0: f64 = z0;
+                    let zb1: f64 = |core|::um_to_cm_f64(z0_um +| dz1);
+                    let zb2: f64 = |core|::um_to_cm_f64(z0_um +| dz2);
+                    let zb3: f64 = |core|::um_to_cm_f64(z0_um +| fillet_radius);
+                    let zt3: f64 = |core|::um_to_cm_f64(z1_um -| fillet_radius);
+                    let zt2: f64 = |core|::um_to_cm_f64(z1_um -| dz2);
+                    let zt1: f64 = |core|::um_to_cm_f64(z1_um -| dz1);
+                    let zt0: f64 = z1;
+                    // Bottom quarter-circle fillet (3 bands: -90 -> -60 -> -30 -> 0 deg).
+                    emit_smooth_band(@p_in0, @p_in1, point_count, zb0, zb1, 0.2588, -0.9659, 0.5000, -0.8660, 0.0, 0.12, verts, indices, cursor, 0u64);
+                    emit_smooth_band(@p_in1, @p_in2, point_count, zb1, zb2, 0.5000, -0.8660, 0.8660, -0.5000, 0.12, 0.24, verts, indices, cursor, 0u64);
+                    emit_smooth_band(@p_in2, profile, point_count, zb2, zb3, 0.8660, -0.5000, 1.0000, 0.0000, 0.24, 0.35, verts, indices, cursor, 0u64);
+                    // Vertical perimeter wall.
+                    emit_smooth_band(profile, profile, point_count, zb3, zt3, 1.0000, 0.0000, 1.0000, 0.0000, 0.35, 0.65, verts, indices, cursor, 0u64);
+                    // Top quarter-circle fillet (3 bands: 0 -> +30 -> +60 -> +90 deg).
+                    emit_smooth_band(profile, @p_in2, point_count, zt3, zt2, 1.0000, 0.0000, 0.8660, 0.5000, 0.65, 0.76, verts, indices, cursor, 0u64);
+                    emit_smooth_band(@p_in2, @p_in1, point_count, zt2, zt1, 0.8660, 0.5000, 0.5000, 0.8660, 0.76, 0.88, verts, indices, cursor, 0u64);
+                    emit_smooth_band(@p_in1, @p_in0, point_count, zt1, zt0, 0.5000, 0.8660, 0.2588, 0.9659, 0.88, 1.00, verts, indices, cursor, 0u64);
+                },
+                false -> {
+                    emit_smooth_band(profile, profile, point_count, z0, z1, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, verts, indices, cursor, 0u64);
+                }
+            };
+        },
+        false -> {}
+    };
+    ok && !cursor.overflow
+
+    machine edge_out_normal(
+        prof: @|sketch|::Profile2D,
+        point_count: u64,
+        point_index: u64
+    ) -> |core|::Vec3F
+        requires point_count in |domains|::ExtrusionPointCount && point_index < point_count
+    {
+        let next_index: u64 = match point_index + 1u64 == point_count {
+            true -> 0u64,
+            false -> point_index + 1u64
+        };
+        let edge_start: |sketch|::Point2D = prof.points[point_index];
+        let edge_end: |sketch|::Point2D = prof.points[next_index];
+        let ex: f64 = |floats|::F64::from_i32(edge_end.x -| edge_start.x);
+        let ey: f64 = |floats|::F64::from_i32(edge_end.y -| edge_start.y);
+        |core|::v3_norm(|core|::v3(ey, 0.0 - ex, 0.0))
+    }
+
+    machine corner_normal(
+        prof: @|sketch|::Profile2D,
+        point_count: u64,
+        v_idx: u64,
+        e_idx: u64
+    ) -> |core|::Vec3F
+        requires point_count in |domains|::ExtrusionPointCount && v_idx < point_count && e_idx < point_count
+    {
+        let en: |core|::Vec3F = edge_out_normal(prof, point_count, e_idx);
+        let other_e: u64 = match v_idx == e_idx {
+            true ->
+                match v_idx == 0u64 {
+                    true -> point_count - 1u64,
+                    false -> v_idx - 1u64
+                },
+            false -> v_idx
+        };
+        let on: |core|::Vec3F = edge_out_normal(prof, point_count, other_e);
+        let dp: f64 = en.x * on.x + en.y * on.y;
+        let avg_v: |core|::Vec3F = |core|::v3(en.x + on.x, en.y + on.y, 0.0);
+        let blended: |core|::Vec3F = |core|::v3_norm(avg_v);
+        // Smooth across curved segments (angle < ~56 deg); preserve crisp creases on 90 deg corners!
+        transition dp > 0.55 {
+            true -> blended,
+            false -> en
+        }
+    }
+
+    machine emit_smooth_band(
+        bot: @|sketch|::Profile2D,
+        top: @|sketch|::Profile2D,
+        point_count: u64,
+        zb: f64,
+        zt: f64,
+        rb_cos: f64,
+        rb_sin: f64,
+        rt_cos: f64,
+        rt_sin: f64,
+        vb: f64,
+        vt: f64,
+        verts: @mutable [|core|::LoftVertex],
+        indices: @mutable [u32],
+        cursor: @mutable |core|::MeshCursor,
+        point_index: u64
+    )
+        requires point_count in |domains|::ExtrusionPointCount && point_index <= point_count
+        terminates by point_count - point_index
+    {
+        match point_index < point_count {
+            true -> {
+                let next_index: u64 = match point_index + 1u64 == point_count {
+                    true -> 0u64,
+                    false -> point_index + 1u64
+                };
+                let b0: |sketch|::Point2D = bot.points[point_index];
+                let b1: |sketch|::Point2D = bot.points[next_index];
+                let t1: |sketch|::Point2D = top.points[next_index];
+                let t0: |sketch|::Point2D = top.points[point_index];
+                let n0_xy: |core|::Vec3F = corner_normal(bot, point_count, point_index, point_index);
+                let n1_xy: |core|::Vec3F = corner_normal(bot, point_count, next_index, point_index);
+                let n0b: |core|::Vec3F = |core|::v3_norm(|core|::v3(n0_xy.x * rb_cos, n0_xy.y * rb_cos, rb_sin));
+                let n1b: |core|::Vec3F = |core|::v3_norm(|core|::v3(n1_xy.x * rb_cos, n1_xy.y * rb_cos, rb_sin));
+                let n1t: |core|::Vec3F = |core|::v3_norm(|core|::v3(n1_xy.x * rt_cos, n1_xy.y * rt_cos, rt_sin));
+                let n0t: |core|::Vec3F = |core|::v3_norm(|core|::v3(n0_xy.x * rt_cos, n0_xy.y * rt_cos, rt_sin));
+                let u0: f64 = |floats|::F64::from_u64(point_index) / |floats|::F64::from_u64(point_count);
+                let u1: f64 = |floats|::F64::from_u64(point_index + 1u64) / |floats|::F64::from_u64(point_count);
+                let v0: u32 = |core|::push_loft_vertex(verts, cursor, |core|::um_to_cm_f64(b0.x), |core|::um_to_cm_f64(b0.y), zb, n0b.x, n0b.y, n0b.z, u0, vb);
+                let v1: u32 = |core|::push_loft_vertex(verts, cursor, |core|::um_to_cm_f64(b1.x), |core|::um_to_cm_f64(b1.y), zb, n1b.x, n1b.y, n1b.z, u1, vb);
+                let v2: u32 = |core|::push_loft_vertex(verts, cursor, |core|::um_to_cm_f64(t1.x), |core|::um_to_cm_f64(t1.y), zt, n1t.x, n1t.y, n1t.z, u1, vt);
+                let v3: u32 = |core|::push_loft_vertex(verts, cursor, |core|::um_to_cm_f64(t0.x), |core|::um_to_cm_f64(t0.y), zt, n0t.x, n0t.y, n0t.z, u0, vt);
+                _ = |core|::push_loft_tri(indices, cursor, v0, v1, v2);
+                _ = |core|::push_loft_tri(indices, cursor, v0, v2, v3);
+            },
+            false -> {}
+        };
+        transition point_index == point_count {
+            true -> {},
+            false -> emit_smooth_band(bot, top, point_count, zb, zt, rb_cos, rb_sin, rt_cos, rt_sin, vb, vt, verts, indices, cursor, point_index + 1u64)
+        }
+    }
+
+    machine emit_smooth_cap(
+        prof: @|sketch|::Profile2D,
+        tri_buf: @[u32; 96],
+        point_count: u64,
+        t_cnt: u64,
+        z: f64,
+        is_top: bool8,
+        verts: @mutable [|core|::LoftVertex],
+        indices: @mutable [u32],
+        cursor: @mutable |core|::MeshCursor
+    )
+        requires point_count in |domains|::ExtrusionPointCount && t_cnt <= 30u64
+    {
+        let nz: f64 = match is_top {
+            true -> 1.0,
+            false -> -1.0
+        };
+        let base: u32 = cursor.vcount;
+        emit_cv(prof, point_count, z, nz, verts, cursor, 0u64);
+        emit_ct(tri_buf, t_cnt, base, is_top, indices, cursor, 0u64);
+    }
+
+    machine emit_cv(
+        prof: @|sketch|::Profile2D,
+        point_count: u64,
+        z: f64,
+        nz: f64,
+        verts: @mutable [|core|::LoftVertex],
+        cursor: @mutable |core|::MeshCursor,
+        point_index: u64
+    )
+        requires point_count <= 32u64 && point_index <= point_count
+        terminates by point_count - point_index
+    {
+        match point_index < point_count {
+            true -> {
+                let pt: |sketch|::Point2D = prof.points[point_index];
+                let px: f64 = |core|::um_to_cm_f64(pt.x);
+                let py: f64 = |core|::um_to_cm_f64(pt.y);
+                _ = |core|::push_loft_vertex(verts, cursor, px, py, z, 0.0, 0.0, nz, px * 0.1, py * 0.1);
+            },
+            false -> {}
+        };
+        transition point_index == point_count {
+            true -> {},
+            false -> emit_cv(prof, point_count, z, nz, verts, cursor, point_index + 1u64)
+        }
+    }
+
+    machine emit_ct(
+        tri_buf: @[u32; 96],
+        t_cnt: u64,
+        base: u32,
+        is_top: bool8,
+        indices: @mutable [u32],
+        cursor: @mutable |core|::MeshCursor,
+        point_index: u64
+    )
+        requires t_cnt <= 30u64 && point_index <= t_cnt
+        terminates by t_cnt - point_index
+    {
+        match point_index < t_cnt {
+            true -> {
+                let triangle_offset: u64 = point_index * 3u64;
+                let first_vertex: u32 = base +| tri_buf[triangle_offset];
+                let second_vertex: u32 = base +| tri_buf[triangle_offset + 1u64];
+                let third_vertex: u32 = base +| tri_buf[triangle_offset + 2u64];
+                match is_top {
+                    true -> {
+                        _ = |core|::push_loft_tri(indices, cursor, first_vertex, second_vertex, third_vertex);
+                    },
+                    false -> {
+                        _ = |core|::push_loft_tri(indices, cursor, first_vertex, third_vertex, second_vertex);
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition point_index == t_cnt {
+            true -> {},
+            false -> emit_ct(tri_buf, t_cnt, base, is_top, indices, cursor, point_index + 1u64)
+        }
+    }
+}
