@@ -1,0 +1,677 @@
+// Process-aware mechanical fit solver, printer shrinkage calibration overrides,
+// and watertight Go/No-Go calibration coupon generator (pure Omega, micrometres).
+use core/mesh.omg;
+
+// Manufacturing process presets.
+public const PROCESS_FDM: u32 = 0u32;
+public const PROCESS_SLA: u32 = 1u32;
+public const PROCESS_MJF: u32 = 2u32;
+public const PROCESS_CNC: u32 = 3u32;
+public const PROCESS_INJECTION: u32 = 4u32;
+
+// Bore axis orientation relative to the build / layer stacking direction (+Z).
+public const AXIS_VERTICAL: u32 = 0u32;
+public const AXIS_HORIZONTAL: u32 = 1u32;
+
+// Mechanical fit intent classes.
+public const FIT_PRESS: u32 = 0u32;
+public const FIT_SLIDING: u32 = 1u32;
+public const FIT_CLOSE: u32 = 2u32;
+public const FIT_FREE: u32 = 3u32;
+public const FIT_SELF_TAP: u32 = 4u32;
+public const FIT_HEATSET: u32 = 5u32;
+
+// Standard Go/No-Go calibration coupon envelope (72 x 28 x 6 mm).
+public const COUPON_W_UM: i32 = 72000;
+public const COUPON_D_UM: i32 = 28000;
+public const COUPON_H_UM: i32 = 6000;
+public const COUPON_BORE_COUNT: u32 = 6u32;
+
+const RING_SIDES: u64 = 12u64;
+const I32_MAX_I64: i64 = 2147483647i64;
+const I32_MIN_I64: i64 = -2147483648i64;
+
+// Manufacturing process dimensional profile in micrometres.
+public data ProcessProfile [copy] {
+    process_id: u32;
+    hole_bias_vert_um: i32;
+    hole_bias_horiz_um: i32;
+    tol_base_um: i32;
+    tol_ppm: i32;
+    min_wall_um: i32;
+    min_clearance_um: i32;
+    layer_bond_ratio_milli: i32;
+    teardrop_horiz_fdm: bool8;
+}
+
+// Measured Go/No-Go printer coupon calibration override.
+public data CalibrationOverride [copy] {
+    active: bool8;
+    measured_bias_vert_um: i32;
+    measured_bias_horiz_um: i32;
+    measured_tol_um: i32;
+}
+
+// Solved bore fit window and drawn CAD diameter.
+public data FitWindow [copy] {
+    nominal_mate_um: i32;
+    target_min_clear_um: i32;
+    target_max_clear_um: i32;
+    drawn_dia_um: i32;
+    expected_as_built_um: i32;
+    min_as_built_um: i32;
+    max_as_built_um: i32;
+    teardrop_crown: bool8;
+    feasible_as_printed: bool8;
+}
+
+// Metadata describing a generated Go/No-Go printer calibration coupon.
+public data CouponSpec [copy] {
+    width_um: i32;
+    depth_um: i32;
+    height_um: i32;
+    bore_count: u32;
+    bore_dia_um: [i32; 6];
+    bore_cx_um: [i32; 6];
+    bore_cy_um: i32;
+    has_horiz_teardrop: bool8;
+    horiz_bore_dia_um: i32;
+    horiz_cx_um: i32;
+    horiz_cz_um: i32;
+    ok: bool8;
+}
+
+machine clamp_i32_from_i64(
+    v: i64
+) -> i32 {
+    transition {
+        v > I32_MAX_I64 -> 2147483647,
+        v < I32_MIN_I64 -> -2147483648,
+        _ -> v as i32
+    }
+}
+
+machine clamp_i32(
+    v: i32,
+    lo: i32,
+    hi: i32
+) -> i32 {
+    transition {
+        v < lo -> lo,
+        v > hi -> hi,
+        _ -> v
+    }
+}
+
+// 12-gon exact integer cosine * 1000 for j in 0..11.
+public machine cos12_milli(
+    j: u64
+) -> i64 {
+    transition j % 12u64 {
+        0u64 -> 1000i64,
+        1u64 -> 866i64,
+        2u64 -> 500i64,
+        3u64 -> 0i64,
+        4u64 -> -500i64,
+        5u64 -> -866i64,
+        6u64 -> -1000i64,
+        7u64 -> -866i64,
+        8u64 -> -500i64,
+        9u64 -> 0i64,
+        10u64 -> 500i64,
+        _ -> 866i64
+    }
+}
+
+// 12-gon exact integer sine * 1000 for j in 0..11.
+public machine sin12_milli(
+    j: u64
+) -> i64 {
+    transition j % 12u64 {
+        0u64 -> 0i64,
+        1u64 -> 500i64,
+        2u64 -> 866i64,
+        3u64 -> 1000i64,
+        4u64 -> 866i64,
+        5u64 -> 500i64,
+        6u64 -> 0i64,
+        7u64 -> -500i64,
+        8u64 -> -866i64,
+        9u64 -> -1000i64,
+        10u64 -> -866i64,
+        _ -> -500i64
+    }
+}
+
+// 12-gon 45-degree teardrop roof sine * 1000 (j = 3 crowns to sqrt(2) * r).
+public machine teardrop_sin12_milli(
+    j: u64
+) -> i64 {
+    transition j % 12u64 {
+        2u64 -> 914i64,
+        3u64 -> 1414i64,
+        4u64 -> 914i64,
+        _ -> sin12_milli(j)
+    }
+}
+
+// Standard engineering process profiles.
+public machine fdm_profile(
+) -> ProcessProfile {
+    ProcessProfile {
+        process_id: PROCESS_FDM,
+        hole_bias_vert_um: -200,
+        hole_bias_horiz_um: -350,
+        tol_base_um: 100,
+        tol_ppm: 1500,
+        min_wall_um: 1200,
+        min_clearance_um: 250,
+        layer_bond_ratio_milli: 550,
+        teardrop_horiz_fdm: true
+    }
+}
+
+public machine sla_profile(
+) -> ProcessProfile {
+    ProcessProfile {
+        process_id: PROCESS_SLA,
+        hole_bias_vert_um: -50,
+        hole_bias_horiz_um: -80,
+        tol_base_um: 50,
+        tol_ppm: 800,
+        min_wall_um: 800,
+        min_clearance_um: 150,
+        layer_bond_ratio_milli: 850,
+        teardrop_horiz_fdm: false
+    }
+}
+
+public machine mjf_profile(
+) -> ProcessProfile {
+    ProcessProfile {
+        process_id: PROCESS_MJF,
+        hole_bias_vert_um: -100,
+        hole_bias_horiz_um: -150,
+        tol_base_um: 150,
+        tol_ppm: 1000,
+        min_wall_um: 1000,
+        min_clearance_um: 250,
+        layer_bond_ratio_milli: 900,
+        teardrop_horiz_fdm: false
+    }
+}
+
+public machine cnc_profile(
+) -> ProcessProfile {
+    ProcessProfile {
+        process_id: PROCESS_CNC,
+        hole_bias_vert_um: 0,
+        hole_bias_horiz_um: 0,
+        tol_base_um: 25,
+        tol_ppm: 200,
+        min_wall_um: 500,
+        min_clearance_um: 50,
+        layer_bond_ratio_milli: 1000,
+        teardrop_horiz_fdm: false
+    }
+}
+
+public machine injection_profile(
+) -> ProcessProfile {
+    ProcessProfile {
+        process_id: PROCESS_INJECTION,
+        hole_bias_vert_um: -30,
+        hole_bias_horiz_um: -30,
+        tol_base_um: 40,
+        tol_ppm: 500,
+        min_wall_um: 1000,
+        min_clearance_um: 100,
+        layer_bond_ratio_milli: 980,
+        teardrop_horiz_fdm: false
+    }
+}
+
+public machine process_profile(
+    process_id: u32
+) -> ProcessProfile {
+    transition {
+        process_id == PROCESS_SLA -> sla_profile(),
+        process_id == PROCESS_MJF -> mjf_profile(),
+        process_id == PROCESS_CNC -> cnc_profile(),
+        process_id == PROCESS_INJECTION -> injection_profile(),
+        _ -> fdm_profile()
+    }
+}
+
+// Apply measured Go/No-Go calibration coupon overrides to a process profile.
+public machine apply_calibration(
+    prof: ProcessProfile,
+    cal: CalibrationOverride
+) -> ProcessProfile {
+    let eff_tol: i32 = match cal.measured_tol_um > 0 {
+        true -> cal.measured_tol_um,
+        false -> prof.tol_base_um
+    };
+    transition cal.active {
+        false -> prof,
+        true ->
+            ProcessProfile {
+                process_id: prof.process_id,
+                hole_bias_vert_um: cal.measured_bias_vert_um,
+                hole_bias_horiz_um: cal.measured_bias_horiz_um,
+                tol_base_um: eff_tol,
+                tol_ppm: prof.tol_ppm,
+                min_wall_um: prof.min_wall_um,
+                min_clearance_um: prof.min_clearance_um,
+                layer_bond_ratio_milli: prof.layer_bond_ratio_milli,
+                teardrop_horiz_fdm: prof.teardrop_horiz_fdm
+            }
+    }
+}
+
+// Target clearance band [min_um, max_um] relative to `nominal_mate_um`.
+// For `FIT_SELF_TAP`, `nominal_mate_um` is screw major diameter (~85% pilot).
+// For `FIT_HEATSET`, `nominal_mate_um` is insert OD (~87% bore per Ruthex/CNC-Kitchen).
+machine target_clear_band(
+    nominal_mate_um: i32,
+    fit_intent: u32
+) -> [i32; 2] {
+    let nom64: i64 = match nominal_mate_um > 0 {
+        true -> nominal_mate_um as i64,
+        false -> 0i64
+    };
+    let st_mid: i32 = clamp_i32_from_i64(0i64 -| ((nom64 *| 15i64) / 100i64));
+    let hs_mid: i32 = clamp_i32_from_i64(0i64 -| ((nom64 *| 13i64) / 100i64));
+    transition {
+        fit_intent == FIT_PRESS -> [-80, -20],
+        fit_intent == FIT_SLIDING -> [40, 160],
+        fit_intent == FIT_CLOSE -> [150, 450],
+        fit_intent == FIT_FREE -> [400, 900],
+        fit_intent == FIT_SELF_TAP -> [st_mid -| 125, st_mid +| 125],
+        fit_intent == FIT_HEATSET -> [hs_mid -| 125, hs_mid +| 125],
+        _ -> [150, 450]
+    }
+}
+
+// Solve process-compensated CAD bore diameter and printability feasibility.
+public machine solve_hole_fit(
+    nominal_mate_um: i32,
+    fit_intent: u32,
+    prof: ProcessProfile,
+    bore_axis: u32
+) -> FitWindow {
+    let band: [i32; 2] = target_clear_band(nominal_mate_um, fit_intent);
+    let tmin: i32 = band[0];
+    let tmax: i32 = band[1];
+    let tmid: i32 = clamp_i32_from_i64(((tmin as i64) +| (tmax as i64)) / 2i64);
+    let bias: i32 = match bore_axis == AXIS_HORIZONTAL {
+        true -> prof.hole_bias_horiz_um,
+        false -> prof.hole_bias_vert_um
+    };
+    let drawn_raw: i32 = nominal_mate_um +| tmid -| bias;
+    let drawn: i32 = match drawn_raw < 200 {
+        true -> 200,
+        false -> drawn_raw
+    };
+    let expected: i32 = drawn +| bias;
+    let nom_pos: i64 = match nominal_mate_um > 0 {
+        true -> nominal_mate_um as i64,
+        false -> 0i64
+    };
+    let ppm_pos: i64 = match prof.tol_ppm > 0 {
+        true -> prof.tol_ppm as i64,
+        false -> 0i64
+    };
+    let ppm_add: i32 = clamp_i32_from_i64((nom_pos *| ppm_pos) / 1000000i64);
+    let tol_base: i32 = match prof.tol_base_um > 0 {
+        true -> prof.tol_base_um,
+        false -> 0
+    };
+    let half_tol: i32 = tol_base +| ppm_add;
+    let min_ab: i32 = expected -| half_tol;
+    let max_ab: i32 = expected +| half_tol;
+    let req_min: i32 = nominal_mate_um +| tmin;
+    let req_max: i32 = nominal_mate_um +| tmax;
+    let feasible: bool8 = nominal_mate_um > 0 && min_ab >= req_min && max_ab <= req_max;
+    let teardrop: bool8 = prof.teardrop_horiz_fdm && bore_axis == AXIS_HORIZONTAL;
+    FitWindow {
+        nominal_mate_um: nominal_mate_um,
+        target_min_clear_um: tmin,
+        target_max_clear_um: tmax,
+        drawn_dia_um: drawn,
+        expected_as_built_um: expected,
+        min_as_built_um: min_ab,
+        max_as_built_um: max_ab,
+        teardrop_crown: teardrop,
+        feasible_as_printed: feasible
+    }
+}
+
+// ============================================================================
+// Go/No-Go Printer Calibration Coupon Mesh (72 x 28 x 6 mm, Closed 2-Manifold)
+// ============================================================================
+
+machine emit_tri_opt(
+    out: @mutable |mesh|::TriMesh,
+    a: u32,
+    b: u32,
+    c: u32,
+    flip: bool8
+) {
+    match flip {
+        false -> {
+            _ = |mesh|::push_tri(out, a, b, c);
+        },
+        true -> {
+            _ = |mesh|::push_tri(out, a, c, b);
+        }
+    };
+}
+
+machine emit_quad_opt(
+    out: @mutable |mesh|::TriMesh,
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    flip: bool8
+) {
+    emit_tri_opt(out, a, b, c, flip);
+    emit_tri_opt(out, a, c, d, flip);
+}
+
+// Triangulate a rectangle (c0, c1, c2, c3 CCW) with an interior 12-gon hole
+// (ring_base..ring_base+11 CCW starting at 0 deg) into 16 outward triangles.
+machine emit_holed_face12(
+    c0: u32,
+    c1: u32,
+    c2: u32,
+    c3: u32,
+    ring_base: u32,
+    flip: bool8,
+    out: @mutable |mesh|::TriMesh
+) {
+    let h0: u32 = ring_base;
+    let h1: u32 = ring_base +| 1u32;
+    let h2: u32 = ring_base +| 2u32;
+    let h3: u32 = ring_base +| 3u32;
+    let h4: u32 = ring_base +| 4u32;
+    let h5: u32 = ring_base +| 5u32;
+    let h6: u32 = ring_base +| 6u32;
+    let h7: u32 = ring_base +| 7u32;
+    let h8: u32 = ring_base +| 8u32;
+    let h9: u32 = ring_base +| 9u32;
+    let h10: u32 = ring_base +| 10u32;
+    let h11: u32 = ring_base +| 11u32;
+    // Bottom edge c0->c1 and corner c1 fan (h9..h0).
+    emit_tri_opt(out, c0, c1, h9, flip);
+    emit_tri_opt(out, c1, h10, h9, flip);
+    emit_tri_opt(out, c1, h11, h10, flip);
+    emit_tri_opt(out, c1, h0, h11, flip);
+    // Right edge c1->c2 and corner c2 fan (h0..h3).
+    emit_tri_opt(out, c1, c2, h0, flip);
+    emit_tri_opt(out, c2, h1, h0, flip);
+    emit_tri_opt(out, c2, h2, h1, flip);
+    emit_tri_opt(out, c2, h3, h2, flip);
+    // Top edge c2->c3 and corner c3 fan (h3..h6).
+    emit_tri_opt(out, c2, c3, h3, flip);
+    emit_tri_opt(out, c3, h4, h3, flip);
+    emit_tri_opt(out, c3, h5, h4, flip);
+    emit_tri_opt(out, c3, h6, h5, flip);
+    // Left edge c3->c0 and corner c0 fan (h6..h9).
+    emit_tri_opt(out, c3, c0, h6, flip);
+    emit_tri_opt(out, c0, h7, h6, flip);
+    emit_tri_opt(out, c0, h8, h7, flip);
+    emit_tri_opt(out, c0, h9, h8, flip);
+}
+
+// Connect two 12-gon bore rings (`ring_a` on flip=false face, `ring_b` on flip=true face).
+machine emit_bore_wall12(
+    ring_a: u32,
+    ring_b: u32,
+    out: @mutable |mesh|::TriMesh,
+    j: u64
+)
+    requires j <= RING_SIDES
+    terminates by RING_SIDES - j
+{
+    match j < RING_SIDES {
+        true -> {
+            let k: u64 = (j + 1u64) % RING_SIDES;
+            let aj: u32 = ring_a +| (j as u32);
+            let ak: u32 = ring_a +| (k as u32);
+            let bj: u32 = ring_b +| (j as u32);
+            let bk: u32 = ring_b +| (k as u32);
+            _ = |mesh|::push_tri(out, bj, aj, ak);
+            _ = |mesh|::push_tri(out, bj, ak, bk);
+        },
+        false -> {}
+    };
+    transition j == RING_SIDES {
+        true -> {},
+        false -> emit_bore_wall12(ring_a, ring_b, out, j + 1u64)
+    }
+}
+
+machine emit_xy_ring12(
+    cx: i32,
+    cy: i32,
+    r: i32,
+    z: i32,
+    out: @mutable |mesh|::TriMesh,
+    j: u64
+)
+    requires j <= RING_SIDES
+    terminates by RING_SIDES - j
+{
+    match j < RING_SIDES {
+        true -> {
+            let dx: i32 = clamp_i32_from_i64(((r as i64) *| cos12_milli(j)) / 1000i64);
+            let dy: i32 = clamp_i32_from_i64(((r as i64) *| sin12_milli(j)) / 1000i64);
+            _ = |mesh|::push_vert(out, cx +| dx, cy +| dy, z);
+        },
+        false -> {}
+    };
+    transition j == RING_SIDES {
+        true -> {},
+        false -> emit_xy_ring12(cx, cy, r, z, out, j + 1u64)
+    }
+}
+
+machine emit_xz_ring12(
+    cx: i32,
+    y: i32,
+    cz: i32,
+    r: i32,
+    teardrop: bool8,
+    out: @mutable |mesh|::TriMesh,
+    j: u64
+)
+    requires j <= RING_SIDES
+    terminates by RING_SIDES - j
+{
+    match j < RING_SIDES {
+        true -> {
+            let dx: i32 = clamp_i32_from_i64(((r as i64) *| cos12_milli(j)) / 1000i64);
+            let sm: i64 = match teardrop {
+                true -> teardrop_sin12_milli(j),
+                false -> sin12_milli(j)
+            };
+            let dz: i32 = clamp_i32_from_i64(((r as i64) *| sm) / 1000i64);
+            _ = |mesh|::push_vert(out, cx +| dx, y, cz +| dz);
+        },
+        false -> {}
+    };
+    transition j == RING_SIDES {
+        true -> {},
+        false -> emit_xz_ring12(cx, y, cz, r, teardrop, out, j + 1u64)
+    }
+}
+
+// Build a watertight 72 x 28 x 6 mm Go/No-Go printer calibration coupon containing
+// 6 nominal vertical bores (3.0, 3.1, 3.2, 3.3, 3.4, 3.5 mm) plus an optional
+// horizontal teardrop bore along Y in the right bay.
+public machine build_calibration_coupon_mesh(
+    prof: ProcessProfile,
+    include_horiz_teardrop: bool8,
+    out_mesh: @mutable |mesh|::TriMesh
+) -> CouponSpec {
+    let bore_dias: [i32; 6] = [3000, 3100, 3200, 3300, 3400, 3500];
+    let xs_6: [i32; 8] = [0, 12000, 24000, 36000, 48000, 60000, 72000, 72000];
+    let xs_7: [i32; 8] = [0, 10000, 20000, 30000, 40000, 50000, 60000, 72000];
+    let xs: [i32; 8] = match include_horiz_teardrop {
+        true -> xs_7,
+        false -> xs_6
+    };
+    let n_stations: u64 = match include_horiz_teardrop {
+        true -> 8u64,
+        false -> 7u64
+    };
+    let cxs: [i32; 6] = match include_horiz_teardrop {
+        true -> [5000, 15000, 25000, 35000, 45000, 55000],
+        false -> [6000, 18000, 30000, 42000, 54000, 66000]
+    };
+    let cy: i32 = 14000;
+    let h_fit: FitWindow = solve_hole_fit(3000, FIT_CLOSE, prof, AXIS_HORIZONTAL);
+    let h_dia: i32 = clamp_i32(h_fit.drawn_dia_um, 2400, 3600);
+    let h_cx: i32 = 66000;
+    let h_cz: i32 = 2700;
+    let h_td: bool8 = h_fit.teardrop_crown || prof.process_id == PROCESS_FDM;
+
+    let base_v: u32 = out_mesh.vcount;
+    // Emit 4 outer corner vertices at each X station: [y0/z0, y1/z0, y1/z1, y0/z1].
+    emit_x_stations(@xs, n_stations, out_mesh, 0u64);
+
+    // Emit the 6 vertical bore cells (indices 0..5).
+    emit_vert_cells(@cxs, @bore_dias, cy, base_v, out_mesh, 0u64);
+
+    // Left end wall (x = 0, outward -X): corners of station 0.
+    let s0_00: u32 = base_v;
+    let s0_10: u32 = base_v +| 1u32;
+    let s0_11: u32 = base_v +| 2u32;
+    let s0_01: u32 = base_v +| 3u32;
+    emit_quad_opt(out_mesh, s0_10, s0_00, s0_01, s0_11, false);
+
+    match include_horiz_teardrop {
+        false -> {
+            // Right end wall (x = 72000, outward +X): corners of station 6.
+            let s6: u32 = base_v +| 24u32;
+            emit_quad_opt(out_mesh, s6, s6 +| 1u32, s6 +| 2u32, s6 +| 3u32, false);
+        },
+        true -> {
+            // Cell 6 (x = 60000..72000): horizontal teardrop bore along Y.
+            let sl: u32 = base_v +| 24u32; // station 6 (x = 60000)
+            let sr: u32 = base_v +| 28u32; // station 7 (x = 72000)
+            let fl_b: u32 = sl; // (60, 0, 0)
+            let bl_b: u32 = sl +| 1u32; // (60, 28, 0)
+            let bl_t: u32 = sl +| 2u32; // (60, 28, 6)
+            let fl_t: u32 = sl +| 3u32; // (60, 0, 6)
+            let fr_b: u32 = sr; // (72, 0, 0)
+            let br_b: u32 = sr +| 1u32; // (72, 28, 0)
+            let br_t: u32 = sr +| 2u32; // (72, 28, 6)
+            let fr_t: u32 = sr +| 3u32; // (72, 0, 6)
+            let r_h: i32 = h_dia / 2;
+            let ring_f: u32 = out_mesh.vcount;
+            emit_xz_ring12(h_cx, 0, h_cz, r_h, h_td, out_mesh, 0u64);
+            let ring_b: u32 = out_mesh.vcount;
+            emit_xz_ring12(h_cx, COUPON_D_UM, h_cz, r_h, h_td, out_mesh, 0u64);
+            // Front (y=0, -Y normal) & back (y=28000, +Y normal) holed faces.
+            emit_holed_face12(fl_b, fr_b, fr_t, fl_t, ring_f, false, out_mesh);
+            emit_holed_face12(bl_b, br_b, br_t, bl_t, ring_b, true, out_mesh);
+            // Horizontal bore inner wall.
+            emit_bore_wall12(ring_f, ring_b, out_mesh, 0u64);
+            // Top (+Z), bottom (-Z), and right end (+X) faces of cell 6.
+            emit_quad_opt(out_mesh, fl_t, fr_t, br_t, bl_t, false);
+            emit_quad_opt(out_mesh, fl_b, bl_b, br_b, fr_b, false);
+            emit_quad_opt(out_mesh, fr_b, br_b, br_t, fr_t, false);
+        }
+    };
+
+    CouponSpec {
+        width_um: COUPON_W_UM,
+        depth_um: COUPON_D_UM,
+        height_um: COUPON_H_UM,
+        bore_count: COUPON_BORE_COUNT,
+        bore_dia_um: bore_dias,
+        bore_cx_um: cxs,
+        bore_cy_um: cy,
+        has_horiz_teardrop: include_horiz_teardrop,
+        horiz_bore_dia_um: match include_horiz_teardrop {
+            true -> h_dia,
+            false -> 0
+        },
+        horiz_cx_um: h_cx,
+        horiz_cz_um: h_cz,
+        ok: !out_mesh.overflow
+    }
+
+    machine emit_x_stations(
+        xs: @[i32; 8],
+        n: u64,
+        out: @mutable |mesh|::TriMesh,
+        i: u64
+    )
+        requires n <= 8u64 && i <= n
+        terminates by n - i
+    {
+        match i < n {
+            true -> {
+                let x: i32 = xs[i];
+                _ = |mesh|::push_vert(out, x, 0, 0);
+                _ = |mesh|::push_vert(out, x, COUPON_D_UM, 0);
+                _ = |mesh|::push_vert(out, x, COUPON_D_UM, COUPON_H_UM);
+                _ = |mesh|::push_vert(out, x, 0, COUPON_H_UM);
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> emit_x_stations(xs, n, out, i + 1u64)
+        }
+    }
+
+    machine emit_vert_cells(
+        cxs: @[i32; 6],
+        dias: @[i32; 6],
+        cy: i32,
+        base_v: u32,
+        out: @mutable |mesh|::TriMesh,
+        i: u64
+    )
+        requires i <= 6u64
+        terminates by 6u64 - i
+    {
+        match i < 6u64 {
+            true -> {
+                let sl: u32 = base_v +| ((i * 4u64) as u32);
+                let sr: u32 = sl +| 4u32;
+                let c0_b: u32 = sl;
+                let c3_b: u32 = sl +| 1u32;
+                let c3_t: u32 = sl +| 2u32;
+                let c0_t: u32 = sl +| 3u32;
+                let c1_b: u32 = sr;
+                let c2_b: u32 = sr +| 1u32;
+                let c2_t: u32 = sr +| 2u32;
+                let c1_t: u32 = sr +| 3u32;
+                let r: i32 = dias[i] / 2;
+                let ring_t: u32 = out.vcount;
+                emit_xy_ring12(cxs[i], cy, r, COUPON_H_UM, out, 0u64);
+                let ring_b: u32 = out.vcount;
+                emit_xy_ring12(cxs[i], cy, r, 0, out, 0u64);
+                // Top (+Z) and bottom (-Z) holed faces.
+                emit_holed_face12(c0_t, c1_t, c2_t, c3_t, ring_t, false, out);
+                emit_holed_face12(c0_b, c1_b, c2_b, c3_b, ring_b, true, out);
+                // Bore inner wall.
+                emit_bore_wall12(ring_t, ring_b, out, 0u64);
+                // Front (-Y) and back (+Y) exterior walls for this cell.
+                emit_quad_opt(out, c0_b, c1_b, c1_t, c0_t, false);
+                emit_quad_opt(out, c2_b, c3_b, c3_t, c2_t, false);
+            },
+            false -> {}
+        };
+        transition i == 6u64 {
+            true -> {},
+            false -> emit_vert_cells(cxs, dias, cy, base_v, out, i + 1u64)
+        }
+    }
+}

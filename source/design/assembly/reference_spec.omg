@@ -1,0 +1,946 @@
+// Gate 11: Hardware Reference Envelope Parity, Zero Shell Bleed-Through & Carved Cavity Auditor.
+//
+// Pure Omega (`reaches none`), zero heap allocation, compiles cleanly on both
+// native targets and `wasm32_freestanding`.
+//
+// Enforces three physical coherence invariants against a typed `HardwareReferenceSpec`:
+//   1. Sub-mm outer envelope parity (`|measured - target| <= envelope_tol_um` on W/D/H,
+//      measured directly from delivered `LoftVertex` mesh extents or `solid::Bounds`).
+//   2. Zero internal shell bleed-through: every non-connector `InternalPartBox` must sit
+//      strictly inside the inner shell cavity (`outer_shell_bounds` inset by `wall_thickness_um`).
+//   3. Carved cavities & sub-mm feature placement: every `requires_cavity` feature (switch,
+//      button, vent, cartridge slot, controller bay, recessed port) must have a matching
+//      `CarvedCavityBox` on the same face that clears it within `tol_um` and whose center
+//      lies within `tol_um` of reference `(cx_um, cy_um, cz_um)`.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use {strings}/operations/integer.omg as strings_integer;
+use {geometry}/loft/loft.omg;
+use {geometry}/loft/loft_core.omg as core;
+use {geometry}/reference/ref_diff.omg as refd;
+use {geometry}/core/solid.omg;
+
+public const FACE_FRONT: u32 = 1u32;
+public const FACE_BACK: u32 = 2u32;
+public const FACE_LEFT: u32 = 3u32;
+public const FACE_RIGHT: u32 = 4u32;
+public const FACE_TOP: u32 = 5u32;
+public const FACE_BOTTOM: u32 = 6u32;
+
+public const DEFAULT_TOL_UM: i32 = 500;
+public const DEFAULT_WALL_UM: i32 = 2000;
+public const MAX_REF_FEATURES: u32 = 24u32;
+
+const I32_MAX: i64 = 2147483647i64;
+const I32_MIN: i64 = -2147483648i64;
+
+public data ReferenceFeatureSpec [copy] {
+    name_hash: u32;
+    face: u32;
+    cx_um: i32;
+    cy_um: i32;
+    cz_um: i32;
+    width_um: i32;
+    depth_um: i32;
+    height_um: i32;
+    tol_um: i32;
+    requires_cavity: bool8;
+}
+
+public data HardwareReferenceSpec [copy] {
+    target_width_um: i32;
+    target_depth_um: i32;
+    target_height_um: i32;
+    envelope_tol_um: i32;
+    wall_thickness_um: i32;
+    feature_count: u32;
+    features: [ReferenceFeatureSpec; 24];
+}
+
+public data CarvedCavityBox [copy] {
+    face: u32;
+    bounds: |solid|::Bounds;
+}
+
+public data InternalPartBox [copy] {
+    name_hash: u32;
+    bounds: |solid|::Bounds;
+    is_edge_connector: bool8;
+}
+
+public data ReferenceParityReport [copy] {
+    passed: bool8;
+    measured_width_um: i32;
+    measured_depth_um: i32;
+    measured_height_um: i32;
+    max_envelope_err_um: i32;
+    envelope_ok: bool8;
+    bleed_through_count: u32;
+    max_bleed_um: i32;
+    uncarved_feature_count: u32;
+    misplaced_feature_count: u32;
+}
+
+data BleedTally [copy] {
+    count: u32;
+    max_bleed_um: i32;
+}
+
+data FeatureTally [copy] {
+    uncarved: u32;
+    misplaced: u32;
+}
+
+data CavityMatch [copy] {
+    found_clearing: bool8;
+    best_clear_err2: i64;
+    found_overlap: bool8;
+    best_overlap_err2: i64;
+}
+
+data LoftExtents [copy] {
+    valid: bool8;
+    bounds: |solid|::Bounds;
+}
+
+machine min_u64(
+    a: u64,
+    b: u64
+) -> u64
+    ensures result <= a && result <= b
+    reaches none
+{
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine min_i32(
+    a: i32,
+    b: i32
+) -> i32
+    reaches none
+{
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine max_i32(
+    a: i32,
+    b: i32
+) -> i32
+    reaches none
+{
+    transition a > b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine max_i64(
+    a: i64,
+    b: i64
+) -> i64
+    reaches none
+{
+    transition a > b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine abs_i64(
+    v: i64
+) -> i64
+    reaches none
+{
+    transition v < 0i64 {
+        true -> 0i64 -| v,
+        false -> v
+    }
+}
+
+machine clamp_i32(
+    v: i64
+) -> i32
+    reaches none
+{
+    transition {
+        v > I32_MAX -> 2147483647,
+        v < I32_MIN -> -2147483648,
+        _ -> v as i32
+    }
+}
+
+machine effective_tol(
+    tol_um: i32
+) -> i32
+    reaches none
+{
+    transition tol_um > 0 {
+        true -> tol_um,
+        false -> DEFAULT_TOL_UM
+    }
+}
+
+machine effective_wall(
+    wall_um: i32
+) -> i32
+    reaches none
+{
+    transition wall_um > 0 {
+        true -> wall_um,
+        false -> DEFAULT_WALL_UM
+    }
+}
+
+// Create a reference specification initialized with standard 0.5 mm tolerance and 2.0 mm wall.
+public machine make_reference_spec(
+    target_width_um: i32,
+    target_depth_um: i32,
+    target_height_um: i32
+) -> HardwareReferenceSpec
+    reaches none
+{
+    HardwareReferenceSpec {
+        target_width_um: target_width_um,
+        target_depth_um: target_depth_um,
+        target_height_um: target_height_um,
+        envelope_tol_um: DEFAULT_TOL_UM,
+        wall_thickness_um: DEFAULT_WALL_UM,
+        feature_count: 0u32,
+        ..
+    }
+}
+
+// Append a reference feature to `spec` (capacity 24). Returns false if full.
+public machine add_reference_feature(
+    spec: @mutable HardwareReferenceSpec,
+    feat: ReferenceFeatureSpec
+) -> bool8
+    reaches none
+{
+    let idx: u64 = spec.feature_count as u64;
+    let ok: bool8 = idx < (MAX_REF_FEATURES as u64) && idx < spec.features.length;
+    match ok {
+        true -> {
+            spec.features[idx] = feat;
+            spec.feature_count = spec.feature_count +| 1u32;
+        },
+        false -> {}
+    };
+    ok
+}
+
+// Measure exact integer-micrometre bounding box directly from delivered `LoftVertex` vertices.
+public machine loft_bounds_um(
+    verts: @[|loft|::LoftVertex],
+    vcount: u32
+) -> |solid|::Bounds
+    reaches none
+{
+    let ext: LoftExtents = measure_loft_extents(verts, vcount);
+    transition ext.valid {
+        true -> ext.bounds,
+        false -> |solid|::Bounds { .. }
+    }
+}
+
+machine loft_pos_finite(
+    v: |loft|::LoftVertex
+) -> bool8
+    reaches none
+{
+    |floats|::F32::is_finite(v.px) && |floats|::F32::is_finite(v.py) && |floats|::F32::is_finite(v.pz)
+}
+
+machine measure_loft_extents(
+    verts: @[|loft|::LoftVertex],
+    vcount: u32
+) -> LoftExtents
+    reaches none
+{
+    let n: u64 = min_u64(vcount as u64, verts.length);
+    let ok0: bool8 = n > 0u64 && loft_pos_finite(verts[0]);
+    let init_b: |solid|::Bounds = match ok0 {
+        false -> |solid|::Bounds { .. },
+        true -> {
+            let v0: |loft|::LoftVertex = verts[0];
+            let x0: i32 = |core|::cm_to_um(v0.px);
+            let y0: i32 = |core|::cm_to_um(v0.py);
+            let z0: i32 = |core|::cm_to_um(v0.pz);
+            |solid|::Bounds {
+                min_x: x0,
+                min_y: y0,
+                min_z: z0,
+                max_x: x0,
+                max_y: y0,
+                max_z: z0
+            }
+        }
+    };
+    transition ok0 {
+        false -> LoftExtents { valid: false, bounds: |solid|::Bounds { .. } },
+        true -> scan(verts, n, 1u64, init_b)
+    }
+
+    machine scan(
+        vs: @[|loft|::LoftVertex],
+        n: u64,
+        i: u64,
+        b: |solid|::Bounds
+    ) -> LoftExtents
+        requires n <= vs.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        let has_next: bool8 = i < n;
+        let finite: bool8 = has_next && loft_pos_finite(vs[i]);
+        let nb: |solid|::Bounds = match finite {
+            false -> b,
+            true -> {
+                let v: |loft|::LoftVertex = vs[i];
+                let x: i32 = |core|::cm_to_um(v.px);
+                let y: i32 = |core|::cm_to_um(v.py);
+                let z: i32 = |core|::cm_to_um(v.pz);
+                |solid|::Bounds {
+                    min_x: min_i32(b.min_x, x),
+                    min_y: min_i32(b.min_y, y),
+                    min_z: min_i32(b.min_z, z),
+                    max_x: max_i32(b.max_x, x),
+                    max_y: max_i32(b.max_y, y),
+                    max_z: max_i32(b.max_z, z)
+                }
+            }
+        };
+        transition {
+            !has_next -> LoftExtents { valid: true, bounds: b },
+            !finite -> LoftExtents { valid: false, bounds: |solid|::Bounds { .. } },
+            _ -> scan(vs, n, i + 1u64, nb)
+        }
+    }
+}
+
+machine part_bleed_um(
+    part: InternalPartBox,
+    in_min_x: i64,
+    in_max_x: i64,
+    in_min_y: i64,
+    in_max_y: i64,
+    in_min_z: i64,
+    in_max_z: i64
+) -> i32
+    reaches none
+{
+    let active: bool8 = !part.is_edge_connector && |solid|::valid_bounds(part.bounds);
+    let bleed: i32 = match active {
+        false -> 0,
+        true -> {
+            let p_lx: i64 = max_i64(0i64, in_min_x -| (part.bounds.min_x as i64));
+            let p_hx: i64 = max_i64(0i64, (part.bounds.max_x as i64) -| in_max_x);
+            let p_ly: i64 = max_i64(0i64, in_min_y -| (part.bounds.min_y as i64));
+            let p_hy: i64 = max_i64(0i64, (part.bounds.max_y as i64) -| in_max_y);
+            let p_lz: i64 = max_i64(0i64, in_min_z -| (part.bounds.min_z as i64));
+            let p_hz: i64 = max_i64(0i64, (part.bounds.max_z as i64) -| in_max_z);
+            let mx: i64 = max_i64(p_lx, p_hx);
+            let my: i64 = max_i64(p_ly, p_hy);
+            let mz: i64 = max_i64(p_lz, p_hz);
+            clamp_i32(max_i64(mx, max_i64(my, mz)))
+        }
+    };
+    bleed
+}
+
+machine scan_bleed_through(
+    parts: @[InternalPartBox],
+    in_min_x: i64,
+    in_max_x: i64,
+    in_min_y: i64,
+    in_max_y: i64,
+    in_min_z: i64,
+    in_max_z: i64
+) -> BleedTally
+    reaches none
+{
+    step(parts, in_min_x, in_max_x, in_min_y, in_max_y, in_min_z, in_max_z, 0u64, BleedTally { count: 0u32, max_bleed_um: 0 })
+
+    machine step(
+        ps: @[InternalPartBox],
+        ix0: i64,
+        ix1: i64,
+        iy0: i64,
+        iy1: i64,
+        iz0: i64,
+        iz1: i64,
+        i: u64,
+        acc: BleedTally
+    ) -> BleedTally
+        requires i <= ps.length
+        terminates by ps.length - i
+        reaches none
+    {
+        let next: BleedTally = match i < ps.length {
+            false -> acc,
+            true -> {
+                let b: i32 = part_bleed_um(ps[i], ix0, ix1, iy0, iy1, iz0, iz1);
+                match b > 0 {
+                    true -> BleedTally {
+                            count: acc.count +| 1u32,
+                            max_bleed_um: max_i32(acc.max_bleed_um, b)
+                        },
+                    false -> acc
+                }
+            }
+        };
+        transition i == ps.length {
+            true -> acc,
+            false -> step(ps, ix0, ix1, iy0, iy1, iz0, iz1, i + 1u64, next)
+        }
+    }
+}
+
+machine cavity_center_err2(
+    feat: ReferenceFeatureSpec,
+    cav: |solid|::Bounds
+) -> i64
+    reaches none
+{
+    let dx2: i64 = abs_i64(((cav.min_x as i64) +| (cav.max_x as i64)) -| ((feat.cx_um as i64) *| 2i64));
+    let dy2: i64 = abs_i64(((cav.min_y as i64) +| (cav.max_y as i64)) -| ((feat.cy_um as i64) *| 2i64));
+    let dz2: i64 = abs_i64(((cav.min_z as i64) +| (cav.max_z as i64)) -| ((feat.cz_um as i64) *| 2i64));
+    max_i64(dx2, max_i64(dy2, dz2))
+}
+
+machine cavity_clears_feature(
+    feat: ReferenceFeatureSpec,
+    cav: |solid|::Bounds,
+    tol2: i64
+) -> bool8
+    reaches none
+{
+    let fx0: i64 = (feat.cx_um as i64) *| 2i64 -| (feat.width_um as i64);
+    let fx1: i64 = (feat.cx_um as i64) *| 2i64 +| (feat.width_um as i64);
+    let fy0: i64 = (feat.cy_um as i64) *| 2i64 -| (feat.depth_um as i64);
+    let fy1: i64 = (feat.cy_um as i64) *| 2i64 +| (feat.depth_um as i64);
+    let fz0: i64 = (feat.cz_um as i64) *| 2i64 -| (feat.height_um as i64);
+    let fz1: i64 = (feat.cz_um as i64) *| 2i64 +| (feat.height_um as i64);
+
+    let cx0: i64 = (cav.min_x as i64) *| 2i64 -| tol2;
+    let cx1: i64 = (cav.max_x as i64) *| 2i64 +| tol2;
+    let cy0: i64 = (cav.min_y as i64) *| 2i64 -| tol2;
+    let cy1: i64 = (cav.max_y as i64) *| 2i64 +| tol2;
+    let cz0: i64 = (cav.min_z as i64) *| 2i64 -| tol2;
+    let cz1: i64 = (cav.max_z as i64) *| 2i64 +| tol2;
+
+    cx0 <= fx0 && cx1 >= fx1 && cy0 <= fy0 && cy1 >= fy1 && cz0 <= fz0 && cz1 >= fz1
+}
+
+machine cavity_overlaps_feature(
+    feat: ReferenceFeatureSpec,
+    cav: |solid|::Bounds,
+    tol2: i64
+) -> bool8
+    reaches none
+{
+    let fx0: i64 = (feat.cx_um as i64) *| 2i64 -| (feat.width_um as i64);
+    let fx1: i64 = (feat.cx_um as i64) *| 2i64 +| (feat.width_um as i64);
+    let fy0: i64 = (feat.cy_um as i64) *| 2i64 -| (feat.depth_um as i64);
+    let fy1: i64 = (feat.cy_um as i64) *| 2i64 +| (feat.depth_um as i64);
+    let fz0: i64 = (feat.cz_um as i64) *| 2i64 -| (feat.height_um as i64);
+    let fz1: i64 = (feat.cz_um as i64) *| 2i64 +| (feat.height_um as i64);
+
+    let cx0: i64 = (cav.min_x as i64) *| 2i64 -| tol2;
+    let cx1: i64 = (cav.max_x as i64) *| 2i64 +| tol2;
+    let cy0: i64 = (cav.min_y as i64) *| 2i64 -| tol2;
+    let cy1: i64 = (cav.max_y as i64) *| 2i64 +| tol2;
+    let cz0: i64 = (cav.min_z as i64) *| 2i64 -| tol2;
+    let cz1: i64 = (cav.max_z as i64) *| 2i64 +| tol2;
+
+    cx1 >= fx0 && cx0 <= fx1 && cy1 >= fy0 && cy0 <= fy1 && cz1 >= fz0 && cz0 <= fz1
+}
+
+machine match_feature_cavity(
+    feat: ReferenceFeatureSpec,
+    cavities: @[CarvedCavityBox],
+    tol2: i64
+) -> CavityMatch
+    reaches none
+{
+    scan(feat, cavities, tol2, 0u64, CavityMatch { found_clearing: false, best_clear_err2: 0i64, found_overlap: false, best_overlap_err2: 0i64 })
+
+    machine scan(
+        f: ReferenceFeatureSpec,
+        cavs: @[CarvedCavityBox],
+        t2: i64,
+        i: u64,
+        acc: CavityMatch
+    ) -> CavityMatch
+        requires i <= cavs.length
+        terminates by cavs.length - i
+        reaches none
+    {
+        let next: CavityMatch = match i < cavs.length {
+            false -> acc,
+            true -> {
+                let c: CarvedCavityBox = cavs[i];
+                let same_face: bool8 = c.face == f.face && |solid|::valid_bounds(c.bounds);
+                match !same_face {
+                    true -> acc,
+                    false -> {
+                        let err2: i64 = cavity_center_err2(f, c.bounds);
+                        let clears: bool8 = cavity_clears_feature(f, c.bounds, t2);
+                        let overlaps: bool8 = clears || cavity_overlaps_feature(f, c.bounds, t2);
+                        let upd_clear: bool8 = clears && (!acc.found_clearing || err2 < acc.best_clear_err2);
+                        let upd_over: bool8 = overlaps && (!acc.found_overlap || err2 < acc.best_overlap_err2);
+                        CavityMatch {
+                            found_clearing: acc.found_clearing || clears,
+                            best_clear_err2: match upd_clear {
+                                true -> err2,
+                                false -> acc.best_clear_err2
+                            },
+                            found_overlap: acc.found_overlap || overlaps,
+                            best_overlap_err2: match upd_over {
+                                true -> err2,
+                                false -> acc.best_overlap_err2
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        transition i == cavs.length {
+            true -> acc,
+            false -> scan(f, cavs, t2, i + 1u64, next)
+        }
+    }
+}
+
+machine scan_features(
+    spec: @HardwareReferenceSpec,
+    cavities: @[CarvedCavityBox]
+) -> FeatureTally
+    reaches none
+{
+    let count: u64 = min_u64(min_u64(spec.feature_count as u64, MAX_REF_FEATURES as u64), spec.features.length);
+    step(spec, cavities, count, 0u64, FeatureTally { uncarved: 0u32, misplaced: 0u32 })
+
+    machine step(
+        s: @HardwareReferenceSpec,
+        cavs: @[CarvedCavityBox],
+        cnt: u64,
+        i: u64,
+        acc: FeatureTally
+    ) -> FeatureTally
+        requires cnt <= s.features.length && i <= cnt
+        terminates by cnt - i
+        reaches none
+    {
+        let next: FeatureTally = match i < cnt {
+            false -> acc,
+            true -> {
+                let f: ReferenceFeatureSpec = s.features[i];
+                let tol2: i64 = (effective_tol(f.tol_um) as i64) *| 2i64;
+                let m: CavityMatch = match_feature_cavity(f, cavs, tol2);
+                let add_uncarved: u32 = match f.requires_cavity && !m.found_clearing {
+                    true -> 1u32,
+                    false -> 0u32
+                };
+                let add_misplaced: u32 = match {
+                    m.found_clearing && m.best_clear_err2 > tol2 -> 1u32,
+                    !m.found_clearing && m.found_overlap && m.best_overlap_err2 > tol2 -> 1u32,
+                    _ -> 0u32
+                };
+                FeatureTally {
+                    uncarved: acc.uncarved +| add_uncarved,
+                    misplaced: acc.misplaced +| add_misplaced
+                }
+            }
+        };
+        transition i == cnt {
+            true -> acc,
+            false -> step(s, cavs, cnt, i + 1u64, next)
+        }
+    }
+}
+
+// Audit outer envelope parity, zero internal shell bleed-through, and carved feature cavities.
+public machine audit_reference_parity(
+    spec: @HardwareReferenceSpec,
+    outer_shell_bounds: |solid|::Bounds,
+    internal_parts: @[InternalPartBox],
+    carved_cavities: @[CarvedCavityBox]
+) -> ReferenceParityReport
+    reaches none
+{
+    let outer_valid: bool8 = |solid|::valid_bounds(outer_shell_bounds);
+    let spec_valid: bool8 = spec.target_width_um > 0 && spec.target_depth_um > 0 && spec.target_height_um > 0;
+
+    let meas_w64: i64 = match outer_valid {
+        true -> (outer_shell_bounds.max_x as i64) -| (outer_shell_bounds.min_x as i64),
+        false -> 0i64
+    };
+    let meas_d64: i64 = match outer_valid {
+        true -> (outer_shell_bounds.max_y as i64) -| (outer_shell_bounds.min_y as i64),
+        false -> 0i64
+    };
+    let meas_h64: i64 = match outer_valid {
+        true -> (outer_shell_bounds.max_z as i64) -| (outer_shell_bounds.min_z as i64),
+        false -> 0i64
+    };
+
+    let err_w: i64 = abs_i64(meas_w64 -| (spec.target_width_um as i64));
+    let err_d: i64 = abs_i64(meas_d64 -| (spec.target_depth_um as i64));
+    let err_h: i64 = abs_i64(meas_h64 -| (spec.target_height_um as i64));
+    let max_err64: i64 = max_i64(err_w, max_i64(err_d, err_h));
+    let env_tol: i64 = effective_tol(spec.envelope_tol_um) as i64;
+    let env_ok: bool8 = outer_valid && spec_valid && max_err64 <= env_tol;
+
+    let wall: i64 = effective_wall(spec.wall_thickness_um) as i64;
+    let in_min_x: i64 = (outer_shell_bounds.min_x as i64) +| wall;
+    let in_max_x: i64 = (outer_shell_bounds.max_x as i64) -| wall;
+    let in_min_y: i64 = (outer_shell_bounds.min_y as i64) +| wall;
+    let in_max_y: i64 = (outer_shell_bounds.max_y as i64) -| wall;
+    let in_min_z: i64 = (outer_shell_bounds.min_z as i64) +| wall;
+    let in_max_z: i64 = (outer_shell_bounds.max_z as i64) -| wall;
+
+    let bleed: BleedTally = match outer_valid {
+        true -> scan_bleed_through(internal_parts, in_min_x, in_max_x, in_min_y, in_max_y, in_min_z, in_max_z),
+        false -> BleedTally { count: 0u32, max_bleed_um: 0 }
+    };
+    let feats: FeatureTally = scan_features(spec, carved_cavities);
+
+    let passed: bool8 = env_ok && bleed.count == 0u32 && feats.uncarved == 0u32 && feats.misplaced == 0u32;
+    ReferenceParityReport {
+        passed: passed,
+        measured_width_um: clamp_i32(meas_w64),
+        measured_depth_um: clamp_i32(meas_d64),
+        measured_height_um: clamp_i32(meas_h64),
+        max_envelope_err_um: clamp_i32(max_err64),
+        envelope_ok: env_ok,
+        bleed_through_count: bleed.count,
+        max_bleed_um: bleed.max_bleed_um,
+        uncarved_feature_count: feats.uncarved,
+        misplaced_feature_count: feats.misplaced
+    }
+}
+
+// Measure outer envelope directly from delivered `LoftVertex` mesh vertices (zero trust),
+// then run full Gate 11 reference parity, bleed-through, and carved cavity audit.
+public machine audit_reference_parity_from_loft(
+    spec: @HardwareReferenceSpec,
+    verts: @[|loft|::LoftVertex],
+    vcount: u32,
+    internal_parts: @[InternalPartBox],
+    carved_cavities: @[CarvedCavityBox]
+) -> ReferenceParityReport
+    reaches none
+{
+    let ext: LoftExtents = measure_loft_extents(verts, vcount);
+    let bounds: |solid|::Bounds = match ext.valid {
+        true -> ext.bounds,
+        false -> |solid|::Bounds { .. }
+    };
+    audit_reference_parity(spec, bounds, internal_parts, carved_cavities)
+}
+
+// Compact ~15-token diagnostic formatter:
+//   `REF ok env_err=0.2mm bleed=0 uncarved=0 misplaced=0`
+machine put_bytes(
+    output: @mutable [u8],
+    start_offset: u64,
+    source: @[u8]
+) -> u64
+    ensures result <= output.length
+    reaches none
+{
+    let clamped_offset: u64 = min_u64(start_offset, output.length);
+    let available: u64 = output.length - clamped_offset;
+    let copy_length: u64 = min_u64(source.length, available);
+    let _copied: bool8 = |slice|::copy_bytes_range(source, output, 0u64, clamped_offset, copy_length);
+    clamped_offset + copy_length
+}
+
+machine put_u32(
+    output: @mutable [u8],
+    start_offset: u64,
+    value: u32
+) -> u64
+    ensures result <= output.length
+    reaches none
+{
+    mutable digits: [u8; 20];
+    let formatted: |strings_integer|::FormatResult = |strings_integer|::format_u64(value as u64, @mutable digits[..]);
+    let written_length: u64 = match formatted {
+        |strings_integer|::FormatResult::Ok { length } -> length,
+        |strings_integer|::FormatResult::BufferTooSmall -> 0u64
+    };
+    transition written_length > 0u64 && written_length <= digits.length {
+        true -> put_bytes(output, start_offset, @digits[..written_length]),
+        false -> min_u64(start_offset, output.length)
+    }
+}
+
+machine put_mm1(
+    out: @mutable [u8],
+    pos: u64,
+    um: i32
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let mag: u32 = match um > 0 {
+        true -> um as u32,
+        false -> 0u32
+    };
+    let tenths: u32 = (mag +| 50u32) / 100u32;
+    let whole: u32 = tenths / 10u32;
+    let frac: u32 = tenths % 10u32;
+    let tail: [u8; 4] = [46u8, (48u32 +| frac) as u8, 109u8, 109u8];
+    let p1: u64 = put_u32(out, pos, whole);
+    put_bytes(out, p1, @tail[..])
+}
+
+public machine format_reference_parity_compact(
+    rep: ReferenceParityReport,
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    mutable p: u64 = put_bytes(
+        out,
+        0u64,
+        match rep.passed {
+            true -> "REF ok env_err=",
+            false -> "REF FAIL env_err="
+        }
+    );
+    p = put_mm1(out, p, rep.max_envelope_err_um);
+    p = put_bytes(out, p, " bleed=");
+    p = put_u32(out, p, rep.bleed_through_count);
+    p = put_bytes(out, p, " uncarved=");
+    p = put_u32(out, p, rep.uncarved_feature_count);
+    p = put_bytes(out, p, " misplaced=");
+    put_u32(out, p, rep.misplaced_feature_count)
+}
+
+// ============================================================================
+// Gate 12: Reference Scan Surface-Distance & 3-Axis Silhouette IoU Parity
+// ============================================================================
+
+public const DEFAULT_REF_DIFF_TOL_MED_UM: i32 = 750;
+public const DEFAULT_REF_DIFF_TOL_P95_UM: i32 = 1500;
+public const DEFAULT_REF_DIFF_TOL_IOU_BIPS: u32 = 9400u32;
+
+public data RefDiffThresholds [copy] {
+    max_median_um: i32;
+    max_p95_um: i32;
+    min_iou_bips: u32;
+}
+
+public data RefDiffMetrics [copy] {
+    evaluated: bool8;
+    passed: bool8;
+    median_um: i32;
+    p95_um: i32;
+    max_um: i32;
+    mean_um: i32;
+    max_bbox_err_um: i32;
+    iou_xy_bips: u32;
+    iou_xz_bips: u32;
+    iou_yz_bips: u32;
+    min_iou_bips: u32;
+}
+
+public machine default_ref_diff_thresholds(
+) -> RefDiffThresholds
+    reaches none
+{
+    RefDiffThresholds {
+        max_median_um: DEFAULT_REF_DIFF_TOL_MED_UM,
+        max_p95_um: DEFAULT_REF_DIFF_TOL_P95_UM,
+        min_iou_bips: DEFAULT_REF_DIFF_TOL_IOU_BIPS
+    }
+}
+
+machine min_u32_v(
+    a: u32,
+    b: u32
+) -> u32
+    reaches none
+{
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine mm_to_um_sat(
+    v_mm: f64
+) -> i32
+    reaches none
+{
+    let nonneg: f64 = match v_mm > 0.0 {
+        true -> v_mm,
+        false -> 0.0
+    };
+    let s: i32 in |numeric_policy|::Saturating = |floats|::I32::from_f64(nonneg * 1000.0 + 0.5);
+    s as - |numeric_policy|::Saturating
+}
+
+machine iou_to_bips_sat(
+    v: f64
+) -> u32
+    reaches none
+{
+    let cl: f64 = match {
+        v <= 0.0 -> 0.0,
+        v >= 1.0 -> 1.0,
+        _ -> v
+    };
+    let s: u32 in |numeric_policy|::Saturating = |floats|::U32::from_f64(cl * 10000.0 + 0.5);
+    let u: u32 = s as - |numeric_policy|::Saturating;
+    transition u <= 10000u32 {
+        true -> u,
+        false -> 10000u32
+    }
+}
+
+public machine evaluate_ref_diff_gate(
+    metrics: RefDiffMetrics,
+    thresh: RefDiffThresholds
+) -> RefDiffMetrics
+    reaches none
+{
+    let t_med: i32 = match thresh.max_median_um > 0 {
+        true -> thresh.max_median_um,
+        false -> DEFAULT_REF_DIFF_TOL_MED_UM
+    };
+    let t_p95: i32 = match thresh.max_p95_um > 0 {
+        true -> thresh.max_p95_um,
+        false -> DEFAULT_REF_DIFF_TOL_P95_UM
+    };
+    let t_iou: u32 = match thresh.min_iou_bips > 0u32 {
+        true -> thresh.min_iou_bips,
+        false -> DEFAULT_REF_DIFF_TOL_IOU_BIPS
+    };
+    let min_iou: u32 = min_u32_v(metrics.iou_xy_bips, min_u32_v(metrics.iou_xz_bips, metrics.iou_yz_bips));
+    let ok: bool8 = metrics.evaluated && metrics.median_um >= 0 && metrics.p95_um >= 0 && metrics.median_um <= t_med && metrics.p95_um <= t_p95
+        && min_iou >= t_iou;
+    RefDiffMetrics {
+        evaluated: metrics.evaluated,
+        passed: ok,
+        median_um: metrics.median_um,
+        p95_um: metrics.p95_um,
+        max_um: metrics.max_um,
+        mean_um: metrics.mean_um,
+        max_bbox_err_um: metrics.max_bbox_err_um,
+        iou_xy_bips: metrics.iou_xy_bips,
+        iou_xz_bips: metrics.iou_xz_bips,
+        iou_yz_bips: metrics.iou_yz_bips,
+        min_iou_bips: min_iou
+    }
+}
+
+public machine make_ref_diff_metrics(
+    median_um: i32,
+    p95_um: i32,
+    max_um: i32,
+    mean_um: i32,
+    max_bbox_err_um: i32,
+    iou_xy_bips: u32,
+    iou_xz_bips: u32,
+    iou_yz_bips: u32,
+    thresh: RefDiffThresholds
+) -> RefDiffMetrics
+    reaches none
+{
+    let raw: RefDiffMetrics = RefDiffMetrics {
+        evaluated: true,
+        passed: false,
+        median_um: median_um,
+        p95_um: p95_um,
+        max_um: max_um,
+        mean_um: mean_um,
+        max_bbox_err_um: max_bbox_err_um,
+        iou_xy_bips: iou_xy_bips,
+        iou_xz_bips: iou_xz_bips,
+        iou_yz_bips: iou_yz_bips,
+        min_iou_bips: min_u32_v(iou_xy_bips, min_u32_v(iou_xz_bips, iou_yz_bips))
+    };
+    evaluate_ref_diff_gate(raw, thresh)
+}
+
+public machine ref_diff_metrics_from_report(
+    rep: @|refd|::RefDiffReport,
+    thresh: RefDiffThresholds
+) -> RefDiffMetrics
+    reaches none
+{
+    let raw: RefDiffMetrics = RefDiffMetrics {
+        evaluated: rep.ok,
+        passed: false,
+        median_um: mm_to_um_sat(rep.median_mm),
+        p95_um: mm_to_um_sat(rep.p95_mm),
+        max_um: mm_to_um_sat(rep.max_mm),
+        mean_um: mm_to_um_sat(rep.mean_mm),
+        max_bbox_err_um: mm_to_um_sat(rep.max_bbox_err_mm),
+        iou_xy_bips: iou_to_bips_sat(rep.iou_xy),
+        iou_xz_bips: iou_to_bips_sat(rep.iou_xz),
+        iou_yz_bips: iou_to_bips_sat(rep.iou_yz),
+        min_iou_bips: iou_to_bips_sat(rep.min_iou)
+    };
+    evaluate_ref_diff_gate(raw, thresh)
+}
+
+machine put_bips3(
+    out: @mutable [u8],
+    pos: u64,
+    bips: u32
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let cl: u32 = match bips <= 10000u32 {
+        true -> bips,
+        false -> 10000u32
+    };
+    let whole: u32 = cl / 10000u32;
+    let frac: u32 = (cl % 10000u32) / 10u32;
+    let tail: [u8; 4] = [
+        46u8,
+        (48u32 +| ((frac / 100u32) % 10u32)) as u8,
+        (48u32 +| ((frac / 10u32) % 10u32)) as u8,
+        (48u32 +| (frac % 10u32)) as u8
+    ];
+    let p1: u64 = put_u32(out, pos, whole);
+    put_bytes(out, p1, @tail[..])
+}
+
+public machine format_ref_diff_compact(
+    m: RefDiffMetrics,
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    mutable p: u64 = put_bytes(
+        out,
+        0u64,
+        match m.passed {
+            true -> "REF_DIFF PASS med=",
+            false -> "REF_DIFF FAIL med="
+        }
+    );
+    p = put_mm1(out, p, m.median_um);
+    p = put_bytes(out, p, " p95=");
+    p = put_mm1(out, p, m.p95_um);
+    p = put_bytes(out, p, " max=");
+    p = put_mm1(out, p, m.max_um);
+    p = put_bytes(out, p, " min_iou=");
+    put_bips3(out, p, m.min_iou_bips)
+}

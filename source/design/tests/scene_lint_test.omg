@@ -1,0 +1,707 @@
+// Positive & negative unit tests for Gate 13 (`zfight_lint.omg`), Gate 14
+// (`scene_lint.omg`), and `SceneAudit14Report` wiring in `device_audit.omg`.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {fabrica_rendering}/mesh_packet.omg as mp;
+use {fabrica_rendering}/primitives.omg as prim;
+use audit/device_audit.omg as audit;
+use lint/scene_lint.omg as slint;
+use lint/scene_interference.omg as sinter;
+use lint/zfight_lint.omg as zfl;
+
+const HALF_PI: f64 = 1.5707963267948966;
+
+public trait SceneLintTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+
+machine f32_of(
+    v: f64
+) -> f32
+    reaches none
+{
+    |floats|::F32::from_f64(v)
+}
+
+machine f64_of(
+    v: f32
+) -> f64
+    reaches none
+{
+    |floats|::F64::from_f32(v)
+}
+
+machine mk_vert(
+    px: f64,
+    py: f64,
+    pz: f64,
+    nx: f64,
+    ny: f64,
+    nz: f64,
+    part_id: u32,
+    mat_flags: u32
+) -> |mp|::MeshVertex
+    reaches none
+{
+    |mp|::MeshVertex {
+        px: f32_of(px),
+        py: f32_of(py),
+        pz: f32_of(pz),
+        nx: f32_of(nx),
+        ny: f32_of(ny),
+        nz: f32_of(nz),
+        u: f32_of(0.0),
+        v: f32_of(0.0),
+        color_rgba: 0xffffffffu32,
+        meta: |mp|::pack_meta(part_id, mat_flags, 0u32)
+    }
+}
+
+machine translated_mat(
+    tx: f64,
+    ty: f64,
+    tz: f64
+) -> |mp|::PartMatrix
+    reaches none
+{
+    mutable m: |mp|::PartMatrix = |mp|::identity_part_matrix();
+    m.model[12] = f32_of(tx);
+    m.model[13] = f32_of(ty);
+    m.model[14] = f32_of(tz);
+    m
+}
+
+// Append a flat XY quad `[x0..x1] x [y0..y1]` at height `z` (2 triangles, 4 verts).
+machine push_xy_quad(
+    verts: @mutable [|mp|::MeshVertex],
+    vc: @mutable u32,
+    idx: @mutable [u32],
+    ic: @mutable u32,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    z: f64,
+    part_id: u32,
+    mat_flags: u32
+)
+    reaches none
+{
+    let b: u64 = $vc as u64;
+    let k: u64 = $ic as u64;
+    match verts.length >= 4u64 && b <= verts.length - 4u64 && idx.length >= 6u64 && k <= idx.length - 6u64 {
+        true -> {
+            verts[b] = mk_vert(x0, y0, z, 0.0, 0.0, 1.0, part_id, mat_flags);
+            verts[b + 1u64] = mk_vert(x1, y0, z, 0.0, 0.0, 1.0, part_id, mat_flags);
+            verts[b + 2u64] = mk_vert(x1, y1, z, 0.0, 0.0, 1.0, part_id, mat_flags);
+            verts[b + 3u64] = mk_vert(x0, y1, z, 0.0, 0.0, 1.0, part_id, mat_flags);
+            let bv: u32 = $vc;
+            idx[k] = bv;
+            idx[k + 1u64] = bv +| 1u32;
+            idx[k + 2u64] = bv +| 2u32;
+            idx[k + 3u64] = bv;
+            idx[k + 4u64] = bv +| 2u32;
+            idx[k + 5u64] = bv +| 3u32;
+            $vc = $vc +| 4u32;
+            $ic = $ic +| 6u32;
+        },
+        false -> {}
+    };
+}
+
+machine sin_q(
+    x: f64
+) -> f64
+    reaches none
+{
+    let x2: f64 = x * x;
+    x * (1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 * (1.0 / 5040.0 - x2 / 362880.0))))
+}
+
+machine cos_q(
+    x: f64
+) -> f64
+    reaches none
+{
+    let x2: f64 = x * x;
+    1.0 - x2 * (0.5 - x2 * (1.0 / 24.0 - x2 * (1.0 / 720.0 - x2 / 40320.0)))
+}
+
+// Append a 90-degree rounded corner trigger ribbon extruded along Z with `segs` curved steps.
+machine push_corner_trigger(
+    verts: @mutable [|mp|::MeshVertex],
+    vc: @mutable u32,
+    idx: @mutable [u32],
+    ic: @mutable u32,
+    radius_mm: f64,
+    height_mm: f64,
+    segs: u32,
+    part_id: u32
+)
+    reaches none
+{
+    emit_seg(verts, vc, idx, ic, radius_mm, height_mm, segs, part_id, 0u32);
+
+    machine emit_seg(
+        verts: @mutable [|mp|::MeshVertex],
+        vc: @mutable u32,
+        idx: @mutable [u32],
+        ic: @mutable u32,
+        r: f64,
+        h: f64,
+        segs: u32,
+        pid: u32,
+        s: u32
+    )
+        requires s <= segs
+        terminates by segs - s
+        reaches none
+    {
+        match s < segs {
+            true -> {
+                let sf: f64 = |floats|::F64::from_u32(segs);
+                let a0: f64 = (|floats|::F64::from_u32(s) / sf) * HALF_PI;
+                let a1: f64 = (|floats|::F64::from_u32(s +| 1u32) / sf) * HALF_PI;
+                let c0: f64 = cos_q(a0);
+                let s0: f64 = sin_q(a0);
+                let c1: f64 = cos_q(a1);
+                let s1: f64 = sin_q(a1);
+                let b: u64 = $vc as u64;
+                let k: u64 = $ic as u64;
+                match verts.length >= 4u64 && b <= verts.length - 4u64 && idx.length >= 6u64 && k <= idx.length - 6u64 {
+                    true -> {
+                        verts[b] = mk_vert(r * c0, r * s0, 0.0, c0, s0, 0.0, pid, 0u32);
+                        verts[b + 1u64] = mk_vert(r * c1, r * s1, 0.0, c1, s1, 0.0, pid, 0u32);
+                        verts[b + 2u64] = mk_vert(r * c1, r * s1, h, c1, s1, 0.0, pid, 0u32);
+                        verts[b + 3u64] = mk_vert(r * c0, r * s0, h, c0, s0, 0.0, pid, 0u32);
+                        let bv: u32 = $vc;
+                        idx[k] = bv;
+                        idx[k + 1u64] = bv +| 1u32;
+                        idx[k + 2u64] = bv +| 2u32;
+                        idx[k + 3u64] = bv;
+                        idx[k + 4u64] = bv +| 2u32;
+                        idx[k + 5u64] = bv +| 3u32;
+                        $vc = $vc +| 4u32;
+                        $ic = $ic +| 6u32;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition s == segs {
+            true -> {},
+            false -> emit_seg(verts, vc, idx, ic, r, h, segs, pid, s + 1u32)
+        }
+    }
+}
+
+// Append a closed axis-aligned box `[x0..x1] x [y0..y1] x [z0..z1]` (12 triangles, 8 verts).
+machine push_box(
+    verts: @mutable [|mp|::MeshVertex],
+    vc: @mutable u32,
+    idx: @mutable [u32],
+    ic: @mutable u32,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    part_id: u32
+)
+    reaches none
+{
+    let b: u64 = $vc as u64;
+    let k: u64 = $ic as u64;
+    match verts.length >= 8u64 && b <= verts.length - 8u64 && idx.length >= 36u64 && k <= idx.length - 36u64 {
+        true -> {
+            verts[b] = mk_vert(x0, y0, z0, 0.0, 0.0, -1.0, part_id, 0u32);
+            verts[b + 1u64] = mk_vert(x1, y0, z0, 0.0, 0.0, -1.0, part_id, 0u32);
+            verts[b + 2u64] = mk_vert(x1, y1, z0, 0.0, 0.0, -1.0, part_id, 0u32);
+            verts[b + 3u64] = mk_vert(x0, y1, z0, 0.0, 0.0, -1.0, part_id, 0u32);
+            verts[b + 4u64] = mk_vert(x0, y0, z1, 0.0, 0.0, 1.0, part_id, 0u32);
+            verts[b + 5u64] = mk_vert(x1, y0, z1, 0.0, 0.0, 1.0, part_id, 0u32);
+            verts[b + 6u64] = mk_vert(x1, y1, z1, 0.0, 0.0, 1.0, part_id, 0u32);
+            verts[b + 7u64] = mk_vert(x0, y1, z1, 0.0, 0.0, 1.0, part_id, 0u32);
+            let v: u32 = $vc;
+            let tris: [u32; 36] = [
+                v,
+                v +| 2u32,
+                v +| 1u32,
+                v,
+                v +| 3u32,
+                v +| 2u32,
+                v +| 4u32,
+                v +| 5u32,
+                v +| 6u32,
+                v +| 4u32,
+                v +| 6u32,
+                v +| 7u32,
+                v,
+                v +| 1u32,
+                v +| 5u32,
+                v,
+                v +| 5u32,
+                v +| 4u32,
+                v +| 2u32,
+                v +| 3u32,
+                v +| 7u32,
+                v +| 2u32,
+                v +| 7u32,
+                v +| 6u32,
+                v +| 1u32,
+                v +| 2u32,
+                v +| 6u32,
+                v +| 1u32,
+                v +| 6u32,
+                v +| 5u32,
+                v +| 3u32,
+                v,
+                v +| 4u32,
+                v +| 3u32,
+                v +| 4u32,
+                v +| 7u32
+            ];
+            copy_u32(@tris[..], idx, k, 0u64);
+            $vc = $vc +| 8u32;
+            $ic = $ic +| 36u32;
+        },
+        false -> {}
+    };
+
+    machine copy_u32(
+        src: @[u32],
+        dst: @mutable [u32],
+        off: u64,
+        i: u64
+    )
+        requires i <= src.length
+        terminates by src.length - i
+        reaches none
+    {
+        match i < src.length && off +| i < dst.length {
+            true -> {
+                dst[off +| i] = src[i];
+            },
+            false -> {}
+        };
+        transition i == src.length {
+            true -> {},
+            false -> copy_u32(src, dst, off, i + 1u64)
+        }
+    }
+}
+
+// 1. Gate 13 catches two overlapping coplanar quads separated by 0.05 mm (FAIL),
+//    passes when separated by 0.50 mm (PASS), and passes when marked MAT_FLAG_DECAL_BIASED (PASS).
+public machine test_gate13_zfight_gap_and_decal_exemption()
+    satisfies SceneLintTests::run
+    crashes? Trap
+{
+    let prof: |zfl|::ZFightProfile = |zfl|::default_zfight_profile_mm();
+
+    // 1a. 0.05 mm coplanar overlap -> FAIL.
+    mutable v_bad: [|mp|::MeshVertex; 32];
+    mutable i_bad: [u32; 64];
+    mutable vc: u32 = 0u32;
+    mutable ic: u32 = 0u32;
+    push_xy_quad(@mutable v_bad[..], @mutable vc, @mutable i_bad[..], @mutable ic, 0.0, 0.0, 10.0, 10.0, 0.0, 1u32, 0u32);
+    push_xy_quad(@mutable v_bad[..], @mutable vc, @mutable i_bad[..], @mutable ic, 2.0, 2.0, 12.0, 12.0, 0.05, 2u32, 0u32);
+    let r_bad: |zfl|::ZFightReport = |zfl|::check_scene_zfighting(@v_bad[..], vc, @i_bad[..], ic, prof);
+    check(!r_bad.passed);
+    check(r_bad.zfight_pairs > 0u32);
+    check(r_bad.hit_count > 0u32);
+    check(f64_of(r_bad.worst_gap_mm) >= 0.04 && f64_of(r_bad.worst_gap_mm) <= 0.06);
+    check(r_bad.hits[0].part_a == 1u32 && r_bad.hits[0].part_b == 2u32);
+
+    // 1b. 0.50 mm separation -> PASS.
+    mutable v_sep: [|mp|::MeshVertex; 32];
+    mutable i_sep: [u32; 64];
+    vc = 0u32;
+    ic = 0u32;
+    push_xy_quad(@mutable v_sep[..], @mutable vc, @mutable i_sep[..], @mutable ic, 0.0, 0.0, 10.0, 10.0, 0.0, 1u32, 0u32);
+    push_xy_quad(@mutable v_sep[..], @mutable vc, @mutable i_sep[..], @mutable ic, 2.0, 2.0, 12.0, 12.0, 0.50, 2u32, 0u32);
+    let r_sep: |zfl|::ZFightReport = |zfl|::check_scene_zfighting(@v_sep[..], vc, @i_sep[..], ic, prof);
+    check(r_sep.passed);
+    check(r_sep.zfight_pairs == 0u32);
+    check(r_sep.checked_tris == 4u32);
+
+    // 1c. 0.05 mm overlap with MAT_FLAG_DECAL_BIASED -> PASS (hardware depth-biased decal exempt).
+    mutable v_dec: [|mp|::MeshVertex; 32];
+    mutable i_dec: [u32; 64];
+    vc = 0u32;
+    ic = 0u32;
+    push_xy_quad(@mutable v_dec[..], @mutable vc, @mutable i_dec[..], @mutable ic, 0.0, 0.0, 10.0, 10.0, 0.0, 1u32, 0u32);
+    push_xy_quad(@mutable v_dec[..], @mutable vc, @mutable i_dec[..], @mutable ic, 2.0, 2.0, 12.0, 12.0, 0.05, 2u32, |prim|::MAT_FLAG_DECAL_BIASED);
+    let r_dec: |zfl|::ZFightReport = |zfl|::check_scene_zfighting(@v_dec[..], vc, @i_dec[..], ic, prof);
+    check(r_dec.passed);
+    check(r_dec.zfight_pairs == 0u32);
+    check(r_dec.checked_tris == 2u32);
+
+    // 1d. Adjacent non-overlapping coplanar quads touching along edge x = 10 -> PASS (zero false positives).
+    mutable v_adj: [|mp|::MeshVertex; 32];
+    mutable i_adj: [u32; 64];
+    vc = 0u32;
+    ic = 0u32;
+    push_xy_quad(@mutable v_adj[..], @mutable vc, @mutable i_adj[..], @mutable ic, 0.0, 0.0, 10.0, 10.0, 0.0, 1u32, 0u32);
+    push_xy_quad(@mutable v_adj[..], @mutable vc, @mutable i_adj[..], @mutable ic, 10.0, 0.0, 20.0, 10.0, 0.0, 2u32, 0u32);
+    let r_adj: |zfl|::ZFightReport = |zfl|::check_scene_zfighting(@v_adj[..], vc, @i_adj[..], ic, prof);
+    check(r_adj.passed);
+    check(r_adj.zfight_pairs == 0u32);
+}
+
+// 2. Gate 14 catches a 5-segment faceted corner trigger (FAIL) and passes a 36-segment chordal trigger (PASS).
+public machine test_gate14_trigger_smoothness()
+    satisfies SceneLintTests::run
+    crashes? Trap
+{
+    let prof: |slint|::SceneLintProfile = |slint|::default_scene_lint_profile_mm();
+    let empty_m: [|mp|::PartMatrix; 1] = [|mp|::identity_part_matrix()];
+    let empty_r: [|slint|::ClearanceRule; 1] = [|slint|::ClearanceRule { .. }];
+
+    // 2a. 5-segment 90-deg corner trigger (18 deg per step > 10 deg) -> FAIL.
+    mutable v_lo: [|mp|::MeshVertex; 64];
+    mutable i_lo: [u32; 128];
+    mutable vc: u32 = 0u32;
+    mutable ic: u32 = 0u32;
+    push_corner_trigger(@mutable v_lo[..], @mutable vc, @mutable i_lo[..], @mutable ic, 12.0, 10.0, 5u32, 3u32);
+    let r_lo: |slint|::SceneLintReport = |slint|::check_scene_lint(@v_lo[..], vc, @i_lo[..], ic, @empty_m[..0], @empty_r[..0], prof);
+    check(!r_lo.passed);
+    check(!r_lo.smoothness_ok);
+    check(r_lo.faceted_edges > 0u32);
+    check(f64_of(r_lo.max_curve_deg) > 17.0 && f64_of(r_lo.max_curve_deg) < 19.0);
+    check(r_lo.worst_curve_part == 3u32);
+
+    // 2b. 36-segment 90-deg chordal corner trigger (2.5 deg per step <= 10 deg) -> PASS.
+    mutable v_hi: [|mp|::MeshVertex; 256];
+    mutable i_hi: [u32; 512];
+    vc = 0u32;
+    ic = 0u32;
+    push_corner_trigger(@mutable v_hi[..], @mutable vc, @mutable i_hi[..], @mutable ic, 12.0, 10.0, 36u32, 3u32);
+    let r_hi: |slint|::SceneLintReport = |slint|::check_scene_lint(@v_hi[..], vc, @i_hi[..], ic, @empty_m[..0], @empty_r[..0], prof);
+    check(r_hi.passed);
+    check(r_hi.smoothness_ok);
+    check(r_hi.faceted_edges == 0u32);
+    check(r_hi.curved_edges > 0u32);
+    check(f64_of(r_hi.max_curve_deg) <= 3.0);
+}
+
+// 3. Gate 14 polar-pinch detector flags high-aspect curled triangles (>10:1) while ignoring <1.5 mm narrow bevel strips.
+public machine test_gate14_polar_pinch_and_narrow_strip()
+    satisfies SceneLintTests::run
+    crashes? Trap
+{
+    let prof: |slint|::SceneLintProfile = |slint|::default_scene_lint_profile_mm();
+    let empty_m: [|mp|::PartMatrix; 1] = [|mp|::identity_part_matrix()];
+    let empty_r: [|slint|::ClearanceRule; 1] = [|slint|::ClearanceRule { .. }];
+
+    // 3a. Polar-pinch starburst triangle: 26 mm long, 2.0 mm wide (aspect = 13 > 10, alt = 2.0 >= 1.5), 35 deg normal curl -> FAIL.
+    mutable v_p: [|mp|::MeshVertex; 8];
+    mutable i_p: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 0u32, 0u32];
+    v_p[0] = mk_vert(0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 4u32, 0u32);
+    v_p[1] = mk_vert(26.0, 0.0, 0.0, 0.5736, 0.0, 0.8192, 4u32, 0u32);
+    v_p[2] = mk_vert(0.0, 2.0, 0.0, 0.0, 0.0, 1.0, 4u32, 0u32);
+    let r_p: |slint|::SceneLintReport = |slint|::check_scene_lint(@v_p[..], 3u32, @i_p[..], 3u32, @empty_m[..0], @empty_r[..0], prof);
+    check(!r_p.passed);
+    check(!r_p.pinch_ok);
+    check(r_p.pinch_tris == 1u32);
+    check(f64_of(r_p.max_pinch_aspect) > 12.0);
+    check(r_p.worst_pinch_part == 4u32);
+
+    // 3b. Narrow 0.8 mm bevel/louver strip (26 mm long, alt = 0.8 < 1.5 mm) -> ignored -> PASS.
+    v_p[2] = mk_vert(0.0, 0.8, 0.0, 0.0, 0.0, 1.0, 4u32, 0u32);
+    let r_b: |slint|::SceneLintReport = |slint|::check_scene_lint(@v_p[..], 3u32, @i_p[..], 3u32, @empty_m[..0], @empty_r[..0], prof);
+    check(r_b.passed);
+    check(r_b.pinch_ok);
+    check(r_b.pinch_tris == 0u32);
+}
+
+// 4. Gate 14 console-vs-CRT AABB clearance (overlap FAIL, 20 mm separation PASS) & 14-gate audit wiring.
+public machine test_gate14_console_crt_clearance_and_audit14()
+    satisfies SceneLintTests::run
+    crashes? Trap
+{
+    let sc_prof: |slint|::SceneLintProfile = |slint|::default_scene_lint_profile_mm();
+    let zf_prof: |zfl|::ZFightProfile = |zfl|::default_zfight_profile_mm();
+    mutable verts: [|mp|::MeshVertex; 32];
+    mutable idx: [u32; 96];
+    mutable vc: u32 = 0u32;
+    mutable ic: u32 = 0u32;
+
+    // Part 1 = Console [0..160] x [0..120] x [0..40] mm; Part 2 = STUDIO PVM-14 CRT [0..300] x [0..260] x [0..280] mm.
+    push_box(@mutable verts[..], @mutable vc, @mutable idx[..], @mutable ic, 0.0, 0.0, 0.0, 160.0, 120.0, 40.0, 1u32);
+    push_box(@mutable verts[..], @mutable vc, @mutable idx[..], @mutable ic, 0.0, 0.0, 0.0, 300.0, 260.0, 280.0, 2u32);
+
+    let rules: [|slint|::ClearanceRule; 1] = [|slint|::ClearanceRule { part_a: 1u32, part_b: 2u32, min_clearance_mm: f32_of(15.0) }];
+
+    // 4a. Overlapping (CRT placed at y = 110 mm -> overlaps console [0..120] by 10 mm) -> FAIL.
+    mutable mats: [|mp|::PartMatrix; 4];
+    mats[0] = |mp|::identity_part_matrix();
+    mats[1] = |mp|::identity_part_matrix();
+    mats[2] = translated_mat(0.0, 110.0, 0.0);
+    mats[3] = |mp|::identity_part_matrix();
+    let r_ov: |slint|::SceneLintReport = |slint|::check_scene_lint(@verts[..], vc, @idx[..], ic, @mats[..], @rules[..], sc_prof);
+    check(!r_ov.passed);
+    check(!r_ov.clearance_ok);
+    check(r_ov.clearance_violations == 1u32);
+    check(r_ov.violation_count == 1u32);
+    check(f64_of(r_ov.violations[0].actual_mm) < -9.5 && f64_of(r_ov.violations[0].actual_mm) > - 10.5);
+    check(f64_of(r_ov.worst_clearance_shortfall_mm) > 24.5);
+
+    // 4b. Separated by 20 mm (CRT placed at y = 140 mm -> 20 mm >= 15 mm clearance) -> PASS.
+    mats[2] = translated_mat(0.0, 140.0, 0.0);
+    let r_ok: |slint|::SceneLintReport = |slint|::check_scene_lint(@verts[..], vc, @idx[..], ic, @mats[..], @rules[..], sc_prof);
+    check(r_ok.passed);
+    check(r_ok.clearance_ok);
+    check(r_ok.clearance_violations == 0u32);
+
+    // 4c. Verify 14-gate audit wrapper (`run_scene_gates_13_14` + `scene_gates_13_14_passed`).
+    let empty_i: [u32; 1] = [0u32];
+    let empty_roles: [u32; 1] = [0u32];
+    let base: |audit|::DeviceAuditReport = |audit|::DeviceAuditReport { .. };
+    let a14: |audit|::SceneAudit14Report = |audit|::run_scene_gates_13_14(
+        base,
+        @verts[..],
+        vc,
+        @idx[..],
+        ic,
+        @empty_i[..0],
+        0u32,
+        @mats[..],
+        @empty_roles[..0],
+        @rules[..],
+        zf_prof,
+        sc_prof
+    );
+    check(|audit|::scene_gates_13_14_passed(@a14));
+}
+
+// 5. Extended Gate 13 far-zoom depth-precision check (`lint_scene_zfight_far_zoom`):
+//    catches far-zoom barcode/backing & stacked-decal & paper-thin shell z-fighting
+//    while passing properly separated decals & 1.2 mm battery cover shells.
+public machine test_gate13_far_zoom_decal_backing_and_stacked()
+    satisfies SceneLintTests::run
+    crashes? Trap
+{
+    let base_prof: |zfl|::ZFightProfile = |zfl|::default_zfight_profile_mm();
+    let fz_prof: |zfl|::ZFightProfile = |zfl|::default_far_zoom_zfight_profile_mm();
+
+    // 5a. 24-bit perspective 2-ULP depth precision formula check at z = 100 cm & z = 300 cm.
+    let ulp100: f64 = |zfl|::perspective_depth_ulp_gap_mm(0.25, 500.0, 100.0, 2.0);
+    let ulp300: f64 = |zfl|::perspective_depth_ulp_gap_mm(0.25, 500.0, 300.0, 2.0);
+    check(ulp100 > 0.045 && ulp100 < 0.052);
+    check(ulp300 > 0.40 && ulp300 < 0.46);
+
+    // 5b. Barcode decal (META_DECAL_BIT) 0.10 mm over host backing:
+    //     legacy `lint_scene_zfight` PASSES (decal exempt),
+    //     `lint_scene_zfight_far_zoom` FAILS (0.10 mm < 0.30 mm far-zoom backing margin)!
+    mutable v_bc: [|mp|::MeshVertex; 32];
+    mutable i_bc: [u32; 64];
+    mutable vc: u32 = 0u32;
+    mutable ic: u32 = 0u32;
+    push_xy_quad(@mutable v_bc[..], @mutable vc, @mutable i_bc[..], @mutable ic, 0.0, 0.0, 24.0, 12.0, 0.0, 1u32, 0u32);
+    push_xy_quad(@mutable v_bc[..], @mutable vc, @mutable i_bc[..], @mutable ic, 2.0, 2.0, 22.0, 10.0, 0.10, 2u32, |prim|::MAT_FLAG_DECAL_BIASED);
+    let r_leg: |zfl|::ZFightReport = |zfl|::lint_scene_zfight(@v_bc[..], vc, @i_bc[..], ic, base_prof);
+    check(r_leg.passed && r_leg.zfight_pairs == 0u32);
+    let r_fz_bad: |zfl|::ZFightReport = |zfl|::lint_scene_zfight_far_zoom(@v_bc[..], vc, @i_bc[..], ic, fz_prof);
+    check(!r_fz_bad.passed);
+    check(r_fz_bad.zfight_pairs > 0u32);
+    check(f64_of(r_fz_bad.worst_gap_mm) >= 0.09 && f64_of(r_fz_bad.worst_gap_mm) <= 0.11);
+
+    // 5c. Properly separated decal (0.40 mm >= 0.30 mm over host backing) -> PASS!
+    mutable v_ok: [|mp|::MeshVertex; 32];
+    mutable i_ok: [u32; 64];
+    vc = 0u32;
+    ic = 0u32;
+    push_xy_quad(@mutable v_ok[..], @mutable vc, @mutable i_ok[..], @mutable ic, 0.0, 0.0, 24.0, 12.0, 0.0, 1u32, 0u32);
+    push_xy_quad(@mutable v_ok[..], @mutable vc, @mutable i_ok[..], @mutable ic, 2.0, 2.0, 22.0, 10.0, 0.40, 2u32, |prim|::MAT_FLAG_DECAL_BIASED);
+    let r_fz_ok: |zfl|::ZFightReport = |zfl|::lint_scene_zfight_far_zoom(@v_ok[..], vc, @i_ok[..], ic, fz_prof);
+    check(r_fz_ok.passed && r_fz_ok.zfight_pairs == 0u32 && r_fz_ok.checked_tris == 4u32);
+
+    // 5d. Stacked decals separated by 0.04 mm (< 0.08 mm) -> FAIL; 0.12 mm (>= 0.08 mm) -> PASS!
+    mutable v_st: [|mp|::MeshVertex; 32];
+    mutable i_st: [u32; 64];
+    vc = 0u32;
+    ic = 0u32;
+    push_xy_quad(@mutable v_st[..], @mutable vc, @mutable i_st[..], @mutable ic, 0.0, 0.0, 16.0, 10.0, 0.50, 2u32, |prim|::MAT_FLAG_DECAL_BIASED);
+    push_xy_quad(@mutable v_st[..], @mutable vc, @mutable i_st[..], @mutable ic, 2.0, 2.0, 14.0, 8.0, 0.54, 3u32, |prim|::MAT_FLAG_DECAL_BIASED);
+    let r_st_bad: |zfl|::ZFightReport = |zfl|::lint_scene_zfight_far_zoom(@v_st[..], vc, @i_st[..], ic, fz_prof);
+    check(!r_st_bad.passed && r_st_bad.zfight_pairs > 0u32);
+
+    vc = 0u32;
+    ic = 0u32;
+    push_xy_quad(@mutable v_st[..], @mutable vc, @mutable i_st[..], @mutable ic, 0.0, 0.0, 16.0, 10.0, 0.50, 2u32, |prim|::MAT_FLAG_DECAL_BIASED);
+    push_xy_quad(@mutable v_st[..], @mutable vc, @mutable i_st[..], @mutable ic, 2.0, 2.0, 14.0, 8.0, 0.62, 3u32, |prim|::MAT_FLAG_DECAL_BIASED);
+    let r_st_ok: |zfl|::ZFightReport = |zfl|::lint_scene_zfight_far_zoom(@v_st[..], vc, @i_st[..], ic, fz_prof);
+    check(r_st_ok.passed && r_st_ok.zfight_pairs == 0u32);
+
+    // 5e. Paper-thin 0.18 mm shell wall -> FAIL; 1.20 mm battery cover shell -> PASS!
+    mutable v_sh: [|mp|::MeshVertex; 32];
+    mutable i_sh: [u32; 96];
+    vc = 0u32;
+    ic = 0u32;
+    push_box(@mutable v_sh[..], @mutable vc, @mutable i_sh[..], @mutable ic, 0.0, 0.0, 0.0, 20.0, 20.0, 0.18, 5u32);
+    let r_thin: |zfl|::ZFightReport = |zfl|::lint_scene_zfight_far_zoom(@v_sh[..], vc, @i_sh[..], ic, fz_prof);
+    check(!r_thin.passed && r_thin.zfight_pairs > 0u32);
+
+    vc = 0u32;
+    ic = 0u32;
+    push_box(@mutable v_sh[..], @mutable vc, @mutable i_sh[..], @mutable ic, 0.0, 0.0, 0.0, 20.0, 20.0, 1.20, 5u32);
+    let r_thick: |zfl|::ZFightReport = |zfl|::lint_scene_zfight_far_zoom(@v_sh[..], vc, @i_sh[..], ic, fz_prof);
+    check(r_thick.passed && r_thick.zfight_pairs == 0u32);
+}
+
+// 6. Strict Gate 14 smoothness (`strict_smoothness_profile_mm` + `assert_gate14_strict`):
+//    - 15 deg faceted stepping (6 segs over 90 deg, inside 12..40 deg) -> HARD FAIL (`faceted_edges > 0`)
+//    - 9 deg smooth curve (10 segs over 90 deg, <= 12 deg) -> PASS (`faceted_edges == 0`)
+//    - 45 deg sharp architectural bevel (2 segs over 90 deg, > 40 deg crease) -> EXCLUDED -> PASS
+public machine test_gate14_strict_smoothness_band()
+    satisfies SceneLintTests::run
+    crashes? Trap
+{
+    let strict_mm: |slint|::SceneLintProfile = |slint|::strict_smoothness_profile_mm();
+    let strict_cm: |slint|::SceneLintProfile = |slint|::strict_smoothness_profile_cm();
+    check(f64_of(strict_cm.unit_to_mm) > 9.9 && f64_of(strict_cm.max_curve_step_deg) > 11.9 && f64_of(strict_cm.max_curve_step_deg) < 12.1);
+    let empty_m: [|mp|::PartMatrix; 1] = [|mp|::identity_part_matrix()];
+    let empty_r: [|slint|::ClearanceRule; 1] = [|slint|::ClearanceRule { .. }];
+
+    // 6a. 6-segment 90-deg curve (15 deg per step -> inside 12..40 deg band) -> HARD FAIL!
+    mutable v15: [|mp|::MeshVertex; 64];
+    mutable i15: [u32; 128];
+    mutable vc: u32 = 0u32;
+    mutable ic: u32 = 0u32;
+    push_corner_trigger(@mutable v15[..], @mutable vc, @mutable i15[..], @mutable ic, 14.0, 12.0, 6u32, 7u32);
+    let r15: |slint|::SceneLintReport = |slint|::check_scene_lint(@v15[..], vc, @i15[..], ic, @empty_m[..0], @empty_r[..0], strict_mm);
+    check(!r15.passed);
+    check(!r15.smoothness_ok);
+    check(!|slint|::assert_gate14_strict(@r15));
+    check(r15.faceted_edges > 0u32);
+    check(r15.worst_curve_part == 7u32);
+
+    // 6b. 10-segment 90-deg curve (9 deg per step <= 12 deg) -> PASS!
+    mutable v9: [|mp|::MeshVertex; 128];
+    mutable i9: [u32; 256];
+    vc = 0u32;
+    ic = 0u32;
+    push_corner_trigger(@mutable v9[..], @mutable vc, @mutable i9[..], @mutable ic, 14.0, 12.0, 10u32, 7u32);
+    let r9: |slint|::SceneLintReport = |slint|::check_scene_lint(@v9[..], vc, @i9[..], ic, @empty_m[..0], @empty_r[..0], strict_mm);
+    check(|slint|::assert_gate14_strict(@r9));
+    check(r9.faceted_edges == 0u32 && r9.curved_edges > 0u32);
+
+    // 6c. 2-segment 90-deg sharp 45 deg bevel (> 40 deg crease cutoff) -> EXCLUDED -> PASS!
+    mutable v45: [|mp|::MeshVertex; 32];
+    mutable i45: [u32; 64];
+    vc = 0u32;
+    ic = 0u32;
+    push_corner_trigger(@mutable v45[..], @mutable vc, @mutable i45[..], @mutable ic, 14.0, 12.0, 2u32, 7u32);
+    let r45: |slint|::SceneLintReport = |slint|::check_scene_lint(@v45[..], vc, @i45[..], ic, @empty_m[..0], @empty_r[..0], strict_mm);
+    check(|slint|::assert_gate14_strict(@r45));
+    check(r45.faceted_edges == 0u32);
+}
+
+// 7. Closed-state pairwise AABB + triangle-triangle interference (`check_closed_state_interference`):
+//    - Seated cartridge inside hollow shell slot (overlapping AABBs, zero wall collision) -> PASS
+//    - Cartridge penetrating shell side wall -> FAIL (`tri_overlap_pairs > 0`)
+//    - Flush closed lid on upper shell (`0.0 mm` contact) -> PASS; intersecting lid -> FAIL
+//    - Controller vs console (`min_clearance_mm = 20 mm`): 15 mm -> FAIL, 25 mm -> PASS
+public machine test_gate14_closed_state_interference()
+    satisfies SceneLintTests::run
+    crashes? Trap
+{
+    let empty_i: [u32; 1] = [0u32];
+    mutable verts: [|mp|::MeshVertex; 128];
+    mutable idx: [u32; 512];
+    mutable vc: u32 = 0u32;
+    mutable ic: u32 = 0u32;
+
+    // Part 1 = Shell left & right slot walls [0..10] and [50..60] in X, [0..40] in Y, [0..20] in Z.
+    push_box(@mutable verts[..], @mutable vc, @mutable idx[..], @mutable ic, 0.0, 0.0, 0.0, 10.0, 40.0, 20.0, 1u32);
+    push_box(@mutable verts[..], @mutable vc, @mutable idx[..], @mutable ic, 50.0, 0.0, 0.0, 60.0, 40.0, 20.0, 1u32);
+    // Part 2 = Cartridge [12..48] x [10..55] x [2..18] (AABB overlaps Shell [0..60]x[0..40]x[0..20], ZERO wall collision!).
+    push_box(@mutable verts[..], @mutable vc, @mutable idx[..], @mutable ic, 12.0, 10.0, 2.0, 48.0, 55.0, 18.0, 2u32);
+    // Part 3 = Closed lid resting flush at y = 40.0 on top of Shell [0..60] x [40..44] x [0..20].
+    push_box(@mutable verts[..], @mutable vc, @mutable idx[..], @mutable ic, 0.0, 40.0, 0.0, 60.0, 44.0, 20.0, 3u32);
+    // Part 4 = Controller [0..50] x [0..20] x [0..30] (positioned via PartMatrix).
+    push_box(@mutable verts[..], @mutable vc, @mutable idx[..], @mutable ic, 0.0, 0.0, 0.0, 50.0, 20.0, 30.0, 4u32);
+
+    let rules: [|sinter|::ClosedPartInterferenceRule; 3] = [
+        |sinter|::make_no_overlap_rule(2u32, 1u32),
+        |sinter|::make_no_overlap_rule(3u32, 1u32),
+        |sinter|::make_clearance_rule(4u32, 1u32, 20.0)
+    ];
+
+    mutable mats: [|mp|::PartMatrix; 6];
+    mats[0] = |mp|::identity_part_matrix();
+    mats[1] = |mp|::identity_part_matrix();
+    mats[2] = |mp|::identity_part_matrix();
+    mats[3] = |mp|::identity_part_matrix();
+    mats[4] = translated_mat(0.0, 0.0, 45.0); // 25 mm clearance from Shell z = 20 -> PASS!
+    mats[5] = |mp|::identity_part_matrix();
+
+    // 7a. All 3 closed-state rules clean -> PASS!
+    let r_clean: |sinter|::ClosedInterferenceReport = |slint|::check_closed_state_interference(
+        @verts[..],
+        vc,
+        @idx[..],
+        ic,
+        @empty_i[..0],
+        0u32,
+        @mats[..],
+        @rules[..],
+        f32_of(1.0)
+    );
+    check(r_clean.passed);
+    check(r_clean.rules_checked == 3u32);
+    check(r_clean.violations_count == 0u32);
+    check(r_clean.tri_overlap_pairs == 0u32);
+
+    // 7b. Controller moved to z = 35 mm (only 15 mm < 20 mm required clearance) -> FAIL!
+    mats[4] = translated_mat(0.0, 0.0, 35.0);
+    let r_ctrl: |sinter|::ClosedInterferenceReport = |slint|::check_closed_state_interference(
+        @verts[..],
+        vc,
+        @idx[..],
+        ic,
+        @empty_i[..0],
+        0u32,
+        @mats[..],
+        @rules[..],
+        f32_of(1.0)
+    );
+    check(!r_ctrl.passed && r_ctrl.violations_count == 1u32);
+    check(r_ctrl.violations[0].part_a == 4u32 && r_ctrl.violations[0].part_b == 1u32);
+    check(f64_of(r_ctrl.worst_shortfall_mm) > 4.5 && f64_of(r_ctrl.worst_shortfall_mm) < 5.5);
+
+    // 7c. Cartridge shifted +5 mm in X (penetrates right shell wall [50..60]!) & lid dropped -2 mm into shell -> FAIL!
+    mats[4] = translated_mat(0.0, 0.0, 45.0);
+    mats[2] = translated_mat(5.0, 0.0, 0.0);
+    mats[3] = translated_mat(0.0, -2.0, 0.0);
+    let r_pen: |sinter|::ClosedInterferenceReport = |slint|::check_closed_state_interference(
+        @verts[..],
+        vc,
+        @idx[..],
+        ic,
+        @empty_i[..0],
+        0u32,
+        @mats[..],
+        @rules[..],
+        f32_of(1.0)
+    );
+    check(!r_pen.passed);
+    check(r_pen.violations_count == 2u32);
+    check(r_pen.tri_overlap_pairs > 0u32);
+}

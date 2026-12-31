@@ -1,0 +1,789 @@
+// Visual Smoothness, Anti-Faceting & Seam-Hole Quality Gate (`LintProfile::Visual`).
+//
+// Pure Omega (`reaches none`), zero heap allocation, fixed-capacity open-addressing
+// edge table that welds intentionally normal-split vertices by quantized 1 um
+// geometric position `(x_um, y_um, z_um)`.
+//
+// Detects:
+//   - Open boundary edges (`incident_tris == 1`) -> shell seam holes
+//   - Non-manifold edges (`incident_tris > 2`)   -> T-junctions / duplicate faces
+//   - Curved surface faceting (`1.0 deg < dihedral < crease_cutoff_mdeg` and
+//     `dihedral > max_curve_step_mdeg`, or `effective_min_cyl_sides < min_cyl_sides`)
+// while cleanly ignoring coplanar faces (`<= 1.0 deg`) and intentional crisp
+// chamfers / parting seams (`>= crease_cutoff_mdeg`, default `45.0 deg`).
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use {strings}/operations/integer.omg as strings_integer;
+use {geometry}/loft/loft.omg;
+use {geometry}/loft/loft_core.omg as core;
+use {geometry}/core/mesh.omg;
+
+const EDGE_CAP_LOFT: u64 = 8192u64;
+const EDGE_CAP_TRIMESH: u64 = 4096u64;
+const PI: f64 = 3.14159265358979324;
+
+const POS_BIAS_UM: i64 = 1048576i64;
+const POS_MAX_UM: i64 = 2097151i64;
+
+const COPLANAR_CUTOFF_MDEG: i32 = 1000;
+const RAD_TO_MDEG: f64 = 57295.77951308232;
+const COPLANAR_DOT_FAST: f64 = 0.99996;
+const FULL_CIRCLE_MDEG: i32 = 360000;
+
+const META_COUNT_SHIFT: u32 = 30u32;
+const META_THETA_MASK: u32 = 0x3fffffffu32;
+
+public data VisualLintProfile [copy] {
+    max_curve_step_mdeg: i32;
+    crease_cutoff_mdeg: i32;
+    min_cyl_sides: u32;
+    require_closed: bool8;
+}
+
+public data VisualLintReport [copy] {
+    passed: bool8;
+    open_boundary_edges: u32;
+    non_manifold_edges: u32;
+    total_shared_edges: u32;
+    curved_edges: u32;
+    faceted_curve_edges: u32;
+    max_curve_step_mdeg: i32;
+    effective_min_cyl_sides: u32;
+    tri_count: u32;
+}
+
+// 32-byte open-addressing edge slot (zero padding):
+//   `meta >> 30`      = incident triangle count (0 empty, 1 boundary, 2 interior, 3 non-manifold)
+//   `meta & 0x3fffffff` = dihedral angle in millidegrees (valid when count == 2)
+data EdgeSlot [copy] {
+    lo: u64;
+    hi: u64;
+    nx: f32;
+    ny: f32;
+    nz: f32;
+    meta: u32;
+}
+
+data TallyState [copy] {
+    open_edges: u32;
+    nm_edges: u32;
+    shared_edges: u32;
+    curved_edges: u32;
+    faceted_edges: u32;
+    max_step_mdeg: i32;
+}
+
+// Strict release visual profile: <= 12.0 deg curved step, >= 32 effective cylinder sides,
+// intentional creases >= 45.0 deg ignored, 100% closed 2-manifold required.
+public machine visual_profile_strict(
+) -> VisualLintProfile
+    reaches none
+{
+    VisualLintProfile {
+        max_curve_step_mdeg: 12000,
+        crease_cutoff_mdeg: 45000,
+        min_cyl_sides: 32u32,
+        require_closed: true
+    }
+}
+
+// High-precision CAD visual profile: <= 8.0 deg curved step, >= 44 effective cylinder sides,
+// intentional creases >= 45.0 deg ignored, 100% closed 2-manifold required.
+public machine visual_profile_cad(
+) -> VisualLintProfile
+    reaches none
+{
+    VisualLintProfile {
+        max_curve_step_mdeg: 8000,
+        crease_cutoff_mdeg: 45000,
+        min_cyl_sides: 44u32,
+        require_closed: true
+    }
+}
+
+machine min_u64(
+    a: u64,
+    b: u64
+) -> u64
+    ensures result <= a && result <= b
+    reaches none
+{
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine max_i32(
+    a: i32,
+    b: i32
+) -> i32
+    reaches none
+{
+    transition a > b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine clamp_f64(
+    v: f64,
+    lo: f64,
+    hi: f64
+) -> f64
+    reaches none
+{
+    transition {
+        v < lo -> lo,
+        v > hi -> hi,
+        _ -> v
+    }
+}
+
+machine round_i32_nonneg(
+    v: f64
+) -> i32
+    ensures result >= 0 && result <= 180000
+    reaches none
+{
+    let safe: f64 = match v > 0.0 {
+        true -> v + 0.5,
+        false -> 0.0
+    };
+    let sat: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(safe);
+    let raw: i64 = sat as - |numeric_policy|::Saturating;
+    transition {
+        raw > 180000i64 -> 180000,
+        raw < 0i64 -> 0,
+        _ -> raw as i32
+    }
+}
+
+machine pack_axis_um(
+    v_um: i32
+) -> u64
+    ensures result <= 2097151u64
+    reaches none
+{
+    let shifted: i64 = (v_um as i64) +| POS_BIAS_UM;
+    let clamped: i64 = match {
+        shifted < 0i64 -> 0i64,
+        shifted > POS_MAX_UM -> POS_MAX_UM,
+        _ -> shifted
+    };
+    clamped as u64
+}
+
+// Pack exact 1 um quantized coordinates `(x_um, y_um, z_um)` into 63 bits of a `u64`
+// (covers +-1.048 m per axis at 1 um resolution, welding split-normal crease seams).
+machine pack_pos_um(
+    x_um: i32,
+    y_um: i32,
+    z_um: i32
+) -> u64
+    reaches none
+{
+    let ux: u64 = pack_axis_um(x_um);
+    let uy: u64 = pack_axis_um(y_um);
+    let uz: u64 = pack_axis_um(z_um);
+    ux | (uy << 21u64) | (uz << 42u64)
+}
+
+machine loft_pos_key(
+    v: |loft|::LoftVertex
+) -> u64
+    reaches none
+{
+    pack_pos_um(|core|::cm_to_um(v.px), |core|::cm_to_um(v.py), |core|::cm_to_um(v.pz))
+}
+
+machine loft_pos_finite(
+    v: |loft|::LoftVertex
+) -> bool8
+    reaches none
+{
+    |floats|::F32::is_finite(v.px) && |floats|::F32::is_finite(v.py) && |floats|::F32::is_finite(v.pz)
+}
+
+// Fast Hastings/Abramowitz-Stegun 4.4.46 `acos(x)` (error < 2e-8 rad = 0.001 mdeg,
+// zero trig calls, 1 sqrt + 7 mul-adds -> ~100x faster in Psi interpreter & native).
+machine fast_acos_f64(
+    x: f64
+) -> f64
+    reaches none
+{
+    let cx: f64 = clamp_f64(x, -1.0, 1.0);
+    let neg: bool8 = cx < 0.0;
+    let y: f64 = match neg {
+        true -> 0.0 - cx,
+        false -> cx
+    };
+    let p: f64 = 1.5707963050 + y * (-0.2145988016 + y * (0.0889789874 + y * (-0.0501743046 + y * (0.0308918810 + y * (-0.0170881256 + y * (0.0066700901 - 0.0012624911 * y))))));
+    let rem: f64 = match y < 1.0 {
+        true -> 1.0 - y,
+        false -> 0.0
+    };
+    let a: f64 = |math|::sqrt_f64(rem) * p;
+    transition neg {
+        true -> PI - a,
+        false -> a
+    }
+}
+
+machine dihedral_mdeg(
+    n0x: f32,
+    n0y: f32,
+    n0z: f32,
+    n1x: f64,
+    n1y: f64,
+    n1z: f64
+) -> i32
+    ensures result >= 0 && result <= 180000
+    reaches none
+{
+    let ax: f64 = |floats|::F64::from_f32(n0x);
+    let ay: f64 = |floats|::F64::from_f32(n0y);
+    let az: f64 = |floats|::F64::from_f32(n0z);
+    let d: f64 = clamp_f64(ax * n1x + ay * n1y + az * n1z, -1.0, 1.0);
+    let res: i32 = match d >= COPLANAR_DOT_FAST {
+        true -> 0,
+        false -> round_i32_nonneg(fast_acos_f64(d) * RAD_TO_MDEG)
+    };
+    res
+}
+
+machine insert_undirected_edge(
+    a: u64,
+    b: u64,
+    fnx: f64,
+    fny: f64,
+    fnz: f64,
+    tbl: @mutable [EdgeSlot]
+) -> bool8
+    requires tbl.length > 0u64
+    reaches none
+{
+    transition a == b {
+        true -> true,
+        false -> do_insert(a, b, fnx, fny, fnz, tbl)
+    }
+
+    machine do_insert(
+        a: u64,
+        b: u64,
+        fnx: f64,
+        fny: f64,
+        fnz: f64,
+        tbl: @mutable [EdgeSlot]
+    ) -> bool8
+        requires tbl.length > 0u64
+        reaches none
+    {
+        let lo: u64 = match a < b {
+            true -> a,
+            false -> b
+        };
+        let hi: u64 = match a < b {
+            true -> b,
+            false -> a
+        };
+        let h1: u64 = lo *% 11400714819323198485u64;
+        let h2: u64 = hi *% 14029467366897019727u64;
+        let start: u64 = (h1 ^ (h2 >> 17u64) ^ (h1 >> 31u64)) % tbl.length;
+        probe(lo, hi, fnx, fny, fnz, tbl, start, 0u64)
+    }
+
+    machine probe(
+        lo: u64,
+        hi: u64,
+        fnx: f64,
+        fny: f64,
+        fnz: f64,
+        tbl: @mutable [EdgeSlot],
+        slot: u64,
+        steps: u64
+    ) -> bool8
+        requires tbl.length > 0u64 && slot < tbl.length && steps <= tbl.length
+        terminates by tbl.length - steps
+        reaches none
+    {
+        let full: bool8 = steps == tbl.length;
+        let cur: EdgeSlot = match full {
+            true -> EdgeSlot { .. },
+            false -> tbl[slot]
+        };
+        let cnt: u32 = cur.meta >> META_COUNT_SHIFT;
+        let empty: bool8 = !full && cnt == 0u32;
+        let hit: bool8 = !full && cnt > 0u32 && cur.lo == lo && cur.hi == hi;
+        match empty {
+            true -> {
+                tbl[slot] = EdgeSlot {
+                    lo: lo,
+                    hi: hi,
+                    nx: |floats|::F32::from_f64(fnx),
+                    ny: |floats|::F32::from_f64(fny),
+                    nz: |floats|::F32::from_f64(fnz),
+                    meta: 1u32 << META_COUNT_SHIFT
+                };
+            },
+            false -> {}
+        };
+        match hit {
+            true -> {
+                let next_meta: u32 = match cnt == 1u32 {
+                    true -> {
+                        let th: i32 = dihedral_mdeg(cur.nx, cur.ny, cur.nz, fnx, fny, fnz);
+                        (2u32 << META_COUNT_SHIFT) | ((th as u32) & META_THETA_MASK)
+                    },
+                    false -> 3u32 << META_COUNT_SHIFT
+                };
+                tbl[slot] = EdgeSlot {
+                    lo: cur.lo,
+                    hi: cur.hi,
+                    nx: cur.nx,
+                    ny: cur.ny,
+                    nz: cur.nz,
+                    meta: next_meta
+                };
+            },
+            false -> {}
+        };
+        let next_slot: u64 = (slot + 1u64) % tbl.length;
+        transition {
+            empty || hit -> true,
+            full -> false,
+            _ -> probe(lo, hi, fnx, fny, fnz, tbl, next_slot, steps + 1u64)
+        }
+    }
+}
+
+machine finalize_report(
+    open_edges: u32,
+    nm_edges: u32,
+    shared_edges: u32,
+    curved_edges: u32,
+    faceted_edges: u32,
+    max_step_mdeg: i32,
+    tri_count: u32,
+    valid_mesh: bool8,
+    prof: VisualLintProfile
+) -> VisualLintReport
+    reaches none
+{
+    let eff_sides: u32 = match max_step_mdeg > 0 {
+        true -> ((FULL_CIRCLE_MDEG +| (max_step_mdeg / 2)) / max_step_mdeg) as u32,
+        false -> 360u32
+    };
+    let closed_ok: bool8 = !prof.require_closed || (open_edges == 0u32 && nm_edges == 0u32);
+    let smooth_ok: bool8 = faceted_edges == 0u32 && (curved_edges == 0u32 || eff_sides >= prof.min_cyl_sides);
+    VisualLintReport {
+        passed: valid_mesh && closed_ok && smooth_ok,
+        open_boundary_edges: open_edges,
+        non_manifold_edges: nm_edges,
+        total_shared_edges: shared_edges,
+        curved_edges: curved_edges,
+        faceted_curve_edges: faceted_edges,
+        max_curve_step_mdeg: max_step_mdeg,
+        effective_min_cyl_sides: eff_sides,
+        tri_count: tri_count
+    }
+}
+
+machine tally_edge_table(
+    tbl: @[EdgeSlot],
+    prof: VisualLintProfile,
+    tri_count: u32,
+    valid_mesh: bool8
+) -> VisualLintReport
+    reaches none
+{
+    let st: TallyState = scan(tbl, prof, 0u64, TallyState { .. });
+    finalize_report(st.open_edges, st.nm_edges, st.shared_edges, st.curved_edges, st.faceted_edges, st.max_step_mdeg, tri_count, valid_mesh, prof)
+
+    machine scan(
+        tbl: @[EdgeSlot],
+        prof: VisualLintProfile,
+        i: u64,
+        acc: TallyState
+    ) -> TallyState
+        requires i <= tbl.length
+        terminates by tbl.length - i
+        reaches none
+    {
+        let next: TallyState = match i < tbl.length {
+            false -> acc,
+            true -> {
+                let s: EdgeSlot = tbl[i];
+                let cnt: u32 = s.meta >> META_COUNT_SHIFT;
+                match cnt {
+                    0u32 -> acc,
+                    1u32 ->
+                        TallyState {
+                            open_edges: acc.open_edges +| 1u32,
+                            nm_edges: acc.nm_edges,
+                            shared_edges: acc.shared_edges,
+                            curved_edges: acc.curved_edges,
+                            faceted_edges: acc.faceted_edges,
+                            max_step_mdeg: acc.max_step_mdeg
+                        },
+                    2u32 -> {
+                        let th: i32 = (s.meta & META_THETA_MASK) as i32;
+                        let is_curved: bool8 = th > COPLANAR_CUTOFF_MDEG && th < prof.crease_cutoff_mdeg;
+                        let is_faceted: bool8 = is_curved && th > prof.max_curve_step_mdeg;
+                        TallyState {
+                            open_edges: acc.open_edges,
+                            nm_edges: acc.nm_edges,
+                            shared_edges: acc.shared_edges +| 1u32,
+                            curved_edges: acc.curved_edges +| (
+                                match is_curved {
+                                    true -> 1u32,
+                                    false -> 0u32
+                                }
+                            ),
+                            faceted_edges: acc.faceted_edges +| (
+                                match is_faceted {
+                                    true -> 1u32,
+                                    false -> 0u32
+                                }
+                            ),
+                            max_step_mdeg: match is_curved {
+                                true -> max_i32(acc.max_step_mdeg, th),
+                                false -> acc.max_step_mdeg
+                            }
+                        }
+                    },
+                    _ ->
+                        TallyState {
+                            open_edges: acc.open_edges,
+                            nm_edges: acc.nm_edges +| 1u32,
+                            shared_edges: acc.shared_edges,
+                            curved_edges: acc.curved_edges,
+                            faceted_edges: acc.faceted_edges,
+                            max_step_mdeg: acc.max_step_mdeg
+                        }
+                }
+            }
+        };
+        transition i == tbl.length {
+            true -> acc,
+            false -> scan(tbl, prof, i + 1u64, next)
+        }
+    }
+}
+
+// Check visual smoothness, anti-faceting, and seam-hole watertightness on a
+// high-resolution `LoftVertex` stream (`verts[0..vcount)`, `indices[0..icount)`).
+public machine check_visual_smoothness_loft(
+    verts: @[|loft|::LoftVertex],
+    vcount: u32,
+    indices: @[u32],
+    icount: u32,
+    prof: VisualLintProfile
+) -> VisualLintReport
+    reaches none
+{
+    let vc: u64 = vcount as u64;
+    let tc_u32: u32 = icount / 3u32;
+    let ok_in: bool8 = (icount % 3u32) == 0u32 && vc >= 3u64 && vc <= verts.length && tc_u32 > 0u32 && (icount as u64) <= indices.length;
+    transition !ok_in {
+        true -> VisualLintReport { passed: false, .. },
+        false -> run_loft(verts, vc, indices, tc_u32, prof)
+    }
+
+    machine run_loft(
+        verts: @[|loft|::LoftVertex],
+        vc: u64,
+        indices: @[u32],
+        tc_u32: u32,
+        prof: VisualLintProfile
+    ) -> VisualLintReport
+        requires vc <= verts.length
+        reaches none
+    {
+        mutable tbl: [EdgeSlot; 8192];
+        let tc: u64 = tc_u32 as u64;
+        let feed_ok: bool8 = feed_tris(verts, vc, indices, tc, @mutable tbl[..], 0u64);
+        tally_edge_table(@tbl[..], prof, tc_u32, feed_ok)
+    }
+
+    machine feed_tris(
+        verts: @[|loft|::LoftVertex],
+        vc: u64,
+        indices: @[u32],
+        tc: u64,
+        tbl: @mutable [EdgeSlot],
+        t: u64
+    ) -> bool8
+        requires tbl.length > 0u64 && vc <= verts.length && t <= tc
+        terminates by tc - t
+        reaches none
+    {
+        let step_ok: bool8 = match t < tc {
+            false -> true,
+            true -> {
+                let b0: u64 = t *| 3u64;
+                let b1: u64 = b0 +| 1u64;
+                let b2: u64 = b0 +| 2u64;
+                match b0 < indices.length && b1 < indices.length && b2 < indices.length {
+                    false -> false,
+                    true -> {
+                        let i0: u64 = indices[b0] as u64;
+                        let i1: u64 = indices[b1] as u64;
+                        let i2: u64 = indices[b2] as u64;
+                        match i0 < vc && i1 < vc && i2 < vc {
+                            false -> false,
+                            true -> {
+                                let va: |loft|::LoftVertex = verts[i0];
+                                let vb: |loft|::LoftVertex = verts[i1];
+                                let vc_v: |loft|::LoftVertex = verts[i2];
+                                match loft_pos_finite(va) && loft_pos_finite(vb) && loft_pos_finite(vc_v) {
+                                    false -> false,
+                                    true -> {
+                                        let ka: u64 = loft_pos_key(va);
+                                        let kb: u64 = loft_pos_key(vb);
+                                        let kc: u64 = loft_pos_key(vc_v);
+                                        match ka == kb || kb == kc || kc == ka {
+                                            true -> true,
+                                            false -> {
+                                                let ax: f64 = |floats|::F64::from_f32(va.px);
+                                                let ay: f64 = |floats|::F64::from_f32(va.py);
+                                                let az: f64 = |floats|::F64::from_f32(va.pz);
+                                                let e1x: f64 = |floats|::F64::from_f32(vb.px) - ax;
+                                                let e1y: f64 = |floats|::F64::from_f32(vb.py) - ay;
+                                                let e1z: f64 = |floats|::F64::from_f32(vb.pz) - az;
+                                                let e2x: f64 = |floats|::F64::from_f32(vc_v.px) - ax;
+                                                let e2y: f64 = |floats|::F64::from_f32(vc_v.py) - ay;
+                                                let e2z: f64 = |floats|::F64::from_f32(vc_v.pz) - az;
+                                                let cx: f64 = e1y * e2z - e1z * e2y;
+                                                let cy: f64 = e1z * e2x - e1x * e2z;
+                                                let cz: f64 = e1x * e2y - e1y * e2x;
+                                                let lsq: f64 = cx * cx + cy * cy + cz * cz;
+                                                let inv: f64 = match lsq > 0.000000000000000001 {
+                                                    true -> 1.0 / |math|::sqrt_f64(lsq),
+                                                    false -> 0.0
+                                                };
+                                                let fnx: f64 = cx * inv;
+                                                let fny: f64 = cy * inv;
+                                                let fnz: f64 = cz * inv;
+                                                insert_undirected_edge(ka, kb, fnx, fny, fnz, tbl) && insert_undirected_edge(kb, kc, fnx, fny, fnz, tbl)
+                                                    && insert_undirected_edge(kc, ka, fnx, fny, fnz, tbl)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        transition {
+            t == tc -> true,
+            !step_ok -> false,
+            _ -> feed_tris(verts, vc, indices, tc, tbl, t + 1u64)
+        }
+    }
+}
+
+// Check visual smoothness, anti-faceting, and seam-hole watertightness on a
+// fixed-capacity integer-micrometre `TriMesh`.
+public machine check_visual_smoothness_trimesh(
+    m: @|mesh|::TriMesh,
+    prof: VisualLintProfile
+) -> VisualLintReport
+    reaches none
+{
+    let vc: u64 = m.vcount as u64;
+    let tc: u64 = m.tcount as u64;
+    let ok_in: bool8 = !m.overflow && vc >= 3u64 && vc <= (|mesh|::MAX_MESH_VERTS as u64) && tc >= 1u64 && tc <= (|mesh|::MAX_MESH_TRIS as u64);
+    transition !ok_in {
+        true -> VisualLintReport { passed: false, .. },
+        false -> run_tm(m, vc, tc, prof)
+    }
+
+    machine run_tm(
+        m: @|mesh|::TriMesh,
+        vc: u64,
+        tc: u64,
+        prof: VisualLintProfile
+    ) -> VisualLintReport
+        requires vc <= 512u64 && tc <= 1024u64
+        reaches none
+    {
+        mutable tbl: [EdgeSlot; 4096];
+        let feed_ok: bool8 = feed_tm_tris(m, vc, tc, @mutable tbl[..], 0u64);
+        tally_edge_table(@tbl[..], prof, tc as u32, feed_ok)
+    }
+
+    machine feed_tm_tris(
+        m: @|mesh|::TriMesh,
+        vc: u64,
+        tc: u64,
+        tbl: @mutable [EdgeSlot],
+        t: u64
+    ) -> bool8
+        requires tbl.length > 0u64 && vc <= 512u64 && tc <= 1024u64 && t <= tc
+        terminates by tc - t
+        reaches none
+    {
+        let step_ok: bool8 = match t < tc {
+            false -> true,
+            true -> {
+                let tri: |mesh|::Tri = m.tris[t];
+                let i0: u64 = tri.v0 as u64;
+                let i1: u64 = tri.v1 as u64;
+                let i2: u64 = tri.v2 as u64;
+                match i0 < vc && i1 < vc && i2 < vc {
+                    false -> false,
+                    true -> {
+                        let a: |mesh|::Vec3Um = m.verts[i0];
+                        let b: |mesh|::Vec3Um = m.verts[i1];
+                        let c: |mesh|::Vec3Um = m.verts[i2];
+                        let ka: u64 = pack_pos_um(a.x, a.y, a.z);
+                        let kb: u64 = pack_pos_um(b.x, b.y, b.z);
+                        let kc: u64 = pack_pos_um(c.x, c.y, c.z);
+                        match ka == kb || kb == kc || kc == ka {
+                            true -> true,
+                            false -> {
+                                let e1x: f64 = |floats|::F64::from_i64((b.x as i64) -| (a.x as i64));
+                                let e1y: f64 = |floats|::F64::from_i64((b.y as i64) -| (a.y as i64));
+                                let e1z: f64 = |floats|::F64::from_i64((b.z as i64) -| (a.z as i64));
+                                let e2x: f64 = |floats|::F64::from_i64((c.x as i64) -| (a.x as i64));
+                                let e2y: f64 = |floats|::F64::from_i64((c.y as i64) -| (a.y as i64));
+                                let e2z: f64 = |floats|::F64::from_i64((c.z as i64) -| (a.z as i64));
+                                let cx: f64 = e1y * e2z - e1z * e2y;
+                                let cy: f64 = e1z * e2x - e1x * e2z;
+                                let cz: f64 = e1x * e2y - e1y * e2x;
+                                let lsq: f64 = cx * cx + cy * cy + cz * cz;
+                                let inv: f64 = match lsq > 0.000000001 {
+                                    true -> 1.0 / |math|::sqrt_f64(lsq),
+                                    false -> 0.0
+                                };
+                                let fnx: f64 = cx * inv;
+                                let fny: f64 = cy * inv;
+                                let fnz: f64 = cz * inv;
+                                insert_undirected_edge(ka, kb, fnx, fny, fnz, tbl) && insert_undirected_edge(kb, kc, fnx, fny, fnz, tbl) && insert_undirected_edge(
+                                    kc,
+                                    ka,
+                                    fnx,
+                                    fny,
+                                    fnz,
+                                    tbl
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        transition {
+            t == tc -> true,
+            !step_ok -> false,
+            _ -> feed_tm_tris(m, vc, tc, tbl, t + 1u64)
+        }
+    }
+}
+
+// Merge two independent part VisualLintReports under `prof` (used for multi-part scenes).
+public machine combine_visual_reports(
+    a: VisualLintReport,
+    b: VisualLintReport,
+    prof: VisualLintProfile
+) -> VisualLintReport
+    reaches none
+{
+    let open_e: u32 = a.open_boundary_edges +| b.open_boundary_edges;
+    let nm_e: u32 = a.non_manifold_edges +| b.non_manifold_edges;
+    let sh_e: u32 = a.total_shared_edges +| b.total_shared_edges;
+    let crv_e: u32 = a.curved_edges +| b.curved_edges;
+    let fac_e: u32 = a.faceted_curve_edges +| b.faceted_curve_edges;
+    let max_st: i32 = max_i32(a.max_curve_step_mdeg, b.max_curve_step_mdeg);
+    let tris: u32 = a.tri_count +| b.tri_count;
+    let valid: bool8 = a.tri_count > 0u32 || b.tri_count > 0u32;
+    finalize_report(open_e, nm_e, sh_e, crv_e, fac_e, max_st, tris, valid, prof)
+}
+
+// Compact ~15-token LLM diagnostic formatter:
+//   `VISUAL ok open_edges=0 nm_edges=0 max_curve_step=7.5deg min_cyl_sides=48 faceted=0`
+machine put_bytes(
+    output: @mutable [u8],
+    start_offset: u64,
+    source: @[u8]
+) -> u64
+    ensures result <= output.length
+    reaches none
+{
+    let clamped_offset: u64 = min_u64(start_offset, output.length);
+    let available: u64 = output.length - clamped_offset;
+    let copy_length: u64 = min_u64(source.length, available);
+    let _copied: bool8 = |slice|::copy_bytes_range(source, output, 0u64, clamped_offset, copy_length);
+    clamped_offset + copy_length
+}
+
+machine put_u32(
+    output: @mutable [u8],
+    start_offset: u64,
+    value: u32
+) -> u64
+    ensures result <= output.length
+    reaches none
+{
+    mutable digits: [u8; 20];
+    let formatted: |strings_integer|::FormatResult = |strings_integer|::format_u64(value as u64, @mutable digits[..]);
+    let written_length: u64 = match formatted {
+        |strings_integer|::FormatResult::Ok { length } -> length,
+        |strings_integer|::FormatResult::BufferTooSmall -> 0u64
+    };
+    transition written_length > 0u64 && written_length <= digits.length {
+        true -> put_bytes(output, start_offset, @digits[..written_length]),
+        false -> min_u64(start_offset, output.length)
+    }
+}
+
+machine put_deg1(
+    out: @mutable [u8],
+    pos: u64,
+    mdeg: i32
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let mag: u32 = match mdeg > 0 {
+        true -> mdeg as u32,
+        false -> 0u32
+    };
+    let tenths: u32 = (mag +| 50u32) / 100u32;
+    let whole: u32 = tenths / 10u32;
+    let frac: u32 = tenths % 10u32;
+    let tail: [u8; 5] = [46u8, (48u32 +| frac) as u8, 100u8, 101u8, 103u8];
+    let p1: u64 = put_u32(out, pos, whole);
+    put_bytes(out, p1, @tail[..])
+}
+
+public machine format_visual_lint_compact(
+    rep: VisualLintReport,
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    mutable p: u64 = put_bytes(
+        out,
+        0u64,
+        match rep.passed {
+            true -> "VISUAL ok open_edges=",
+            false -> "VISUAL FAIL open_edges="
+        }
+    );
+    p = put_u32(out, p, rep.open_boundary_edges);
+    p = put_bytes(out, p, " nm_edges=");
+    p = put_u32(out, p, rep.non_manifold_edges);
+    p = put_bytes(out, p, " max_curve_step=");
+    p = put_deg1(out, p, rep.max_curve_step_mdeg);
+    p = put_bytes(out, p, " min_cyl_sides=");
+    p = put_u32(out, p, rep.effective_min_cyl_sides);
+    p = put_bytes(out, p, " faceted=");
+    put_u32(out, p, rep.faceted_curve_edges)
+}

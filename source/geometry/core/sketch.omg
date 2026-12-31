@@ -1,0 +1,845 @@
+// Parametric 2D sketch profiles, screw bosses / PCB standoffs, and 3D
+// extrusions in integer micrometres (i32 coordinates, i64 exact predicates).
+//
+// Convention:
+// - Closed simple polygons are wound counter-clockwise (CCW) in the XY plane
+//   so signed_area2(p) > 0.
+// - triangulate_profile() uses pure-integer ear clipping and outputs (n - 2)
+//   CCW triangles into a flat [u32; 96] index buffer (3 indices per triangle).
+use core/solid.omg;
+
+public const MAX_PROFILE_POINTS: u32 = 32;
+public const MAX_BOSSES: u32 = 8;
+public const MAX_TRI_INDICES: u32 = 96;
+
+const I32_MAX: i64 = 2147483647;
+const I32_MIN: i64 = -2147483648;
+
+public data Point2D [copy] {
+    x: i32;
+    y: i32;
+}
+
+public data Profile2D [copy] {
+    count: u32;
+    points: [Point2D; 32];
+}
+
+// Cylindrical mounting boss / PCB standoff with optional pilot hole.
+// When hole_r == 0 the boss is a solid locating pin; when 0 < hole_r < outer_r
+// it is a hollow screw boss resting atop z_base + height of its parent extrusion.
+public data Boss [copy] {
+    cx: i32;
+    cy: i32;
+    outer_r: i32;
+    hole_r: i32;
+    height: i32;
+}
+
+public data Extrusion [copy] {
+    profile: Profile2D;
+    height: i32;
+    z_base: i32;
+    boss_count: u32;
+    bosses: [Boss; 8];
+}
+
+machine min_i32(
+    a: i32,
+    b: i32
+) -> i32 {
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine max_i32(
+    a: i32,
+    b: i32
+) -> i32 {
+    transition a > b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine clamp_i32_from_i64(
+    v: i64
+) -> i32 {
+    transition {
+        v > I32_MAX -> 2147483647,
+        v < I32_MIN -> -2147483648,
+        _ -> v as i32
+    }
+}
+
+machine scale_pct(
+    span: i32,
+    pct: i64
+) -> i32 {
+    clamp_i32_from_i64(((span as i64) *| pct) / 100i64)
+}
+
+// 2x signed area of triangle (a, b, c): positive iff CCW, 0 iff collinear.
+public machine orient2d(
+    a: Point2D,
+    b: Point2D,
+    c: Point2D
+) -> i64 {
+    let abx: i64 = (b.x as i64) -| (a.x as i64);
+    let aby: i64 = (b.y as i64) -| (a.y as i64);
+    let acx: i64 = (c.x as i64) -| (a.x as i64);
+    let acy: i64 = (c.y as i64) -| (a.y as i64);
+    (abx *| acy) -| (aby *| acx)
+}
+
+public machine empty_profile(
+) -> Profile2D {
+    Profile2D { .. }
+}
+
+public machine add_point(
+    p: Profile2D,
+    x: i32,
+    y: i32
+) -> Profile2D {
+    mutable next: Profile2D = p;
+    match next.count < MAX_PROFILE_POINTS {
+        true -> {
+            let idx: u64 = next.count as u64;
+            next.points[idx] = Point2D { x: x, y: y };
+            next.count = next.count +| 1u32;
+        },
+        false -> {}
+    };
+    next
+}
+
+public machine rect_profile(
+    x: i32,
+    y: i32,
+    sx: i32,
+    sy: i32
+) -> Profile2D {
+    let ok: bool8 = sx > 0 && sy > 0 && (x as i64) +| (sx as i64) <= I32_MAX && (y as i64) +| (sy as i64) <= I32_MAX;
+    let out: Profile2D = match ok {
+        false -> empty_profile(),
+        true -> {
+            let x1: i32 = x +| sx;
+            let y1: i32 = y +| sy;
+            mutable p: Profile2D = empty_profile();
+            p = add_point(p, x, y);
+            p = add_point(p, x1, y);
+            p = add_point(p, x1, y1);
+            p = add_point(p, x, y1);
+            p
+        }
+    };
+    out
+}
+
+// Rounded rectangle profile in [x, x + sx] x [y, y + sy] with corner radius r.
+// Produces a 16-vertex smooth rounded contour (30-degree corner steps) for r >= 10,
+// an 8-vertex chamfered contour for 1 <= r < 10, and a 4-vertex rectangle for r == 0.
+public machine rounded_rect_profile(
+    x: i32,
+    y: i32,
+    sx: i32,
+    sy: i32,
+    r: i32
+) -> Profile2D {
+    let span_ok: bool8 = sx > 0 && sy > 0 && r >= 0 && (x as i64) +| (sx as i64) <= I32_MAX && (y as i64) +| (sy as i64) <= I32_MAX;
+    let r2: i64 = (r as i64) +| (r as i64);
+    let r_fits: bool8 = r == 0 || (r2 < (sx as i64) && r2 < (sy as i64));
+    let out: Profile2D = match span_ok && r_fits {
+        false -> empty_profile(),
+        true ->
+            match r == 0 {
+                true -> rect_profile(x, y, sx, sy),
+                false -> {
+                    let x0: i32 = x;
+                    let y0: i32 = y;
+                    let x1: i32 = x +| sx;
+                    let y1: i32 = y +| sy;
+                    match r < 10 {
+                        true -> {
+                            mutable p: Profile2D = empty_profile();
+                            p = add_point(p, x0 +| r, y0);
+                            p = add_point(p, x1 -| r, y0);
+                            p = add_point(p, x1, y0 +| r);
+                            p = add_point(p, x1, y1 -| r);
+                            p = add_point(p, x1 -| r, y1);
+                            p = add_point(p, x0 +| r, y1);
+                            p = add_point(p, x0, y1 -| r);
+                            p = add_point(p, x0, y0 +| r);
+                            p
+                        },
+                        false -> {
+                            let s30: i32 = r / 2;
+                            let c30: i32 = (((r as i64) *| 866i64) / 1000i64) as i32;
+                            let cx_r: i32 = x1 -| r;
+                            let cx_l: i32 = x0 +| r;
+                            let cy_b: i32 = y0 +| r;
+                            let cy_t: i32 = y1 -| r;
+                            mutable p: Profile2D = empty_profile();
+                            // Bottom-right corner (-90 -> 0 deg)
+                            p = add_point(p, cx_r, y0);
+                            p = add_point(p, cx_r +| s30, cy_b -| c30);
+                            p = add_point(p, cx_r +| c30, cy_b -| s30);
+                            p = add_point(p, x1, cy_b);
+                            // Top-right corner (0 -> 90 deg)
+                            p = add_point(p, x1, cy_t);
+                            p = add_point(p, cx_r +| c30, cy_t +| s30);
+                            p = add_point(p, cx_r +| s30, cy_t +| c30);
+                            p = add_point(p, cx_r, y1);
+                            // Top-left corner (90 -> 180 deg)
+                            p = add_point(p, cx_l, y1);
+                            p = add_point(p, cx_l -| s30, cy_t +| c30);
+                            p = add_point(p, cx_l -| c30, cy_t +| s30);
+                            p = add_point(p, x0, cy_t);
+                            // Bottom-left corner (180 -> 270 deg)
+                            p = add_point(p, x0, cy_b);
+                            p = add_point(p, cx_l -| c30, cy_b -| s30);
+                            p = add_point(p, cx_l -| s30, cy_b -| c30);
+                            p = add_point(p, cx_l, y0);
+                            p
+                        }
+                    }
+                }
+            }
+    };
+    out
+}
+
+// 12-vertex non-convex ergonomic D-pad cross centered at (cx, cy).
+// `arm_len` is the half-span from center to each arm tip; `arm_width` is the
+// full width of each bar.
+public machine dpad_cross_profile(
+    cx: i32,
+    cy: i32,
+    arm_len: i32,
+    arm_width: i32
+) -> Profile2D {
+    let hw: i32 = arm_width / 2;
+    let dims_ok: bool8 = arm_width >= 2 && hw > 0 && arm_len > hw;
+    let range_ok: bool8 = (cx as i64) -| (arm_len as i64) >= I32_MIN && (cx as i64) +| (arm_len as i64) <= I32_MAX && (cy as i64) -| (arm_len as i64) >= I32_MIN
+        && (cy as i64) +| (arm_len as i64) <= I32_MAX;
+    let out: Profile2D = match dims_ok && range_ok {
+        false -> empty_profile(),
+        true -> {
+            mutable p: Profile2D = empty_profile();
+            p = add_point(p, cx -| hw, cy -| arm_len);
+            p = add_point(p, cx +| hw, cy -| arm_len);
+            p = add_point(p, cx +| hw, cy -| hw);
+            p = add_point(p, cx +| arm_len, cy -| hw);
+            p = add_point(p, cx +| arm_len, cy +| hw);
+            p = add_point(p, cx +| hw, cy +| hw);
+            p = add_point(p, cx +| hw, cy +| arm_len);
+            p = add_point(p, cx -| hw, cy +| arm_len);
+            p = add_point(p, cx -| hw, cy +| hw);
+            p = add_point(p, cx -| arm_len, cy +| hw);
+            p = add_point(p, cx -| arm_len, cy -| hw);
+            p = add_point(p, cx -| hw, cy -| hw);
+            p
+        }
+    };
+    out
+}
+
+// 20-vertex contoured handheld grip silhouette spanning [0, sx] x [0, sy],
+// featuring rounded palm lobes, subtle bottom chin arch, and recessed top
+// cartridge-deck contour.
+public machine gba_ergonomic_profile(
+    sx: i32,
+    sy: i32
+) -> Profile2D {
+    let ok: bool8 = sx >= 2000 && sy >= 2000;
+    let out: Profile2D = match ok {
+        false -> empty_profile(),
+        true -> {
+            mutable p: Profile2D = empty_profile();
+            p = add_point(p, scale_pct(sx, 22i64), 0);
+            p = add_point(p, scale_pct(sx, 38i64), scale_pct(sy, 3i64));
+            p = add_point(p, scale_pct(sx, 62i64), scale_pct(sy, 3i64));
+            p = add_point(p, scale_pct(sx, 78i64), 0);
+            p = add_point(p, scale_pct(sx, 90i64), scale_pct(sy, 4i64));
+            p = add_point(p, scale_pct(sx, 97i64), scale_pct(sy, 16i64));
+            p = add_point(p, sx, scale_pct(sy, 34i64));
+            p = add_point(p, sx, scale_pct(sy, 66i64));
+            p = add_point(p, scale_pct(sx, 97i64), scale_pct(sy, 84i64));
+            p = add_point(p, scale_pct(sx, 90i64), scale_pct(sy, 95i64));
+            p = add_point(p, scale_pct(sx, 78i64), sy);
+            p = add_point(p, scale_pct(sx, 65i64), scale_pct(sy, 98i64));
+            p = add_point(p, scale_pct(sx, 35i64), scale_pct(sy, 98i64));
+            p = add_point(p, scale_pct(sx, 22i64), sy);
+            p = add_point(p, scale_pct(sx, 10i64), scale_pct(sy, 95i64));
+            p = add_point(p, scale_pct(sx, 3i64), scale_pct(sy, 84i64));
+            p = add_point(p, 0, scale_pct(sy, 66i64));
+            p = add_point(p, 0, scale_pct(sy, 34i64));
+            p = add_point(p, scale_pct(sx, 3i64), scale_pct(sy, 16i64));
+            p = add_point(p, scale_pct(sx, 10i64), scale_pct(sy, 4i64));
+            p
+        }
+    };
+    out
+}
+
+// Twice the signed polygon area in um^2 (positive for CCW winding).
+public machine signed_area2(
+    p: @Profile2D
+) -> i64 {
+    let n: u64 = p.count as u64;
+    transition n < 3u64 || n > 32u64 {
+        true -> 0i64,
+        false -> accum(p, n, 0u64, 0i64)
+    }
+
+    machine accum(
+        p: @Profile2D,
+        n: u64,
+        i: u64,
+        acc: i64
+    ) -> i64
+        requires n >= 3u64 && n <= 32u64
+        requires i <= n
+        terminates by n - i
+    {
+        let next_acc: i64 = match i < n {
+            true -> {
+                let j: u64 = match i + 1u64 == n {
+                    true -> 0u64,
+                    false -> i + 1u64
+                };
+                let a: Point2D = p.points[i];
+                let b: Point2D = p.points[j];
+                let cross: i64 = ((a.x as i64) *| (b.y as i64)) -| ((b.x as i64) *| (a.y as i64));
+                acc +| cross
+            },
+            false -> acc
+        };
+        transition i == n {
+            true -> acc,
+            false -> accum(p, n, i + 1u64, next_acc)
+        }
+    }
+}
+
+machine on_segment(
+    a: Point2D,
+    b: Point2D,
+    q: Point2D
+) -> bool8 {
+    let lo_x: i32 = min_i32(a.x, b.x);
+    let hi_x: i32 = max_i32(a.x, b.x);
+    let lo_y: i32 = min_i32(a.y, b.y);
+    let hi_y: i32 = max_i32(a.y, b.y);
+    q.x >= lo_x && q.x <= hi_x && q.y >= lo_y && q.y <= hi_y
+}
+
+machine segments_intersect(
+    a: Point2D,
+    b: Point2D,
+    c: Point2D,
+    d: Point2D
+) -> bool8 {
+    let a_max_x: i32 = max_i32(a.x, b.x);
+    let a_min_x: i32 = min_i32(a.x, b.x);
+    let c_max_x: i32 = max_i32(c.x, d.x);
+    let c_min_x: i32 = min_i32(c.x, d.x);
+    let a_max_y: i32 = max_i32(a.y, b.y);
+    let a_min_y: i32 = min_i32(a.y, b.y);
+    let c_max_y: i32 = max_i32(c.y, d.y);
+    let c_min_y: i32 = min_i32(c.y, d.y);
+    let box_hit: bool8 = a_min_x <= c_max_x && c_min_x <= a_max_x && a_min_y <= c_max_y && c_min_y <= a_max_y;
+    let hit: bool8 = match box_hit {
+        false -> false,
+        true -> {
+            let o1: i64 = orient2d(a, b, c);
+            let o2: i64 = orient2d(a, b, d);
+            let o3: i64 = orient2d(c, d, a);
+            let o4: i64 = orient2d(c, d, b);
+            let proper: bool8 = ((o1 > 0i64 && o2 < 0i64) || (o1 < 0i64 && o2 > 0i64)) && ((o3 > 0i64 && o4 < 0i64) || (o3 < 0i64 && o4 > 0i64));
+            let touch: bool8 = (o1 == 0i64 && on_segment(a, b, c)) || (o2 == 0i64 && on_segment(a, b, d)) || (o3 == 0i64 && on_segment(c, d, a))
+                || (o4 == 0i64 && on_segment(c, d, b));
+            proper || touch
+        }
+    };
+    hit
+}
+
+// Validate that `p` is a strictly simple, CCW polygon with 3..=32 vertices,
+// no duplicate/degenerate consecutive points, no collinear consecutive turns,
+// and no self-intersections between non-adjacent edges.
+public machine valid_profile(
+    p: @Profile2D
+) -> bool8 {
+    let n: u64 = p.count as u64;
+    let basic: bool8 = n >= 3u64 && n <= 32u64 && signed_area2(p) > 0i64;
+    let ok: bool8 = match basic {
+        false -> false,
+        true -> check_verts(p, n, 0u64) && check_edges(p, n, 0u64)
+    };
+    ok
+
+    machine check_verts(
+        p: @Profile2D,
+        n: u64,
+        i: u64
+    ) -> bool8
+        requires n >= 3u64 && n <= 32u64
+        requires i <= n
+        terminates by n - i
+    {
+        let ok: bool8 = match i < n {
+            true -> {
+                let prev: u64 = match i == 0u64 {
+                    true -> n - 1u64,
+                    false -> i - 1u64
+                };
+                let next: u64 = match i + 1u64 == n {
+                    true -> 0u64,
+                    false -> i + 1u64
+                };
+                let a: Point2D = p.points[prev];
+                let b: Point2D = p.points[i];
+                let c: Point2D = p.points[next];
+                let distinct: bool8 = (a.x != b.x || a.y != b.y) && (b.x != c.x || b.y != c.y);
+                let non_collinear: bool8 = orient2d(a, b, c) != 0i64;
+                distinct && non_collinear
+            },
+            false -> true
+        };
+        transition {
+            i == n -> true,
+            !ok -> false,
+            _ -> check_verts(p, n, i + 1u64)
+        }
+    }
+
+    machine check_edges(
+        p: @Profile2D,
+        n: u64,
+        i: u64
+    ) -> bool8
+        requires n >= 3u64 && n <= 32u64
+        requires i <= n
+        terminates by n - i
+    {
+        let ok: bool8 = match i < n {
+            true -> check_edge_against(p, n, i, i + 2u64),
+            false -> true
+        };
+        transition {
+            i == n -> true,
+            !ok -> false,
+            _ -> check_edges(p, n, i + 1u64)
+        }
+    }
+
+    machine check_edge_against(
+        p: @Profile2D,
+        n: u64,
+        i: u64,
+        j: u64
+    ) -> bool8
+        requires n >= 3u64 && n <= 32u64
+        requires i < n
+        requires j <= n + 2u64
+        terminates by n + 2u64 - j
+    {
+        let active: bool8 = j < n && !(i == 0u64 && j + 1u64 == n);
+        let ok: bool8 = match active {
+            true -> {
+                let i_next: u64 = match i + 1u64 == n {
+                    true -> 0u64,
+                    false -> i + 1u64
+                };
+                let j_next: u64 = match j + 1u64 == n {
+                    true -> 0u64,
+                    false -> j + 1u64
+                };
+                !segments_intersect(p.points[i], p.points[i_next], p.points[j], p.points[j_next])
+            },
+            false -> true
+        };
+        transition {
+            j >= n -> true,
+            !ok -> false,
+            _ -> check_edge_against(p, n, i, j + 1u64)
+        }
+    }
+}
+
+public machine profile_bounds(
+    p: @Profile2D
+) -> |solid|::Bounds {
+    let n: u64 = p.count as u64;
+    let p0: Point2D = p.points[0];
+    transition n == 0u64 || n > 32u64 {
+        true -> |solid|::Bounds { .. },
+        false -> scan(p, n, 1u64, p0.x, p0.y, p0.x, p0.y)
+    }
+
+    machine scan(
+        p: @Profile2D,
+        n: u64,
+        i: u64,
+        min_x: i32,
+        min_y: i32,
+        max_x: i32,
+        max_y: i32
+    ) -> |solid|::Bounds
+        requires n >= 1u64 && n <= 32u64
+        requires i <= n
+        terminates by n - i
+    {
+        let nx0: i32 = match i < n {
+            true -> min_i32(min_x, p.points[i].x),
+            false -> min_x
+        };
+        let ny0: i32 = match i < n {
+            true -> min_i32(min_y, p.points[i].y),
+            false -> min_y
+        };
+        let nx1: i32 = match i < n {
+            true -> max_i32(max_x, p.points[i].x),
+            false -> max_x
+        };
+        let ny1: i32 = match i < n {
+            true -> max_i32(max_y, p.points[i].y),
+            false -> max_y
+        };
+        transition i == n {
+            true -> |solid|::Bounds {
+                    min_x: min_x,
+                    min_y: min_y,
+                    min_z: 0,
+                    max_x: max_x,
+                    max_y: max_y,
+                    max_z: 0
+                },
+            false -> scan(p, n, i + 1u64, nx0, ny0, nx1, ny1)
+        }
+    }
+}
+
+public machine valid_boss(
+    b: Boss
+) -> bool8 {
+    let dims: bool8 = b.outer_r > 0 && b.hole_r >= 0 && b.hole_r < b.outer_r && b.height > 0;
+    let r: i64 = b.outer_r as i64;
+    let cx: i64 = b.cx as i64;
+    let cy: i64 = b.cy as i64;
+    let range: bool8 = cx -| r >= I32_MIN && cx +| r <= I32_MAX && cy -| r >= I32_MIN && cy +| r <= I32_MAX;
+    dims && range
+}
+
+public machine add_boss(
+    ext: Extrusion,
+    boss: Boss
+) -> Extrusion {
+    mutable next: Extrusion = ext;
+    match next.boss_count < MAX_BOSSES {
+        true -> {
+            let idx: u64 = next.boss_count as u64;
+            next.bosses[idx] = boss;
+            next.boss_count = next.boss_count +| 1u32;
+        },
+        false -> {}
+    };
+    next
+}
+
+public machine valid_extrusion(
+    ext: @Extrusion
+) -> bool8 {
+    let z_top: i64 = (ext.z_base as i64) +| (ext.height as i64);
+    let base_ok: bool8 = valid_profile(@ext.profile) && ext.height > 0 && z_top <= I32_MAX && ext.boss_count <= MAX_BOSSES;
+    transition !base_ok {
+        true -> false,
+        false -> check_bosses(ext, ext.boss_count as u64, z_top, 0u64)
+    }
+
+    machine check_bosses(
+        ext: @Extrusion,
+        count: u64,
+        z_top: i64,
+        i: u64
+    ) -> bool8
+        requires count <= 8u64
+        requires i <= count
+        terminates by count - i
+    {
+        let ok: bool8 = match i < count {
+            true -> {
+                let b: Boss = ext.bosses[i];
+                valid_boss(b) && z_top +| (b.height as i64) <= I32_MAX
+            },
+            false -> true
+        };
+        transition {
+            i == count -> true,
+            !ok -> false,
+            _ -> check_bosses(ext, count, z_top, i + 1u64)
+        }
+    }
+}
+
+public machine extrusion_bounds(
+    ext: @Extrusion
+) -> |solid|::Bounds {
+    let ok: bool8 = valid_extrusion(ext);
+    let pb: |solid|::Bounds = profile_bounds(@ext.profile);
+    let z0: i32 = ext.z_base;
+    let z1: i32 = ext.z_base +| ext.height;
+    let init: |solid|::Bounds = |solid|::Bounds {
+        min_x: pb.min_x,
+        min_y: pb.min_y,
+        min_z: z0,
+        max_x: pb.max_x,
+        max_y: pb.max_y,
+        max_z: z1
+    };
+    transition !ok || ext.boss_count > MAX_BOSSES {
+        true -> |solid|::Bounds { .. },
+        false -> expand_bosses(ext, ext.boss_count as u64, z1, 0u64, init)
+    }
+
+    machine expand_bosses(
+        ext: @Extrusion,
+        count: u64,
+        z_top: i32,
+        i: u64,
+        cur: |solid|::Bounds
+    ) -> |solid|::Bounds
+        requires count <= 8u64
+        requires i <= count
+        terminates by count - i
+    {
+        let next_b: |solid|::Bounds = match i < count {
+            true -> {
+                let b: Boss = ext.bosses[i];
+                |solid|::Bounds {
+                    min_x: min_i32(cur.min_x, b.cx -| b.outer_r),
+                    min_y: min_i32(cur.min_y, b.cy -| b.outer_r),
+                    min_z: cur.min_z,
+                    max_x: max_i32(cur.max_x, b.cx +| b.outer_r),
+                    max_y: max_i32(cur.max_y, b.cy +| b.outer_r),
+                    max_z: max_i32(cur.max_z, z_top +| b.height)
+                }
+            },
+            false -> cur
+        };
+        transition i == count {
+            true -> cur,
+            false -> expand_bosses(ext, count, z_top, i + 1u64, next_b)
+        }
+    }
+}
+
+// Pure-Omega ear-clipping triangulator for any valid simple CCW polygon
+// with 3..=32 vertices. Writes (n - 2) CCW triangles (3 vertex indices each)
+// into `out_tris` and returns the triangle count (0 if invalid).
+public machine triangulate_profile(
+    p: @Profile2D,
+    out_tris: @mutable [u32; 96]
+) -> u32 {
+    let ok: bool8 = valid_profile(p);
+    let n: u64 = p.count as u64;
+    let tris: u32 = match ok && n >= 3u64 && n <= 32u64 {
+        false -> 0u32,
+        true -> {
+            mutable idx: [u32; 32];
+            init_indices(@mutable idx, n, 0u64);
+            clip_loop(p, @mutable idx, n, out_tris, 0u64)
+        }
+    };
+    tris
+
+    machine init_indices(
+        idx: @mutable [u32; 32],
+        n: u64,
+        i: u64
+    )
+        requires n <= 32u64
+        requires i <= n
+        terminates by n - i
+    {
+        match i < n {
+            true -> {
+                idx[i] = i as u32;
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> init_indices(idx, n, i + 1u64)
+        }
+    }
+
+    machine point_in_ccw_tri(
+        a: Point2D,
+        b: Point2D,
+        c: Point2D,
+        q: Point2D
+    ) -> bool8 {
+        orient2d(a, b, q) >= 0i64 && orient2d(b, c, q) >= 0i64 && orient2d(c, a, q) >= 0i64
+    }
+
+    machine any_point_inside(
+        p: @Profile2D,
+        idx: @[u32; 32],
+        rem: u64,
+        prev_pos: u64,
+        curr_pos: u64,
+        next_pos: u64,
+        a: Point2D,
+        b: Point2D,
+        c: Point2D,
+        m: u64
+    ) -> bool8
+        requires rem <= 32u64
+        requires m <= rem
+        terminates by rem - m
+    {
+        let hit: bool8 = match m < rem {
+            true ->
+                match m == prev_pos || m == curr_pos || m == next_pos {
+                    true -> false,
+                    false -> {
+                        let vi: u64 = idx[m] as u64;
+                        match vi < 32u64 {
+                            true -> point_in_ccw_tri(a, b, c, p.points[vi]),
+                            false -> false
+                        }
+                    }
+                },
+            false -> false
+        };
+        transition {
+            hit -> true,
+            m == rem -> false,
+            _ -> any_point_inside(p, idx, rem, prev_pos, curr_pos, next_pos, a, b, c, m + 1u64)
+        }
+    }
+
+    machine find_ear(
+        p: @Profile2D,
+        idx: @[u32; 32],
+        rem: u64,
+        k: u64
+    ) -> u64
+        requires rem >= 3u64 && rem <= 32u64
+        requires k <= rem
+        ensures result <= rem
+        terminates by rem - k
+    {
+        let is_ear: bool8 = match k < rem {
+            true -> {
+                let prev_pos: u64 = match k == 0u64 {
+                    true -> rem - 1u64,
+                    false -> k - 1u64
+                };
+                let next_pos: u64 = match k + 1u64 == rem {
+                    true -> 0u64,
+                    false -> k + 1u64
+                };
+                let ia: u64 = idx[prev_pos] as u64;
+                let ib: u64 = idx[k] as u64;
+                let ic: u64 = idx[next_pos] as u64;
+                match ia < 32u64 && ib < 32u64 && ic < 32u64 {
+                    true -> {
+                        let a: Point2D = p.points[ia];
+                        let b: Point2D = p.points[ib];
+                        let c: Point2D = p.points[ic];
+                        orient2d(a, b, c) > 0i64 && !any_point_inside(p, idx, rem, prev_pos, k, next_pos, a, b, c, 0u64)
+                    },
+                    false -> false
+                }
+            },
+            false -> false
+        };
+        transition {
+            is_ear -> k,
+            k == rem -> rem,
+            _ -> find_ear(p, idx, rem, k + 1u64)
+        }
+    }
+
+    machine remove_at(
+        idx: @mutable [u32; 32],
+        rem: u64,
+        pos: u64
+    )
+        requires rem >= 1u64 && rem <= 32u64
+        requires pos < rem
+        terminates by rem - pos
+    {
+        match pos + 1u64 < rem {
+            true -> {
+                idx[pos] = idx[pos + 1u64];
+            },
+            false -> {}
+        };
+        transition pos + 1u64 >= rem {
+            true -> {},
+            false -> remove_at(idx, rem, pos + 1u64)
+        }
+    }
+
+    machine clip_loop(
+        p: @Profile2D,
+        idx: @mutable [u32; 32],
+        rem: u64,
+        out_tris: @mutable [u32; 96],
+        emitted: u64
+    ) -> u32
+        requires rem >= 3u64 && rem <= 32u64
+        requires emitted <= 30u64
+        terminates by rem
+    {
+        let done_final: bool8 = rem == 3u64;
+        let result_final: u32 = match done_final {
+            true -> {
+                let ia: u32 = idx[0];
+                let ib: u32 = idx[1];
+                let ic: u32 = idx[2];
+                let base: u64 = emitted * 3u64;
+                out_tris[base] = ia;
+                out_tris[base + 1u64] = ib;
+                out_tris[base + 2u64] = ic;
+                (emitted + 1u64) as u32
+            },
+            false -> 0u32
+        };
+        let ear: u64 = match done_final {
+            true -> rem,
+            false -> find_ear(p, idx, rem, 0u64)
+        };
+        let clipped: bool8 = !done_final && ear < rem && emitted < 30u64;
+        match clipped {
+            true -> {
+                let prev_pos: u64 = match ear == 0u64 {
+                    true -> rem - 1u64,
+                    false -> ear - 1u64
+                };
+                let next_pos: u64 = match ear + 1u64 == rem {
+                    true -> 0u64,
+                    false -> ear + 1u64
+                };
+                let base: u64 = emitted * 3u64;
+                out_tris[base] = idx[prev_pos];
+                out_tris[base + 1u64] = idx[ear];
+                out_tris[base + 2u64] = idx[next_pos];
+                remove_at(idx, rem, ear);
+            },
+            false -> {}
+        };
+        transition {
+            done_final -> result_final,
+            !clipped -> 0u32,
+            _ -> clip_loop(p, idx, rem - 1u64, out_tris, emitted + 1u64)
+        }
+    }
+}

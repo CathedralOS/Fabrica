@@ -1,0 +1,1144 @@
+// Surface-Conformal Molded-Plastic Feature & Recessed Cavity Emitters (`mold/molded_relief.omg`).
+//
+// Builds genuine 3D carved injection-molded features in `LoftVertex` centimetres (`1 cm = 10 mm`)
+// relative to an oriented local `ReliefFrame` (`u`, `v` tangent axes; `n = u x v` outward normal):
+//   - Terraced deck step bands with split crease normals (`emit_terraced_step_band`)
+//   - Beveled circular sunken dishes / wells with optional center aperture (`emit_recessed_circular_well`)
+//   - Two-stage recessed circular analog stick collar + deep 8-sided octagonal gate (`emit_octagonal_stick_gate`)
+//   - Carved 3D annular ring grooves with optional center island (`emit_annular_ring_groove`)
+//   - Sunken stadium finger-scoop wells with multi-ring concave fillets (`emit_stadium_scoop_well`)
+//   - Sunken linear connecting troughs (`emit_connecting_trough_groove`)
+//   - Concentric-ring cupped thumbstick caps (`emit_concentric_stick_cap`)
+//   - Molded 3D beveled directional triangle relief (`emit_molded_triangle_relief`)
+//   - Recessed rounded-rectangle pockets for underside bays, hatches & labels (`emit_recessed_rect_pocket`)
+//
+// Pure Omega (`reaches none`), zero heap allocation, `wasm32_freestanding`-compatible.
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use loft/loft_core.omg as core;
+
+const MM_TO_CM: f64 = 0.1;
+
+// Orthonormal local frame on a shell deck in millimetres (`n = u x v` points outward from shell).
+public data ReliefFrame [copy] {
+    ox_mm: f64;
+    oy_mm: f64;
+    oz_mm: f64;
+    ux: f64;
+    uy: f64;
+    uz: f64;
+    vx: f64;
+    vy: f64;
+    vz: f64;
+    nx: f64;
+    ny: f64;
+    nz: f64;
+}
+
+// Horizontal upward-facing frame (`+u = +X`, `+v = -Z`, `+n = +Y`).
+public machine frame_top_xz(
+    ox_mm: f64,
+    oy_mm: f64,
+    oz_mm: f64
+) -> ReliefFrame
+    reaches none
+{
+    ReliefFrame {
+        ox_mm: ox_mm,
+        oy_mm: oy_mm,
+        oz_mm: oz_mm,
+        ux: 1.0,
+        uy: 0.0,
+        uz: 0.0,
+        vx: 0.0,
+        vy: 0.0,
+        vz: -1.0,
+        nx: 0.0,
+        ny: 1.0,
+        nz: 0.0
+    }
+}
+
+// Horizontal downward-facing underside frame (`+u = +X`, `+v = +Z`, `+n = -Y`).
+public machine frame_bottom_xz(
+    ox_mm: f64,
+    oy_mm: f64,
+    oz_mm: f64
+) -> ReliefFrame
+    reaches none
+{
+    ReliefFrame {
+        ox_mm: ox_mm,
+        oy_mm: oy_mm,
+        oz_mm: oz_mm,
+        ux: 1.0,
+        uy: 0.0,
+        uz: 0.0,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 1.0,
+        nx: 0.0,
+        ny: -1.0,
+        nz: 0.0
+    }
+}
+
+// Custom right-handed frame from origin (mm), tangent u, and outward normal n.
+public machine frame_from_un(
+    ox_mm: f64,
+    oy_mm: f64,
+    oz_mm: f64,
+    u_raw: |core|::Vec3F,
+    n_raw: |core|::Vec3F
+) -> ReliefFrame
+    reaches none
+{
+    let n: |core|::Vec3F = |core|::v3_norm(n_raw);
+    let u_dot_n: f64 = |core|::v3_dot(u_raw, n);
+    let u: |core|::Vec3F = |core|::v3_norm(|core|::v3(u_raw.x - n.x * u_dot_n, u_raw.y - n.y * u_dot_n, u_raw.z - n.z * u_dot_n));
+    let v: |core|::Vec3F = |core|::v3_norm(|core|::v3_cross(n, u));
+    ReliefFrame {
+        ox_mm: ox_mm,
+        oy_mm: oy_mm,
+        oz_mm: oz_mm,
+        ux: u.x,
+        uy: u.y,
+        uz: u.z,
+        vx: v.x,
+        vy: v.y,
+        vz: v.z,
+        nx: n.x,
+        ny: n.y,
+        nz: n.z
+    }
+}
+
+machine pt_cm(
+    f: ReliefFrame,
+    u_mm: f64,
+    v_mm: f64,
+    w_mm: f64
+) -> |core|::Vec3F
+    reaches none
+{
+    |core|::v3(
+        (f.ox_mm + f.ux * u_mm + f.vx * v_mm + f.nx * w_mm) * MM_TO_CM,
+        (f.oy_mm + f.uy * u_mm + f.vy * v_mm + f.ny * w_mm) * MM_TO_CM,
+        (f.oz_mm + f.uz * u_mm + f.vz * v_mm + f.nz * w_mm) * MM_TO_CM
+    )
+}
+
+machine dir_world(
+    f: ReliefFrame,
+    du: f64,
+    dv: f64,
+    dw: f64
+) -> |core|::Vec3F
+    reaches none
+{
+    |core|::v3_norm(|core|::v3(f.ux * du + f.vx * dv + f.nx * dw, f.uy * du + f.vy * dv + f.ny * dw, f.uz * du + f.vz * dv + f.nz * dw))
+}
+
+// Emit one revolved ring strip (`segs` segments around Z/normal) from `(r0, w0)` -> `(r1, w1)`.
+// Outward normal is derived from `(w1 - w0, -(r1 - r0))` rotated around the circle so smooth
+// curved bowls get exact analytical normals and flat walls get crisp split crease normals.
+machine emit_rev_band(
+    verts: @mutable [|core|::LoftVertex],
+    indices: @mutable [u32],
+    cur: @mutable |core|::MeshCursor,
+    f: ReliefFrame,
+    r0: f64,
+    w0: f64,
+    r1: f64,
+    w1: f64,
+    n_r0: f64,
+    n_w0: f64,
+    n_r1: f64,
+    n_w1: f64,
+    segs: u32
+)
+    reaches none
+{
+    let n_seg: u32 = match segs < 8u32 {
+        true -> 8u32,
+        false -> segs
+    };
+    let n_f: f64 = |floats|::F64::from_u32(n_seg);
+    let base0: u32 = cur.vcount;
+    push_ring(verts, cur, f, r0, w0, n_r0, n_w0, 0u32, n_seg, n_f, 0.0);
+    let base1: u32 = cur.vcount;
+    push_ring(verts, cur, f, r1, w1, n_r1, n_w1, 0u32, n_seg, n_f, 1.0);
+    stitch(indices, cur, base0, base1, 0u32, n_seg);
+
+    machine push_ring(
+        verts: @mutable [|core|::LoftVertex],
+        cur: @mutable |core|::MeshCursor,
+        f: ReliefFrame,
+        r: f64,
+        w: f64,
+        nr: f64,
+        nw: f64,
+        i: u32,
+        n: u32,
+        n_f: f64,
+        vv: f64
+    )
+        requires i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n {
+            true -> {
+                let ang: f64 = |core|::TAU * |floats|::F64::from_u32(i) / n_f;
+                let ca: f64 = |math|::cos(ang);
+                let sa: f64 = |math|::sin(ang);
+                let p: |core|::Vec3F = pt_cm(f, r * ca, r * sa, w);
+                let nm: |core|::Vec3F = dir_world(f, nr * ca, nr * sa, nw);
+                _ = |core|::push_loft_vertex(verts, cur, p.x, p.y, p.z, nm.x, nm.y, nm.z, |floats|::F64::from_u32(i) / n_f, vv);
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> push_ring(verts, cur, f, r, w, nr, nw, i + 1u32, n, n_f, vv)
+        }
+    }
+
+    machine stitch(
+        indices: @mutable [u32],
+        cur: @mutable |core|::MeshCursor,
+        b0: u32,
+        b1: u32,
+        i: u32,
+        n: u32
+    )
+        requires i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n {
+            true -> {
+                let nxt: u32 = match i + 1u32 == n {
+                    true -> 0u32,
+                    false -> i + 1u32
+                };
+                // r0 is outer, r1 is inner (walking inward -> CCW from +n is a0 -> a1 -> b1, a0 -> b1 -> b0)
+                let a0: u32 = b0 +| i;
+                let a1: u32 = b0 +| nxt;
+                let c0: u32 = b1 +| i;
+                let c1: u32 = b1 +| nxt;
+                _ = |core|::push_loft_tri(indices, cur, a0, a1, c1);
+                _ = |core|::push_loft_tri(indices, cur, a0, c1, c0);
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> stitch(indices, cur, b0, b1, i + 1u32, n)
+        }
+    }
+}
+
+// Flat circular cap at height `w_mm` facing `+n` (when `face_up`) or `-n`.
+machine emit_cap_disc(
+    verts: @mutable [|core|::LoftVertex],
+    indices: @mutable [u32],
+    cur: @mutable |core|::MeshCursor,
+    f: ReliefFrame,
+    r_mm: f64,
+    w_mm: f64,
+    segs: u32
+)
+    reaches none
+{
+    let n_seg: u32 = match segs < 8u32 {
+        true -> 8u32,
+        false -> segs
+    };
+    let n_f: f64 = |floats|::F64::from_u32(n_seg);
+    let cp: |core|::Vec3F = pt_cm(f, 0.0, 0.0, w_mm);
+    let cn: |core|::Vec3F = dir_world(f, 0.0, 0.0, 1.0);
+    let ci: u32 = |core|::push_loft_vertex(verts, cur, cp.x, cp.y, cp.z, cn.x, cn.y, cn.z, 0.5, 0.5);
+    let base: u32 = cur.vcount;
+    push_ring(verts, cur, f, r_mm, w_mm, cn, 0u32, n_seg, n_f);
+    fan(indices, cur, ci, base, 0u32, n_seg);
+
+    machine push_ring(
+        verts: @mutable [|core|::LoftVertex],
+        cur: @mutable |core|::MeshCursor,
+        f: ReliefFrame,
+        r: f64,
+        w: f64,
+        cn: |core|::Vec3F,
+        i: u32,
+        n: u32,
+        n_f: f64
+    )
+        requires i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n {
+            true -> {
+                let ang: f64 = |core|::TAU * |floats|::F64::from_u32(i) / n_f;
+                let p: |core|::Vec3F = pt_cm(f, r * |math|::cos(ang), r * |math|::sin(ang), w);
+                _ = |core|::push_loft_vertex(verts, cur, p.x, p.y, p.z, cn.x, cn.y, cn.z, 0.5, 0.5);
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> push_ring(verts, cur, f, r, w, cn, i + 1u32, n, n_f)
+        }
+    }
+
+    machine fan(
+        indices: @mutable [u32],
+        cur: @mutable |core|::MeshCursor,
+        ci: u32,
+        base: u32,
+        i: u32,
+        n: u32
+    )
+        requires i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n {
+            true -> {
+                let nxt: u32 = match i + 1u32 == n {
+                    true -> 0u32,
+                    false -> i + 1u32
+                };
+                _ = |core|::push_loft_tri(indices, cur, ci, base +| i, base +| nxt);
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> fan(indices, cur, ci, base, i + 1u32, n)
+        }
+    }
+}
+
+// 1. Beveled recessed circular well/dish (`w = 0` at deck -> drops `-depth_mm` at floor).
+//    Set `r_hole_mm > 0.0` to leave an open center aperture; `0.0` caps the floor solid.
+public machine emit_recessed_circular_well(
+    verts: @mutable [|core|::LoftVertex],
+    indices: @mutable [u32],
+    cur: @mutable |core|::MeshCursor,
+    f: ReliefFrame,
+    r_outer_mm: f64,
+    r_lip_mm: f64,
+    r_floor_mm: f64,
+    r_hole_mm: f64,
+    lip_drop_mm: f64,
+    depth_mm: f64,
+    segs: u32
+) -> bool8
+    reaches none
+{
+    let n_seg: u32 = match segs < 32u32 {
+        true -> 48u32,
+        false -> segs
+    };
+    // Beveled lip from (r_outer, 0) -> (r_lip, -lip_drop)
+    let dr_l: f64 = r_outer_mm - r_lip_mm;
+    let l_len: f64 = |math|::sqrt_f64(dr_l * dr_l + lip_drop_mm * lip_drop_mm);
+    let nl_r: f64 = match l_len > 1.0e-6 {
+        true -> -lip_drop_mm / l_len,
+        false -> 0.0
+    };
+    let nl_w: f64 = match l_len > 1.0e-6 {
+        true -> dr_l / l_len,
+        false -> 1.0
+    };
+    emit_rev_band(verts, indices, cur, f, r_outer_mm, 0.0, r_lip_mm, -lip_drop_mm, nl_r, nl_w, nl_r, nl_w, n_seg);
+
+    // Sunken wall from (r_lip, -lip_drop) -> (r_floor, -depth)
+    let dr_w: f64 = r_lip_mm - r_floor_mm;
+    let dw_w: f64 = depth_mm - lip_drop_mm;
+    let w_len: f64 = |math|::sqrt_f64(dr_w * dr_w + dw_w * dw_w);
+    let nw_r: f64 = match w_len > 1.0e-6 {
+        true -> -dw_w / w_len,
+        false -> -1.0
+    };
+    let nw_w: f64 = match w_len > 1.0e-6 {
+        true -> dr_w / w_len,
+        false -> 0.0
+    };
+    emit_rev_band(verts, indices, cur, f, r_lip_mm, -lip_drop_mm, r_floor_mm, -depth_mm, nw_r, nw_w, nw_r, nw_w, n_seg);
+
+    // Floor: either annular ring around `r_hole_mm` or solid cap disc
+    match r_hole_mm > 0.05 && r_hole_mm < r_floor_mm - 0.05 {
+        true -> emit_rev_band(verts, indices, cur, f, r_floor_mm, -depth_mm, r_hole_mm, -depth_mm, 0.0, 1.0, 0.0, 1.0, n_seg),
+        false -> emit_cap_disc(verts, indices, cur, f, r_floor_mm, -depth_mm, n_seg)
+    };
+    !cur.overflow
+}
+
+// 2. Two-stage recessed circular analog stick collar + deep 8-sided octagonal gate cavity.
+//    48-segment circular rim (6 segments per octagon side) stitched watertight onto 8 razor-sharp
+//    split-normal flat octagonal walls plunging `gate_depth_mm` straight down into the housing.
+public machine emit_octagonal_stick_gate(
+    verts: @mutable [|core|::LoftVertex],
+    indices: @mutable [u32],
+    cur: @mutable |core|::MeshCursor,
+    f: ReliefFrame,
+    r_outer_mm: f64,
+    r_oct_inradius_mm: f64,
+    oct_rot_rad: f64,
+    collar_drop_mm: f64,
+    gate_depth_mm: f64,
+    emit_floor: bool8
+) -> bool8
+    reaches none
+{
+    let total_drop: f64 = collar_drop_mm + gate_depth_mm;
+    // Octagon circumradius R_c = r_in / cos(PI/8)
+    let r_oct_c: f64 = r_oct_inradius_mm / |math|::cos(0.39269908169872414);
+    // 8 sides, 6 radial strips per side -> 48 outer circular segments stitched directly to octagon edges!
+    emit_oct_sides(verts, indices, cur, f, r_outer_mm, r_oct_c, oct_rot_rad, collar_drop_mm, total_drop, emit_floor, 0u32);
+    !cur.overflow
+
+    machine oct_corner(
+        r_c: f64,
+        rot: f64,
+        k: u32
+    ) -> |core|::Vec3F
+        reaches none
+    {
+        let a: f64 = rot + |core|::TAU * |floats|::F64::from_u32(k) / 8.0;
+        |core|::v3(r_c * |math|::cos(a), r_c * |math|::sin(a), 0.0)
+    }
+
+    machine emit_oct_sides(
+        verts: @mutable [|core|::LoftVertex],
+        indices: @mutable [u32],
+        cur: @mutable |core|::MeshCursor,
+        f: ReliefFrame,
+        r_out: f64,
+        r_c: f64,
+        rot: f64,
+        c_drop: f64,
+        t_drop: f64,
+        do_floor: bool8,
+        side: u32
+    )
+        requires side <= 8u32
+        terminates by 8u32 - side
+        reaches none
+    {
+        match side < 8u32 {
+            true -> {
+                let nxt: u32 = match side + 1u32 == 8u32 {
+                    true -> 0u32,
+                    false -> side + 1u32
+                };
+                let c0: |core|::Vec3F = oct_corner(r_c, rot, side);
+                let c1: |core|::Vec3F = oct_corner(r_c, rot, nxt);
+                let a0: f64 = rot + |core|::TAU * |floats|::F64::from_u32(side) / 8.0;
+                let a1: f64 = rot + |core|::TAU * |floats|::F64::from_u32(side + 1u32) / 8.0;
+
+                // Concave sloped circular-to-octagonal surround collar (6 radial quads per side, 4 rings for curved dish!)
+                emit_collar_sector(verts, indices, cur, f, r_out, c0, c1, a0, a1, c_drop, 0u32);
+
+                // Razor-sharp flat octagonal vertical wall plunging from -c_drop to -t_drop!
+                let p_t0: |core|::Vec3F = pt_cm(f, c0.x, c0.y, -c_drop);
+                let p_t1: |core|::Vec3F = pt_cm(f, c1.x, c1.y, -c_drop);
+                let p_b1: |core|::Vec3F = pt_cm(f, c1.x, c1.y, -t_drop);
+                let p_b0: |core|::Vec3F = pt_cm(f, c0.x, c0.y, -t_drop);
+                // Inward normal pointing toward center of octagon
+                let mid_ang: f64 = 0.5 * (a0 + a1);
+                let wn: |core|::Vec3F = dir_world(f, 0.0 - |math|::cos(mid_ang), 0.0 - |math|::sin(mid_ang), 0.0);
+                // Winding: p_t0 -> p_t1 -> p_b1 -> p_b0 faces inward toward center!
+                |core|::push_flat_quad(verts, indices, cur, p_t0, p_t1, p_b1, p_b0, wn);
+
+                match do_floor {
+                    true -> {
+                        let p_ctr: |core|::Vec3F = pt_cm(f, 0.0, 0.0, -t_drop);
+                        let fnm: |core|::Vec3F = dir_world(f, 0.0, 0.0, 1.0);
+                        |core|::push_flat_tri(verts, indices, cur, p_ctr, p_b0, p_b1, fnm);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition side == 8u32 {
+            true -> {},
+            false -> emit_oct_sides(verts, indices, cur, f, r_out, r_c, rot, c_drop, t_drop, do_floor, side + 1u32)
+        }
+    }
+
+    machine emit_collar_sector(
+        verts: @mutable [|core|::LoftVertex],
+        indices: @mutable [u32],
+        cur: @mutable |core|::MeshCursor,
+        f: ReliefFrame,
+        r_out: f64,
+        c0: |core|::Vec3F,
+        c1: |core|::Vec3F,
+        a0: f64,
+        a1: f64,
+        c_drop: f64,
+        sub: u32
+    )
+        requires sub <= 6u32
+        terminates by 6u32 - sub
+        reaches none
+    {
+        match sub < 6u32 {
+            true -> {
+                let t0: f64 = |floats|::F64::from_u32(sub) / 6.0;
+                let t1: f64 = |floats|::F64::from_u32(sub + 1u32) / 6.0;
+                let ang0: f64 = a0 + (a1 - a0) * t0;
+                let ang1: f64 = a0 + (a1 - a0) * t1;
+                let ou0: f64 = r_out * |math|::cos(ang0);
+                let ov0: f64 = r_out * |math|::sin(ang0);
+                let ou1: f64 = r_out * |math|::cos(ang1);
+                let ov1: f64 = r_out * |math|::sin(ang1);
+                let iu0: f64 = c0.x + (c1.x - c0.x) * t0;
+                let iv0: f64 = c0.y + (c1.y - c0.y) * t0;
+                let iu1: f64 = c0.x + (c1.x - c0.x) * t1;
+                let iv1: f64 = c0.y + (c1.y - c0.y) * t1;
+
+                // 3-ring smooth concave bowl curve from outer rim (w=0) down to octagon lip (w=-c_drop)
+                emit_bowl_rings(verts, indices, cur, f, ou0, ov0, ou1, ov1, iu0, iv0, iu1, iv1, c_drop, 0u32);
+            },
+            false -> {}
+        };
+        transition sub == 6u32 {
+            true -> {},
+            false -> emit_collar_sector(verts, indices, cur, f, r_out, c0, c1, a0, a1, c_drop, sub + 1u32)
+        }
+    }
+
+    machine emit_bowl_rings(
+        verts: @mutable [|core|::LoftVertex],
+        indices: @mutable [u32],
+        cur: @mutable |core|::MeshCursor,
+        f: ReliefFrame,
+        ou0: f64,
+        ov0: f64,
+        ou1: f64,
+        ov1: f64,
+        iu0: f64,
+        iv0: f64,
+        iu1: f64,
+        iv1: f64,
+        c_drop: f64,
+        ring: u32
+    )
+        requires ring <= 3u32
+        terminates by 3u32 - ring
+        reaches none
+    {
+        match ring < 3u32 {
+            true -> {
+                let s0: f64 = |floats|::F64::from_u32(ring) / 3.0;
+                let s1: f64 = |floats|::F64::from_u32(ring + 1u32) / 3.0;
+                // Smooth bowl profile: gentle dip at outer edge, steeper into octagon lip
+                let w0: f64 = -c_drop * (0.35 * s0 + 0.65 * s0 * s0);
+                let w1: f64 = -c_drop * (0.35 * s1 + 0.65 * s1 * s1);
+                let p00: |core|::Vec3F = pt_cm(f, ou0 + (iu0 - ou0) * s0, ov0 + (iv0 - ov0) * s0, w0);
+                let p10: |core|::Vec3F = pt_cm(f, ou1 + (iu1 - ou1) * s0, ov1 + (iv1 - ov1) * s0, w0);
+                let p11: |core|::Vec3F = pt_cm(f, ou1 + (iu1 - ou1) * s1, ov1 + (iv1 - ov1) * s1, w1);
+                let p01: |core|::Vec3F = pt_cm(f, ou0 + (iu0 - ou0) * s1, ov0 + (iv0 - ov0) * s1, w1);
+                let e1: |core|::Vec3F = |core|::v3_sub(p10, p00);
+                let e2: |core|::Vec3F = |core|::v3_sub(p01, p00);
+                let nm: |core|::Vec3F = |core|::v3_norm(|core|::v3_cross(e1, e2));
+                |core|::push_flat_quad(verts, indices, cur, p00, p10, p11, p01, nm);
+            },
+            false -> {}
+        };
+        transition ring == 3u32 {
+            true -> {},
+            false -> emit_bowl_rings(verts, indices, cur, f, ou0, ov0, ou1, ov1, iu0, iv0, iu1, iv1, c_drop, ring + 1u32)
+        }
+    }
+}
+
+// 3. Carved 3D annular circular ring groove (e.g. N64 C-button circular sunken track).
+//    Spans `r_outer_flange_mm` down into a crisp beveled sunken groove centered at `r_groove_mid_mm`
+//    and back up to an optional inner circular island at `w = 0.0`.
+public machine emit_annular_ring_groove(
+    verts: @mutable [|core|::LoftVertex],
+    indices: @mutable [u32],
+    cur: @mutable |core|::MeshCursor,
+    f: ReliefFrame,
+    r_outer_flange_mm: f64,
+    r_groove_mid_mm: f64,
+    groove_width_mm: f64,
+    groove_depth_mm: f64,
+    emit_inner_island: bool8,
+    segs: u32
+) -> bool8
+    reaches none
+{
+    let n_seg: u32 = match segs < 32u32 {
+        true -> 64u32,
+        false -> segs
+    };
+    let hw: f64 = groove_width_mm * 0.5;
+    let r_go: f64 = r_groove_mid_mm + hw;
+    let r_gbo: f64 = r_groove_mid_mm + hw * 0.45;
+    let r_gbi: f64 = r_groove_mid_mm - hw * 0.45;
+    let r_gi: f64 = r_groove_mid_mm - hw;
+    let slope_d: f64 = hw * 0.55;
+    let sl_len: f64 = |math|::sqrt_f64(slope_d * slope_d + groove_depth_mm * groove_depth_mm);
+    let sn_r: f64 = match sl_len > 1.0e-6 {
+        true -> groove_depth_mm / sl_len,
+        false -> 1.0
+    };
+    let sn_w: f64 = match sl_len > 1.0e-6 {
+        true -> slope_d / sl_len,
+        false -> 0.0
+    };
+    // Optional outer flat flange from r_outer_flange -> r_go
+    match r_outer_flange_mm > r_go + 0.05 {
+        true -> emit_rev_band(verts, indices, cur, f, r_outer_flange_mm, 0.0, r_go, 0.0, 0.0, 1.0, 0.0, 1.0, n_seg),
+        false -> {}
+    };
+    // Outer groove wall sloping down-inward (normal points inward + up: -sn_r, +sn_w)
+    emit_rev_band(verts, indices, cur, f, r_go, 0.0, r_gbo, -groove_depth_mm, -sn_r, sn_w, -sn_r, sn_w, n_seg);
+    // Sunken groove floor (w = -groove_depth)
+    emit_rev_band(verts, indices, cur, f, r_gbo, -groove_depth_mm, r_gbi, -groove_depth_mm, 0.0, 1.0, 0.0, 1.0, n_seg);
+    // Inner groove wall sloping up-inward (normal points outward + up: +sn_r, +sn_w)
+    emit_rev_band(verts, indices, cur, f, r_gbi, -groove_depth_mm, r_gi, 0.0, sn_r, sn_w, sn_r, sn_w, n_seg);
+    // Optional inner circular island cap at deck level w = 0
+    match emit_inner_island && r_gi > 0.2 {
+        true -> emit_cap_disc(verts, indices, cur, f, r_gi, 0.0, n_seg),
+        false -> {}
+    };
+    !cur.overflow
+}
+
+// 4. Real 3D elongated stadium concave finger-scoop well (e.g. N64 Power & Reset scoops).
+//    Smooth 6-ring concave fillet descending from deck rim (`w = 0`) down to `-depth_mm`.
+public machine emit_stadium_scoop_well(
+    verts: @mutable [|core|::LoftVertex],
+    indices: @mutable [u32],
+    cur: @mutable |core|::MeshCursor,
+    f: ReliefFrame,
+    half_straight_mm: f64,
+    half_wid_mm: f64,
+    depth_mm: f64,
+    floor_inset_mm: f64,
+    emit_floor: bool8,
+    arc_segs: u32
+) -> bool8
+    reaches none
+{
+    let n_arc: u32 = match arc_segs < 8u32 {
+        true -> 16u32,
+        false -> arc_segs
+    };
+    let total_pts: u32 = n_arc *| 2u32;
+    let rings: u32 = 6u32;
+    emit_rings(verts, indices, cur, f, half_straight_mm, half_wid_mm, depth_mm, floor_inset_mm, n_arc, total_pts, 0u32, rings);
+    match emit_floor {
+        true -> {
+            let r_f: f64 = |core|::clamp_range(half_wid_mm - floor_inset_mm, 0.5, half_wid_mm);
+            emit_stadium_cap(verts, indices, cur, f, half_straight_mm, r_f, -depth_mm, n_arc, total_pts);
+        },
+        false -> {}
+    };
+    !cur.overflow
+
+    machine stad_pt(
+        hs: f64,
+        r: f64,
+        k: u32,
+        n_arc: u32
+    ) -> |core|::Vec3F
+        reaches none
+    {
+        let na_f: f64 = |floats|::F64::from_u32(n_arc);
+        let out: |core|::Vec3F = match k < n_arc {
+            true -> {
+                // Right semicircle: angle -PI/2 -> +PI/2
+                let t: f64 = |floats|::F64::from_u32(k) / na_f;
+                let ang: f64 = 0.0 - |core|::HALF_PI + 3.14159265358979324 * t;
+                |core|::v3(hs + r * |math|::cos(ang), r * |math|::sin(ang), 0.0)
+            },
+            false -> {
+                // Left semicircle: angle +PI/2 -> +3*PI/2
+                let t: f64 = |floats|::F64::from_u32(k -| n_arc) / na_f;
+                let ang: f64 = |core|::HALF_PI + 3.14159265358979324 * t;
+                |core|::v3(-hs + r * |math|::cos(ang), r * |math|::sin(ang), 0.0)
+            }
+        };
+        out
+    }
+
+    machine emit_rings(
+        verts: @mutable [|core|::LoftVertex],
+        indices: @mutable [u32],
+        cur: @mutable |core|::MeshCursor,
+        f: ReliefFrame,
+        hs: f64,
+        hw: f64,
+        depth: f64,
+        inset: f64,
+        n_arc: u32,
+        n_pts: u32,
+        r_idx: u32,
+        rings: u32
+    )
+        requires r_idx <= rings
+        terminates by rings - r_idx
+        reaches none
+    {
+        match r_idx < rings {
+            true -> {
+                let s0: f64 = |floats|::F64::from_u32(r_idx) / |floats|::F64::from_u32(rings);
+                let s1: f64 = |floats|::F64::from_u32(r_idx + 1u32) / |floats|::F64::from_u32(rings);
+                // Smooth concave quarter-ellipse scoop profile from rim (0) to floor (-depth)
+                let a0: f64 = s0 * |core|::HALF_PI;
+                let a1: f64 = s1 * |core|::HALF_PI;
+                let r0: f64 = hw - inset * (1.0 - |math|::cos(a0));
+                let r1: f64 = hw - inset * (1.0 - |math|::cos(a1));
+                let w0: f64 = -depth * |math|::sin(a0);
+                let w1: f64 = -depth * |math|::sin(a1);
+                emit_strip(verts, indices, cur, f, hs, r0, w0, r1, w1, n_arc, n_pts, 0u32);
+            },
+            false -> {}
+        };
+        transition r_idx == rings {
+            true -> {},
+            false -> emit_rings(verts, indices, cur, f, hs, hw, depth, inset, n_arc, n_pts, r_idx + 1u32, rings)
+        }
+    }
+
+    machine emit_strip(
+        verts: @mutable [|core|::LoftVertex],
+        indices: @mutable [u32],
+        cur: @mutable |core|::MeshCursor,
+        f: ReliefFrame,
+        hs: f64,
+        r0: f64,
+        w0: f64,
+        r1: f64,
+        w1: f64,
+        n_arc: u32,
+        n_pts: u32,
+        k: u32
+    )
+        requires k <= n_pts
+        terminates by n_pts - k
+        reaches none
+    {
+        match k < n_pts {
+            true -> {
+                let nxt: u32 = match k + 1u32 == n_pts {
+                    true -> 0u32,
+                    false -> k + 1u32
+                };
+                let q00: |core|::Vec3F = stad_pt(hs, r0, k, n_arc);
+                let q10: |core|::Vec3F = stad_pt(hs, r0, nxt, n_arc);
+                let q11: |core|::Vec3F = stad_pt(hs, r1, nxt, n_arc);
+                let q01: |core|::Vec3F = stad_pt(hs, r1, k, n_arc);
+                let p00: |core|::Vec3F = pt_cm(f, q00.x, q00.y, w0);
+                let p10: |core|::Vec3F = pt_cm(f, q10.x, q10.y, w0);
+                let p11: |core|::Vec3F = pt_cm(f, q11.x, q11.y, w1);
+                let p01: |core|::Vec3F = pt_cm(f, q01.x, q01.y, w1);
+                let nm: |core|::Vec3F = |core|::v3_norm(|core|::v3_cross(|core|::v3_sub(p10, p00), |core|::v3_sub(p01, p00)));
+                |core|::push_flat_quad(verts, indices, cur, p00, p10, p11, p01, nm);
+            },
+            false -> {}
+        };
+        transition k == n_pts {
+            true -> {},
+            false -> emit_strip(verts, indices, cur, f, hs, r0, w0, r1, w1, n_arc, n_pts, k + 1u32)
+        }
+    }
+
+    machine emit_stadium_cap(
+        verts: @mutable [|core|::LoftVertex],
+        indices: @mutable [u32],
+        cur: @mutable |core|::MeshCursor,
+        f: ReliefFrame,
+        hs: f64,
+        r: f64,
+        w: f64,
+        n_arc: u32,
+        n_pts: u32
+    )
+        reaches none
+    {
+        let p_c: |core|::Vec3F = pt_cm(f, 0.0, 0.0, w);
+        let nm: |core|::Vec3F = dir_world(f, 0.0, 0.0, 1.0);
+        cap_loop(verts, indices, cur, f, hs, r, w, p_c, nm, n_arc, n_pts, 0u32);
+
+        machine cap_loop(
+            verts: @mutable [|core|::LoftVertex],
+            indices: @mutable [u32],
+            cur: @mutable |core|::MeshCursor,
+            f: ReliefFrame,
+            hs: f64,
+            r: f64,
+            w: f64,
+            p_c: |core|::Vec3F,
+            nm: |core|::Vec3F,
+            n_arc: u32,
+            n_pts: u32,
+            k: u32
+        )
+            requires k <= n_pts
+            terminates by n_pts - k
+            reaches none
+        {
+            match k < n_pts {
+                true -> {
+                    let nxt: u32 = match k + 1u32 == n_pts {
+                        true -> 0u32,
+                        false -> k + 1u32
+                    };
+                    let q0: |core|::Vec3F = stad_pt(hs, r, k, n_arc);
+                    let q1: |core|::Vec3F = stad_pt(hs, r, nxt, n_arc);
+                    |core|::push_flat_tri(verts, indices, cur, p_c, pt_cm(f, q0.x, q0.y, w), pt_cm(f, q1.x, q1.y, w), nm);
+                },
+                false -> {}
+            };
+            transition k == n_pts {
+                true -> {},
+                false -> cap_loop(verts, indices, cur, f, hs, r, w, p_c, nm, n_arc, n_pts, k + 1u32)
+            }
+        }
+    }
+}
+
+// 5. Cupped thumbstick cap with 3 concentric 3D raised grip rings + center pin dimple (`48` segs).
+public machine emit_concentric_stick_cap(
+    verts: @mutable [|core|::LoftVertex],
+    indices: @mutable [u32],
+    cur: @mutable |core|::MeshCursor,
+    f: ReliefFrame,
+    r_cap_mm: f64,
+    cap_h_mm: f64,
+    segs: u32
+) -> bool8
+    reaches none
+{
+    let n_seg: u32 = match segs < 32u32 {
+        true -> 48u32,
+        false -> segs
+    };
+    let r_rim: f64 = r_cap_mm * 0.96;
+    let r_in: f64 = r_cap_mm * 0.86;
+    // Outer skirt wall (y = 0 -> cap_h)
+    emit_rev_band(verts, indices, cur, f, r_cap_mm * 0.90, 0.0, r_cap_mm, cap_h_mm * 0.72, 1.0, -0.18, 1.0, 0.15, n_seg);
+    emit_rev_band(verts, indices, cur, f, r_cap_mm, cap_h_mm * 0.72, r_rim, cap_h_mm, 0.65, 0.76, 0.25, 0.97, n_seg);
+    // Outer raised rim -> cupped dish
+    emit_rev_band(verts, indices, cur, f, r_rim, cap_h_mm, r_in, cap_h_mm - 0.55, -0.45, 0.89, -0.25, 0.97, n_seg);
+    // Ring 1 (outer concentric grip ridge)
+    emit_grip_ridge(verts, indices, cur, f, r_cap_mm * 0.76, r_cap_mm * 0.64, cap_h_mm - 0.62, 0.28, n_seg);
+    // Ring 2 (middle concentric grip ridge)
+    emit_grip_ridge(verts, indices, cur, f, r_cap_mm * 0.54, r_cap_mm * 0.42, cap_h_mm - 0.78, 0.26, n_seg);
+    // Ring 3 (inner concentric grip ridge)
+    emit_grip_ridge(verts, indices, cur, f, r_cap_mm * 0.32, r_cap_mm * 0.20, cap_h_mm - 0.90, 0.22, n_seg);
+    // Bridge valleys between ridges
+    emit_rev_band(verts, indices, cur, f, r_in, cap_h_mm - 0.55, r_cap_mm * 0.76, cap_h_mm - 0.62, -0.1, 0.99, -0.1, 0.99, n_seg);
+    emit_rev_band(verts, indices, cur, f, r_cap_mm * 0.64, cap_h_mm - 0.62, r_cap_mm * 0.54, cap_h_mm - 0.78, -0.15, 0.99, -0.15, 0.99, n_seg);
+    emit_rev_band(verts, indices, cur, f, r_cap_mm * 0.42, cap_h_mm - 0.78, r_cap_mm * 0.32, cap_h_mm - 0.90, -0.15, 0.99, -0.15, 0.99, n_seg);
+    // Center pin dimple
+    emit_rev_band(verts, indices, cur, f, r_cap_mm * 0.20, cap_h_mm - 0.90, r_cap_mm * 0.09, cap_h_mm - 1.25, -0.65, 0.76, -0.65, 0.76, n_seg);
+    emit_cap_disc(verts, indices, cur, f, r_cap_mm * 0.09, cap_h_mm - 1.25, n_seg);
+    // Underside cap of thumbstick head
+    emit_rev_band(verts, indices, cur, f, r_cap_mm * 0.35, 0.0, r_cap_mm * 0.90, 0.0, 0.0, -1.0, 0.0, -1.0, n_seg);
+    !cur.overflow
+
+    machine emit_grip_ridge(
+        verts: @mutable [|core|::LoftVertex],
+        indices: @mutable [u32],
+        cur: @mutable |core|::MeshCursor,
+        f: ReliefFrame,
+        r_out: f64,
+        r_in: f64,
+        w_base: f64,
+        h: f64,
+        segs: u32
+    )
+        reaches none
+    {
+        let r_mid: f64 = 0.5 * (r_out + r_in);
+        emit_rev_band(verts, indices, cur, f, r_out, w_base, r_mid, w_base + h, 0.62, 0.78, 0.35, 0.94, segs);
+        emit_rev_band(verts, indices, cur, f, r_mid, w_base + h, r_in, w_base, -0.35, 0.94, -0.62, 0.78, segs);
+    }
+}
+
+// 6. Molded 3D beveled directional triangle relief (`dir_rad`: 0=+u right, PI/2=+v up, PI=-u left, -PI/2=-v down).
+//    Rises cleanly `height_mm` from `w = 0.0` with crisp chamfered walls in the button's own plastic!
+public machine emit_molded_triangle_relief(
+    verts: @mutable [|core|::LoftVertex],
+    indices: @mutable [u32],
+    cur: @mutable |core|::MeshCursor,
+    f: ReliefFrame,
+    radius_mm: f64,
+    height_mm: f64,
+    dir_rad: f64
+) -> bool8
+    reaches none
+{
+    let r_top: f64 = radius_mm * 0.72;
+    let a0: f64 = dir_rad;
+    let a1: f64 = dir_rad + 2.09439510239319549;
+    let a2: f64 = dir_rad + 4.18879020478639098;
+    let b0: |core|::Vec3F = pt_cm(f, radius_mm * |math|::cos(a0), radius_mm * |math|::sin(a0), 0.0);
+    let b1: |core|::Vec3F = pt_cm(f, radius_mm * |math|::cos(a1), radius_mm * |math|::sin(a1), 0.0);
+    let b2: |core|::Vec3F = pt_cm(f, radius_mm * |math|::cos(a2), radius_mm * |math|::sin(a2), 0.0);
+    let t0: |core|::Vec3F = pt_cm(f, r_top * |math|::cos(a0), r_top * |math|::sin(a0), height_mm);
+    let t1: |core|::Vec3F = pt_cm(f, r_top * |math|::cos(a1), r_top * |math|::sin(a1), height_mm);
+    let t2: |core|::Vec3F = pt_cm(f, r_top * |math|::cos(a2), r_top * |math|::sin(a2), height_mm);
+    let tn: |core|::Vec3F = dir_world(f, 0.0, 0.0, 1.0);
+    // Top triangle face
+    |core|::push_flat_tri(verts, indices, cur, t0, t1, t2, tn);
+    // 3 beveled side quads
+    let n01: |core|::Vec3F = |core|::v3_norm(|core|::v3_cross(|core|::v3_sub(b1, b0), |core|::v3_sub(t0, b0)));
+    let n12: |core|::Vec3F = |core|::v3_norm(|core|::v3_cross(|core|::v3_sub(b2, b1), |core|::v3_sub(t1, b1)));
+    let n20: |core|::Vec3F = |core|::v3_norm(|core|::v3_cross(|core|::v3_sub(b0, b2), |core|::v3_sub(t2, b2)));
+    |core|::push_flat_quad(verts, indices, cur, b0, b1, t1, t0, n01);
+    |core|::push_flat_quad(verts, indices, cur, b1, b2, t2, t1, n12);
+    |core|::push_flat_quad(verts, indices, cur, b2, b0, t0, t2, n20);
+    !cur.overflow
+}
+
+// 7. Recessed rounded-rectangle pocket (for underside EXT bay, serial/barcode label recess,
+//    spec plate recess, or forehead oval recess). Drops from `w = 0` down to `-depth_mm`.
+public machine emit_recessed_rect_pocket(
+    verts: @mutable [|core|::LoftVertex],
+    indices: @mutable [u32],
+    cur: @mutable |core|::MeshCursor,
+    f: ReliefFrame,
+    w_mm: f64,
+    h_mm: f64,
+    corner_r_mm: f64,
+    depth_mm: f64,
+    bevel_mm: f64,
+    emit_floor: bool8
+) -> bool8
+    reaches none
+{
+    let hw: f64 = w_mm * 0.5;
+    let hh: f64 = h_mm * 0.5;
+    let cr: f64 = |core|::clamp_range(corner_r_mm, 0.2, |math|::min_f64(hw, hh) - 0.1);
+    let bev: f64 = |core|::clamp_range(bevel_mm, 0.05, |math|::min_f64(hw, hh) * 0.35);
+    let n_pts: u32 = 32u32;
+    // Outer rim (0) -> inner wall (-depth_mm)
+    emit_loop_band(verts, indices, cur, f, hw, hh, cr, 0.0, hw - bev, hh - bev, |math|::max_f64(cr - bev, 0.1), -depth_mm, n_pts);
+    match emit_floor {
+        true -> emit_rect_cap(verts, indices, cur, f, hw - bev, hh - bev, |math|::max_f64(cr - bev, 0.1), -depth_mm, n_pts),
+        false -> {}
+    };
+    !cur.overflow
+
+    machine rrect_pt(
+        hw: f64,
+        hh: f64,
+        cr: f64,
+        k: u32
+    ) -> |core|::Vec3F
+        reaches none
+    {
+        // 4 corners x 8 samples each = 32 CCW points
+        let q: u32 = k / 8u32;
+        let sub: u32 = k % 8u32;
+        let t: f64 = |floats|::F64::from_u32(sub) / 7.0;
+        let ang: f64 = (|floats|::F64::from_u32(q) + t) * |core|::HALF_PI;
+        let cx: f64 = match q == 0u32 || q == 3u32 {
+            true -> hw - cr,
+            false -> -(hw - cr)
+        };
+        let cy: f64 = match q == 0u32 || q == 1u32 {
+            true -> hh - cr,
+            false -> -(hh - cr)
+        };
+        |core|::v3(cx + cr * |math|::cos(ang), cy + cr * |math|::sin(ang), 0.0)
+    }
+
+    machine emit_loop_band(
+        verts: @mutable [|core|::LoftVertex],
+        indices: @mutable [u32],
+        cur: @mutable |core|::MeshCursor,
+        f: ReliefFrame,
+        hw0: f64,
+        hh0: f64,
+        cr0: f64,
+        w0: f64,
+        hw1: f64,
+        hh1: f64,
+        cr1: f64,
+        w1: f64,
+        n: u32
+    )
+        reaches none
+    {
+        step_k(verts, indices, cur, f, hw0, hh0, cr0, w0, hw1, hh1, cr1, w1, 0u32, n);
+
+        machine step_k(
+            verts: @mutable [|core|::LoftVertex],
+            indices: @mutable [u32],
+            cur: @mutable |core|::MeshCursor,
+            f: ReliefFrame,
+            hw0: f64,
+            hh0: f64,
+            cr0: f64,
+            w0: f64,
+            hw1: f64,
+            hh1: f64,
+            cr1: f64,
+            w1: f64,
+            k: u32,
+            n: u32
+        )
+            requires k <= n
+            terminates by n - k
+            reaches none
+        {
+            match k < n {
+                true -> {
+                    let nxt: u32 = match k + 1u32 == n {
+                        true -> 0u32,
+                        false -> k + 1u32
+                    };
+                    let q00: |core|::Vec3F = rrect_pt(hw0, hh0, cr0, k);
+                    let q10: |core|::Vec3F = rrect_pt(hw0, hh0, cr0, nxt);
+                    let q11: |core|::Vec3F = rrect_pt(hw1, hh1, cr1, nxt);
+                    let q01: |core|::Vec3F = rrect_pt(hw1, hh1, cr1, k);
+                    let p00: |core|::Vec3F = pt_cm(f, q00.x, q00.y, w0);
+                    let p10: |core|::Vec3F = pt_cm(f, q10.x, q10.y, w0);
+                    let p11: |core|::Vec3F = pt_cm(f, q11.x, q11.y, w1);
+                    let p01: |core|::Vec3F = pt_cm(f, q01.x, q01.y, w1);
+                    let nm: |core|::Vec3F = |core|::v3_norm(|core|::v3_cross(|core|::v3_sub(p10, p00), |core|::v3_sub(p01, p00)));
+                    |core|::push_flat_quad(verts, indices, cur, p00, p10, p11, p01, nm);
+                },
+                false -> {}
+            };
+            transition k == n {
+                true -> {},
+                false -> step_k(verts, indices, cur, f, hw0, hh0, cr0, w0, hw1, hh1, cr1, w1, k + 1u32, n)
+            }
+        }
+    }
+
+    machine emit_rect_cap(
+        verts: @mutable [|core|::LoftVertex],
+        indices: @mutable [u32],
+        cur: @mutable |core|::MeshCursor,
+        f: ReliefFrame,
+        hw: f64,
+        hh: f64,
+        cr: f64,
+        w: f64,
+        n: u32
+    )
+        reaches none
+    {
+        let p_c: |core|::Vec3F = pt_cm(f, 0.0, 0.0, w);
+        let nm: |core|::Vec3F = dir_world(f, 0.0, 0.0, 1.0);
+        cap_k(verts, indices, cur, f, hw, hh, cr, w, p_c, nm, 0u32, n);
+
+        machine cap_k(
+            verts: @mutable [|core|::LoftVertex],
+            indices: @mutable [u32],
+            cur: @mutable |core|::MeshCursor,
+            f: ReliefFrame,
+            hw: f64,
+            hh: f64,
+            cr: f64,
+            w: f64,
+            p_c: |core|::Vec3F,
+            nm: |core|::Vec3F,
+            k: u32,
+            n: u32
+        )
+            requires k <= n
+            terminates by n - k
+            reaches none
+        {
+            match k < n {
+                true -> {
+                    let nxt: u32 = match k + 1u32 == n {
+                        true -> 0u32,
+                        false -> k + 1u32
+                    };
+                    let q0: |core|::Vec3F = rrect_pt(hw, hh, cr, k);
+                    let q1: |core|::Vec3F = rrect_pt(hw, hh, cr, nxt);
+                    |core|::push_flat_tri(verts, indices, cur, p_c, pt_cm(f, q0.x, q0.y, w), pt_cm(f, q1.x, q1.y, w), nm);
+                },
+                false -> {}
+            };
+            transition k == n {
+                true -> {},
+                false -> cap_k(verts, indices, cur, f, hw, hh, cr, w, p_c, nm, k + 1u32, n)
+            }
+        }
+    }
+}
+
+// 8. Terraced step band around an arbitrary 2D closed CCW contour (`in_u/in_v` top rim at `w_top`,
+//    `out_u/out_v` lower shoulder at `w_bot`) with split crease normals so directional light catches
+//    sharp injection-molded terrace steps cleanly.
+public machine emit_terraced_step_band(
+    verts: @mutable [|core|::LoftVertex],
+    indices: @mutable [u32],
+    cur: @mutable |core|::MeshCursor,
+    f: ReliefFrame,
+    in_u: @[f64],
+    in_v: @[f64],
+    out_u: @[f64],
+    out_v: @[f64],
+    n: u64,
+    w_top_mm: f64,
+    w_bot_mm: f64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = n >= 3u64 && n <= in_u.length && n <= in_v.length && n <= out_u.length && n <= out_v.length;
+    match ok {
+        true -> step_e(verts, indices, cur, f, in_u, in_v, out_u, out_v, n, w_top_mm, w_bot_mm, 0u64),
+        false -> {}
+    };
+    ok && !cur.overflow
+
+    machine step_e(
+        verts: @mutable [|core|::LoftVertex],
+        indices: @mutable [u32],
+        cur: @mutable |core|::MeshCursor,
+        f: ReliefFrame,
+        in_u: @[f64],
+        in_v: @[f64],
+        out_u: @[f64],
+        out_v: @[f64],
+        n: u64,
+        wt: f64,
+        wb: f64,
+        k: u64
+    )
+        requires n >= 3u64 && n <= in_u.length && n <= in_v.length && n <= out_u.length && n <= out_v.length && k <= n
+        terminates by n - k
+        reaches none
+    {
+        match k < n {
+            true -> {
+                let nxt: u64 = match k + 1u64 == n {
+                    true -> 0u64,
+                    false -> k + 1u64
+                };
+                let p_t0: |core|::Vec3F = pt_cm(f, in_u[k], in_v[k], wt);
+                let p_t1: |core|::Vec3F = pt_cm(f, in_u[nxt], in_v[nxt], wt);
+                let p_b1: |core|::Vec3F = pt_cm(f, out_u[nxt], out_v[nxt], wb);
+                let p_b0: |core|::Vec3F = pt_cm(f, out_u[k], out_v[k], wb);
+                // Outward normal for CCW contour stepping outward from top (in) to bottom (out)
+                let nm: |core|::Vec3F = |core|::v3_norm(|core|::v3_cross(|core|::v3_sub(p_b0, p_t0), |core|::v3_sub(p_t1, p_t0)));
+                |core|::push_flat_quad(verts, indices, cur, p_t0, p_b0, p_b1, p_t1, nm);
+            },
+            false -> {}
+        };
+        transition k == n {
+            true -> {},
+            false -> step_e(verts, indices, cur, f, in_u, in_v, out_u, out_v, n, wt, wb, k + 1u64)
+        }
+    }
+}

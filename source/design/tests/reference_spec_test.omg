@@ -1,0 +1,521 @@
+// Unit tests for Gate 11 (`reference_spec.omg`) and full 11/11-gate `run_11gate_device_audit`.
+use {omega}/language/core/collections/slice.omg;
+use {geometry}/core/solid.omg;
+use {geometry}/core/mesh.omg;
+use {geometry}/mechanics/fasteners/fits.omg;
+use {geometry}/mechanics/fasteners/fasteners_cad.omg as fast;
+use {geometry}/mechanics/fasteners/enclosure_mates.omg as mates;
+use {geometry}/loft/loft.omg;
+use {geometry}/core/tessellate.omg;
+use {geometry}/mechanics/fasteners/dfm_print.omg as dfm;
+use {fabrica_pcb}/board.omg as pcb;
+use {fabrica_pcb}/interconnect.omg as ic;
+use {fabrica_pcb}/netlist_bind.omg as nb;
+use audit/fit_verify.omg as fv;
+use audit/device_audit.omg as audit;
+use assembly/reference_spec.omg as refspec;
+
+public trait ReferenceSpecTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+
+machine eq_bytes(
+    buf: @[u8],
+    len: u64,
+    expected: @[u8]
+) -> bool8 {
+    let ok_len: bool8 = len <= buf.length && len == expected.length;
+    transition ok_len {
+        true -> |slice|::bytes_equal(@buf[..len], expected),
+        false -> false
+    }
+}
+
+machine place_fp(
+    b: @mutable |pcb|::Board,
+    id: u32,
+    kind: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    ref_des: @[u8]
+) {
+    _ = |pcb|::add_footprint(
+        b,
+        |pcb|::Footprint {
+            id: id,
+            part_id: id,
+            kind: kind,
+            x_um: x,
+            y_um: y,
+            w_um: w,
+            h_um: h,
+            z_height_um: 1400,
+            layer: |pcb|::LAYER_TOP,
+            ref_des: |pcb|::label(ref_des)
+        }
+    );
+}
+
+machine place_pad(
+    b: @mutable |pcb|::Board,
+    x: i32,
+    y: i32,
+    fp_id: u32,
+    pin: u32,
+    net_id: u32
+) {
+    _ = |pcb|::add_pad(b, |pcb|::Pad { x_um: x, y_um: y, w_um: 800, h_um: 800, layer: |pcb|::LAYER_TOP, net_id: net_id, footprint_id: fp_id, pin: pin });
+}
+
+machine route(
+    b: @mutable |pcb|::Board,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    layer: u32,
+    net_id: u32
+) {
+    _ = |pcb|::add_trace(b, |pcb|::Trace { x0_um: x0, y0_um: y0, x1_um: x1, y1_um: y1, width_um: 300, layer: layer, net_id: net_id });
+}
+
+// 1. Sub-mm outer envelope parity: <= 0.5 mm passes, 0.8 mm drift fails, compact formatter matches exact format.
+public machine test_reference_envelope_sub_mm()
+    satisfies ReferenceSpecTests::run
+    crashes? Trap
+{
+    let spec: |refspec|::HardwareReferenceSpec = |refspec|::make_reference_spec(142000, 82000, 26000);
+    let empty_parts: [|refspec|::InternalPartBox; 1] = [|refspec|::InternalPartBox { .. }];
+    let empty_cavs: [|refspec|::CarvedCavityBox; 1] = [|refspec|::CarvedCavityBox { .. }];
+
+    // 0.2 mm width drift (200 um <= 500 um) -> PASS
+    let outer_ok: |solid|::Bounds = |solid|::Bounds {
+        min_x: 0,
+        min_y: 0,
+        min_z: 0,
+        max_x: 142200,
+        max_y: 82000,
+        max_z: 26000
+    };
+    let rep_ok: |refspec|::ReferenceParityReport = |refspec|::audit_reference_parity(@spec, outer_ok, @empty_parts[..0], @empty_cavs[..0]);
+    check(rep_ok.passed);
+    check(rep_ok.envelope_ok);
+    check(rep_ok.measured_width_um == 142200);
+    check(rep_ok.measured_depth_um == 82000);
+    check(rep_ok.measured_height_um == 26000);
+    check(rep_ok.max_envelope_err_um == 200);
+    check(rep_ok.bleed_through_count == 0u32);
+    check(rep_ok.uncarved_feature_count == 0u32);
+    check(rep_ok.misplaced_feature_count == 0u32);
+
+    mutable buf: [u8; 128];
+    let n_ok: u64 = |refspec|::format_reference_parity_compact(rep_ok, @mutable buf[..]);
+    check(eq_bytes(@buf[..], n_ok, "REF ok env_err=0.2mm bleed=0 uncarved=0 misplaced=0"));
+
+    // 0.8 mm depth drift (800 um > 500 um) -> FAIL
+    let outer_bad: |solid|::Bounds = |solid|::Bounds {
+        min_x: 0,
+        min_y: 0,
+        min_z: 0,
+        max_x: 142000,
+        max_y: 82800,
+        max_z: 26000
+    };
+    let rep_bad: |refspec|::ReferenceParityReport = |refspec|::audit_reference_parity(@spec, outer_bad, @empty_parts[..0], @empty_cavs[..0]);
+    check(!rep_bad.passed);
+    check(!rep_bad.envelope_ok);
+    check(rep_bad.max_envelope_err_um == 800);
+
+    let n_bad: u64 = |refspec|::format_reference_parity_compact(rep_bad, @mutable buf[..]);
+    check(eq_bytes(@buf[..], n_bad, "REF FAIL env_err=0.8mm bleed=0 uncarved=0 misplaced=0"));
+}
+
+// 2. Shell bleed-through: contained internal PCB passes; 0.3 mm protrusion past inner wall fails;
+//    edge connectors reaching into the wall are exempt.
+public machine test_reference_shell_bleed_through()
+    satisfies ReferenceSpecTests::run
+    crashes? Trap
+{
+    let spec: |refspec|::HardwareReferenceSpec = |refspec|::make_reference_spec(100000, 60000, 20000);
+    let outer: |solid|::Bounds = |solid|::Bounds {
+        min_x: 0,
+        min_y: 0,
+        min_z: 0,
+        max_x: 100000,
+        max_y: 60000,
+        max_z: 20000
+    };
+    let empty_cavs: [|refspec|::CarvedCavityBox; 1] = [|refspec|::CarvedCavityBox { .. }];
+    // Inner cavity = [2000..98000] x [2000..58000] x [2000..18000] (wall = 2000 um).
+
+    let pcb_ok: |refspec|::InternalPartBox = |refspec|::InternalPartBox {
+        name_hash: |audit|::hash_refdes("PCB1"),
+        bounds: |solid|::Bounds {
+            min_x: 5000,
+            min_y: 5000,
+            min_z: 3000,
+            max_x: 95000,
+            max_y: 55000,
+            max_z: 5000
+        },
+        is_edge_connector: false
+    };
+    let usb_edge: |refspec|::InternalPartBox = |refspec|::InternalPartBox {
+        name_hash: |audit|::hash_refdes("J_USB"),
+        bounds: |solid|::Bounds {
+            min_x: 94000,
+            min_y: 25000,
+            min_z: 5000,
+            max_x: 100000,
+            max_y: 35000,
+            max_z: 9000
+        },
+        is_edge_connector: true
+    };
+    let good_parts: [|refspec|::InternalPartBox; 2] = [pcb_ok, usb_edge];
+    let rep_good: |refspec|::ReferenceParityReport = |refspec|::audit_reference_parity(@spec, outer, @good_parts[..], @empty_cavs[..0]);
+    check(rep_good.passed);
+    check(rep_good.bleed_through_count == 0u32);
+    check(rep_good.max_bleed_um == 0);
+
+    // RF shield pokes 0.3 mm (300 um) into the +X inner wall (98300 > 98000) -> FAIL
+    let shield_bleed: |refspec|::InternalPartBox = |refspec|::InternalPartBox {
+        name_hash: |audit|::hash_refdes("SH1"),
+        bounds: |solid|::Bounds {
+            min_x: 10000,
+            min_y: 10000,
+            min_z: 5000,
+            max_x: 98300,
+            max_y: 50000,
+            max_z: 14000
+        },
+        is_edge_connector: false
+    };
+    let bad_parts: [|refspec|::InternalPartBox; 2] = [pcb_ok, shield_bleed];
+    let rep_bad: |refspec|::ReferenceParityReport = |refspec|::audit_reference_parity(@spec, outer, @bad_parts[..], @empty_cavs[..0]);
+    check(!rep_bad.passed);
+    check(rep_bad.envelope_ok);
+    check(rep_bad.bleed_through_count == 1u32);
+    check(rep_bad.max_bleed_um == 300);
+}
+
+// 3. Carved cavities & placement: switch/port/vent sitting on solid shell without carved cavity FAILS;
+//    shifted cavity (> 0.5 mm) FAILS misplaced check.
+public machine test_reference_carved_cavities()
+    satisfies ReferenceSpecTests::run
+    crashes? Trap
+{
+    mutable spec: |refspec|::HardwareReferenceSpec = |refspec|::make_reference_spec(100000, 60000, 20000);
+    let sw_feat: |refspec|::ReferenceFeatureSpec = |refspec|::ReferenceFeatureSpec {
+        name_hash: |audit|::hash_refdes("SW_PWR"),
+        face: |refspec|::FACE_TOP,
+        cx_um: 30000,
+        cy_um: 30000,
+        cz_um: 19000,
+        width_um: 12000,
+        depth_um: 8000,
+        height_um: 2000,
+        tol_um: 500,
+        requires_cavity: true
+    };
+    check(|refspec|::add_reference_feature(@mutable spec, sw_feat));
+
+    let outer: |solid|::Bounds = |solid|::Bounds {
+        min_x: 0,
+        min_y: 0,
+        min_z: 0,
+        max_x: 100000,
+        max_y: 60000,
+        max_z: 20000
+    };
+    let empty_parts: [|refspec|::InternalPartBox; 1] = [|refspec|::InternalPartBox { .. }];
+    let empty_cavs: [|refspec|::CarvedCavityBox; 1] = [|refspec|::CarvedCavityBox { .. }];
+
+    // Solid shell with NO carved cavity -> uncarved_feature_count == 1 -> FAIL
+    let rep_solid: |refspec|::ReferenceParityReport = |refspec|::audit_reference_parity(@spec, outer, @empty_parts[..0], @empty_cavs[..0]);
+    check(!rep_solid.passed);
+    check(rep_solid.uncarved_feature_count == 1u32);
+    check(rep_solid.misplaced_feature_count == 0u32);
+
+    // Matching carved pocket centered at (30000, 30000, 19000) with 0.5 mm clearance -> PASS
+    let cav_ok: [|refspec|::CarvedCavityBox; 1] = [|refspec|::CarvedCavityBox { face: |refspec|::FACE_TOP, bounds: |solid|::Bounds { min_x: 23500, min_y: 25500, min_z: 18000, max_x: 36500, max_y: 34500, max_z: 20000 } }];
+    let rep_ok: |refspec|::ReferenceParityReport = |refspec|::audit_reference_parity(@spec, outer, @empty_parts[..0], @cav_ok[..]);
+    check(rep_ok.passed);
+    check(rep_ok.uncarved_feature_count == 0u32);
+    check(rep_ok.misplaced_feature_count == 0u32);
+
+    // Oversized carved pocket shifted by +0.9 mm in X (center = 30900 vs 30000, err = 900 > 500) -> FAIL misplaced
+    let cav_shifted: [|refspec|::CarvedCavityBox; 1] = [|refspec|::CarvedCavityBox { face: |refspec|::FACE_TOP, bounds: |solid|::Bounds { min_x: 22900, min_y: 25500, min_z: 18000, max_x: 38900, max_y: 34500, max_z: 20000 } }];
+    let rep_shift: |refspec|::ReferenceParityReport = |refspec|::audit_reference_parity(@spec, outer, @empty_parts[..0], @cav_shifted[..]);
+    check(!rep_shift.passed);
+    check(rep_shift.uncarved_feature_count == 0u32);
+    check(rep_shift.misplaced_feature_count == 1u32);
+}
+
+// 4. Full 11/11-gate `run_11gate_device_audit` passes cleanly on watertight smooth shell +
+//    carved cavities + contained PCB, and fails Gate 11 on bleed-through or missing cavity.
+public machine test_full_11gate_device_audit()
+    satisfies ReferenceSpecTests::run
+    crashes? Trap
+{
+    mutable spec: |nb|::SchematicSpec = |nb|::empty_spec();
+    _ = |nb|::add_rail(@mutable spec, |nb|::RailSpec { name: |pcb|::label("VDD33"), kind: |nb|::RAIL_POWER, millivolts: 3300 });
+    _ = |nb|::add_rail(@mutable spec, |nb|::RailSpec { name: |pcb|::label("GND"), kind: |nb|::RAIL_GROUND, millivolts: 0 });
+    _ = |nb|::add_chip(@mutable spec, |nb|::ChipSpec { refdes: |pcb|::label("U1"), kind: |pcb|::IC_QFP, vcc_pin: 1u32, gnd_pin: 2u32, pin_count: 3u32 });
+    _ = |nb|::add_chip(@mutable spec, |nb|::ChipSpec { refdes: |pcb|::label("J1"), kind: |pcb|::CART_CONNECTOR, vcc_pin: 1u32, gnd_pin: 2u32, pin_count: 3u32 });
+    _ = |nb|::add_signal_pair(@mutable spec, "DATA_OUT", "U1", 3u32, "J1", 3u32);
+
+    let outline: |pcb|::BoardOutline = |pcb|::BoardOutline {
+        width_um: 60000,
+        height_um: 40000,
+        thickness_um: 1600,
+        solder_mask_color: 0x13987bu32,
+        min_trace_um: 200,
+        min_clearance_um: 200,
+        layer_count: 2u32,
+        ..
+    };
+    mutable main_b: |pcb|::Board = |pcb|::empty_board(outline);
+    place_fp(@mutable main_b, 1u32, |pcb|::IC_QFP, 18000, 20000, 8000, 18000, "U1");
+    place_pad(@mutable main_b, 18000, 12000, 1u32, 1u32, 0u32);
+    place_pad(@mutable main_b, 18000, 20000, 1u32, 2u32, 0u32);
+    place_pad(@mutable main_b, 18000, 28000, 1u32, 3u32, 0u32);
+    place_fp(@mutable main_b, 2u32, |pcb|::CART_CONNECTOR, 50000, 20000, 6000, 18000, "J1");
+    place_pad(@mutable main_b, 50000, 12000, 2u32, 1u32, 0u32);
+    place_pad(@mutable main_b, 50000, 20000, 2u32, 2u32, 0u32);
+    place_pad(@mutable main_b, 50000, 28000, 2u32, 3u32, 0u32);
+    _ = |nb|::apply_spec_to_board(@mutable main_b, @spec);
+    route(@mutable main_b, 18000, 12000, 50000, 12000, |pcb|::LAYER_TOP, 1u32);
+    route(@mutable main_b, 18000, 20000, 50000, 20000, |pcb|::LAYER_TOP, 2u32);
+    route(@mutable main_b, 18000, 28000, 50000, 28000, |pcb|::LAYER_TOP, 3u32);
+    check(|pcb|::add_hole(@mutable main_b, |pcb|::Hole { x_um: 6000, y_um: 6000, diameter_um: 3200 }));
+    check(|pcb|::add_hole(@mutable main_b, |pcb|::Hole { x_um: 34000, y_um: 6000, diameter_um: 3200 }));
+
+    mutable bodies: [|audit|::PlacedBody3d; 2];
+    check(|audit|::placed_bodies_from_board(@main_b, @mutable bodies[..]) == 2u32);
+
+    let j1_hash: u32 = |audit|::hash_refdes("J1");
+    let connectors: [|audit|::EdgeConnectorSpec; 1] = [|audit|::EdgeConnectorSpec { refdes_hash: j1_hash, face: |audit|::FACE_RIGHT, cx_um: 20000, cy_um: 6000, width_um: 18000, height_um: 4000 }];
+    let apertures: [|audit|::ShellApertureSpec; 1] = [|audit|::ShellApertureSpec { refdes_hash: j1_hash, face: |audit|::FACE_RIGHT, cx_um: 20100, cy_um: 6000, width_um: 19400, height_um: 5200 }];
+
+    // Watertight smooth 60 x 60 x 19 mm cylindrical shell centered at (40000, 30000, z=0..19000):
+    // vertical wall + flat base => zero FDM overhangs (Gate 7) & >= 48 smooth sides (Gate 10).
+    mutable verts: [|loft|::LoftVertex; 2048];
+    mutable indices: [u32; 12288];
+    mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+    check(|tessellate|::emit_smooth_cylinder(
+        40000,
+        30000,
+        0,
+        30000,
+        30000,
+        19000,
+        2u32,
+        |tessellate|::SAGITTA_CAD_MM,
+        true,
+        true,
+        @mutable verts[..],
+        @mutable indices[..],
+        @mutable cur
+    ));
+
+    let prof: |fits|::ProcessProfile = |fits|::fdm_profile();
+    let plan: |mates|::BoardMountPlan = |mates|::extract_board_mounts(@main_b, 10000, 10000, 5000);
+    mutable lower_mesh: |mesh|::TriMesh = |mesh|::empty_mesh();
+    mutable upper_mesh: |mesh|::TriMesh = |mesh|::empty_mesh();
+    let mate_ok: |mates|::EnclosureMateReport = |mates|::emit_pcb_driven_bosses(
+        @plan,
+        0,
+        16000,
+        |fast|::M3,
+        |fits|::FIT_SELF_TAP,
+        prof,
+        @mutable lower_mesh,
+        @mutable upper_mesh
+    );
+    check(mate_ok.passed);
+
+    let bosses_ok: [|fast|::BossSpec; 2] = [
+        |fast|::BossSpec {
+            cx_um: 16000,
+            cy_um: 16000,
+            z_base_um: 0,
+            height_um: 5000,
+            size_id: |fast|::M3,
+            fit_intent: |fits|::FIT_SELF_TAP,
+            ..
+        },
+        |fast|::BossSpec {
+            cx_um: 44000,
+            cy_um: 16000,
+            z_base_um: 0,
+            height_um: 5000,
+            size_id: |fast|::M3,
+            fit_intent: |fits|::FIT_SELF_TAP,
+            ..
+        }
+    ];
+
+    let p_lower: |fv|::AssemblyPart = |fv|::part_from_bounds(0, 0, 0, 80000, 60000, 5000, "lower", 1u32, 2u32 | 4u32);
+    let p_pcb: |fv|::AssemblyPart = |fv|::part_from_bounds(10000, 10000, 5000, 70000, 50000, 6600, "pcb", 2u32, 1u32);
+    let p_lid: |fv|::AssemblyPart = |fv|::part_from_bounds(0, 0, 16000, 80000, 60000, 19000, "lid", 4u32, 1u32);
+    let parts_ok: [|fv|::AssemblyPart; 3] = [p_lower, p_pcb, p_lid];
+
+    let ins_spec: |audit|::InsertionSpec = |audit|::InsertionSpec {
+        part_box: |solid|::Bounds {
+            min_x: 10000,
+            min_y: 10000,
+            min_z: 5000,
+            max_x: 70000,
+            max_y: 50000,
+            max_z: 6600
+        },
+        dx_um: 0,
+        dy_um: 0,
+        dz_um: 20000,
+        steps: 12u32,
+        max_tilt_deg: 20u32
+    };
+    let walls: [|solid|::Bounds; 4] = [
+        |solid|::Bounds {
+            min_x: 0,
+            min_y: 0,
+            min_z: 0,
+            max_x: 8000,
+            max_y: 60000,
+            max_z: 16000
+        },
+        |solid|::Bounds {
+            min_x: 72000,
+            min_y: 0,
+            min_z: 0,
+            max_x: 80000,
+            max_y: 60000,
+            max_z: 16000
+        },
+        |solid|::Bounds {
+            min_x: 0,
+            min_y: 0,
+            min_z: 0,
+            max_x: 80000,
+            max_y: 8000,
+            max_z: 16000
+        },
+        |solid|::Bounds {
+            min_x: 0,
+            min_y: 52000,
+            min_z: 0,
+            max_x: 80000,
+            max_y: 60000,
+            max_z: 16000
+        }
+    ];
+
+    // Gate 11 reference spec: 60 x 60 x 19 mm target envelope [10000..70000] x [0..60000] x [0..19000],
+    // 2 mm wall => inner cavity [12000..68000] x [2000..58000] x [2000..17000], 1 carved edge port.
+    mutable ref_spec: |refspec|::HardwareReferenceSpec = |refspec|::make_reference_spec(60000, 60000, 19000);
+    check(|refspec|::add_reference_feature(
+        @mutable ref_spec,
+        |refspec|::ReferenceFeatureSpec {
+            name_hash: j1_hash,
+            face: |refspec|::FACE_RIGHT,
+            cx_um: 69000,
+            cy_um: 30000,
+            cz_um: 7000,
+            width_um: 2000,
+            depth_um: 18000,
+            height_um: 4000,
+            tol_um: 500,
+            requires_cavity: true
+        }
+    ));
+    let internal_ok: [|refspec|::InternalPartBox; 1] = [|refspec|::InternalPartBox { name_hash: |audit|::hash_refdes("PCB"), bounds: |solid|::Bounds { min_x: 20000, min_y: 10000, min_z: 5000, max_x: 60000, max_y: 50000, max_z: 6600 }, is_edge_connector: false }];
+    let cavities_ok: [|refspec|::CarvedCavityBox; 1] = [|refspec|::CarvedCavityBox { face: |refspec|::FACE_RIGHT, bounds: |solid|::Bounds { min_x: 68000, min_y: 20500, min_z: 4500, max_x: 70000, max_y: 39500, max_z: 9500 } }];
+
+    let dummy_link: |ic|::BoardLink = |ic|::BoardLink { .. };
+    let rep_pass: |audit|::DeviceAuditReport = |audit|::run_11gate_device_audit(
+        @main_b,
+        @spec,
+        false,
+        @main_b,
+        @dummy_link,
+        @bodies[..],
+        @connectors[..],
+        @apertures[..],
+        @verts[..],
+        cur.vcount,
+        @indices[..],
+        cur.icount,
+        |dfm|::fdm_rules(),
+        @lower_mesh,
+        @bosses_ok[..],
+        2u32,
+        prof,
+        mate_ok,
+        @parts_ok[..],
+        3u32,
+        100,
+        ins_spec,
+        @walls[..],
+        4u32,
+        @ref_spec,
+        @internal_ok[..],
+        @cavities_ok[..]
+    );
+    check(|audit|::device_audit_10gate_passed(rep_pass));
+    check(rep_pass.audit_reference_ok);
+    check(rep_pass.reference_report.passed);
+    check(rep_pass.reference_report.max_envelope_err_um <= 50);
+    check(|audit|::device_audit_11gate_passed(@rep_pass));
+
+    // Negative Gate 11: uncarved cavity fails Gate 11 while Gates 1..10 remain green!
+    let rep_no_cav: |audit|::DeviceAuditReport = |audit|::run_11gate_device_audit(
+        @main_b,
+        @spec,
+        false,
+        @main_b,
+        @dummy_link,
+        @bodies[..],
+        @connectors[..],
+        @apertures[..],
+        @verts[..],
+        cur.vcount,
+        @indices[..],
+        cur.icount,
+        |dfm|::fdm_rules(),
+        @lower_mesh,
+        @bosses_ok[..],
+        2u32,
+        prof,
+        mate_ok,
+        @parts_ok[..],
+        3u32,
+        100,
+        ins_spec,
+        @walls[..],
+        4u32,
+        @ref_spec,
+        @internal_ok[..],
+        @cavities_ok[..0]
+    );
+    check(|audit|::device_audit_10gate_passed(rep_no_cav));
+    check(!rep_no_cav.audit_reference_ok);
+    check(rep_no_cav.reference_report.uncarved_feature_count == 1u32);
+    check(!|audit|::device_audit_11gate_passed(@rep_no_cav));
+}
