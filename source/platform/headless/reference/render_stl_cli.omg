@@ -1,0 +1,509 @@
+// Pure-Omega Headless 4-Angle Studio STL Renderer (`fabrica-headless render-stl`).
+//
+// Usage:
+//   fabrica-headless render-stl <in.stl|obj|3mf> <out.png>
+//     [--rot-x <deg>] [--rot-y <deg>] [--rot-z <deg>] [--color <hex_rgb>]
+//
+// Renders a 1280x320 4-panel studio sheet (`FRONT 3/4 | TOP | REAR 3/4 | SIDE`)
+// using Fabrica's exact PBR software rasterizer (`mesh_render.omg`) so any CAD
+// solid, SubD cage, MoldShell, or raw OEM laser scan can be inspected visually
+// in seconds before touching any consumer repo.
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use {system}/arguments/arguments.omg as argv;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg as err;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {viewport}/camera.omg;
+use {fabrica_rendering}/core/math3d.omg as m3;
+use {fabrica_rendering}/mesh/mesh_packet.omg as mp;
+use {fabrica_rendering}/mesh/mesh_render.omg as mr;
+use {fabrica_rendering}/mesh/mesh_scene.omg as msc;
+use {fabrica_rendering}/mesh/primitives.omg as prim;
+use {geometry}/reference/ref_extract.omg as refx;
+use {geometry}/reference/mesh_source.omg as msrc;
+use cli/commands_cad.omg as cad;
+use media/png.omg;
+use reference/ref_inspect.omg as refi;
+
+const PANEL_W: u32 = 320u32;
+const PANEL_H: u32 = 320u32;
+const SHEET_W: u32 = 1280u32;
+const SHEET_H: u32 = 320u32;
+const MAX_RENDER_TRIS: u64 = 120000u64;
+
+machine f32_of(
+    v: f64
+) -> f32
+    reaches none
+{
+    |floats|::F32::from_f64(v)
+}
+
+machine read_arg(
+    idx: u64,
+    buf: @mutable [u8]
+) -> u64
+    ensures result <= buf.length
+    reaches |process|::ProcessArguments
+{
+    let rd: |argv|::ArgumentRead = |argv|::ProcessArgumentReader::read_argument(idx, buf);
+    transition rd {
+        |argv|::ArgumentRead::Ok { length } if length <= buf.length -> length,
+        _ -> 0u64
+    }
+}
+
+machine deg_to_q(
+    deg: f64
+) -> i32
+    reaches none
+{
+    let qf: f64 = deg / 90.0;
+    let adj: f64 = match qf >= 0.0 {
+        true -> qf + 0.5,
+        false -> qf - 0.5
+    };
+    let sat: i32 in |numeric_policy|::Saturating = |floats|::I32::from_f64(adj);
+    sat as - |numeric_policy|::Saturating
+}
+
+machine norm_q(
+    q: i32
+) -> u32
+    reaches none
+{
+    let m: i32 = ((q % 4) + 4) % 4;
+    m as u32
+}
+
+machine parse_f64_or(
+    b: @[u8],
+    def: f64
+) -> f64
+    reaches none
+{
+    mutable ok: bool8 = false;
+    let v: f64 = |refx|::parse_f64_slice(b, @mutable ok);
+    transition ok {
+        true -> v,
+        false -> def
+    }
+}
+
+public machine run_render_stl(
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable ibuf: [u8; 2048];
+    mutable obuf: [u8; 2048];
+    let ilen: u64 = read_arg(2u64, @mutable ibuf[..]);
+    let olen: u64 = read_arg(3u64, @mutable obuf[..]);
+    mutable rq: [i32; 3] = [0, 0, 0];
+    parse_flags(4u64, @mutable rq);
+    let ipath: @[u8] = @ibuf[..ilen];
+    let opath: @[u8] = @obuf[..olen];
+
+    mutable dummy: [u8; 1];
+    let need: u64 = match ilen == 0u64 || olen == 0u64 {
+        true -> 0u64,
+        false -> blocks? |refi|::load_or_probe_mesh(ipath, true, true, @mutable dummy[..])
+    };
+    let rc: i32 = match {
+        ilen == 0u64 || olen == 0u64 -> {
+            |err|::ErrorConsole::write_line("usage: fabrica-headless render-stl <in.stl> <out.png> [--rot-x deg] [--rot-y deg] [--rot-z deg]");
+            2i32
+        },
+        need == 0u64 -> {
+            |err|::ErrorConsole::write_line("render-stl: cannot read mesh");
+            2i32
+        },
+        _ -> blocks? exec_render(ipath, need, opath, @rq)
+    };
+    rc
+
+    machine parse_flags(
+        idx: u64,
+        rq: @mutable [i32; 3]
+    )
+        terminates by 24u64 -| idx
+        reaches |process|::ProcessArguments
+    {
+        mutable ab: [u8; 64];
+        mutable vb: [u8; 64];
+        let al: u64 = match idx < 24u64 {
+            true -> read_arg(idx, @mutable ab[..]),
+            false -> 0u64
+        };
+        let a: @[u8] = @ab[..al];
+        let step: u64 = match {
+            al == 0u64 -> 0u64,
+            |slice|::bytes_equal(a, "--rot-x") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                rq[0u64] = deg_to_q(parse_f64_or(@vb[..vl], 0.0));
+                2u64
+            },
+            |slice|::bytes_equal(a, "--rot-y") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                rq[1u64] = deg_to_q(parse_f64_or(@vb[..vl], 0.0));
+                2u64
+            },
+            |slice|::bytes_equal(a, "--rot-z") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                rq[2u64] = deg_to_q(parse_f64_or(@vb[..vl], 0.0));
+                2u64
+            },
+            _ -> 1u64
+        };
+        transition step > 0u64 && idx < 24u64 && step <= 24u64 -| idx {
+            true -> parse_flags(idx + step, rq),
+            false -> {}
+        }
+    }
+
+    machine exec_render(
+        ipath: @[u8],
+        need: u64,
+        opath: @[u8],
+        rq: @[i32; 3]
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    {
+        let out: i32 = match |pages|::allocate_zeroed::<u8>(need) {
+            |pages|::ZeroedAllocation::Failed -> 2i32,
+            |pages|::ZeroedAllocation::Ready { storage as own_r } -> {
+                mutable rp: |pages|::PageBuffer<u8> = move own_r;
+                let rm: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable rp);
+                let rl: u64 = blocks? |refi|::load_or_probe_mesh(ipath, true, false, rm);
+                let rs: @[u8] = match rl <= rm.length {
+                    true -> @rm[..rl],
+                    false -> @rm[..0u64]
+                };
+                let rc: i32 = blocks? render_bytes(rs, opath, rq);
+                |pages|::release_plain::<u8>(move rp);
+                rc
+            }
+        };
+        out
+    }
+
+    machine render_bytes(
+        stl: @[u8],
+        opath: @[u8],
+        rq: @[i32; 3]
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    {
+        let rot: [u32; 4] = [norm_q(rq[0u64]), norm_q(rq[1u64]), norm_q(rq[2u64]), 0u32];
+        let id_sc: [f64; 6] = [1.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+        let s0: |msrc|::MeshSrc = |msrc|::make_src(false, 0u64, @rot[..], @id_sc[..]);
+        let meta: |msrc|::MeshMeta = |msrc|::scan_mesh_meta(stl, @s0);
+        let rc: i32 = match !meta.ok || meta.tris == 0u32 {
+            true -> 1i32,
+            false -> {
+                let cx: f64 = 0.5 * (meta.b[0u64] + meta.b[1u64]);
+                let cy: f64 = 0.5 * (meta.b[2u64] + meta.b[3u64]);
+                let cz: f64 = 0.5 * (meta.b[4u64] + meta.b[5u64]);
+                let sc_cm: [f64; 6] = [0.1, 0.1, 0.1, cx * 0.1, cy * 0.1, cz * 0.1];
+                let src: |msrc|::MeshSrc = |msrc|::make_src(meta.is_bin, meta.tris as u64, @rot[..], @sc_cm[..]);
+                let step_t: u64 = match (meta.tris as u64) > MAX_RENDER_TRIS {
+                    true -> ((meta.tris as u64) / MAX_RENDER_TRIS) +| 1u64,
+                    false -> 1u64
+                };
+                let max_v: u64 = MAX_RENDER_TRIS *| 3u64;
+                let res: i32 = match |pages|::allocate_zeroed::<|mp|::MeshVertex>(max_v) {
+                    |pages|::ZeroedAllocation::Failed -> 2i32,
+                    |pages|::ZeroedAllocation::Ready { storage as own_v } -> {
+                        mutable vp: |pages|::PageBuffer<|mp|::MeshVertex> = move own_v;
+                        let r1: i32 = match |pages|::allocate_zeroed::<u32>(max_v) {
+                            |pages|::ZeroedAllocation::Failed -> 2i32,
+                            |pages|::ZeroedAllocation::Ready { storage as own_i } -> {
+                                mutable ip: |pages|::PageBuffer<u32> = move own_i;
+                                let vb: @mutable [|mp|::MeshVertex] = |pages|::as_mut_slice::<|mp|::MeshVertex>(@mutable vp);
+                                let ib: @mutable [u32] = |pages|::as_mut_slice::<u32>(@mutable ip);
+                                mutable vcnt: u32 = 0u32;
+                                let lim: u64 = stl.length +| src.tc +| 1u64;
+                                load_tris(stl, @src, step_t, 0u64, 0u64, lim, vb, ib, @mutable vcnt);
+                                let bcm: |m3|::Bounds = |m3|::Bounds {
+                                    min_x: (meta.b[0u64] - cx) * 0.1,
+                                    max_x: (meta.b[1u64] - cx) * 0.1,
+                                    min_y: (meta.b[2u64] - cy) * 0.1,
+                                    max_y: (meta.b[3u64] - cy) * 0.1,
+                                    min_z: (meta.b[4u64] - cz) * 0.1,
+                                    max_z: (meta.b[5u64] - cz) * 0.1
+                                };
+                                let r2: i32 = blocks? raster_4_views(@vb[..], @ib[..], vcnt, bcm, opath);
+                                |pages|::release_plain::<u32>(move ip);
+                                r2
+                            }
+                        };
+                        |pages|::release_plain::<|mp|::MeshVertex>(move vp);
+                        r1
+                    }
+                };
+                res
+            }
+        };
+        rc
+    }
+
+    machine load_tris(
+        stl: @[u8],
+        src: @|msrc|::MeshSrc,
+        step_t: u64,
+        ti: u64,
+        pos: u64,
+        lim: u64,
+        vb: @mutable [|mp|::MeshVertex],
+        ib: @mutable [u32],
+        vcnt: @mutable u32
+    )
+        reaches none
+        terminates by lim -| pos
+    {
+        mutable pts: [|msrc|::Pt3; 3];
+        let next: u64 = |msrc|::read_tri_xf(stl, src, pos, @mutable pts[..]);
+        let act: bool8 = next > pos && next <= lim;
+        let keep: bool8 = act && step_t > 0u64 && (ti % step_t) == 0u64;
+        match keep {
+            true -> {
+                let p0: |msrc|::Pt3 = pts[0u64];
+                let p1: |msrc|::Pt3 = pts[1u64];
+                let p2: |msrc|::Pt3 = pts[2u64];
+                let ux: f64 = p1.x - p0.x;
+                let uy: f64 = p1.y - p0.y;
+                let uz: f64 = p1.z - p0.z;
+                let vx: f64 = p2.x - p0.x;
+                let vy: f64 = p2.y - p0.y;
+                let vz: f64 = p2.z - p0.z;
+                let nx0: f64 = uy * vz - uz * vy;
+                let ny0: f64 = uz * vx - ux * vz;
+                let nz0: f64 = ux * vy - uy * vx;
+                let nl: f64 = |math|::sqrt_f64(nx0 * nx0 + ny0 * ny0 + nz0 * nz0);
+                let inv: f64 = match nl > 1.0e-12 {
+                    true -> 1.0 / nl,
+                    false -> 0.0
+                };
+                let fnx: f32 = f32_of(nx0 * inv);
+                let fny: f32 = f32_of(ny0 * inv);
+                let fnz: f32 = f32_of(nz0 * inv);
+                let base: u64 = $vcnt as u64;
+                let i1: u64 = base +| 1u64;
+                let i2: u64 = base +| 2u64;
+                match base < vb.length && i1 < vb.length && i2 < vb.length && base < ib.length && i1 < ib.length && i2 < ib.length {
+                    true -> {
+                        let mat_bits: u32 = |mp|::pack_meta(0u32, |prim|::MAT_SATIN_ABS, 255u32);
+                        vb[base] = make_mv(p0, fnx, fny, fnz, mat_bits);
+                        vb[i1] = make_mv(p1, fnx, fny, fnz, mat_bits);
+                        vb[i2] = make_mv(p2, fnx, fny, fnz, mat_bits);
+                        ib[base] = $vcnt;
+                        ib[i1] = $vcnt +| 1u32;
+                        ib[i2] = $vcnt +| 2u32;
+                        $vcnt = $vcnt +| 3u32;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> load_tris(stl, src, step_t, ti +| 1u64, next, lim, vb, ib, vcnt),
+            false -> {}
+        }
+    }
+
+    machine make_mv(
+        p: |msrc|::Pt3,
+        nx: f32,
+        ny: f32,
+        nz: f32,
+        meta: u32
+    ) -> |mp|::MeshVertex
+        reaches none
+    {
+        |mp|::MeshVertex {
+            px: f32_of(p.x),
+            py: f32_of(p.y),
+            pz: f32_of(p.z),
+            nx: nx,
+            ny: ny,
+            nz: nz,
+            u: f32_of(0.5),
+            v: f32_of(0.5),
+            color_rgba: |mp|::pack_rgba(194u8, 192u8, 188u8, 255u8),
+            meta: meta
+        }
+    }
+
+    machine make_pose(
+        b: |m3|::Bounds,
+        yaw: f64,
+        pitch: f64
+    ) -> |camera|::Pose
+        reaches none
+    {
+        let hx: f64 = 0.5 * (b.max_x - b.min_x);
+        let hy: f64 = 0.5 * (b.max_y - b.min_y);
+        let hz: f64 = 0.5 * (b.max_z - b.min_z);
+        let r: f64 = |math|::sqrt_f64(hx * hx + hy * hy + hz * hz);
+        let f_len: f64 = |m3|::focal(PANEL_W, PANEL_H);
+        let dist: f64 = |math|::max_f64(4.0, r * 3.7);
+        let seed: |camera|::Pose = |camera|::Pose { yaw: yaw, pitch: pitch, lens: 1.45, speed: 1.0, .. };
+        |camera|::apply(seed, 0u32, f_len, 0.0, 0.0, 0.0, dist, 0.0, 0.0)
+    }
+
+    machine raster_4_views(
+        vb: @[|mp|::MeshVertex],
+        ib: @[u32],
+        vcnt: u32,
+        bcm: |m3|::Bounds,
+        opath: @[u8]
+    ) -> i32
+        blocks?
+        terminates?
+        reaches |process|::StandardOutput + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    {
+        mutable ms: |msc|::MeshScene;
+        |msc|::init_scene(@mutable ms);
+        ms.vcount = vcnt;
+        ms.opaque_icount = vcnt;
+        ms.bg_top = 0x263140u32;
+        ms.bg_bottom = 0x161c26u32;
+        ms.shadows_enabled = false;
+        ms.bounds = bcm;
+
+        let panel_px: u64 = (PANEL_W as u64) *| (PANEL_H as u64);
+        let sheet_bytes: u64 = (SHEET_W as u64) *| (SHEET_H as u64) *| 4u64;
+        let png_cap: u64 = |png|::required_bytes(SHEET_W, SHEET_H) +| 1024u64;
+
+        let rc: i32 = match |pages|::allocate_zeroed::<u8>(panel_px *| 4u64) {
+            |pages|::ZeroedAllocation::Failed -> 2i32,
+            |pages|::ZeroedAllocation::Ready { storage as own_p } -> {
+                mutable pp: |pages|::PageBuffer<u8> = move own_p;
+                let r1: i32 = match |pages|::allocate_zeroed::<f32>(panel_px) {
+                    |pages|::ZeroedAllocation::Failed -> 2i32,
+                    |pages|::ZeroedAllocation::Ready { storage as own_d } -> {
+                        mutable dp: |pages|::PageBuffer<f32> = move own_d;
+                        let r2: i32 = match |pages|::allocate_zeroed::<u8>(sheet_bytes) {
+                            |pages|::ZeroedAllocation::Failed -> 2i32,
+                            |pages|::ZeroedAllocation::Ready { storage as own_s } -> {
+                                mutable sp: |pages|::PageBuffer<u8> = move own_s;
+                                let r3: i32 = match |pages|::allocate_zeroed::<u8>(png_cap) {
+                                    |pages|::ZeroedAllocation::Failed -> 2i32,
+                                    |pages|::ZeroedAllocation::Ready { storage as own_o } -> {
+                                        mutable op: |pages|::PageBuffer<u8> = move own_o;
+                                        let p_rgba: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable pp);
+                                        let p_dep: @mutable [f32] = |pages|::as_mut_slice::<f32>(@mutable dp);
+                                        let s_rgba: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable sp);
+                                        let o_png: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable op);
+                                        let yaws: [f64; 4] = [-0.42, 0.0, 2.72, 1.57];
+                                        let pits: [f64; 4] = [-0.72, -1.52, -0.55, -0.25];
+                                        render_panel(@ms, vb, ib, bcm, @yaws, @pits, p_rgba, p_dep, s_rgba, 0u32);
+                                        let plen: u64 = match sheet_bytes <= s_rgba.length {
+                                            true -> |png|::encode_rgba(@s_rgba[..sheet_bytes], SHEET_W, SHEET_H, o_png),
+                                            false -> 0u64
+                                        };
+                                        let okw: bool8 = match plen > 0u64 && plen <= o_png.length {
+                                            true -> blocks? |cad|::write_file_bytes(opath, @o_png[..plen]),
+                                            false -> false
+                                        };
+                                        |console|::Console::write("RENDER_STL tris=");
+                                        |refi|::write_u64((vcnt / 3u32) as u64);
+                                        |console|::Console::write(" png_bytes=");
+                                        |refi|::write_u64(plen);
+                                        |console|::Console::write_line("");
+                                        |pages|::release_plain::<u8>(move op);
+                                        match okw {
+                                            true -> 0i32,
+                                            false -> 1i32
+                                        }
+                                    }
+                                };
+                                |pages|::release_plain::<u8>(move sp);
+                                r3
+                            }
+                        };
+                        |pages|::release_plain::<f32>(move dp);
+                        r2
+                    }
+                };
+                |pages|::release_plain::<u8>(move pp);
+                r1
+            }
+        };
+        rc
+    }
+
+    machine render_panel(
+        ms: @|msc|::MeshScene,
+        vb: @[|mp|::MeshVertex],
+        ib: @[u32],
+        bcm: |m3|::Bounds,
+        yaws: @[f64; 4],
+        pits: @[f64; 4],
+        p_rgba: @mutable [u8],
+        p_dep: @mutable [f32],
+        s_rgba: @mutable [u8],
+        k: u32
+    )
+        reaches none
+        terminates by 4u32 -| k
+    {
+        let act: bool8 = k < 4u32;
+        match act {
+            true -> {
+                let empty_i: [u32; 1] = [0u32];
+                let empty_s: [u16; 1] = [0u16];
+                let pose: |camera|::Pose = make_pose(bcm, yaws[k as u64], pits[k as u64]);
+                _ = |mr|::render_mesh_rgba(ms, vb, ib, @empty_i[..0u64], @empty_i[..0u64], pose, @empty_s[..0u64], p_rgba, p_dep, PANEL_W, PANEL_H);
+                blit_panel(@p_rgba[..], s_rgba, (k as u64) *| (PANEL_W as u64), 0u32);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> render_panel(ms, vb, ib, bcm, yaws, pits, p_rgba, p_dep, s_rgba, k + 1u32),
+            false -> {}
+        }
+
+        machine blit_panel(
+            src: @[u8],
+            dst: @mutable [u8],
+            x_off: u64,
+            y: u32
+        )
+            reaches none
+            terminates by PANEL_H -| y
+        {
+            let a: bool8 = y < PANEL_H;
+            match a {
+                true -> {
+                    let s_off: u64 = (y as u64) *| (PANEL_W as u64) *| 4u64;
+                    let d_off: u64 = ((y as u64) *| (SHEET_W as u64) +| x_off) *| 4u64;
+                    let row_b: u64 = (PANEL_W as u64) *| 4u64;
+                    match s_off +| row_b <= src.length && d_off +| row_b <= dst.length {
+                        true -> {
+                            _ = |slice|::copy_bytes_range(src, dst, s_off, d_off, row_b);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition a {
+                true -> blit_panel(src, dst, x_off, y + 1u32),
+                false -> {}
+            }
+        }
+    }
+}

@@ -215,7 +215,7 @@ test-catalog-psi: flashlight-catalog
 
 flashlight-preview: flashlight-wasm
 	base64 < $(FLASHLIGHT_OUT)/flashlight-wasm/out/workbench.wasm > $(FLASHLIGHT_OUT)/workbench.base64
-	sed '/^<script id="module"/r $(FLASHLIGHT_OUT)/workbench.base64' source/distribution/desktop/wasm.html.in > build/flashlight.html
+	sed '/^<script id="module"/r $(FLASHLIGHT_OUT)/workbench.base64' source/distribution/desktop/web/wasm.html.in > build/flashlight.html
 
 flashlight-html: flashlight-preview
 
@@ -256,7 +256,7 @@ concert-piano-wasm:
 
 concert-piano-html: concert-piano-wasm
 	base64 < $(CONCERT_PIANO_OUT)/wasm/concert_piano_workbench.wasm > $(CONCERT_PIANO_OUT)/concert_piano_workbench.base64
-	sed '/^<script id="module"/r $(CONCERT_PIANO_OUT)/concert_piano_workbench.base64' source/distribution/desktop/wasm.html.in > build/concert-piano.html
+	sed '/^<script id="module"/r $(CONCERT_PIANO_OUT)/concert_piano_workbench.base64' source/distribution/desktop/web/wasm.html.in > build/concert-piano.html
 
 concert-piano-export:
 	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir $(CONCERT_PIANO_OUT)/export $(CONCERT_PIANO)/export_build.omg
@@ -276,7 +276,7 @@ fabrica-bundle-html:
 test-bundle-html: fabrica-bundle-html
 	mkdir -p build/bundle_html_test
 	printf '\000asm\001\000\000\000' > build/bundle_html_test/synthetic.wasm
-	build/fabrica-bundle-html source/distribution/desktop/wasm.html.in build/bundle_html_test/synthetic.wasm build/test_bundle.html "Fabrica Test Workbench"
+	build/fabrica-bundle-html source/distribution/desktop/web/wasm.html.in build/bundle_html_test/synthetic.wasm build/test_bundle.html "Fabrica Test Workbench"
 	grep -Fq '<title>Fabrica Test Workbench</title>' build/test_bundle.html
 	grep -Fq 'AGFzbQEAAAA=' build/test_bundle.html
 

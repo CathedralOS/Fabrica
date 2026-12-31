@@ -1,0 +1,1002 @@
+// 2-layer routing grid, clearance obstacle stamping, Dial's bucketed weighted
+// Lee-wavefront BFS, path trace-back, and collinear segment compression.
+use core/board.omg as pcb;
+use router/router_clearance.omg as clr;
+
+const GRID_MAX_W: i32 = 64;
+const GRID_MAX_H: i32 = 48;
+const GRID_LAYER_CELLS: u32 = 3072u32; // 64 * 48
+const NODE_NONE: u16 = 65535u16;
+const DIST_INF: u16 = 65535u16;
+const NUM_BUCKETS: u32 = 8u32;
+const MAX_PATH_NODES: u32 = 256u32;
+
+const COST_PREF: u16 = 1u16;
+const COST_NONPREF: u16 = 2u16;
+const COST_VIA: u16 = 5u16;
+
+public data RouterGrid {
+    nx: i32;
+    ny: i32;
+    step_um: i32;
+    blocked_top: [u8; 3072];
+    blocked_bot: [u8; 3072];
+    blocked_via: [u8; 3072];
+    target_mask: [u8; 6144];
+    dist: [u16; 6144];
+    parent: [u16; 6144];
+    next_in_bucket: [u16; 6144];
+    bucket_head: [u16; 8];
+}
+
+data PathBuf {
+    nodes: [u16; 256];
+    count: u32;
+}
+
+// Decode a wavefront node into (layer, x_um, y_um).
+data DecodedNode [copy] {
+    layer: u32;
+    x_um: i32;
+    y_um: i32;
+}
+
+machine compute_grid_step(
+    board: @|pcb|::Board,
+    req_grid: i32
+) -> i32 {
+    let base: i32 = |clr|::max_i32(req_grid, 250);
+    let min_x: i32 = (board.outline.width_um +| (GRID_MAX_W - 2)) / (GRID_MAX_W - 1);
+    let min_y: i32 = (board.outline.height_um +| (GRID_MAX_H - 2)) / (GRID_MAX_H - 1);
+    |clr|::max_i32(base, |clr|::max_i32(min_x, min_y))
+}
+
+machine grid_clear_arrays(
+    g: @mutable RouterGrid
+) {
+    clr_cells(g, 0);
+    clr_nodes(g, 0);
+    clr_buckets(g, 0);
+
+    machine clr_cells(
+        g: @mutable RouterGrid,
+        i: u64
+    )
+        terminates by g.blocked_top.length -| i
+    {
+        let active: bool8 = i < g.blocked_top.length;
+        match active {
+            true -> {
+                g.blocked_top[i] = 0u8;
+                g.blocked_bot[i] = 0u8;
+                g.blocked_via[i] = 0u8;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> clr_cells(g, i + 1),
+            false -> {}
+        }
+    }
+
+    machine clr_nodes(
+        g: @mutable RouterGrid,
+        i: u64
+    )
+        terminates by g.dist.length -| i
+    {
+        let active: bool8 = i < g.dist.length;
+        match active {
+            true -> {
+                g.target_mask[i] = 0u8;
+                g.dist[i] = DIST_INF;
+                g.parent[i] = NODE_NONE;
+                g.next_in_bucket[i] = NODE_NONE;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> clr_nodes(g, i + 1),
+            false -> {}
+        }
+    }
+
+    machine clr_buckets(
+        g: @mutable RouterGrid,
+        i: u64
+    )
+        terminates by g.bucket_head.length -| i
+    {
+        let active: bool8 = i < g.bucket_head.length;
+        match active {
+            true -> {
+                g.bucket_head[i] = NODE_NONE;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> clr_buckets(g, i + 1),
+            false -> {}
+        }
+    }
+}
+
+// Stamp a rectangular obstacle region [x0..x1] x [y0..y1] (in um) onto grid obstacle maps.
+// layer_mask: bit 0 = Top, bit 1 = Bottom, bit 2 = Via.
+machine grid_stamp_rect(
+    g: @mutable RouterGrid,
+    x0_um: i32,
+    y0_um: i32,
+    x1_um: i32,
+    y1_um: i32,
+    layer_mask: u8
+) {
+    let step: i32 = match g.step_um > 0 {
+        true -> g.step_um,
+        false -> 500
+    };
+    let gx0_i: i32 = |clr|::clamp_i32(x0_um / step, 0, g.nx -| 1);
+    let gx1_i: i32 = |clr|::clamp_i32((x1_um +| step -| 1) / step, 0, g.nx -| 1);
+    let gy0_i: i32 = |clr|::clamp_i32(y0_um / step, 0, g.ny -| 1);
+    let gy1_i: i32 = |clr|::clamp_i32((y1_um +| step -| 1) / step, 0, g.ny -| 1);
+    match gx0_i >= 0 && gx1_i >= gx0_i && gy0_i >= 0 && gy1_i >= gy0_i && gx1_i < GRID_MAX_W && gy1_i < GRID_MAX_H {
+        true -> row_loop(g, gx0_i as u32, gx1_i as u32, gy1_i as u32, layer_mask, gy0_i as u32),
+        false -> {}
+    };
+
+    machine row_loop(
+        g: @mutable RouterGrid,
+        gx0: u32,
+        gx1: u32,
+        gy1: u32,
+        mask: u8,
+        gy: u32
+    )
+        requires gy <= 48u32 && gx0 <= 64u32
+        terminates by 48u32 - gy
+    {
+        let active: bool8 = gy <= gy1 && gy < 48u32;
+        match active {
+            true -> col_loop(g, gx1, gy, mask, gx0),
+            false -> {}
+        };
+        transition active {
+            true -> row_loop(g, gx0, gx1, gy1, mask, gy + 1u32),
+            false -> {}
+        }
+    }
+
+    machine col_loop(
+        g: @mutable RouterGrid,
+        gx1: u32,
+        gy: u32,
+        mask: u8,
+        gx: u32
+    )
+        requires gx <= 64u32
+        terminates by 64u32 - gx
+    {
+        let active: bool8 = gx <= gx1 && gx < 64u32;
+        match active {
+            true -> {
+                let cell: u64 = ((gy *| 64u32) +| gx) as u64;
+                match cell < g.blocked_top.length {
+                    true -> {
+                        match (mask & 1u8) != 0u8 {
+                            true -> {
+                                g.blocked_top[cell] = 1u8;
+                            },
+                            false -> {}
+                        };
+                        match (mask & 2u8) != 0u8 {
+                            true -> {
+                                g.blocked_bot[cell] = 1u8;
+                            },
+                            false -> {}
+                        };
+                        match (mask & 4u8) != 0u8 {
+                            true -> {
+                                g.blocked_via[cell] = 1u8;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> col_loop(g, gx1, gy, mask, gx + 1u32),
+            false -> {}
+        }
+    }
+}
+
+machine grid_build_obstacles(
+    g: @mutable RouterGrid,
+    board: @|pcb|::Board,
+    net_id: u32,
+    cfg: |clr|::RouteConfig
+) {
+    let raw_step: i32 = compute_grid_step(board, cfg.grid_um);
+    let step: i32 = match raw_step > 0 {
+        true -> raw_step,
+        false -> 500
+    };
+    g.step_um = step;
+    g.nx = |clr|::clamp_i32((board.outline.width_um / step) +| 1, 2, GRID_MAX_W);
+    g.ny = |clr|::clamp_i32((board.outline.height_um / step) +| 1, 2, GRID_MAX_H);
+    grid_clear_arrays(g);
+
+    let c: i32 = |clr|::max_i32(cfg.clearance_um, board.outline.min_clearance_um);
+    let half_w: i32 = (cfg.trace_width_um +| 1) / 2;
+    let via_outer: i32 = cfg.via_drill_um +| (cfg.via_annular_um *| 2);
+    let half_v: i32 = (via_outer +| 1) / 2;
+    let edge_m: i32 = c +| half_w;
+    let via_edge_m: i32 = c +| half_v;
+
+    // 1. Board outer borders.
+    grid_stamp_rect(g, 0, 0, edge_m, board.outline.height_um, 7u8);
+    grid_stamp_rect(g, board.outline.width_um -| edge_m, 0, board.outline.width_um, board.outline.height_um, 7u8);
+    grid_stamp_rect(g, 0, 0, board.outline.width_um, edge_m, 7u8);
+    grid_stamp_rect(g, 0, board.outline.height_um -| edge_m, board.outline.width_um, board.outline.height_um, 7u8);
+    grid_stamp_rect(g, 0, 0, via_edge_m, board.outline.height_um, 4u8);
+    grid_stamp_rect(g, board.outline.width_um -| via_edge_m, 0, board.outline.width_um, board.outline.height_um, 4u8);
+    grid_stamp_rect(g, 0, 0, board.outline.width_um, via_edge_m, 4u8);
+    grid_stamp_rect(g, 0, board.outline.height_um -| via_edge_m, board.outline.width_um, board.outline.height_um, 4u8);
+
+    // 2. Board cutout notches, holes, other-net pads, traces, vias.
+    stamp_notches(g, board.outline, edge_m, via_edge_m, 0);
+    stamp_holes(g, board, c, half_w, half_v, 0);
+    stamp_pads(g, board, net_id, c, half_w, half_v, 0);
+    stamp_traces(g, board, net_id, c, half_w, half_v, 0);
+    stamp_vias(g, board, net_id, c, half_w, half_v, 0);
+
+    machine stamp_notches(
+        g: @mutable RouterGrid,
+        o: |pcb|::BoardOutline,
+        em: i32,
+        vm: i32,
+        i: u64
+    )
+        terminates by o.notches.length -| i
+    {
+        let active: bool8 = i < (o.notch_count as u64) && i < o.notches.length;
+        match active {
+            true -> {
+                let n: |pcb|::BoardNotch = o.notches[i];
+                grid_stamp_rect(g, n.x_um -| em, n.y_um -| em, n.x_um +| n.w_um +| em, n.y_um +| n.h_um +| em, 3u8);
+                grid_stamp_rect(g, n.x_um -| vm, n.y_um -| vm, n.x_um +| n.w_um +| vm, n.y_um +| n.h_um +| vm, 4u8);
+            },
+            false -> {}
+        };
+        transition active {
+            true -> stamp_notches(g, o, em, vm, i + 1),
+            false -> {}
+        }
+    }
+
+    machine stamp_holes(
+        g: @mutable RouterGrid,
+        b: @|pcb|::Board,
+        c: i32,
+        hw: i32,
+        hv: i32,
+        i: u64
+    )
+        terminates by b.holes.length -| i
+    {
+        let active: bool8 = i < (b.hole_count as u64) && i < b.holes.length;
+        match active {
+            true -> {
+                let h: |pcb|::Hole = b.holes[i];
+                let r: i32 = (h.diameter_um +| 1) / 2;
+                let mt: i32 = r +| c +| hw;
+                let mv: i32 = r +| c +| hv;
+                grid_stamp_rect(g, h.x_um -| mt, h.y_um -| mt, h.x_um +| mt, h.y_um +| mt, 3u8);
+                grid_stamp_rect(g, h.x_um -| mv, h.y_um -| mv, h.x_um +| mv, h.y_um +| mv, 4u8);
+            },
+            false -> {}
+        };
+        transition active {
+            true -> stamp_holes(g, b, c, hw, hv, i + 1),
+            false -> {}
+        }
+    }
+
+    machine stamp_pads(
+        g: @mutable RouterGrid,
+        b: @|pcb|::Board,
+        net_id: u32,
+        c: i32,
+        hw: i32,
+        hv: i32,
+        i: u64
+    )
+        terminates by b.pads.length -| i
+    {
+        let active: bool8 = i < (b.pad_count as u64) && i < b.pads.length;
+        match active {
+            true -> {
+                let p: |pcb|::Pad = b.pads[i];
+                match p.net_id != net_id {
+                    true -> {
+                        let pw: i32 = (p.w_um +| 1) / 2;
+                        let ph: i32 = (p.h_um +| 1) / 2;
+                        let mt: i32 = c +| hw;
+                        let mv: i32 = c +| hv;
+                        let lmask: u8 = match {
+                            p.layer == |pcb|::LAYER_TOP -> 1u8,
+                            p.layer == |pcb|::LAYER_BOTTOM -> 2u8,
+                            _ -> 0u8
+                        };
+                        match lmask != 0u8 {
+                            true -> grid_stamp_rect(g, p.x_um -| pw -| mt, p.y_um -| ph -| mt, p.x_um +| pw +| mt, p.y_um +| ph +| mt, lmask),
+                            false -> {}
+                        };
+                        grid_stamp_rect(g, p.x_um -| pw -| mv, p.y_um -| ph -| mv, p.x_um +| pw +| mv, p.y_um +| ph +| mv, 4u8);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> stamp_pads(g, b, net_id, c, hw, hv, i + 1),
+            false -> {}
+        }
+    }
+
+    machine stamp_traces(
+        g: @mutable RouterGrid,
+        b: @|pcb|::Board,
+        net_id: u32,
+        c: i32,
+        hw: i32,
+        hv: i32,
+        i: u64
+    )
+        terminates by b.traces.length -| i
+    {
+        let active: bool8 = i < (b.trace_count as u64) && i < b.traces.length;
+        match active {
+            true -> {
+                let t: |pcb|::Trace = b.traces[i];
+                match t.net_id != net_id {
+                    true -> {
+                        let tw: i32 = (t.width_um +| 1) / 2;
+                        let mt: i32 = tw +| c +| hw;
+                        let mv: i32 = tw +| c +| hv;
+                        let x0: i32 = |clr|::min_i32(t.x0_um, t.x1_um);
+                        let x1: i32 = |clr|::max_i32(t.x0_um, t.x1_um);
+                        let y0: i32 = |clr|::min_i32(t.y0_um, t.y1_um);
+                        let y1: i32 = |clr|::max_i32(t.y0_um, t.y1_um);
+                        let lmask: u8 = match {
+                            t.layer == |pcb|::LAYER_TOP -> 1u8,
+                            t.layer == |pcb|::LAYER_BOTTOM -> 2u8,
+                            _ -> 0u8
+                        };
+                        match lmask != 0u8 {
+                            true -> grid_stamp_rect(g, x0 -| mt, y0 -| mt, x1 +| mt, y1 +| mt, lmask),
+                            false -> {}
+                        };
+                        grid_stamp_rect(g, x0 -| mv, y0 -| mv, x1 +| mv, y1 +| mv, 4u8);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> stamp_traces(g, b, net_id, c, hw, hv, i + 1),
+            false -> {}
+        }
+    }
+
+    machine stamp_vias(
+        g: @mutable RouterGrid,
+        b: @|pcb|::Board,
+        net_id: u32,
+        c: i32,
+        hw: i32,
+        hv: i32,
+        i: u64
+    )
+        terminates by b.vias.length -| i
+    {
+        let active: bool8 = i < (b.via_count as u64) && i < b.vias.length;
+        match active {
+            true -> {
+                let v: |pcb|::Via = b.vias[i];
+                match v.net_id != net_id {
+                    true -> {
+                        let r: i32 = (v.drill_um +| (v.annular_um *| 2) +| 1) / 2;
+                        let mt: i32 = r +| c +| hw;
+                        let mv: i32 = r +| c +| hv;
+                        grid_stamp_rect(g, v.x_um -| mt, v.y_um -| mt, v.x_um +| mt, v.y_um +| mt, 3u8);
+                        grid_stamp_rect(g, v.x_um -| mv, v.y_um -| mv, v.x_um +| mv, v.y_um +| mv, 4u8);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> stamp_vias(g, b, net_id, c, hw, hv, i + 1),
+            false -> {}
+        }
+    }
+}
+
+machine encode_node(
+    layer: u32,
+    gx: i32,
+    gy: i32
+) -> u16 {
+    let cell: i32 = (gy *| GRID_MAX_W) +| gx;
+    let base: u32 = match layer == |pcb|::LAYER_BOTTOM {
+        true -> GRID_LAYER_CELLS,
+        false -> 0u32
+    };
+    let n: u32 = match cell >= 0 && (cell as u32) < GRID_LAYER_CELLS {
+        true -> base +| (cell as u32),
+        false -> 0u32
+    };
+    n as u16
+}
+
+machine node_is_blocked(
+    g: @RouterGrid,
+    layer: u32,
+    cell: u64
+) -> bool8 {
+    let blocked: bool8 = match cell < g.blocked_top.length {
+        true ->
+            match layer == |pcb|::LAYER_BOTTOM {
+                true -> g.blocked_bot[cell] != 0u8,
+                false -> g.blocked_top[cell] != 0u8
+            },
+        false -> true
+    };
+    blocked
+}
+
+machine bucket_push(
+    g: @mutable RouterGrid,
+    node: u16,
+    cost: u16
+) {
+    let idx: u64 = node as u64;
+    let b: u64 = ((cost as u32) % NUM_BUCKETS) as u64;
+    match idx < g.next_in_bucket.length && b < g.bucket_head.length {
+        true -> {
+            g.next_in_bucket[idx] = g.bucket_head[b];
+            g.bucket_head[b] = node;
+        },
+        false -> {}
+    };
+}
+
+// Check if an exact stub from (px, py) to grid point (gx*step, gy*step) on `layer` is clear
+// (direct or 2-segment Manhattan jog).
+machine stub_is_clear(
+    board: @|pcb|::Board,
+    px: i32,
+    py: i32,
+    tx: i32,
+    ty: i32,
+    layer: u32,
+    net_id: u32,
+    cfg: |clr|::RouteConfig
+) -> bool8 {
+    let w: i32 = cfg.trace_width_um;
+    let c: i32 = cfg.clearance_um;
+    let straight: bool8 = (px == tx || py == ty) && |clr|::seg_clear_for_net(board, px, py, tx, ty, w, layer, net_id, c);
+    let hv: bool8 = !straight && |clr|::seg_clear_for_net(board, px, py, tx, py, w, layer, net_id, c) && |clr|::seg_clear_for_net(
+        board,
+        tx,
+        py,
+        tx,
+        ty,
+        w,
+        layer,
+        net_id,
+        c
+    );
+    let vh: bool8 = !straight && !hv && |clr|::seg_clear_for_net(board, px, py, px, ty, w, layer, net_id, c) && |clr|::seg_clear_for_net(
+        board,
+        px,
+        ty,
+        tx,
+        ty,
+        w,
+        layer,
+        net_id,
+        c
+    );
+    straight || hv || vh
+}
+
+machine emit_stub(
+    board: @mutable |pcb|::Board,
+    px: i32,
+    py: i32,
+    tx: i32,
+    ty: i32,
+    layer: u32,
+    net_id: u32,
+    cfg: |clr|::RouteConfig
+) -> bool8 {
+    let w: i32 = cfg.trace_width_um;
+    let c: i32 = cfg.clearance_um;
+    let straight: bool8 = (px == tx || py == ty) && |clr|::seg_clear_for_net(board, px, py, tx, ty, w, layer, net_id, c);
+    let hv: bool8 = !straight && |clr|::seg_clear_for_net(board, px, py, tx, py, w, layer, net_id, c) && |clr|::seg_clear_for_net(
+        board,
+        tx,
+        py,
+        tx,
+        ty,
+        w,
+        layer,
+        net_id,
+        c
+    );
+    let ok: bool8 = match {
+        px == tx && py == ty -> true,
+        straight -> |clr|::emit_seg(board, px, py, tx, ty, w, layer, net_id),
+        hv -> |clr|::emit_seg(board, px, py, tx, py, w, layer, net_id) && |clr|::emit_seg(board, tx, py, tx, ty, w, layer, net_id),
+        _ -> |clr|::emit_seg(board, px, py, px, ty, w, layer, net_id) && |clr|::emit_seg(board, px, ty, tx, ty, w, layer, net_id)
+    };
+    ok
+}
+
+// Seed source or target grid nodes within a 3x3 grid neighborhood around (px, py).
+machine seed_endpoint_nodes(
+    g: @mutable RouterGrid,
+    board: @|pcb|::Board,
+    px: i32,
+    py: i32,
+    layer: u32,
+    net_id: u32,
+    cfg: |clr|::RouteConfig,
+    as_target: bool8
+) -> u32 {
+    let step: i32 = match g.step_um > 0 {
+        true -> g.step_um,
+        false -> 500
+    };
+    let cx: i32 = |clr|::clamp_i32((px +| (step / 2)) / step, 0, g.nx -| 1);
+    let cy: i32 = |clr|::clamp_i32((py +| (step / 2)) / step, 0, g.ny -| 1);
+    scan_ring(g, board, px, py, layer, net_id, cfg, as_target, cx, cy, 0u32, 0u32)
+
+    machine scan_ring(
+        g: @mutable RouterGrid,
+        b: @|pcb|::Board,
+        px: i32,
+        py: i32,
+        layer: u32,
+        net_id: u32,
+        cfg: |clr|::RouteConfig,
+        as_target: bool8,
+        cx: i32,
+        cy: i32,
+        k: u32,
+        seeded: u32
+    ) -> u32
+        requires k <= 9u32
+        terminates by 9u32 - k
+    {
+        let active: bool8 = k < 9u32;
+        let dx: i32 = match k % 3u32 {
+            0u32 -> 0,
+            1u32 -> -1,
+            _ -> 1
+        };
+        let dy: i32 = match k / 3u32 {
+            0u32 -> 0,
+            1u32 -> -1,
+            _ -> 1
+        };
+        let gx: i32 = cx +| dx;
+        let gy: i32 = cy +| dy;
+        let in_grid: bool8 = active && gx >= 0 && gx < g.nx && gy >= 0 && gy < g.ny;
+        let cell: u64 = match in_grid {
+            true -> ((gy *| GRID_MAX_W) +| gx) as u64,
+            false -> 0u64
+        };
+        let clear_node: bool8 = in_grid && !node_is_blocked(g, layer, cell) && stub_is_clear(b, px, py, gx *| g.step_um, gy *| g.step_um, layer, net_id, cfg);
+        let next_seeded: u32 = match clear_node {
+            true -> {
+                let node: u16 = encode_node(layer, gx, gy);
+                let nidx: u64 = node as u64;
+                match nidx < g.dist.length {
+                    true -> {
+                        match as_target {
+                            true -> {
+                                g.target_mask[nidx] = 1u8;
+                            },
+                            false -> {
+                                match g.dist[nidx] == DIST_INF {
+                                    true -> {
+                                        g.dist[nidx] = 0u16;
+                                        g.parent[nidx] = NODE_NONE;
+                                        bucket_push(g, node, 0u16);
+                                    },
+                                    false -> {}
+                                };
+                            }
+                        };
+                    },
+                    false -> {}
+                };
+                seeded +| 1u32
+            },
+            false -> seeded
+        };
+        transition active {
+            true -> scan_ring(g, b, px, py, layer, net_id, cfg, as_target, cx, cy, k + 1u32, next_seeded),
+            false -> next_seeded
+        }
+    }
+}
+
+machine relax_neighbor(
+    g: @mutable RouterGrid,
+    cur_node: u16,
+    cur_dist: u16,
+    n_layer: u32,
+    ngx: i32,
+    ngy: i32,
+    edge_cost: u16
+) {
+    let in_grid: bool8 = ngx >= 0 && ngx < g.nx && ngy >= 0 && ngy < g.ny;
+    match in_grid {
+        true -> {
+            let cell: u64 = ((ngy *| GRID_MAX_W) +| ngx) as u64;
+            match !node_is_blocked(g, n_layer, cell) {
+                true -> {
+                    let nb: u16 = encode_node(n_layer, ngx, ngy);
+                    let nb_idx: u64 = nb as u64;
+                    let nd: u16 = cur_dist +| edge_cost;
+                    match nb_idx < g.dist.length && nd < g.dist[nb_idx] && nd < 60000u16 {
+                        true -> {
+                            g.dist[nb_idx] = nd;
+                            g.parent[nb_idx] = cur_node;
+                            bucket_push(g, nb, nd);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+// Run Dial's weighted 2-layer shortest-path search.
+// Returns the reached target node, or NODE_NONE if unreachable.
+machine run_wavefront(
+    g: @mutable RouterGrid
+) -> u16 {
+    step_bucket(g, 0u32, 0u32, 24000u32)
+
+    machine step_bucket(
+        g: @mutable RouterGrid,
+        cur_d: u32,
+        empty_run: u32,
+        fuel: u32
+    ) -> u16
+        terminates by fuel
+    {
+        let b: u64 = (cur_d % NUM_BUCKETS) as u64;
+        let head: u16 = g.bucket_head[b];
+        let done_empty: bool8 = fuel == 0u32 || empty_run >= NUM_BUCKETS;
+        let has_node: bool8 = !done_empty && head != NODE_NONE && (head as u64) < g.dist.length;
+
+        // Pop head if present.
+        let popped_hit: bool8 = match has_node {
+            true -> {
+                let hidx: u64 = head as u64;
+                g.bucket_head[b] = g.next_in_bucket[hidx];
+                g.next_in_bucket[hidx] = NODE_NONE;
+                let d: u16 = g.dist[hidx];
+                let stale: bool8 = (d as u32) != cur_d;
+                match stale {
+                    true -> false,
+                    false -> {
+                        let is_tgt: bool8 = g.target_mask[hidx] != 0u8;
+                        match !is_tgt {
+                            true -> {
+                                let layer: u32 = match (head as u32) >= GRID_LAYER_CELLS {
+                                    true -> |pcb|::LAYER_BOTTOM,
+                                    false -> |pcb|::LAYER_TOP
+                                };
+                                let cell_u32: u32 = match layer == |pcb|::LAYER_BOTTOM {
+                                    true -> (head as u32) -| GRID_LAYER_CELLS,
+                                    false -> head as u32
+                                };
+                                let gx: i32 = (cell_u32 as i32) % GRID_MAX_W;
+                                let gy: i32 = (cell_u32 as i32) / GRID_MAX_W;
+                                let cost_h: u16 = match layer == |pcb|::LAYER_TOP {
+                                    true -> COST_PREF,
+                                    false -> COST_NONPREF
+                                };
+                                let cost_v: u16 = match layer == |pcb|::LAYER_BOTTOM {
+                                    true -> COST_PREF,
+                                    false -> COST_NONPREF
+                                };
+                                relax_neighbor(g, head, d, layer, gx -| 1, gy, cost_h);
+                                relax_neighbor(g, head, d, layer, gx +| 1, gy, cost_h);
+                                relax_neighbor(g, head, d, layer, gx, gy -| 1, cost_v);
+                                relax_neighbor(g, head, d, layer, gx, gy +| 1, cost_v);
+                                let other_layer: u32 = match layer == |pcb|::LAYER_TOP {
+                                    true -> |pcb|::LAYER_BOTTOM,
+                                    false -> |pcb|::LAYER_TOP
+                                };
+                                let cidx: u64 = cell_u32 as u64;
+                                match cidx < g.blocked_via.length && g.blocked_via[cidx] == 0u8 {
+                                    true -> relax_neighbor(g, head, d, other_layer, gx, gy, COST_VIA),
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                        is_tgt
+                    }
+                }
+            },
+            false -> false
+        };
+
+        transition {
+            popped_hit -> head,
+            done_empty -> NODE_NONE,
+            has_node -> step_bucket(g, cur_d, 0u32, fuel - 1u32),
+            _ -> step_bucket(g, cur_d +| 1u32, empty_run +| 1u32, fuel - 1u32)
+        }
+    }
+}
+
+machine trace_back_path(
+    g: @RouterGrid,
+    end_node: u16,
+    buf: @mutable PathBuf
+) -> bool8 {
+    buf.count = 0u32;
+    walk(g, end_node, buf, MAX_PATH_NODES)
+
+    machine walk(
+        g: @RouterGrid,
+        cur: u16,
+        buf: @mutable PathBuf,
+        fuel: u32
+    ) -> bool8
+        terminates by fuel
+    {
+        let valid: bool8 = cur != NODE_NONE && (cur as u64) < g.parent.length && (buf.count as u64) < buf.nodes.length;
+        let next: u16 = match valid {
+            true -> {
+                buf.nodes[buf.count as u64] = cur;
+                buf.count = buf.count +| 1u32;
+                g.parent[cur as u64]
+            },
+            false -> NODE_NONE
+        };
+        transition {
+            !valid -> false,
+            next == NODE_NONE -> true,
+            fuel == 0u32 -> false,
+            _ -> walk(g, next, buf, fuel - 1u32)
+        }
+    }
+}
+
+machine decode_node(
+    node: u16,
+    step_um: i32
+) -> DecodedNode {
+    let is_bot: bool8 = (node as u32) >= GRID_LAYER_CELLS;
+    let layer: u32 = match is_bot {
+        true -> |pcb|::LAYER_BOTTOM,
+        false -> |pcb|::LAYER_TOP
+    };
+    let cell: i32 = match is_bot {
+        true -> ((node as u32) -| GRID_LAYER_CELLS) as i32,
+        false -> node as i32
+    };
+    let gx: i32 = cell % GRID_MAX_W;
+    let gy: i32 = cell / GRID_MAX_W;
+    DecodedNode { layer: layer, x_um: gx *| step_um, y_um: gy *| step_um }
+}
+
+// Emit compressed collinear segments + vias from `buf` (stored target -> source).
+// Verifies every compressed segment and via with exact DRC clearance before adding.
+machine commit_compressed_path(
+    board: @mutable |pcb|::Board,
+    buf: @PathBuf,
+    step_um: i32,
+    ax: i32,
+    ay: i32,
+    la: u32,
+    bx: i32,
+    by: i32,
+    lb: u32,
+    net_id: u32,
+    cfg: |clr|::RouteConfig
+) -> bool8 {
+    let saved_traces: u32 = board.trace_count;
+    let saved_vias: u32 = board.via_count;
+    let has_nodes: bool8 = buf.count > 0u32 && (buf.count as u64) <= buf.nodes.length;
+    let ok: bool8 = match has_nodes {
+        false -> false,
+        true -> {
+            let src_idx: u64 = (buf.count - 1u32) as u64;
+            let src_pt: DecodedNode = decode_node(buf.nodes[src_idx], step_um);
+            let dst_pt: DecodedNode = decode_node(buf.nodes[0], step_um);
+            let entry_ok: bool8 = emit_stub(board, ax, ay, src_pt.x_um, src_pt.y_um, la, net_id, cfg);
+            let body_ok: bool8 = match entry_ok {
+                true -> walk_compressed(board, buf, step_um, net_id, cfg, src_idx, src_pt.x_um, src_pt.y_um, src_pt.layer, src_pt.x_um, src_pt.y_um, 0u8),
+                false -> false
+            };
+            let exit_ok: bool8 = match body_ok {
+                true -> emit_stub(board, dst_pt.x_um, dst_pt.y_um, bx, by, lb, net_id, cfg),
+                false -> false
+            };
+            exit_ok
+        }
+    };
+    match !ok {
+        true -> {
+            board.trace_count = saved_traces;
+            board.via_count = saved_vias;
+        },
+        false -> {}
+    };
+    ok
+
+    // Walk backwards from src_idx down to 0, coalescing collinear runs on the same layer.
+    // dir: 0 = none, 1 = H, 2 = V.
+    machine walk_compressed(
+        b: @mutable |pcb|::Board,
+        buf: @PathBuf,
+        step_um: i32,
+        net_id: u32,
+        cfg: |clr|::RouteConfig,
+        idx: u64,
+        run_x0: i32,
+        run_y0: i32,
+        run_layer: u32,
+        prev_x: i32,
+        prev_y: i32,
+        run_dir: u8
+    ) -> bool8
+        terminates by idx
+    {
+        let at_end: bool8 = idx == 0;
+        let flush_end: bool8 = match at_end {
+            true -> {
+                match run_x0 == prev_x && run_y0 == prev_y {
+                    true -> true,
+                    false ->
+                        |clr|::seg_clear_for_net(b, run_x0, run_y0, prev_x, prev_y, cfg.trace_width_um, run_layer, net_id, cfg.clearance_um) && |clr|::emit_seg(
+                            b,
+                            run_x0,
+                            run_y0,
+                            prev_x,
+                            prev_y,
+                            cfg.trace_width_um,
+                            run_layer,
+                            net_id
+                        )
+                }
+            },
+            false -> true
+        };
+        let next_idx: u64 = match !at_end {
+            true -> idx - 1,
+            false -> 0
+        };
+        let cur: DecodedNode = match !at_end && next_idx < buf.nodes.length {
+            true -> decode_node(buf.nodes[next_idx], step_um),
+            false -> DecodedNode { layer: run_layer, x_um: prev_x, y_um: prev_y }
+        };
+        let layer_chg: bool8 = !at_end && cur.layer != run_layer;
+        let step_dir: u8 = match {
+            cur.x_um != prev_x && cur.y_um == prev_y -> 1u8,
+            cur.y_um != prev_y && cur.x_um == prev_x -> 2u8,
+            _ -> 0u8
+        };
+        let turn: bool8 = !at_end && !layer_chg && run_dir != 0u8 && step_dir != run_dir;
+
+        let step_ok: bool8 = match {
+            at_end -> flush_end,
+            layer_chg -> {
+                let s_ok: bool8 = match run_x0 == prev_x && run_y0 == prev_y {
+                    true -> true,
+                    false ->
+                        |clr|::seg_clear_for_net(b, run_x0, run_y0, prev_x, prev_y, cfg.trace_width_um, run_layer, net_id, cfg.clearance_um) && |clr|::emit_seg(
+                            b,
+                            run_x0,
+                            run_y0,
+                            prev_x,
+                            prev_y,
+                            cfg.trace_width_um,
+                            run_layer,
+                            net_id
+                        )
+                };
+                let v_ok: bool8 = s_ok && |clr|::via_clear_for_net(b, prev_x, prev_y, cfg.via_drill_um, cfg.via_annular_um, net_id, cfg.clearance_um)
+                    && |pcb|::add_via(b, |pcb|::Via { x_um: prev_x, y_um: prev_y, drill_um: cfg.via_drill_um, annular_um: cfg.via_annular_um, net_id: net_id });
+                v_ok
+            },
+            turn ->
+                |clr|::seg_clear_for_net(b, run_x0, run_y0, prev_x, prev_y, cfg.trace_width_um, run_layer, net_id, cfg.clearance_um) && |clr|::emit_seg(
+                    b,
+                    run_x0,
+                    run_y0,
+                    prev_x,
+                    prev_y,
+                    cfg.trace_width_um,
+                    run_layer,
+                    net_id
+                ),
+            _ -> true
+        };
+
+        let next_rx0: i32 = match layer_chg || turn {
+            true -> prev_x,
+            false -> run_x0
+        };
+        let next_ry0: i32 = match layer_chg || turn {
+            true -> prev_y,
+            false -> run_y0
+        };
+        let next_rl: u32 = cur.layer;
+        let next_dir: u8 = match layer_chg {
+            true -> 0u8,
+            false -> step_dir
+        };
+
+        transition {
+            at_end -> flush_end,
+            !step_ok -> false,
+            _ -> walk_compressed(b, buf, step_um, net_id, cfg, next_idx, next_rx0, next_ry0, next_rl, cur.x_um, cur.y_um, next_dir)
+        }
+    }
+}
+
+public machine try_wavefront_route(
+    board: @mutable |pcb|::Board,
+    g: @mutable RouterGrid,
+    ax: i32,
+    ay: i32,
+    la: u32,
+    bx: i32,
+    by: i32,
+    lb: u32,
+    net_id: u32,
+    cfg: |clr|::RouteConfig
+) -> bool8 {
+    grid_build_obstacles(g, board, net_id, cfg);
+    let n_src: u32 = seed_endpoint_nodes(g, board, ax, ay, la, net_id, cfg, false);
+    let n_tgt: u32 = seed_endpoint_nodes(g, board, bx, by, lb, net_id, cfg, true);
+    let ok: bool8 = match n_src > 0u32 && n_tgt > 0u32 {
+        false -> false,
+        true -> {
+            let reached: u16 = run_wavefront(g);
+            match reached == NODE_NONE {
+                true -> false,
+                false -> {
+                    mutable path: PathBuf;
+                    match trace_back_path(g, reached, @mutable path) {
+                        true -> commit_compressed_path(board, @path, g.step_um, ax, ay, la, bx, by, lb, net_id, cfg),
+                        false -> false
+                    }
+                }
+            }
+        }
+    };
+    ok
+}

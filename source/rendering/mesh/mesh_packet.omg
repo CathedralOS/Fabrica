@@ -1,0 +1,567 @@
+// Binary Triangle-Mesh PBR Frame Contract for Metal (MSL), WebGPU (WGSL),
+// WebGL 2 (GLSL ES 3.00), and pure-Omega CPU software rendering.
+//
+// Exact naturally aligned layouts (zero hidden padding across Omega/MSL/WGSL/GLSL):
+//   - MeshVertex    :  40 bytes = 10 x 4-byte words (scalar f32/u32 fields)
+//   - PartMatrix    :  80 bytes = 20 x 4-byte words (5 x vec4, 128 parts = 10240 bytes)
+//   - MeshUniforms  : 320 bytes = 80 x 4-byte words (20 x vec4, 16-byte aligned)
+use {omega}/language/core/float/float.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {viewport}/camera.omg;
+use core/math3d.omg as m3;
+
+// Uniform packet identification ("FMSH" = 0x464D5348).
+public const MESH_PACKET_MAGIC: u32 = 0x464D5348u32;
+public const MESH_PACKET_VERSION: u32 = 2u32;
+
+public const MAX_MESH_PARTS: u64 = 128u64;
+public const MAX_SCREEN_W: u32 = 480u32;
+public const MAX_SCREEN_H: u32 = 270u32;
+public const MAX_SCREEN_PIXELS: u64 = 129600u64;
+public const MESH_VERTEX_WORDS: u64 = 10u64;
+public const PART_MATRIX_WORDS: u64 = 20u64;
+public const MESH_PARTS_WORDS: u64 = 2560u64;
+public const ALL_PART_MATRICES_WORDS: u64 = 2560u64;
+public const MESH_UNIFORM_WORDS: u64 = 80u64;
+
+// MeshUniforms.flags bitmask.
+public const MESH_UFLAG_HAS_SCREEN: u32 = 1u32;
+public const MESH_UFLAG_XRAY: u32 = 2u32;
+public const MESH_UFLAG_CUTAWAY: u32 = 4u32;
+public const MESH_UFLAG_CUTAWAY_KEEP_LESS: u32 = 8u32;
+public const MESH_UFLAG_HAS_UI: u32 = 16u32;
+public const MESH_UFLAG_HAS_SHADOWS: u32 = 32u32;
+public const MESH_UFLAG_HAS_PCB_TEX: u32 = 64u32;
+public const MESH_UFLAG_PREPARTITIONED: u32 = 128u32;
+
+// Display optical profiles (packed in MeshUniforms.screen_dims[3]).
+public const DISPLAY_IPS: u32 = 0u32;
+public const DISPLAY_AGB_REFLECTIVE: u32 = 1u32;
+public const DISPLAY_DMG_OLIVE: u32 = 2u32;
+public const DISPLAY_OLED: u32 = 3u32;
+
+// PartMatrix.flags_pad[0] (state_flags) bitmask.
+public const PART_STATE_HIDDEN: u32 = 1u32;
+public const PART_STATE_EMISSIVE: u32 = 2u32;
+public const PART_STATE_HIGHLIGHT: u32 = 4u32;
+public const PART_STATE_TRANSLUCENT: u32 = 8u32;
+
+// 40-byte vertex (10 x 4-byte words, 4-byte aligned in Metal/WebGPU/WebGL 2).
+public data MeshVertex [copy] {
+    px: f32;
+    py: f32;
+    pz: f32;
+    nx: f32;
+    ny: f32;
+    nz: f32;
+    u: f32;
+    v: f32;
+    color_rgba: u32;
+    meta: u32;
+}
+
+// 80-byte resolved world matrix & state per part (20 x 4-byte words = 5 x vec4).
+// `model` is a column-major 4x4 world matrix (col0=0..3, col1=4..7, col2=8..11, col3=12..15).
+// `flags_pad` holds [state_flags, parent_part, 0, 0].
+public data PartMatrix [copy] {
+    model: [f32; 16];
+    flags_pad: [u32; 4];
+}
+
+// 320-byte uniform header (80 x 4-byte words = 20 x vec4, 16-byte aligned).
+public data MeshUniforms [copy] {
+    magic: u32;
+    version: u32;
+    flags: u32;
+    cut_axis: u32;
+    view_proj: [f32; 16];
+    cam_pos: [f32; 4];
+    viewport_wh_flags: [f32; 4];
+    light_dir: [f32; 4];
+    selected_part_hover_part: [u32; 4];
+    screen_params: [f32; 4];
+    screen_dims: [u32; 4];
+    light_vp: [f32; 16];
+    reserved: [u32; 20];
+}
+
+public machine mesh_vertex_bytes(
+) -> u64 {
+    size_of::<MeshVertex>()
+}
+
+public machine part_matrix_bytes(
+) -> u64 {
+    size_of::<PartMatrix>()
+}
+
+public machine mesh_parts_bytes(
+) -> u64 {
+    MAX_MESH_PARTS *| size_of::<PartMatrix>()
+}
+
+public machine mesh_uniforms_bytes(
+) -> u64 {
+    size_of::<MeshUniforms>()
+}
+
+machine f32_of(
+    v: f64
+) -> f32 {
+    |floats|::F32::from_f64(v)
+}
+
+public machine identity_part_matrix(
+) -> PartMatrix {
+    let z: f32 = f32_of(0.0);
+    let o: f32 = f32_of(1.0);
+    PartMatrix {
+        model: [o, z, z, z, z, o, z, z, z, z, o, z, z, z, z, o],
+        flags_pad: [0u32, 0u32, 0u32, 0u32]
+    }
+}
+
+// Pack little-endian RGBA8 color: R in bits 0..7, G in 8..15, B in 16..23, A in 24..31.
+public machine pack_rgba(
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8
+) -> u32 {
+    (r as u32) | ((g as u32) << 8u8) | ((b as u32) << 16u8) | ((a as u32) << 24u8)
+}
+
+// Convert 0xRRGGBB hex color + alpha byte into little-endian RGBA8 word.
+public machine pack_rgb_hex(
+    rgb24: u32,
+    alpha: u8
+) -> u32 {
+    let r: u32 = (rgb24 >> 16u8) & 0xffu32;
+    let g: u32 = (rgb24 >> 8u8) & 0xffu32;
+    let b: u32 = rgb24 & 0xffu32;
+    r | (g << 8u8) | (b << 16u8) | ((alpha as u32) << 24u8)
+}
+
+// Bit 7 of `MeshVertex.meta` encodes the depth-biased decal flag (`MAT_FLAG_DECAL_BIASED`),
+// preserving exact 40-byte MeshVertex layout and 0..127 part_id range (`MAX_MESH_PARTS = 128`).
+public const META_DECAL_BIT: u32 = 0x80u32;
+public const MAT_DECAL_FLAG_BIT: u32 = 0x10000u32;
+
+// Pack vertex metadata: part_id:7 | decal_bit:1 | (mat_flags_lo:16 << 8) | (ao_or_group:8 << 24).
+// Bit 16 of `mat_flags` (`MAT_FLAG_DECAL_BIASED` = 65536) is stored in bit 7 (`META_DECAL_BIT`).
+// Bits 24..31 encode optional per-vertex crevice AO:
+//   - 0 (or legacy group_id 1..15) => ao = 1.0 (100% backward compatible)
+//   - 16..255                      => ao = ao_byte / 255.0
+public machine pack_meta(
+    part_id: u32,
+    mat_flags: u32,
+    group_id: u32
+) -> u32 {
+    let decal_bit: u32 = match (mat_flags & MAT_DECAL_FLAG_BIT) != 0u32 {
+        true -> META_DECAL_BIT,
+        false -> 0u32
+    };
+    (part_id & 0x7fu32) | decal_bit | ((mat_flags & 0xffffu32) << 8u8) | ((group_id & 0xffu32) << 24u8)
+}
+
+public machine meta_part_id(
+    meta: u32
+) -> u32 {
+    meta & 0x7fu32
+}
+
+public machine meta_mat_flags(
+    meta: u32
+) -> u32 {
+    let lo: u32 = (meta >> 8u8) & 0xffffu32;
+    let hi: u32 = match (meta & META_DECAL_BIT) != 0u32 {
+        true -> MAT_DECAL_FLAG_BIT,
+        false -> 0u32
+    };
+    lo | hi
+}
+
+public machine meta_is_decal(
+    meta: u32
+) -> bool8 {
+    (meta & META_DECAL_BIT) != 0u32
+}
+
+public machine meta_group_id(
+    meta: u32
+) -> u32 {
+    (meta >> 24u8) & 0xffu32
+}
+
+public machine meta_ao_byte(
+    meta: u32
+) -> u32 {
+    (meta >> 24u8) & 0xffu32
+}
+
+public machine meta_with_ao(
+    meta: u32,
+    ao_0_255: u32
+) -> u32 {
+    let clamped: u32 = match {
+        ao_0_255 == 0u32 -> 0u32,
+        ao_0_255 < 16u32 -> 16u32,
+        ao_0_255 > 255u32 -> 255u32,
+        _ -> ao_0_255
+    };
+    (meta & 0x00ffffffu32) | (clamped << 24u8)
+}
+
+// Build a column-major 4x4 View-Projection matrix matching math3d::camera_rays
+// with Metal & WebGPU NDC depth Z in [0, 1].
+public machine build_view_proj(
+    pose: |camera|::Pose,
+    width: u32,
+    height: u32,
+    z_near: f64,
+    z_far: f64
+) -> [f32; 16] {
+    let cam: |m3|::CameraRays = |m3|::camera_rays(pose, width, height);
+    let wf: f64 = |floats|::F64::from_u32(
+        match width == 0u32 {
+            true -> 1u32,
+            false -> width
+        }
+    );
+    let hf: f64 = |floats|::F64::from_u32(
+        match height == 0u32 {
+            true -> 1u32,
+            false -> height
+        }
+    );
+    let sx: f64 = (2.0 * cam.focal) / wf;
+    let sy: f64 = (2.0 * cam.focal) / hf;
+    let zn: f64 = match z_near >= 0.25 {
+        true -> z_near,
+        false -> 0.25
+    };
+    let zf: f64 = match z_far > zn + 1.0 {
+        true -> z_far,
+        false -> zn + 400.0
+    };
+    let a: f64 = zf / (zf - zn);
+    let b: f64 = (0.0 - zf * zn) / (zf - zn);
+    let er: f64 = |m3|::dot(cam.eye, cam.right);
+    let eu: f64 = |m3|::dot(cam.eye, cam.up);
+    let eb: f64 = |m3|::dot(cam.eye, cam.back);
+    // Column-major: col 0 (X), col 1 (Y), col 2 (Z), col 3 (T).
+    [
+        f32_of(sx * cam.right.x),
+        f32_of(sy * cam.up.x),
+        f32_of(0.0 - a * cam.back.x),
+        f32_of(0.0 - cam.back.x),
+        f32_of(sx * cam.right.y),
+        f32_of(sy * cam.up.y),
+        f32_of(0.0 - a * cam.back.y),
+        f32_of(0.0 - cam.back.y),
+        f32_of(sx * cam.right.z),
+        f32_of(sy * cam.up.z),
+        f32_of(0.0 - a * cam.back.z),
+        f32_of(0.0 - cam.back.z),
+        f32_of(0.0 - sx * er),
+        f32_of(0.0 - sy * eu),
+        f32_of(a * eb + b),
+        f32_of(eb)
+    ]
+}
+
+// Build a column-major 4x4 orthographic directional shadow-map View-Projection
+// matrix tightly fitting `bounds` along `light_dir` (toward light), with NDC Z in [0, 1].
+public machine build_light_view_proj(
+    bounds: |m3|::Bounds,
+    light_dir: |m3|::Vec3
+) -> [f32; 16] {
+    let valid: bool8 = |m3|::bounds_valid(bounds);
+    let c: |m3|::Vec3 = match valid {
+        true -> |m3|::vec3((bounds.min_x + bounds.max_x) * 0.5, (bounds.min_y + bounds.max_y) * 0.5, (bounds.min_z + bounds.max_z) * 0.5),
+        false -> |m3|::vec3(0.0, 0.0, 0.0)
+    };
+    let hx: f64 = match valid {
+        true -> (bounds.max_x - bounds.min_x) * 0.5,
+        false -> 8.0
+    };
+    let hy: f64 = match valid {
+        true -> (bounds.max_y - bounds.min_y) * 0.5,
+        false -> 8.0
+    };
+    let hz: f64 = match valid {
+        true -> (bounds.max_z - bounds.min_z) * 0.5,
+        false -> 8.0
+    };
+    let rad: f64 = |m3|::max_f64(1.0, |math|::sqrt_f64(hx * hx + hy * hy + hz * hz) * 1.35);
+    let l_back: |m3|::Vec3 = |m3|::normalize(light_dir);
+    let up_ref: |m3|::Vec3 = match |m3|::abs_f64(l_back.y) > 0.98 {
+        true -> |m3|::vec3(0.0, 0.0, 1.0),
+        false -> |m3|::vec3(0.0, 1.0, 0.0)
+    };
+    let l_right: |m3|::Vec3 = |m3|::normalize(|m3|::cross(up_ref, l_back));
+    let l_up: |m3|::Vec3 = |m3|::cross(l_back, l_right);
+    let inv_r: f64 = 1.0 / rad;
+    let inv_2r: f64 = 0.5 / rad;
+    let cr: f64 = |m3|::dot(c, l_right);
+    let cu: f64 = |m3|::dot(c, l_up);
+    let cb: f64 = |m3|::dot(c, l_back);
+    let z: f32 = f32_of(0.0);
+    let o: f32 = f32_of(1.0);
+    [
+        f32_of(inv_r * l_right.x),
+        f32_of(inv_r * l_up.x),
+        f32_of(0.0 - inv_2r * l_back.x),
+        z,
+        f32_of(inv_r * l_right.y),
+        f32_of(inv_r * l_up.y),
+        f32_of(0.0 - inv_2r * l_back.y),
+        z,
+        f32_of(inv_r * l_right.z),
+        f32_of(inv_r * l_up.z),
+        f32_of(0.0 - inv_2r * l_back.z),
+        z,
+        f32_of(0.0 - inv_r * cr),
+        f32_of(0.0 - inv_r * cu),
+        f32_of(inv_2r * cb + 0.5),
+        o
+    ]
+}
+
+// Pack MeshUniforms into 80 u32 words (320 bytes) for Metal/WebGPU/WebGL 2 upload.
+public machine pack_uniforms_words(
+    u: @MeshUniforms,
+    out: @mutable [u32]
+) -> bool8 {
+    let ok: bool8 = out.length >= MESH_UNIFORM_WORDS;
+    match ok {
+        true -> {
+            out[0] = u.magic;
+            out[1] = u.version;
+            out[2] = u.flags;
+            out[3] = u.cut_axis;
+            pack_vp(u, out, 0u64);
+            out[20] = |float|::to_bits(u.cam_pos[0]);
+            out[21] = |float|::to_bits(u.cam_pos[1]);
+            out[22] = |float|::to_bits(u.cam_pos[2]);
+            out[23] = |float|::to_bits(u.cam_pos[3]);
+            out[24] = |float|::to_bits(u.viewport_wh_flags[0]);
+            out[25] = |float|::to_bits(u.viewport_wh_flags[1]);
+            out[26] = |float|::to_bits(u.viewport_wh_flags[2]);
+            out[27] = |float|::to_bits(u.viewport_wh_flags[3]);
+            out[28] = |float|::to_bits(u.light_dir[0]);
+            out[29] = |float|::to_bits(u.light_dir[1]);
+            out[30] = |float|::to_bits(u.light_dir[2]);
+            out[31] = |float|::to_bits(u.light_dir[3]);
+            out[32] = u.selected_part_hover_part[0];
+            out[33] = u.selected_part_hover_part[1];
+            out[34] = u.selected_part_hover_part[2];
+            out[35] = u.selected_part_hover_part[3];
+            out[36] = |float|::to_bits(u.screen_params[0]);
+            out[37] = |float|::to_bits(u.screen_params[1]);
+            out[38] = |float|::to_bits(u.screen_params[2]);
+            out[39] = |float|::to_bits(u.screen_params[3]);
+            out[40] = u.screen_dims[0];
+            out[41] = u.screen_dims[1];
+            out[42] = u.screen_dims[2];
+            out[43] = u.screen_dims[3];
+            pack_lvp(u, out, 0u64);
+            pack_res(u, out, 0u64);
+        },
+        false -> {}
+    };
+    ok
+
+    machine pack_vp(
+        u: @MeshUniforms,
+        out: @mutable [u32],
+        i: u64
+    )
+        requires out.length >= MESH_UNIFORM_WORDS && i <= 16u64
+        terminates by 16u64 - i
+    {
+        match i < 16u64 {
+            true -> {
+                out[4u64 + i] = |float|::to_bits(u.view_proj[i]);
+            },
+            false -> {}
+        };
+        transition i == 16u64 {
+            true -> {},
+            false -> pack_vp(u, out, i + 1u64)
+        }
+    }
+
+    machine pack_lvp(
+        u: @MeshUniforms,
+        out: @mutable [u32],
+        i: u64
+    )
+        requires out.length >= MESH_UNIFORM_WORDS && i <= 16u64
+        terminates by 16u64 - i
+    {
+        match i < 16u64 {
+            true -> {
+                out[44u64 + i] = |float|::to_bits(u.light_vp[i]);
+            },
+            false -> {}
+        };
+        transition i == 16u64 {
+            true -> {},
+            false -> pack_lvp(u, out, i + 1u64)
+        }
+    }
+
+    machine pack_res(
+        u: @MeshUniforms,
+        out: @mutable [u32],
+        i: u64
+    )
+        requires out.length >= MESH_UNIFORM_WORDS && i <= 20u64
+        terminates by 20u64 - i
+    {
+        match i < 20u64 {
+            true -> {
+                out[60u64 + i] = u.reserved[i];
+            },
+            false -> {}
+        };
+        transition i == 20u64 {
+            true -> {},
+            false -> pack_res(u, out, i + 1u64)
+        }
+    }
+}
+
+// Pack up to 128 PartMatrix entries into 2560 u32 words (10240 bytes).
+public machine pack_part_matrices_words(
+    parts: @[PartMatrix],
+    out: @mutable [u32]
+) -> bool8 {
+    let ok: bool8 = out.length >= ALL_PART_MATRICES_WORDS;
+    match ok {
+        true -> loop_parts(parts, out, 0u64),
+        false -> {}
+    };
+    ok
+
+    machine loop_parts(
+        parts: @[PartMatrix],
+        out: @mutable [u32],
+        i: u64
+    )
+        requires out.length >= ALL_PART_MATRICES_WORDS && i <= MAX_MESH_PARTS
+        terminates by MAX_MESH_PARTS - i
+    {
+        match i < MAX_MESH_PARTS {
+            true -> {
+                let p: PartMatrix = match i < parts.length {
+                    true -> parts[i],
+                    false -> identity_part_matrix()
+                };
+                let b: u64 = i * 20u64;
+                pack_mat16(@p, out, b, 0u64);
+                out[b + 16u64] = p.flags_pad[0];
+                out[b + 17u64] = p.flags_pad[1];
+                out[b + 18u64] = p.flags_pad[2];
+                out[b + 19u64] = p.flags_pad[3];
+            },
+            false -> {}
+        };
+        transition i == MAX_MESH_PARTS {
+            true -> {},
+            false -> loop_parts(parts, out, i + 1u64)
+        }
+    }
+
+    machine pack_mat16(
+        p: @PartMatrix,
+        out: @mutable [u32],
+        base: u64,
+        k: u64
+    )
+        requires k <= 16u64
+        terminates by 16u64 - k
+    {
+        match k < 16u64 {
+            true -> {
+                let idx: u64 = base +| k;
+                match idx < out.length {
+                    true -> {
+                        out[idx] = |float|::to_bits(p.model[k]);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition k == 16u64 {
+            true -> {},
+            false -> pack_mat16(p, out, base, k + 1u64)
+        }
+    }
+}
+
+// Pack `vcount` MeshVertex entries into `vcount * 10` u32 words.
+public machine pack_mesh_vertices_words(
+    verts: @[MeshVertex],
+    vcount: u32,
+    out: @mutable [u32]
+) -> bool8 {
+    let vc: u64 = vcount as u64;
+    let needed: u64 = vc *| MESH_VERTEX_WORDS;
+    let ok: bool8 = vc <= verts.length && needed <= out.length;
+    match ok {
+        true -> loop_v(verts, vc, out, 0u64),
+        false -> {}
+    };
+    ok
+
+    machine loop_v(
+        verts: @[MeshVertex],
+        vc: u64,
+        out: @mutable [u32],
+        i: u64
+    )
+        requires vc <= verts.length && i <= vc
+        terminates by vc - i
+    {
+        match i < vc {
+            true -> {
+                let v: MeshVertex = verts[i];
+                let b0: u64 = i *| 10u64;
+                let b1: u64 = b0 +| 1u64;
+                let b2: u64 = b0 +| 2u64;
+                let b3: u64 = b0 +| 3u64;
+                let b4: u64 = b0 +| 4u64;
+                let b5: u64 = b0 +| 5u64;
+                let b6: u64 = b0 +| 6u64;
+                let b7: u64 = b0 +| 7u64;
+                let b8: u64 = b0 +| 8u64;
+                let b9: u64 = b0 +| 9u64;
+                match b0 < out.length && b1 < out.length && b2 < out.length && b3 < out.length && b4 < out.length && b5 < out.length && b6 < out.length
+                        && b7 < out.length && b8 < out.length && b9 < out.length {
+                    true -> {
+                        out[b0] = |float|::to_bits(v.px);
+                        out[b1] = |float|::to_bits(v.py);
+                        out[b2] = |float|::to_bits(v.pz);
+                        out[b3] = |float|::to_bits(v.nx);
+                        out[b4] = |float|::to_bits(v.ny);
+                        out[b5] = |float|::to_bits(v.nz);
+                        out[b6] = |float|::to_bits(v.u);
+                        out[b7] = |float|::to_bits(v.v);
+                        out[b8] = v.color_rgba;
+                        out[b9] = v.meta;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == vc {
+            true -> {},
+            false -> loop_v(verts, vc, out, i + 1u64)
+        }
+    }
+}

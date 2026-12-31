@@ -1,0 +1,673 @@
+// SoA halfedge 2-manifold Solid container, vertex welding, O(T) hash halfedge pairing,
+// and topological 2-manifold verifier.
+// Zero heap allocation (`reaches none`), double-precision f64 mm, u32 indices (`INVALID_U32` sentinel).
+use {omega}/language/core/math/math.omg;
+use solid_kernel/core/types.omg as ty;
+
+// === Halfedge Index Combinators (manifold-style SoA) ===
+
+public machine he_tri(
+    h: u32
+) -> u32
+    reaches none
+{
+    h / 3u32
+}
+
+public machine he_next(
+    h: u32
+) -> u32
+    reaches none
+{
+    let m: u32 = h % 3u32;
+    transition m == 2u32 {
+        true -> h -| 2u32,
+        false -> h +| 1u32
+    }
+}
+
+public machine he_prev(
+    h: u32
+) -> u32
+    reaches none
+{
+    let m: u32 = h % 3u32;
+    transition m == 0u32 {
+        true -> h +| 2u32,
+        false -> h -| 1u32
+    }
+}
+
+public machine he_start_vert(
+    hes: @[|ty|::HalfEdge],
+    h: u32
+) -> u32
+    reaches none
+{
+    let idx: u64 = h as u64;
+    transition idx < hes.length {
+        true -> hes[idx].start_vert,
+        false -> |ty|::INVALID_U32
+    }
+}
+
+public machine he_end_vert(
+    hes: @[|ty|::HalfEdge],
+    h: u32
+) -> u32
+    reaches none
+{
+    he_start_vert(hes, he_next(h))
+}
+
+public machine he_is_forward(
+    hes: @[|ty|::HalfEdge],
+    h: u32
+) -> bool8
+    reaches none
+{
+    let u: u32 = he_start_vert(hes, h);
+    let v: u32 = he_end_vert(hes, h);
+    u != |ty|::INVALID_U32 && v != |ty|::INVALID_U32 && u < v
+}
+
+public machine he_orbit_next(
+    hes: @[|ty|::HalfEdge],
+    h: u32
+) -> u32
+    reaches none
+{
+    let idx: u64 = h as u64;
+    let p: u32 = match idx < hes.length {
+        true -> hes[idx].pair,
+        false -> |ty|::INVALID_U32
+    };
+    transition p != |ty|::INVALID_U32 {
+        true -> he_next(p),
+        false -> |ty|::INVALID_U32
+    }
+}
+
+// === Solid Initialization & Builders ===
+
+public machine init_solid(
+    hdr: @mutable |ty|::SolidHeader,
+    surfs: @mutable [|ty|::SurfaceSpec]
+)
+    reaches none
+{
+    hdr.vcount = 0u32;
+    hdr.tcount = 0u32;
+    hdr.scount = 0u32;
+    hdr.next_group_id = 1u32;
+    hdr.next_op_id = 1u32;
+    hdr.tol_mm = |ty|::DEFAULT_TOL_MM;
+    hdr.bounds = |ty|::aabb_empty();
+    hdr.overflow = false;
+    hdr.paired = false;
+    hdr.last_error = |ty|::ERR_OK;
+    match surfs.length > 0u64 {
+        true -> {
+            surfs[0u64] = |ty|::surf_freeform();
+            hdr.scount = 1u32;
+        },
+        false -> {}
+    };
+}
+
+public machine alloc_group(
+    hdr: @mutable |ty|::SolidHeader
+) -> u32
+    reaches none
+{
+    let id: u32 = hdr.next_group_id;
+    hdr.next_group_id = id +| 1u32;
+    id
+}
+
+public machine alloc_op(
+    hdr: @mutable |ty|::SolidHeader
+) -> u32
+    reaches none
+{
+    let id: u32 = hdr.next_op_id;
+    hdr.next_op_id = id +| 1u32;
+    id
+}
+
+public machine add_surface(
+    hdr: @mutable |ty|::SolidHeader,
+    surfs: @mutable [|ty|::SurfaceSpec],
+    spec: |ty|::SurfaceSpec
+) -> u16
+    reaches none
+{
+    let idx: u64 = hdr.scount as u64;
+    let ok: bool8 = idx < surfs.length && idx < 65535u64;
+    match ok {
+        true -> {
+            surfs[idx] = spec;
+            hdr.scount = hdr.scount +| 1u32;
+        },
+        false -> {
+            hdr.overflow = true;
+            hdr.last_error = |ty|::ERR_OVERFLOW;
+        }
+    };
+    transition ok {
+        true -> idx as u16,
+        false -> 0u16
+    }
+}
+
+public machine add_vert(
+    hdr: @mutable |ty|::SolidHeader,
+    verts: @mutable [|ty|::Vec3],
+    p: |ty|::Vec3
+) -> u32
+    reaches none
+{
+    let idx: u64 = hdr.vcount as u64;
+    let ok: bool8 = idx < verts.length && hdr.vcount < 0x7ffffffeu32;
+    let out: u32 = hdr.vcount;
+    match ok {
+        true -> {
+            verts[idx] = p;
+            hdr.vcount = hdr.vcount +| 1u32;
+            hdr.bounds = |ty|::aabb_include(hdr.bounds, p);
+        },
+        false -> {
+            hdr.overflow = true;
+            hdr.last_error = |ty|::ERR_OVERFLOW;
+        }
+    };
+    transition ok {
+        true -> out,
+        false -> |ty|::INVALID_U32
+    }
+}
+
+public machine add_vert_welded(
+    hdr: @mutable |ty|::SolidHeader,
+    verts: @mutable [|ty|::Vec3],
+    p: |ty|::Vec3,
+    tol_mm: f64
+) -> u32
+    reaches none
+{
+    let tol2: f64 = tol_mm * tol_mm;
+    let existing: u32 = find_v(@verts[..], hdr.vcount, p, tol2, 0u32);
+    transition existing != |ty|::INVALID_U32 {
+        true -> existing,
+        false -> add_vert(hdr, verts, p)
+    }
+
+    machine find_v(
+        verts: @[|ty|::Vec3],
+        n: u32,
+        p: |ty|::Vec3,
+        tol2: f64,
+        i: u32
+    ) -> u32
+        reaches none
+        terminates by n -| i
+    {
+        let act: bool8 = i < n && (i as u64) < verts.length;
+        let hit: bool8 = match act {
+            true -> |ty|::v3_len2(|ty|::v3_sub(verts[i as u64], p)) <= tol2,
+            false -> false
+        };
+        transition {
+            hit -> i,
+            act -> find_v(verts, n, p, tol2, i + 1u32),
+            _ -> |ty|::INVALID_U32
+        }
+    }
+}
+
+public machine add_tri(
+    hdr: @mutable |ty|::SolidHeader,
+    verts: @[|ty|::Vec3],
+    hes: @mutable [|ty|::HalfEdge],
+    tris: @mutable [|ty|::TriMeta],
+    v0: u32,
+    v1: u32,
+    v2: u32,
+    face_group: u32,
+    face_op_id: u32,
+    face_tags: u32,
+    surf_id: u16,
+    mat_id: u16
+) -> u32
+    reaches none
+{
+    let t: u64 = hdr.tcount as u64;
+    let h0: u64 = t *| 3u64;
+    let h1: u64 = h0 +| 1u64;
+    let h2: u64 = h0 +| 2u64;
+    let valid_v: bool8 = v0 != v1 && v1 != v2 && v2 != v0 && v0 < hdr.vcount && v1 < hdr.vcount && v2 < hdr.vcount && (v0 as u64) < verts.length
+        && (v1 as u64) < verts.length && (v2 as u64) < verts.length;
+    let has_cap: bool8 = hdr.tcount < 0x20000000u32 && t < tris.length && h0 < hes.length && h1 < hes.length && h2 < hes.length;
+    let ok: bool8 = valid_v && has_cap;
+    let out: u32 = hdr.tcount;
+    match ok {
+        true -> {
+            let p0: |ty|::Vec3 = verts[v0 as u64];
+            let p1: |ty|::Vec3 = verts[v1 as u64];
+            let p2: |ty|::Vec3 = verts[v2 as u64];
+            let n: |ty|::Vec3 = |ty|::v3_norm(|ty|::v3_cross(|ty|::v3_sub(p1, p0), |ty|::v3_sub(p2, p0)));
+            hes[h0] = |ty|::HalfEdge { start_vert: v0, pair: |ty|::INVALID_U32 };
+            hes[h1] = |ty|::HalfEdge { start_vert: v1, pair: |ty|::INVALID_U32 };
+            hes[h2] = |ty|::HalfEdge { start_vert: v2, pair: |ty|::INVALID_U32 };
+            tris[t] = |ty|::TriMeta {
+                normal: n,
+                face_group: face_group,
+                face_op_id: face_op_id,
+                face_tags: face_tags,
+                surf_id: surf_id,
+                mat_id: mat_id
+            };
+            hdr.tcount = hdr.tcount +| 1u32;
+            hdr.paired = false;
+        },
+        false ->
+            match !has_cap {
+                true -> {
+                    hdr.overflow = true;
+                    hdr.last_error = |ty|::ERR_OVERFLOW;
+                },
+                false -> {}
+            }
+    };
+    transition ok {
+        true -> out,
+        false -> |ty|::INVALID_U32
+    }
+}
+
+public machine add_quad(
+    hdr: @mutable |ty|::SolidHeader,
+    verts: @[|ty|::Vec3],
+    hes: @mutable [|ty|::HalfEdge],
+    tris: @mutable [|ty|::TriMeta],
+    v0: u32,
+    v1: u32,
+    v2: u32,
+    v3: u32,
+    face_group: u32,
+    face_op_id: u32,
+    face_tags: u32,
+    surf_id: u16,
+    mat_id: u16
+) -> bool8
+    reaches none
+{
+    let t0: u32 = add_tri(hdr, verts, hes, tris, v0, v1, v2, face_group, face_op_id, face_tags, surf_id, mat_id);
+    let t1: u32 = add_tri(hdr, verts, hes, tris, v0, v2, v3, face_group, face_op_id, face_tags, surf_id, mat_id);
+    t0 != |ty|::INVALID_U32 && t1 != |ty|::INVALID_U32
+}
+
+// === O(T) Halfedge Pairing & Full 2-Manifold Verification ===
+
+machine pow2_floor(
+    n: u64
+) -> u64
+    reaches none
+{
+    step(n, 1u64, 63u32)
+
+    machine step(
+        n: u64,
+        p: u64,
+        rem: u32
+    ) -> u64
+        reaches none
+        terminates by rem
+    {
+        let next: u64 = p *| 2u64;
+        transition rem > 0u32 && next > p && next <= n {
+            true -> step(n, next, rem - 1u32),
+            false -> p
+        }
+    }
+}
+
+machine edge_hash_key(
+    u: u32,
+    v: u32
+) -> u64
+    reaches none
+{
+    let lo: u64 = match u < v {
+        true -> u as u64,
+        false -> v as u64
+    };
+    let hi: u64 = match u < v {
+        true -> v as u64,
+        false -> u as u64
+    };
+    (lo << 32u64) | hi
+}
+
+machine hash_mix(
+    k: u64
+) -> u64
+    reaches none
+{
+    let x1: u64 = (k ^ (k >> 30u64)) *| 0xbf58476d1ce4e5b9u64;
+    let x2: u64 = (x1 ^ (x1 >> 27u64)) *| 0x94d049bb133111ebu64;
+    x2 ^ (x2 >> 31u64)
+}
+
+public machine build_halfedge_pairs(
+    hdr: @mutable |ty|::SolidHeader,
+    verts: @[|ty|::Vec3],
+    hes: @mutable [|ty|::HalfEdge],
+    tris: @mutable [|ty|::TriMeta],
+    ht: @mutable [|ty|::EdgeHashSlot]
+) -> |ty|::SolidVerifyReport
+    reaches none
+{
+    let he_total: u64 = (hdr.tcount as u64) *| 3u64;
+    let cap: u64 = pow2_floor(ht.length);
+    let mask: u64 = cap -| 1u64;
+    let has_table: bool8 = cap >= 8u64 && cap <= ht.length && cap >= he_total +| (he_total / 2u64) +| 4u64 && he_total <= 0x7fffffffu64;
+    clear_ht(ht, cap, 0u64);
+    reset_pairs(hes, he_total, 0u64);
+    mutable rep: |ty|::SolidVerifyReport = |ty|::SolidVerifyReport {
+        vcount: hdr.vcount,
+        tcount: hdr.tcount,
+        min_edge_mm: |ty|::HUGE_F64,
+        bounds: |ty|::aabb_empty(),
+        ..
+    };
+    match has_table && he_total <= hes.length {
+        true -> {
+            insert_all(hdr, hes, ht, mask, cap, he_total, @mutable rep, 0u64);
+            tally_ht(@ht[..], cap, @mutable rep, 0u64);
+            measure_geometry(hdr, verts, @hes[..], tris, @mutable rep, 0u32);
+            hdr.bounds = rep.bounds;
+            let chi64: i64 = (rep.vcount as i64) -| (rep.edge_count as i64) +| (rep.tcount as i64);
+            let chi_clamped: i64 = match {
+                chi64 > 2147483647i64 -> 2147483647i64,
+                chi64 < -2147483647i64 -> -2147483647i64,
+                _ -> chi64
+            };
+            rep.euler_chi = chi_clamped as i32;
+            let clean: bool8 = !hdr.overflow && rep.tcount >= 4u32 && rep.open_edges == 0u32 && rep.non_manifold_edges == 0u32 && rep.flipped_edges == 0u32
+                && rep.signed_volume_mm3 > 1.0e-9;
+            rep.ok = clean;
+            hdr.paired = clean;
+            match !clean && hdr.last_error == |ty|::ERR_OK {
+                true -> {
+                    hdr.last_error = |ty|::ERR_NOT_MANIFOLD;
+                },
+                false -> {}
+            };
+        },
+        false -> {
+            hdr.overflow = true;
+            hdr.last_error = |ty|::ERR_OVERFLOW;
+            rep.ok = false;
+        }
+    };
+    rep
+
+    machine clear_ht(
+        ht: @mutable [|ty|::EdgeHashSlot],
+        cap: u64,
+        i: u64
+    )
+        reaches none
+        terminates by cap -| i
+    {
+        let act: bool8 = i < cap && i < ht.length;
+        match act {
+            true -> {
+                ht[i] = |ty|::EdgeHashSlot {
+                    key: |ty|::EMPTY_HASH_KEY,
+                    he: |ty|::INVALID_I32,
+                    count: 0u16,
+                    _pad: 0u16
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> clear_ht(ht, cap, i + 1u64),
+            false -> {}
+        }
+    }
+
+    machine reset_pairs(
+        hes: @mutable [|ty|::HalfEdge],
+        n: u64,
+        i: u64
+    )
+        reaches none
+        terminates by n -| i
+    {
+        let act: bool8 = i < n && i < hes.length;
+        match act {
+            true -> {
+                hes[i].pair = |ty|::INVALID_U32;
+            },
+            false -> {}
+        };
+        transition act {
+            true -> reset_pairs(hes, n, i + 1u64),
+            false -> {}
+        }
+    }
+
+    machine insert_one(
+        hes: @mutable [|ty|::HalfEdge],
+        ht: @mutable [|ty|::EdgeHashSlot],
+        mask: u64,
+        cap: u64,
+        h: u32,
+        u: u32,
+        v: u32,
+        key: u64,
+        slot: u64,
+        probes: u64,
+        rep: @mutable |ty|::SolidVerifyReport
+    )
+        reaches none
+        terminates by cap -| probes
+    {
+        let act: bool8 = probes < cap && slot < ht.length && h < 0x7fffffffu32;
+        let k: u64 = match act {
+            true -> ht[slot].key,
+            false -> key
+        };
+        let done: bool8 = !act || k == |ty|::EMPTY_HASH_KEY || k == key;
+        match act && k == |ty|::EMPTY_HASH_KEY {
+            true -> {
+                ht[slot] = |ty|::EdgeHashSlot { key: key, he: h as i32, count: 1u16, _pad: 0u16 };
+            },
+            false ->
+                match act && k == key {
+                    true -> {
+                        let prev_cnt: u16 = ht[slot].count;
+                        match prev_cnt == 1u16 {
+                            true -> {
+                                let h0_i: i32 = ht[slot].he;
+                                match h0_i >= 0 {
+                                    true -> {
+                                        let h0: u32 = h0_i as u32;
+                                        let u0: u32 = he_start_vert(@hes[..], h0);
+                                        let v0: u32 = he_end_vert(@hes[..], h0);
+                                        match u0 == v && v0 == u {
+                                            true -> {
+                                                match (h0 as u64) < hes.length && (h as u64) < hes.length {
+                                                    true -> {
+                                                        hes[h0 as u64].pair = h;
+                                                        hes[h as u64].pair = h0;
+                                                    },
+                                                    false -> {}
+                                                };
+                                                ht[slot].count = 2u16;
+                                            },
+                                            false -> {
+                                                rep.flipped_edges = rep.flipped_edges +| 1u32;
+                                                ht[slot].count = 3u16;
+                                            }
+                                        };
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {
+                                ht[slot].count = prev_cnt +| 1u16;
+                            }
+                        };
+                    },
+                    false -> {}
+                }
+        };
+        transition !done {
+            true -> insert_one(hes, ht, mask, cap, h, u, v, key, (slot +| 1u64) & mask, probes + 1u64, rep),
+            false -> {}
+        }
+    }
+
+    machine insert_all(
+        hdr: @|ty|::SolidHeader,
+        hes: @mutable [|ty|::HalfEdge],
+        ht: @mutable [|ty|::EdgeHashSlot],
+        mask: u64,
+        cap: u64,
+        he_total: u64,
+        rep: @mutable |ty|::SolidVerifyReport,
+        h: u64
+    )
+        reaches none
+        terminates by he_total -| h
+    {
+        let act: bool8 = h < he_total && h < hes.length && h < 0x7fffffffu64;
+        match act {
+            true -> {
+                let hu: u32 = h as u32;
+                let u: u32 = he_start_vert(@hes[..], hu);
+                let v: u32 = he_end_vert(@hes[..], hu);
+                let ok_e: bool8 = u != v && u < hdr.vcount && v < hdr.vcount;
+                match ok_e {
+                    true -> {
+                        let key: u64 = edge_hash_key(u, v);
+                        let slot: u64 = hash_mix(key) & mask;
+                        insert_one(hes, ht, mask, cap, hu, u, v, key, slot, 0u64, rep);
+                    },
+                    false -> {
+                        rep.non_manifold_edges = rep.non_manifold_edges +| 1u32;
+                        rep.degenerate_tris = rep.degenerate_tris +| 1u32;
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> insert_all(hdr, hes, ht, mask, cap, he_total, rep, h + 1u64),
+            false -> {}
+        }
+    }
+
+    machine tally_ht(
+        ht: @[|ty|::EdgeHashSlot],
+        cap: u64,
+        rep: @mutable |ty|::SolidVerifyReport,
+        i: u64
+    )
+        reaches none
+        terminates by cap -| i
+    {
+        let act: bool8 = i < cap && i < ht.length;
+        match act {
+            true -> {
+                let c: u16 = ht[i].count;
+                match c > 0u16 {
+                    true -> {
+                        rep.edge_count = rep.edge_count +| 1u32;
+                        match c == 1u16 {
+                            true -> {
+                                rep.open_edges = rep.open_edges +| 1u32;
+                            },
+                            false ->
+                                match c > 2u16 {
+                                    true -> {
+                                        rep.non_manifold_edges = rep.non_manifold_edges +| 1u32;
+                                    },
+                                    false -> {}
+                                }
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> tally_ht(ht, cap, rep, i + 1u64),
+            false -> {}
+        }
+    }
+
+    machine measure_geometry(
+        hdr: @|ty|::SolidHeader,
+        verts: @[|ty|::Vec3],
+        hes: @[|ty|::HalfEdge],
+        tris: @mutable [|ty|::TriMeta],
+        rep: @mutable |ty|::SolidVerifyReport,
+        t: u32
+    )
+        reaches none
+        terminates by hdr.tcount -| t
+    {
+        let tu: u64 = t as u64;
+        let h0: u64 = tu *| 3u64;
+        let h1: u64 = h0 +| 1u64;
+        let h2: u64 = h0 +| 2u64;
+        let act: bool8 = t < hdr.tcount && tu < tris.length && h0 < hes.length && h1 < hes.length && h2 < hes.length;
+        match act {
+            true -> {
+                let v0: u32 = hes[h0].start_vert;
+                let v1: u32 = hes[h1].start_vert;
+                let v2: u32 = hes[h2].start_vert;
+                let ok_v: bool8 = (v0 as u64) < verts.length && (v1 as u64) < verts.length && (v2 as u64) < verts.length;
+                match ok_v {
+                    true -> {
+                        let a: |ty|::Vec3 = verts[v0 as u64];
+                        let b: |ty|::Vec3 = verts[v1 as u64];
+                        let c: |ty|::Vec3 = verts[v2 as u64];
+                        rep.bounds = |ty|::aabb_include(|ty|::aabb_include(|ty|::aabb_include(rep.bounds, a), b), c);
+                        let e0: f64 = |ty|::v3_dist(a, b);
+                        let e1: f64 = |ty|::v3_dist(b, c);
+                        let e2: f64 = |ty|::v3_dist(c, a);
+                        rep.min_edge_mm = |math|::min_f64(rep.min_edge_mm, |math|::min_f64(e0, |math|::min_f64(e1, e2)));
+                        let cr: |ty|::Vec3 = |ty|::v3_cross(|ty|::v3_sub(b, a), |ty|::v3_sub(c, a));
+                        let area2: f64 = |ty|::v3_len(cr);
+                        rep.surface_area_mm2 = rep.surface_area_mm2 + 0.5 * area2;
+                        rep.signed_volume_mm3 = rep.signed_volume_mm3 + |ty|::v3_dot(a, |ty|::v3_cross(b, c)) / 6.0;
+                        match area2 > 1.0e-18 {
+                            true -> {
+                                tris[tu].normal = |ty|::v3_scale(cr, 1.0 / area2);
+                            },
+                            false -> {
+                                rep.degenerate_tris = rep.degenerate_tris +| 1u32;
+                            }
+                        };
+                    },
+                    false -> {
+                        rep.non_manifold_edges = rep.non_manifold_edges +| 1u32;
+                        rep.degenerate_tris = rep.degenerate_tris +| 1u32;
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> measure_geometry(hdr, verts, hes, tris, rep, t + 1u32),
+            false -> {}
+        }
+    }
+}

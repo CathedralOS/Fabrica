@@ -1,0 +1,1077 @@
+// Vector 2-layer & 4-layer multi-board PCB view, copper zones, layer toggles,
+// and 3D <-> PCB cross-probe hit-tester using Illumination + Scribe.
+//
+// Implementation is cleanly factored across an acyclic module pair:
+//   - `pcb_view_layers.omg` : `BoardView`, fixed-point transforms, 4-layer copper/zone/pad/via/silkscreen/ENIG
+//                             rendering helpers, layer toggle pills, and footer legend
+//   - `pcb_view.omg` (this) : canonical public API facade, board coordinate projection, multi-board tabs,
+//                             `paint_pcb`/`draw_pcb`/`draw_pcb_view_ex`/`draw_multi_board_pcb`, and hit-testing/cross-probing
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use {gui}/ui.omg;
+use {gui_software}/painter.omg;
+use {illumination}/draw.omg;
+use {fabrica_pcb}/core/board.omg as pcb;
+use {fabrica_pcb}/cam/drc.omg;
+use chrome/chrome.omg;
+use views/pcb_view_layers.omg as layers;
+
+public const BOARD_MAINBOARD: i32 = 0;
+public const BOARD_CARTRIDGE: i32 = 1;
+
+// Layer visibility bitmask flags for PcbViewOptions.layer_mask (0 = show all).
+public const PCB_LAYER_F_CU: u8 = 1u8;
+public const PCB_LAYER_B_CU: u8 = 2u8;
+public const PCB_LAYER_IN1: u8 = 4u8;
+public const PCB_LAYER_IN2: u8 = 8u8;
+public const PCB_LAYER_ZONES: u8 = 16u8;
+public const PCB_LAYER_SILK: u8 = 32u8;
+public const PCB_LAYER_PADS: u8 = 64u8;
+public const PCB_LAYER_ALL: u8 = 127u8;
+
+// Clickable layer pill indices in the PCB view header.
+public const PCB_PILL_F_CU: i32 = 0;
+public const PCB_PILL_IN1: i32 = 1;
+public const PCB_PILL_IN2: i32 = 2;
+public const PCB_PILL_B_CU: i32 = 3;
+public const PCB_PILL_ZONES: i32 = 4;
+public const PCB_PILL_SILK: i32 = 5;
+public const PCB_PILL_COUNT: i32 = 6;
+
+// Zero-valid view & cross-probe options for 2-layer and 4-layer PCB inspection.
+// - layer_mask: 0 means show all layers (PCB_LAYER_ALL); otherwise bitmask of PCB_LAYER_*.
+// - highlight_fp: 0 (or < 0) means none; 1..N is a 1-based index into board.footprints[idx - 1].
+// - highlight_net: 0 means none; otherwise net ID to cross-probe glow across pads/traces/vias/zones.
+// - pulse_phase: 0..255 optional animation phase for cross-probe accent emphasis (0 = steady bright).
+public data PcbViewOptions [copy] {
+    layer_mask: u8;
+    highlight_fp: i32;
+    highlight_net: u16;
+    pulse_phase: u8;
+}
+
+// Cross-probe pick result from clicking a pad, footprint, or trace in the PCB view.
+// - hit: true if a pad, footprint, or trace was clicked.
+// - fp_index: 0-based index into board.footprints (-1 if none / trace-only hit).
+// - net_id: primary net ID of the clicked pad, footprint, or trace (0 if none).
+// - part_id: board.footprints[fp_index].part_id (0 if fp_index < 0).
+public data PcbPickResult [copy] {
+    hit: bool8;
+    fp_index: i32;
+    net_id: u16;
+    part_id: u32;
+}
+
+public machine default_pcb_view_options(
+) -> PcbViewOptions {
+    PcbViewOptions { layer_mask: PCB_LAYER_ALL, .. }
+}
+
+public machine effective_layer_mask(
+    opts: PcbViewOptions
+) -> u8 {
+    transition opts.layer_mask == 0u8 {
+        true -> PCB_LAYER_ALL,
+        false -> opts.layer_mask
+    }
+}
+
+public machine toggle_pcb_layer(
+    opts: @mutable PcbViewOptions,
+    bit: u8
+) {
+    let cur: u8 = effective_layer_mask($opts);
+    let next: u8 = cur ^ bit;
+    opts.layer_mask = match next == 0u8 {
+        true -> PCB_LAYER_PADS,
+        false -> next
+    };
+}
+
+// --- Board Coordinate Projection ---
+
+machine compute_view_with_pad(
+    area: |ui|::Rect,
+    outline: |pcb|::BoardOutline,
+    top_pad: i32
+) -> |layers|::BoardView {
+    let bot_pad: i32 = 34;
+    let side_pad: i32 = 24;
+    let avail_w: i64 = (area.w -% side_pad *% 2) as i64;
+    let avail_h: i64 = (area.h -% top_pad -% bot_pad) as i64;
+    let bw_um: i64 = outline.width_um as i64;
+    let bh_um: i64 = outline.height_um as i64;
+    let ok: bool8 = avail_w > 16 && avail_h > 16 && bw_um > 0 && bh_um > 0;
+    let result: |layers|::BoardView = match !ok {
+        true -> |layers|::BoardView { .. },
+        false -> {
+            // Choose aspect-preserving scale: min(avail_w / bw_um, avail_h / bh_um).
+            let fit_by_w: bool8 = avail_w *| bh_um <= avail_h *| bw_um;
+            let s_num: i64 = match fit_by_w {
+                true -> avail_w,
+                false -> avail_h
+            };
+            let s_den: i64 = match fit_by_w {
+                true -> bw_um,
+                false -> bh_um
+            };
+            let bw_px: i32 = |cv|::narrow_i64_to_i32_saturating((bw_um *| s_num) / s_den);
+            let bh_px: i32 = |cv|::narrow_i64_to_i32_saturating((bh_um *| s_num) / s_den);
+            let ox: i32 = area.x +% side_pad +% ((area.w -% side_pad *% 2 -% bw_px) / 2);
+            let oy: i32 = area.y +% top_pad +% ((area.h -% top_pad -% bot_pad -% bh_px) / 2);
+            |layers|::BoardView {
+                valid: true,
+                ox_px: ox,
+                oy_px: oy,
+                bw_px: bw_px,
+                bh_px: bh_px,
+                width_um: outline.width_um,
+                height_um: outline.height_um,
+                scale_num: s_num,
+                scale_den: s_den
+            }
+        }
+    };
+    result
+}
+
+machine compute_view(
+    area: |ui|::Rect,
+    outline: |pcb|::BoardOutline
+) -> |layers|::BoardView {
+    compute_view_with_pad(area, outline, 44)
+}
+
+// --- Formatting, Solder Mask Palette & Board Lookup Helpers ---
+
+machine append_u32(
+    buf: @mutable [u8],
+    pos: u64,
+    value: u32
+) -> u64 {
+    mutable digits: [u8; 10];
+    let count: u64 = extract(value, @mutable digits[..], 0u64);
+    write_rev(@digits[..], count, buf, pos)
+
+    machine extract(
+        v: u32,
+        d: @mutable [u8],
+        n: u64
+    ) -> u64
+        terminates by d.length -| n
+    {
+        let active: bool8 = n < d.length && (n == 0u64 || v > 0u32);
+        match active {
+            true -> {
+                d[n] = (48u32 +% (v % 10u32)) as u8;
+            },
+            false -> {}
+        };
+        let next_n: u64 = match active {
+            true -> n +| 1u64,
+            false -> n
+        };
+        transition active && (v / 10u32) > 0u32 {
+            true -> extract(v / 10u32, d, n + 1u64),
+            false -> next_n
+        }
+    }
+
+    machine write_rev(
+        d: @[u8],
+        rem: u64,
+        out: @mutable [u8],
+        at: u64
+    ) -> u64
+        terminates by rem
+    {
+        let active: bool8 = rem > 0u64 && rem <= d.length && at < out.length;
+        match active {
+            true -> {
+                out[at] = d[rem -| 1u64];
+            },
+            false -> {}
+        };
+        transition active {
+            true -> write_rev(d, rem -| 1u64, out, at +| 1u64),
+            false -> at
+        }
+    }
+}
+
+machine append_str(
+    buf: @mutable [u8],
+    pos: u64,
+    text: @[u8]
+) -> u64 {
+    copy_step(buf, pos, text, 0u64)
+
+    machine copy_step(
+        out: @mutable [u8],
+        at: u64,
+        src: @[u8],
+        i: u64
+    ) -> u64
+        terminates by src.length -| i
+    {
+        let active: bool8 = i < src.length && at < out.length;
+        match active {
+            true -> {
+                out[at] = src[i];
+            },
+            false -> {}
+        };
+        transition active {
+            true -> copy_step(out, at +| 1u64, src, i + 1u64),
+            false -> at
+        }
+    }
+}
+
+machine append_label(
+    buf: @mutable [u8],
+    pos: u64,
+    lbl: @|pcb|::Label
+) -> u64 {
+    let n: u64 = match (lbl.used as u64) <= lbl.bytes.length {
+        true -> lbl.used as u64,
+        false -> lbl.bytes.length
+    };
+    append_str(buf, pos, @lbl.bytes[..n])
+}
+
+machine append_mm(
+    buf: @mutable [u8],
+    pos: u64,
+    um: i32
+) -> u64 {
+    let abs_um: u32 = match um < 0 {
+        true -> (0 -| um) as u32,
+        false -> um as u32
+    };
+    let tenths: u32 = (abs_um +| 50u32) / 100u32;
+    let whole: u32 = tenths / 10u32;
+    let frac: u32 = tenths % 10u32;
+    let p1: u64 = append_u32(buf, pos, whole);
+    let p2: u64 = append_str(buf, p1, ".");
+    append_u32(buf, p2, frac)
+}
+
+machine mask_substrate_rgba(
+    rgb24: u32
+) -> u32 {
+    // Darken solder mask color slightly so copper traces and silkscreen read with crisp contrast.
+    let r: u32 = (((rgb24 >> 16u32) & 255u32) *| 3u32) / 5u32;
+    let g: u32 = (((rgb24 >> 8u32) & 255u32) *| 3u32) / 5u32;
+    let b: u32 = ((rgb24 & 255u32) *| 3u32) / 5u32;
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | 255u32
+}
+
+machine mask_edge_rgba(
+    rgb24: u32
+) -> u32 {
+    let r0: u32 = (((rgb24 >> 16u32) & 255u32) *| 5u32) / 4u32 +| 28u32;
+    let g0: u32 = (((rgb24 >> 8u32) & 255u32) *| 5u32) / 4u32 +| 28u32;
+    let b0: u32 = ((rgb24 & 255u32) *| 5u32) / 4u32 +| 28u32;
+    let r: u32 = match r0 > 255u32 {
+        true -> 255u32,
+        false -> r0
+    };
+    let g: u32 = match g0 > 255u32 {
+        true -> 255u32,
+        false -> g0
+    };
+    let b: u32 = match b0 > 255u32 {
+        true -> 255u32,
+        false -> b0
+    };
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | 255u32
+}
+
+machine find_selected_footprint(
+    board: @|pcb|::Board,
+    selected_part_id: u32,
+    i: u64
+) -> u64
+    terminates by board.footprints.length -| i
+{
+    let count: u64 = board.footprint_count as u64;
+    let active: bool8 = selected_part_id != 0u32 && i < count && i < board.footprints.length;
+    let hit: bool8 = active && board.footprints[i].part_id == selected_part_id;
+    transition {
+        !active -> board.footprints.length,
+        hit -> i,
+        _ -> find_selected_footprint(board, selected_part_id, i + 1u64)
+    }
+}
+
+machine find_net_for_footprint(
+    board: @|pcb|::Board,
+    fp_id: u32,
+    net_high_mask: u64,
+    i: u64,
+    fallback: u32
+) -> u32
+    terminates by board.pads.length -| i
+{
+    let count: u64 = board.pad_count as u64;
+    let active: bool8 = i < count && i < board.pads.length;
+    let belongs: bool8 = active && board.pads[i].footprint_id == fp_id && board.pads[i].net_id != 0u32;
+    let is_hi: bool8 = belongs && |layers|::net_is_high(net_high_mask, board.pads[i].net_id);
+    let next_fb: u32 = match belongs && fallback == 0u32 {
+        true -> board.pads[i].net_id,
+        false -> fallback
+    };
+    transition {
+        !active -> fallback,
+        is_hi -> board.pads[i].net_id,
+        _ -> find_net_for_footprint(board, fp_id, net_high_mask, i + 1u64, next_fb)
+    }
+}
+
+machine find_first_high_net(
+    board: @|pcb|::Board,
+    net_high_mask: u64,
+    i: u64
+) -> u32
+    terminates by board.nets.length -| i
+{
+    let count: u64 = board.net_count as u64;
+    let active: bool8 = i < count && i < board.nets.length;
+    let hit: bool8 = active && |layers|::net_is_high(net_high_mask, board.nets[i].id);
+    transition {
+        !active -> 0u32,
+        hit -> board.nets[i].id,
+        _ -> find_first_high_net(board, net_high_mask, i + 1u64)
+    }
+}
+
+machine find_net_index(
+    board: @|pcb|::Board,
+    net_id: u32,
+    i: u64
+) -> u64
+    terminates by board.nets.length -| i
+{
+    let count: u64 = board.net_count as u64;
+    let active: bool8 = net_id != 0u32 && i < count && i < board.nets.length;
+    let hit: bool8 = active && board.nets[i].id == net_id;
+    transition {
+        !active -> board.nets.length,
+        hit -> i,
+        _ -> find_net_index(board, net_id, i + 1u64)
+    }
+}
+
+machine find_footprint_by_id(
+    board: @|pcb|::Board,
+    fp_id: u32,
+    i: u64
+) -> i32
+    terminates by board.footprints.length -| i
+{
+    let count: u64 = board.footprint_count as u64;
+    let active: bool8 = fp_id != 0u32 && i < count && i < board.footprints.length;
+    let hit: bool8 = active && board.footprints[i].id == fp_id;
+    transition {
+        !active -> -1,
+        hit -> |cv|::narrow_u64_to_i32_saturating(i),
+        _ -> find_footprint_by_id(board, fp_id, i + 1u64)
+    }
+}
+
+// --- Multi-Board Tabs & Layer Pill Forwarders ---
+
+// Deterministic pixel rectangle for the multi-board selector pills in the PCB view header.
+// tab_index: 0 = Mainboard, 1 = Cartridge PCB.
+public machine board_tab_rect(
+    area: |ui|::Rect,
+    tab_index: i32
+) -> |ui|::Rect {
+    let wide: bool8 = area.w >= 420;
+    let x0: i32 = match wide {
+        true -> area.x +% 12,
+        false -> area.x +% 10
+    };
+    let y0: i32 = area.y +% 6;
+    let h: i32 = 22;
+    let w0: i32 = match wide {
+        true -> 96,
+        false -> 82
+    };
+    let w1: i32 = match wide {
+        true -> 116,
+        false -> 104
+    };
+    let gap: i32 = 6;
+    transition tab_index {
+        0 -> |ui|::rect(x0, y0, w0, h),
+        1 -> |ui|::rect(x0 +% w0 +% gap, y0, w1, h),
+        _ -> |ui|::rect(0, 0, 0, 0)
+    }
+}
+
+// Click hit-tester for the multi-board selector pill bar.
+// Returns 0 for Mainboard, 1 for Cartridge PCB, -1 if outside.
+public machine hit_test_board_tab(
+    area: |ui|::Rect,
+    px: i32,
+    py: i32
+) -> i32 {
+    let r0: |ui|::Rect = board_tab_rect(area, BOARD_MAINBOARD);
+    let r1: |ui|::Rect = board_tab_rect(area, BOARD_CARTRIDGE);
+    let hit0: bool8 = |ui|::contains (r0, px, py);
+    let hit1: bool8 = |ui|::contains (r1, px, py);
+    transition {
+        hit0 -> BOARD_MAINBOARD,
+        hit1 -> BOARD_CARTRIDGE,
+        _ -> -1
+    }
+}
+
+machine paint_board_tabs(
+    p: @mutable |painter|::Painter,
+    s: |draw|::Surface,
+    area: |ui|::Rect,
+    active_board: i32
+) -> bool8
+    terminates?
+{
+    let r0: |ui|::Rect = board_tab_rect(area, BOARD_MAINBOARD);
+    let r1: |ui|::Rect = board_tab_rect(area, BOARD_CARTRIDGE);
+    let main_sel: bool8 = active_board == BOARD_MAINBOARD;
+    let bg0: u32 = match main_sel {
+        true -> |chrome|::COL_BTN_ACTIVE,
+        false -> |chrome|::COL_BTN
+    };
+    let bd0: u32 = match main_sel {
+        true -> |chrome|::COL_ACCENT,
+        false -> |chrome|::COL_BORDER
+    };
+    let fg0: u32 = match main_sel {
+        true -> |chrome|::COL_ACCENT,
+        false -> |chrome|::COL_MUTED
+    };
+    let bg1: u32 = match main_sel {
+        false -> |chrome|::COL_BTN_ACTIVE,
+        true -> |chrome|::COL_BTN
+    };
+    let bd1: u32 = match main_sel {
+        false -> |chrome|::COL_ACCENT,
+        true -> |chrome|::COL_BORDER
+    };
+    let fg1: u32 = match main_sel {
+        false -> |chrome|::COL_ACCENT,
+        true -> |chrome|::COL_MUTED
+    };
+    let fpx: u64 = match area.w >= 420 {
+        true -> 11u64,
+        false -> 10u64
+    };
+    |chrome|::pill(p, s, r0, "Mainboard", fpx, bg0, bd0, fg0) && |chrome|::pill(p, s, r1, "Cartridge PCB", fpx, bg1, bd1, fg1)
+}
+
+public machine pcb_layer_pill_bit(
+    pill_index: i32
+) -> u8 {
+    |layers|::pcb_layer_pill_bit(pill_index)
+}
+
+public machine pcb_layer_pill_rect(
+    area: |ui|::Rect,
+    pill_index: i32
+) -> |ui|::Rect {
+    |layers|::pcb_layer_pill_rect(area, pill_index)
+}
+
+public machine hit_pcb_layer_pill(
+    area: |ui|::Rect,
+    px: i32,
+    py: i32
+) -> i32 {
+    |layers|::hit_pcb_layer_pill(area, px, py)
+}
+
+// --- Top-Level PCB Rendering Orchestrators ---
+
+machine paint_pcb_impl(
+    p: @mutable |painter|::Painter,
+    surf: |draw|::Surface,
+    area: |ui|::Rect,
+    board: @|pcb|::Board,
+    drc: |drc|::DrcReport,
+    net_high_mask: u64,
+    selected_part_id: u32,
+    opts: PcbViewOptions,
+    show_layer_pills: bool8,
+    multi_board: bool8,
+    active_board: i32
+) -> bool8
+    terminates?
+{
+    let s: |draw|::Surface = |painter|::clip(surf, area);
+    let bg_ok: bool8 = |painter|::fill(p, s, area, 0, |chrome|::COL_BG);
+    let top_pad: i32 = match show_layer_pills {
+        true -> 56,
+        false -> 44
+    };
+    let v: |layers|::BoardView = compute_view_with_pad(area, board.outline, top_pad);
+    let substrate_rgba: u32 = mask_substrate_rgba(board.outline.solder_mask_color);
+    let edge_rgba: u32 = mask_edge_rgba(board.outline.solder_mask_color);
+    let mask: u8 = effective_layer_mask(opts);
+    let show_f: bool8 = (mask & PCB_LAYER_F_CU) != 0u8;
+    let show_b: bool8 = (mask & PCB_LAYER_B_CU) != 0u8;
+    let show_in1: bool8 = (mask & PCB_LAYER_IN1) != 0u8;
+    let show_in2: bool8 = (mask & PCB_LAYER_IN2) != 0u8;
+    let show_zones: bool8 = (mask & PCB_LAYER_ZONES) != 0u8;
+    let show_silk: bool8 = (mask & PCB_LAYER_SILK) != 0u8;
+    let show_pads: bool8 = (mask & PCB_LAYER_PADS) != 0u8;
+
+    // Resolve cross-probed / selected footprint index (0-based) and primary highlight net.
+    let fp_count: u64 = board.footprint_count as u64;
+    let explicit_fp: u64 = match opts.highlight_fp > 0 && ((opts.highlight_fp -% 1) as u64) < fp_count && ((opts.highlight_fp -% 1) as u64) < board.footprints.length {
+        true -> (opts.highlight_fp -% 1) as u64,
+        false -> board.footprints.length
+    };
+    let sel_fp_idx: u64 = match explicit_fp < board.footprints.length {
+        true -> explicit_fp,
+        false -> find_selected_footprint(board, selected_part_id, 0u64)
+    };
+    let has_sel_fp: bool8 = sel_fp_idx < board.footprints.length;
+    let fp_net_id: u32 = match has_sel_fp {
+        true -> find_net_for_footprint(board, board.footprints[sel_fp_idx].id, net_high_mask, 0u64, 0u32),
+        false -> 0u32
+    };
+    let highlight_net_id: u32 = match {
+        opts.highlight_net != 0u16 -> opts.highlight_net as u32,
+        explicit_fp < board.footprints.length && fp_net_id != 0u32 -> fp_net_id,
+        _ -> 0u32
+    };
+    let active_net_id: u32 = match {
+        highlight_net_id != 0u32 -> highlight_net_id,
+        fp_net_id != 0u32 -> fp_net_id,
+        _ -> find_first_high_net(board, net_high_mask, 0u64)
+    };
+    let net_idx: u64 = find_net_index(board, active_net_id, 0u64);
+    let has_net: bool8 = net_idx < board.nets.length;
+
+    let board_ok: bool8 = match bg_ok && v.valid {
+        false -> bg_ok,
+        true -> {
+            let br: |ui|::Rect = |ui|::rect(v.ox_px, v.oy_px, v.bw_px, v.bh_px);
+            let fr4_ok: bool8 = |chrome|::bordered_rect(p, s, br, 6, substrate_rgba, edge_rgba);
+            let inner_ok: bool8 = fr4_ok && match br.w >= 12 && br.h >= 12 {
+                true -> |layers|::stroke_rect_outline(p, s, |ui|::inset(br, 2, 2), 0xffffff1cu32),
+                false -> true
+            };
+            let notches_ok: bool8 = inner_ok && |layers|::paint_notches(p, s, @v, board, edge_rgba, 0u64);
+            let holes_ok: bool8 = notches_ok && |layers|::paint_holes(p, s, @v, board, 0u64);
+
+            // Stackup bottom-up: B.Cu -> In2.Cu -> In1.Cu -> F.Cu -> Vias -> Footprints/Silk.
+            let bot_z_ok: bool8 = holes_ok && match show_b && show_zones {
+                true -> |layers|::paint_zones_layer(p, s, @v, board, |pcb|::LAYER_BOTTOM, net_high_mask, highlight_net_id, 0u64),
+                false -> true
+            };
+            let bot_ok: bool8 = bot_z_ok && match show_b {
+                true ->
+                    |layers|::paint_traces_layer(p, s, @v, board, |pcb|::LAYER_BOTTOM, net_high_mask, highlight_net_id, 0u64) && match show_pads {
+                        true -> |layers|::paint_pads_layer(p, s, @v, board, |pcb|::LAYER_BOTTOM, net_high_mask, highlight_net_id, 0u64),
+                        false -> true
+                    },
+                false -> true
+            };
+            let in2_ok: bool8 = bot_ok && match show_in2 {
+                true ->
+                    (
+                        match show_zones {
+                            true -> |layers|::paint_zones_layer(p, s, @v, board, |pcb|::LAYER_IN2, net_high_mask, highlight_net_id, 0u64),
+                            false -> true
+                        }
+                    ) && |layers|::paint_traces_layer(p, s, @v, board, |pcb|::LAYER_IN2, net_high_mask, highlight_net_id, 0u64),
+                false -> true
+            };
+            let in1_ok: bool8 = in2_ok && match show_in1 {
+                true ->
+                    (
+                        match show_zones {
+                            true -> |layers|::paint_zones_layer(p, s, @v, board, |pcb|::LAYER_IN1, net_high_mask, highlight_net_id, 0u64),
+                            false -> true
+                        }
+                    ) && |layers|::paint_traces_layer(p, s, @v, board, |pcb|::LAYER_IN1, net_high_mask, highlight_net_id, 0u64),
+                false -> true
+            };
+            let top_z_ok: bool8 = in1_ok && match show_f && show_zones {
+                true -> |layers|::paint_zones_layer(p, s, @v, board, |pcb|::LAYER_TOP, net_high_mask, highlight_net_id, 0u64),
+                false -> true
+            };
+            let top_ok: bool8 = top_z_ok && match show_f {
+                true ->
+                    |layers|::paint_traces_layer(p, s, @v, board, |pcb|::LAYER_TOP, net_high_mask, highlight_net_id, 0u64) && match show_pads {
+                        true -> |layers|::paint_pads_layer(p, s, @v, board, |pcb|::LAYER_TOP, net_high_mask, highlight_net_id, 0u64),
+                        false -> true
+                    },
+                false -> true
+            };
+            let vias_ok: bool8 = top_ok && match show_f || show_b || show_in1 || show_in2 || show_pads {
+                true -> |layers|::paint_vias(p, s, @v, board, net_high_mask, highlight_net_id, 0u64),
+                false -> true
+            };
+            vias_ok && |layers|::paint_footprints(
+                p,
+                s,
+                @v,
+                board,
+                net_high_mask,
+                selected_part_id,
+                sel_fp_idx,
+                opts.pulse_phase,
+                show_f,
+                show_b,
+                show_silk,
+                0u64
+            )
+        }
+    };
+
+    // Header info string: 2L/4L + dimensions + net count (+ selected refdes/net on wide viewports).
+    let is_4l: bool8 = |pcb|::effective_layer_count(board.outline) == 4u32;
+    mutable dim_buf: [u8; 96];
+    let d1: u64 = match is_4l {
+        true -> append_str(@mutable dim_buf[..], 0u64, "PCB 4L "),
+        false -> append_str(@mutable dim_buf[..], 0u64, "PCB 2L ")
+    };
+    let d2: u64 = append_mm(@mutable dim_buf[..], d1, board.outline.width_um);
+    let d3: u64 = append_str(@mutable dim_buf[..], d2, "x");
+    let d4: u64 = append_mm(@mutable dim_buf[..], d3, board.outline.height_um);
+    let d5: u64 = append_str(@mutable dim_buf[..], d4, "mm  ");
+    let d6: u64 = append_u32(@mutable dim_buf[..], d5, board.net_count);
+    let d7: u64 = append_str(@mutable dim_buf[..], d6, " nets");
+    let d8: u64 = match has_sel_fp && area.w >= 460 {
+        true -> {
+            let s1: u64 = append_str(@mutable dim_buf[..], d7, "  Sel:");
+            append_label(@mutable dim_buf[..], s1, @board.footprints[sel_fp_idx].ref_des)
+        },
+        false -> d7
+    };
+    let d9: u64 = match has_net && area.w >= 540 {
+        true -> {
+            let s1: u64 = append_str(@mutable dim_buf[..], d8, " [");
+            let s2: u64 = append_label(@mutable dim_buf[..], s1, @board.nets[net_idx].name);
+            append_str(@mutable dim_buf[..], s2, "]")
+        },
+        false -> d8
+    };
+    let safe_dim: u64 = match d9 <= dim_buf.length {
+        true -> d9,
+        false -> dim_buf.length
+    };
+
+    // DRC PASS/FAIL pill with exact violation count.
+    mutable drc_buf: [u8; 24];
+    let r1: u64 = match drc.passed {
+        true -> append_str(@mutable drc_buf[..], 0u64, "DRC OK ("),
+        false -> append_str(@mutable drc_buf[..], 0u64, "DRC ERR (")
+    };
+    let r2: u64 = append_u32(@mutable drc_buf[..], r1, drc.violation_count);
+    let r3: u64 = append_str(@mutable drc_buf[..], r2, ")");
+    let safe_drc: u64 = match r3 <= drc_buf.length {
+        true -> r3,
+        false -> drc_buf.length
+    };
+
+    let badge_w: i32 = match area.w >= 420 {
+        true -> 106,
+        false -> 92
+    };
+    let badge_r: |ui|::Rect = |ui|::rect(|ui|::right(area) -% badge_w -% 10, area.y +% 6, badge_w, 22);
+    let drc_bg: u32 = match drc.passed {
+        true -> |chrome|::COL_PASS_BG,
+        false -> |chrome|::COL_FAIL_BG
+    };
+    let drc_fg: u32 = match drc.passed {
+        true -> |chrome|::COL_PASS,
+        false -> |chrome|::COL_FAIL
+    };
+
+    let hdr_base_ok: bool8 = board_ok && match multi_board {
+        true -> {
+            let tabs_ok: bool8 = paint_board_tabs(p, s, area, active_board);
+            let info_ok: bool8 = match area.w >= 580 {
+                true -> |painter|::text(p, s, @dim_buf[..safe_dim], area.x +% 238, area.y +% 21, 11u64, |chrome|::COL_TEXT),
+                false ->
+                    match !show_layer_pills {
+                        true -> |painter|::text(p, s, @dim_buf[..safe_dim], area.x +% 12, area.y +% 39, 10u64, |chrome|::COL_MUTED),
+                        false -> true
+                    }
+            };
+            tabs_ok && info_ok
+        },
+        false -> |painter|::text(p, s, @dim_buf[..safe_dim], area.x +% 14, area.y +% 22, 12u64, |chrome|::COL_TEXT)
+    } && |chrome|::pill(p, s, badge_r, @drc_buf[..safe_drc], 11u64, drc_bg, drc_fg, drc_fg);
+
+    let hdr_ok: bool8 = hdr_base_ok && match show_layer_pills {
+        true -> |layers|::paint_layer_pills(p, s, area, mask, 0),
+        false -> true
+    };
+
+    // Bottom footer: layer legend + active net/selection readout.
+    let ly: i32 = |ui|::bottom(area) -% 10;
+    let lx: i32 = area.x +% 12;
+    let compact: bool8 = area.w < 460;
+
+    mutable sel_buf: [u8; 48];
+    let sb1: u64 = match has_sel_fp {
+        true -> {
+            let k1: u64 = append_label(@mutable sel_buf[..], 0u64, @board.footprints[sel_fp_idx].ref_des);
+            match has_net {
+                true -> {
+                    let k2: u64 = append_str(@mutable sel_buf[..], k1, "  NET:");
+                    append_label(@mutable sel_buf[..], k2, @board.nets[net_idx].name)
+                },
+                false -> k1
+            }
+        },
+        false ->
+            match has_net {
+                true -> {
+                    let k1: u64 = append_str(@mutable sel_buf[..], 0u64, "NET:");
+                    append_label(@mutable sel_buf[..], k1, @board.nets[net_idx].name)
+                },
+                false -> 0u64
+            }
+    };
+    let safe_sel: u64 = match sb1 <= sel_buf.length {
+        true -> sb1,
+        false -> sel_buf.length
+    };
+
+    let leg_ok: bool8 = hdr_ok && |layers|::paint_layer_legend(p, s, area, is_4l, compact, lx, ly);
+    leg_ok && match safe_sel > 0u64 && area.w >= 310 {
+        true -> |chrome|::text_right(p, s, @sel_buf[..safe_sel], |ui|::right(area) -% 12, ly, 10u64, |chrome|::COL_CYAN),
+        false -> true
+    }
+}
+
+machine legacy_options(
+    show_bottom: bool8
+) -> PcbViewOptions {
+    let mask: u8 = match show_bottom {
+        true -> PCB_LAYER_ALL,
+        false -> PCB_LAYER_F_CU | PCB_LAYER_IN1 | PCB_LAYER_IN2 | PCB_LAYER_ZONES | PCB_LAYER_SILK | PCB_LAYER_PADS
+    };
+    PcbViewOptions { layer_mask: mask, .. }
+}
+
+public machine paint_pcb(
+    p: @mutable |painter|::Painter,
+    surf: |draw|::Surface,
+    area: |ui|::Rect,
+    board: @|pcb|::Board,
+    drc: |drc|::DrcReport,
+    net_high_mask: u64,
+    selected_part_id: u32,
+    show_bottom: bool8
+) -> bool8
+    terminates?
+{
+    paint_pcb_impl(p, surf, area, board, drc, net_high_mask, selected_part_id, legacy_options(show_bottom), false, false, BOARD_MAINBOARD)
+}
+
+public machine draw_pcb(
+    p: @mutable |painter|::Painter,
+    surf: |draw|::Surface,
+    area: |ui|::Rect,
+    board: @|pcb|::Board,
+    drc: |drc|::DrcReport,
+    net_high_mask: u64,
+    selected_part_id: u32,
+    show_bottom: bool8
+) -> bool8
+    terminates?
+{
+    paint_pcb_impl(p, surf, area, board, drc, net_high_mask, selected_part_id, legacy_options(show_bottom), false, false, BOARD_MAINBOARD)
+}
+
+// 4-layer aware PCB renderer with interactive layer toggle pills, copper pours,
+// and 3D <-> PCB cross-probe footprint + net glow highlighting.
+public machine draw_pcb_view_ex(
+    p: @mutable |painter|::Painter,
+    surf: |draw|::Surface,
+    area: |ui|::Rect,
+    board: @|pcb|::Board,
+    drc: |drc|::DrcReport,
+    net_high_mask: u64,
+    selected_part_id: u32,
+    opts: PcbViewOptions
+) -> bool8
+    terminates?
+{
+    paint_pcb_impl(p, surf, area, board, drc, net_high_mask, selected_part_id, opts, true, false, BOARD_MAINBOARD)
+}
+
+public machine draw_multi_board_pcb(
+    p: @mutable |painter|::Painter,
+    surf: |draw|::Surface,
+    area: |ui|::Rect,
+    mainboard: @|pcb|::Board,
+    mainboard_drc: |drc|::DrcReport,
+    cartridge: @|pcb|::Board,
+    cartridge_drc: |drc|::DrcReport,
+    active_board: i32,
+    net_high_mask: u64,
+    selected_part_id: u32,
+    show_bottom: bool8
+) -> bool8
+    terminates?
+{
+    let opts: PcbViewOptions = legacy_options(show_bottom);
+    transition active_board == BOARD_CARTRIDGE {
+        true -> paint_pcb_impl(p, surf, area, cartridge, cartridge_drc, net_high_mask, selected_part_id, opts, false, true, BOARD_CARTRIDGE),
+        false -> paint_pcb_impl(p, surf, area, mainboard, mainboard_drc, net_high_mask, selected_part_id, opts, false, true, BOARD_MAINBOARD)
+    }
+}
+
+// --- Hit-Testing & 3D <-> PCB Cross-Probing ---
+
+public machine pick_pcb(
+    area: |ui|::Rect,
+    board: @|pcb|::Board,
+    px: i32,
+    py: i32
+) -> u32 {
+    let v: |layers|::BoardView = compute_view(area, board.outline);
+    let inside: bool8 = |ui|::contains (area, px, py);
+    transition !v.valid || !inside {
+        true -> 0u32,
+        false -> scan(@v, board, px, py, 0u64, 0u32)
+    }
+
+    machine scan(
+        v: @|layers|::BoardView,
+        board: @|pcb|::Board,
+        px: i32,
+        py: i32,
+        i: u64,
+        best: u32
+    ) -> u32
+        terminates by board.footprints.length -| i
+    {
+        let count: u64 = board.footprint_count as u64;
+        let active: bool8 = i < count && i < board.footprints.length;
+        let next_best: u32 = match active {
+            false -> best,
+            true -> {
+                let fp: |pcb|::Footprint = board.footprints[i];
+                let r: |ui|::Rect = |layers|::footprint_rect(v, @fp);
+                match |ui|::contains (r, px, py) {
+                    true -> fp.part_id,
+                    false -> best
+                }
+            }
+        };
+        transition active {
+            true -> scan(v, board, px, py, i + 1u64, next_best),
+            false -> best
+        }
+    }
+}
+
+machine point_near_segment(
+    px: i32,
+    py: i32,
+    ax: i32,
+    ay: i32,
+    bx: i32,
+    by: i32,
+    tol: i32
+) -> bool8 {
+    let vx: i64 = (bx as i64) -| (ax as i64);
+    let vy: i64 = (by as i64) -| (ay as i64);
+    let wx: i64 = (px as i64) -| (ax as i64);
+    let wy: i64 = (py as i64) -| (ay as i64);
+    let vlen2: i64 = vx *| vx +| vy *| vy;
+    let t2: i64 = (tol as i64) *| (tol as i64);
+    let near: bool8 = match vlen2 <= 0i64 {
+        true -> wx *| wx +| wy *| wy <= t2,
+        false -> {
+            let dot_w: i64 = wx *| vx +| wy *| vy;
+            let clamped: i64 = match {
+                dot_w <= 0i64 -> 0i64,
+                dot_w >= vlen2 -> vlen2,
+                _ -> dot_w
+            };
+            let dx: i64 = (wx *| vlen2 -| vx *| clamped) / vlen2;
+            let dy: i64 = (wy *| vlen2 -| vy *| clamped) / vlen2;
+            dx *| dx +| dy *| dy <= t2
+        }
+    };
+    near
+}
+
+machine u32_to_u16_clamped(
+    v: u32
+) -> u16 {
+    transition v <= 65535u32 {
+        true -> v as u16,
+        false -> 65535u16
+    }
+}
+
+// Cross-probe picker paired with `draw_pcb_view_ex` (uses identical header padding).
+// Checks pads first (giving exact pad net + owning footprint), then footprints
+// (giving footprint + primary signal net), then traces (giving net_id).
+public machine pick_pcb_cross_probe(
+    area: |ui|::Rect,
+    board: @|pcb|::Board,
+    px: i32,
+    py: i32
+) -> PcbPickResult {
+    let v: |layers|::BoardView = compute_view_with_pad(area, board.outline, 56);
+    let inside: bool8 = |ui|::contains (area, px, py);
+    let res: PcbPickResult = match !v.valid || !inside {
+        true -> PcbPickResult { hit: false, fp_index: -1, net_id: 0u16, part_id: 0u32 },
+        false -> {
+            let pad_res: PcbPickResult = scan_pads(@v, board, px, py, 0u64);
+            match pad_res.hit {
+                true -> pad_res,
+                false -> {
+                    let fp_res: PcbPickResult = scan_fps(@v, board, px, py, 0u64, PcbPickResult { hit: false, fp_index: -1, net_id: 0u16, part_id: 0u32 });
+                    match fp_res.hit {
+                        true -> fp_res,
+                        false -> scan_traces(@v, board, px, py, 0u64)
+                    }
+                }
+            }
+        }
+    };
+    res
+
+    machine scan_pads(
+        v: @|layers|::BoardView,
+        board: @|pcb|::Board,
+        px: i32,
+        py: i32,
+        i: u64
+    ) -> PcbPickResult
+        terminates by board.pads.length -| i
+    {
+        let count: u64 = board.pad_count as u64;
+        let active: bool8 = i < count && i < board.pads.length;
+        let hit: bool8 = match active {
+            false -> false,
+            true -> {
+                let pad: |pcb|::Pad = board.pads[i];
+                let w: i32 = |layers|::max_i32(4, |layers|::um_to_px_len(v, pad.w_um));
+                let h: i32 = |layers|::max_i32(4, |layers|::um_to_px_len(v, pad.h_um));
+                let r: |ui|::Rect = |ui|::rect(|layers|::um_to_px_x(v, pad.x_um) -% w / 2, |layers|::um_to_px_y(v, pad.y_um) -% h / 2, w, h);
+                |ui|::contains (r, px, py)
+            }
+        };
+        let hit_res: PcbPickResult = match hit {
+            false -> PcbPickResult { hit: false, fp_index: -1, net_id: 0u16, part_id: 0u32 },
+            true -> {
+                let pad: |pcb|::Pad = board.pads[i];
+                let fpi: i32 = find_footprint_by_id(board, pad.footprint_id, 0u64);
+                let pid: u32 = match fpi >= 0 && (fpi as u64) < board.footprints.length {
+                    true -> board.footprints[fpi as u64].part_id,
+                    false -> 0u32
+                };
+                PcbPickResult {
+                    hit: true,
+                    fp_index: fpi,
+                    net_id: u32_to_u16_clamped(pad.net_id),
+                    part_id: pid
+                }
+            }
+        };
+        transition {
+            !active -> PcbPickResult { hit: false, fp_index: -1, net_id: 0u16, part_id: 0u32 },
+            hit -> hit_res,
+            _ -> scan_pads(v, board, px, py, i + 1u64)
+        }
+    }
+
+    machine scan_fps(
+        v: @|layers|::BoardView,
+        board: @|pcb|::Board,
+        px: i32,
+        py: i32,
+        i: u64,
+        best: PcbPickResult
+    ) -> PcbPickResult
+        terminates by board.footprints.length -| i
+    {
+        let count: u64 = board.footprint_count as u64;
+        let active: bool8 = i < count && i < board.footprints.length;
+        let next_best: PcbPickResult = match active {
+            false -> best,
+            true -> {
+                let fp: |pcb|::Footprint = board.footprints[i];
+                let r: |ui|::Rect = |layers|::footprint_rect(v, @fp);
+                match |ui|::contains (r, px, py) {
+                    true -> {
+                        let net: u32 = find_net_for_footprint(board, fp.id, 0u64, 0u64, 0u32);
+                        PcbPickResult {
+                            hit: true,
+                            fp_index: |cv|::narrow_u64_to_i32_saturating(i),
+                            net_id: u32_to_u16_clamped(net),
+                            part_id: fp.part_id
+                        }
+                    },
+                    false -> best
+                }
+            }
+        };
+        transition active {
+            true -> scan_fps(v, board, px, py, i + 1u64, next_best),
+            false -> best
+        }
+    }
+
+    machine scan_traces(
+        v: @|layers|::BoardView,
+        board: @|pcb|::Board,
+        px: i32,
+        py: i32,
+        i: u64
+    ) -> PcbPickResult
+        terminates by board.traces.length -| i
+    {
+        let count: u64 = board.trace_count as u64;
+        let active: bool8 = i < count && i < board.traces.length;
+        let hit: bool8 = match active {
+            false -> false,
+            true -> {
+                let t: |pcb|::Trace = board.traces[i];
+                let ax: i32 = |layers|::um_to_px_x(v, t.x0_um);
+                let ay: i32 = |layers|::um_to_px_y(v, t.y0_um);
+                let bx: i32 = |layers|::um_to_px_x(v, t.x1_um);
+                let by: i32 = |layers|::um_to_px_y(v, t.y1_um);
+                let tol: i32 = |layers|::max_i32(4, |layers|::um_to_px_len(v, t.width_um) / 2 +% 2);
+                point_near_segment(px, py, ax, ay, bx, by, tol)
+            }
+        };
+        let trace_net: u16 = match hit {
+            true -> u32_to_u16_clamped(board.traces[i].net_id),
+            false -> 0u16
+        };
+        transition {
+            !active -> PcbPickResult { hit: false, fp_index: -1, net_id: 0u16, part_id: 0u32 },
+            hit -> PcbPickResult { hit: true, fp_index: -1, net_id: trace_net, part_id: 0u32 },
+            _ -> scan_traces(v, board, px, py, i + 1u64)
+        }
+    }
+}
+
+public machine pick_multi_board_pcb(
+    area: |ui|::Rect,
+    mainboard: @|pcb|::Board,
+    cartridge: @|pcb|::Board,
+    active_board: i32,
+    px: i32,
+    py: i32
+) -> u32 {
+    transition active_board == BOARD_CARTRIDGE {
+        true -> pick_pcb(area, cartridge, px, py),
+        false -> pick_pcb(area, mainboard, px, py)
+    }
+}

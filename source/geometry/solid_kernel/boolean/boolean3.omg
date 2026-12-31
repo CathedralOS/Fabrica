@@ -1,0 +1,559 @@
+// Guaranteed-2-manifold Boolean3 (Union, Subtract, Intersect) intersection & winding stage
+// (`Intersect12`, `Winding03` with Union-Find component roots) + result face assembly.
+// Direct pure-Omega port of elalish/manifold/src/boolean3.cpp & boolean_result.cpp.
+// Zero heap allocation (`reaches none`), double-precision f64 mm, u32 halfedge indices.
+use solid_kernel/core/types.omg as ty;
+use solid_kernel/core/solid_core.omg as core;
+use solid_kernel/core/collider.omg as bvh;
+use solid_kernel/boolean/boolean_geom.omg as bg;
+use solid_kernel/boolean/boolean_kernels.omg as bk;
+
+public const BOOL_UNION: u32 = 0u32;
+public const BOOL_SUBTRACT: u32 = 1u32;
+public const BOOL_INTERSECT: u32 = 2u32;
+
+public data Ix12 [copy] {
+    edge_a: u32; // Forward halfedge index in mesh A
+    face_b: u32; // Triangle index in mesh B
+    x12: i32; // Signed piercing multiplicity
+    pos: |ty|::Vec3;
+    out_v: u32; // Output vertex base index in result solid
+}
+
+// === Sort Ix12 Entries by (edge_a, face_b) In-Place (Heapsort, Zero Extra Buffer) ===
+
+machine ix_less(
+    a: @Ix12,
+    b: @Ix12
+) -> bool8
+    reaches none
+{
+    a.edge_a < b.edge_a || (a.edge_a == b.edge_a && a.face_b < b.face_b)
+}
+
+public machine sort_ix12(
+    arr: @mutable [Ix12],
+    n: u32
+)
+    reaches none
+{
+    match n > 1u32 && (n as u64) <= arr.length {
+        true -> {
+            build_h(arr, n, n / 2u32);
+            extract(arr, n - 1u32);
+        },
+        false -> {}
+    };
+
+    machine sift(
+        a: @mutable [Ix12],
+        root: u32,
+        end_e: u32,
+        budget: u32
+    )
+        reaches none
+        terminates by budget
+    {
+        let left: u32 = root *| 2u32 +| 1u32;
+        let has_l: bool8 = budget > 0u32 && root < end_e && left < end_e && (root as u64) < a.length && (left as u64) < a.length;
+        let sw: u32 = match has_l {
+            true -> {
+                let s1: u32 = match ix_less(@a[root as u64], @a[left as u64]) {
+                    true -> left,
+                    false -> root
+                };
+                let right: u32 = left +| 1u32;
+                match right < end_e && (right as u64) < a.length && (s1 as u64) < a.length && ix_less(@a[s1 as u64], @a[right as u64]) {
+                    true -> right,
+                    false -> s1
+                }
+            },
+            false -> root
+        };
+        let do_sw: bool8 = has_l && sw != root && (sw as u64) < a.length;
+        match do_sw {
+            true -> {
+                let tmp: Ix12 = a[root as u64];
+                a[root as u64] = a[sw as u64];
+                a[sw as u64] = tmp;
+            },
+            false -> {}
+        };
+        transition do_sw {
+            true -> sift(a, sw, end_e, budget - 1u32),
+            false -> {}
+        }
+    }
+
+    machine build_h(
+        a: @mutable [Ix12],
+        n: u32,
+        rem: u32
+    )
+        reaches none
+        terminates by rem
+    {
+        let act: bool8 = rem > 0u32;
+        match act {
+            true -> {
+                sift(a, rem - 1u32, n, 32u32);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> build_h(a, n, rem - 1u32),
+            false -> {}
+        }
+    }
+
+    machine extract(
+        a: @mutable [Ix12],
+        end_i: u32
+    )
+        reaches none
+        terminates by end_i
+    {
+        let act: bool8 = end_i > 0u32 && (end_i as u64) < a.length;
+        match act {
+            true -> {
+                let tmp: Ix12 = a[0u64];
+                a[0u64] = a[end_i as u64];
+                a[end_i as u64] = tmp;
+                sift(a, 0u32, end_i, 32u32);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> extract(a, end_i - 1u32),
+            false -> {}
+        }
+    }
+}
+
+// === Stage 1: Intersect12 (all forward halfedges of A against BVH of B) ===
+
+public machine intersect12_pass(
+    ha: @|ty|::SolidHeader,
+    va: @[|ty|::Vec3],
+    da: @[|ty|::Vec3],
+    hea: @[|ty|::HalfEdge],
+    vb: @[|ty|::Vec3],
+    db: @[|ty|::Vec3],
+    heb: @[|ty|::HalfEdge],
+    tree_b: @|bvh|::BvhTree,
+    leaves_b: @[|bvh|::BvhLeaf],
+    nodes_b: @[|bvh|::BvhNode],
+    tol: f64,
+    expand_p: bool8,
+    forward: bool8,
+    out_ix: @mutable [Ix12],
+    overflow: @mutable bool8
+) -> u32
+    reaches none
+{
+    let he_total: u32 = ha.tcount *| 3u32;
+    mutable count: u32 = 0u32;
+    mutable cand_tris: [u32; 512];
+    scan_edges(
+        he_total,
+        va,
+        da,
+        hea,
+        vb,
+        db,
+        heb,
+        tree_b,
+        leaves_b,
+        nodes_b,
+        tol,
+        expand_p,
+        forward,
+        @mutable cand_tris[..],
+        out_ix,
+        @mutable count,
+        overflow,
+        0u32
+    );
+    sort_ix12(out_ix, count);
+    count
+
+    machine eval_cands(
+        e: u32,
+        cands: @[u32],
+        nc: u32,
+        va: @[|ty|::Vec3],
+        da: @[|ty|::Vec3],
+        hea: @[|ty|::HalfEdge],
+        vb: @[|ty|::Vec3],
+        db: @[|ty|::Vec3],
+        heb: @[|ty|::HalfEdge],
+        tol: f64,
+        expand_p: bool8,
+        forward: bool8,
+        out_ix: @mutable [Ix12],
+        count: @mutable u32,
+        overflow: @mutable bool8,
+        k: u32
+    )
+        reaches none
+        terminates by nc -| k
+    {
+        let act: bool8 = k < nc && (k as u64) < cands.length;
+        match act {
+            true -> {
+                let tri_b: u32 = cands[k as u64];
+                match !|bg|::apart_edge_tri(va, hea, e, vb, heb, tri_b, tol) {
+                    true -> {
+                        let r: |bg|::Kernel12Res = |bk|::kernel12(e, tri_b, va, da, hea, vb, db, heb, tol, expand_p, forward);
+                        match r.valid && r.x12 != 0 {
+                            true -> {
+                                let c: u32 = $count;
+                                match (c as u64) < out_ix.length {
+                                    true -> {
+                                        out_ix[c as u64] = Ix12 {
+                                            edge_a: e,
+                                            face_b: tri_b,
+                                            x12: r.x12,
+                                            pos: r.pos,
+                                            out_v: 0u32
+                                        };
+                                        $count = c +| 1u32;
+                                    },
+                                    false -> {
+                                        $overflow = true;
+                                    }
+                                };
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> eval_cands(e, cands, nc, va, da, hea, vb, db, heb, tol, expand_p, forward, out_ix, count, overflow, k + 1u32),
+            false -> {}
+        }
+    }
+
+    machine scan_edges(
+        he_total: u32,
+        va: @[|ty|::Vec3],
+        da: @[|ty|::Vec3],
+        hea: @[|ty|::HalfEdge],
+        vb: @[|ty|::Vec3],
+        db: @[|ty|::Vec3],
+        heb: @[|ty|::HalfEdge],
+        tree_b: @|bvh|::BvhTree,
+        leaves_b: @[|bvh|::BvhLeaf],
+        nodes_b: @[|bvh|::BvhNode],
+        tol: f64,
+        expand_p: bool8,
+        forward: bool8,
+        cands: @mutable [u32],
+        out_ix: @mutable [Ix12],
+        count: @mutable u32,
+        overflow: @mutable bool8,
+        e: u32
+    )
+        reaches none
+        terminates by he_total -| e
+    {
+        let act: bool8 = e < he_total && (e as u64) < hea.length;
+        match act && |core|::he_is_forward(hea, e) {
+            true -> {
+                let u: u32 = |core|::he_start_vert(hea, e);
+                let v: u32 = |core|::he_end_vert(hea, e);
+                match (u as u64) < va.length && (v as u64) < va.length {
+                    true -> {
+                        let ebox: |ty|::Aabb3 = |ty|::aabb_include(|ty|::aabb_point(va[u as u64]), va[v as u64]);
+                        let nc: u32 = |bvh|::bvh_query_box(tree_b, leaves_b, nodes_b, ebox, tol, cands);
+                        eval_cands(e, @cands[..], nc, va, da, hea, vb, db, heb, tol, expand_p, forward, out_ix, count, overflow, 0u32);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> scan_edges(he_total, va, da, hea, vb, db, heb, tree_b, leaves_b, nodes_b, tol, expand_p, forward, cands, out_ix, count, overflow, e + 1u32),
+            false -> {}
+        }
+    }
+}
+
+// === Stage 2: Winding03 (Union-Find over unbroken forward edges + 1 vertical ray per root) ===
+
+machine uf_find(
+    par: @mutable [u32],
+    x_in: u32
+) -> u32
+    reaches none
+{
+    walk(par, x_in, 64u32)
+
+    machine walk(
+        par: @mutable [u32],
+        x: u32,
+        budget: u32
+    ) -> u32
+        reaches none
+        terminates by budget
+    {
+        let ok: bool8 = budget > 0u32 && (x as u64) < par.length;
+        let p: u32 = match ok {
+            true -> par[x as u64],
+            false -> x
+        };
+        let go: bool8 = ok && p != x;
+        match go && (p as u64) < par.length {
+            true -> {
+                par[x as u64] = par[p as u64];
+            },
+            false -> {}
+        };
+        transition go {
+            true -> walk(par, p, budget - 1u32),
+            false -> x
+        }
+    }
+}
+
+machine edge_is_broken(
+    ix: @[Ix12],
+    n_ix: u32,
+    e: u32
+) -> bool8
+    reaches none
+{
+    bsearch(ix, e, 0u32, n_ix, 32u32)
+
+    machine bsearch(
+        ix: @[Ix12],
+        e: u32,
+        lo: u32,
+        hi: u32,
+        budget: u32
+    ) -> bool8
+        reaches none
+        terminates by budget
+    {
+        let act: bool8 = budget > 0u32 && lo < hi;
+        let mid: u32 = lo +| ((hi -| lo) >> 1u32);
+        let ok_m: bool8 = act && (mid as u64) < ix.length;
+        let em: u32 = match ok_m {
+            true -> ix[mid as u64].edge_a,
+            false -> |ty|::INVALID_U32
+        };
+        transition {
+            !ok_m -> false,
+            em == e -> true,
+            em < e -> bsearch(ix, e, mid +| 1u32, hi, budget - 1u32),
+            _ -> bsearch(ix, e, lo, mid, budget - 1u32)
+        }
+    }
+}
+
+public machine winding03_pass(
+    ha: @|ty|::SolidHeader,
+    va: @[|ty|::Vec3],
+    da: @[|ty|::Vec3],
+    hea: @[|ty|::HalfEdge],
+    vb: @[|ty|::Vec3],
+    db: @[|ty|::Vec3],
+    heb: @[|ty|::HalfEdge],
+    tree_b: @|bvh|::BvhTree,
+    leaves_b: @[|bvh|::BvhLeaf],
+    nodes_b: @[|bvh|::BvhNode],
+    ix: @[Ix12],
+    n_ix: u32,
+    tol: f64,
+    expand_p: bool8,
+    forward: bool8,
+    uf_par: @mutable [u32],
+    out_w03: @mutable [i32]
+)
+    reaches none
+{
+    let nv: u32 = ha.vcount;
+    init_uf(nv, uf_par, out_w03, 0u32);
+    unite_unbroken(ha.tcount *| 3u32, hea, ix, n_ix, uf_par, 0u32);
+    mutable cands: [u32; 512];
+    eval_roots(nv, va, da, vb, db, heb, tree_b, leaves_b, nodes_b, tol, expand_p, forward, uf_par, @mutable cands[..], out_w03, 0u32);
+    spread_roots(nv, uf_par, out_w03, 0u32);
+
+    machine init_uf(
+        nv: u32,
+        par: @mutable [u32],
+        w: @mutable [i32],
+        i: u32
+    )
+        reaches none
+        terminates by nv -| i
+    {
+        let act: bool8 = i < nv && (i as u64) < par.length && (i as u64) < w.length;
+        match act {
+            true -> {
+                par[i as u64] = i;
+                w[i as u64] = 0;
+            },
+            false -> {}
+        };
+        transition act {
+            true -> init_uf(nv, par, w, i + 1u32),
+            false -> {}
+        }
+    }
+
+    machine unite_unbroken(
+        he_total: u32,
+        hea: @[|ty|::HalfEdge],
+        ix: @[Ix12],
+        n_ix: u32,
+        par: @mutable [u32],
+        e: u32
+    )
+        reaches none
+        terminates by he_total -| e
+    {
+        let act: bool8 = e < he_total && (e as u64) < hea.length;
+        match act && |core|::he_is_forward(hea, e) && !edge_is_broken(ix, n_ix, e) {
+            true -> {
+                let u: u32 = |core|::he_start_vert(hea, e);
+                let v: u32 = |core|::he_end_vert(hea, e);
+                let ru: u32 = uf_find(par, u);
+                let rv: u32 = uf_find(par, v);
+                match ru != rv && (ru as u64) < par.length && (rv as u64) < par.length {
+                    true -> {
+                        match ru < rv {
+                            true -> {
+                                par[rv as u64] = ru;
+                            },
+                            false -> {
+                                par[ru as u64] = rv;
+                            }
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> unite_unbroken(he_total, hea, ix, n_ix, par, e + 1u32),
+            false -> {}
+        }
+    }
+
+    machine sum_k02(
+        v: u32,
+        cands: @[u32],
+        nc: u32,
+        va: @[|ty|::Vec3],
+        da: @[|ty|::Vec3],
+        vb: @[|ty|::Vec3],
+        db: @[|ty|::Vec3],
+        heb: @[|ty|::HalfEdge],
+        tol: f64,
+        expand_p: bool8,
+        forward: bool8,
+        k: u32,
+        acc: i32
+    ) -> i32
+        reaches none
+        terminates by nc -| k
+    {
+        let act: bool8 = k < nc && (k as u64) < cands.length;
+        let next_acc: i32 = match act {
+            true -> {
+                let r: |bg|::Kernel02Res = |bk|::kernel02(v, cands[k as u64], va, da, vb, db, heb, tol, expand_p, forward);
+                match r.valid {
+                    true ->
+                        acc +| r.s02 *| (
+                            match forward {
+                                true -> 1,
+                                false -> -1
+                            }
+                        ),
+                    false -> acc
+                }
+            },
+            false -> acc
+        };
+        transition act {
+            true -> sum_k02(v, cands, nc, va, da, vb, db, heb, tol, expand_p, forward, k + 1u32, next_acc),
+            false -> next_acc
+        }
+    }
+
+    machine eval_roots(
+        nv: u32,
+        va: @[|ty|::Vec3],
+        da: @[|ty|::Vec3],
+        vb: @[|ty|::Vec3],
+        db: @[|ty|::Vec3],
+        heb: @[|ty|::HalfEdge],
+        tree_b: @|bvh|::BvhTree,
+        leaves_b: @[|bvh|::BvhLeaf],
+        nodes_b: @[|bvh|::BvhNode],
+        tol: f64,
+        expand_p: bool8,
+        forward: bool8,
+        par: @mutable [u32],
+        cands: @mutable [u32],
+        w: @mutable [i32],
+        v: u32
+    )
+        reaches none
+        terminates by nv -| v
+    {
+        let act: bool8 = v < nv && (v as u64) < va.length && (v as u64) < par.length && (v as u64) < w.length;
+        match act && uf_find(par, v) == v {
+            true -> {
+                let p: |ty|::Vec3 = va[v as u64];
+                // Vertical column query box (Z spans [-HUGE, +HUGE]; bvh_query_box adds 2*tol in XY)
+                let vbox: |ty|::Aabb3 = |ty|::Aabb3 {
+                    min: |ty|::v3(p.x, p.y, 0.0 - |ty|::HUGE_F64),
+                    max: |ty|::v3(p.x, p.y, |ty|::HUGE_F64)
+                };
+                let nc: u32 = |bvh|::bvh_query_box(tree_b, leaves_b, nodes_b, vbox, tol, cands);
+                w[v as u64] = sum_k02(v, @cands[..], nc, va, da, vb, db, heb, tol, expand_p, forward, 0u32, 0);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> eval_roots(nv, va, da, vb, db, heb, tree_b, leaves_b, nodes_b, tol, expand_p, forward, par, cands, w, v + 1u32),
+            false -> {}
+        }
+    }
+
+    machine spread_roots(
+        nv: u32,
+        par: @mutable [u32],
+        w: @mutable [i32],
+        v: u32
+    )
+        reaches none
+        terminates by nv -| v
+    {
+        let act: bool8 = v < nv && (v as u64) < par.length && (v as u64) < w.length;
+        match act {
+            true -> {
+                let r: u32 = uf_find(par, v);
+                match (r as u64) < w.length {
+                    true -> {
+                        w[v as u64] = w[r as u64];
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> spread_roots(nv, par, w, v + 1u32),
+            false -> {}
+        }
+    }
+}

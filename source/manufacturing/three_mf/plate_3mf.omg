@@ -1,0 +1,528 @@
+// Pure-Omega multi-part 3D printer build-plate `.3mf` archive packager.
+//
+// Accepts a shared `|loft|::LoftVertex` + `u32` index pool and a slice of
+// `PrintPartSpec` sub-meshes, automatically normalizes every part flat onto
+// `z = 0`, shelf-packs all parts side-by-side onto one build plate with exact
+// `spacing_um` clearance, and streams a single valid ZIP32 `.3mf` archive.
+use {omega}/language/core/collections/slice.omg;
+use {strings}/operations/integer.omg as strings_integer;
+use {geometry}/loft/loft.omg;
+use archive/zip32.omg;
+
+public const MAX_PLATE_PARTS: u64 = 16u64;
+const PLATE_ROW_MAX_UM: i64 = 240000i64;
+
+public data PrintPartSpec [copy] {
+    v_offset: u32;
+    v_count: u32;
+    i_offset: u32;
+    i_count: u32;
+    name: [u8; 32];
+    name_len: u32;
+}
+
+data PartLayout [copy] {
+    min_x: i64;
+    min_y: i64;
+    min_z: i64;
+    tx_um: i64;
+    ty_um: i64;
+}
+
+data BBox64 [copy] {
+    min_x: i64;
+    max_x: i64;
+    min_y: i64;
+    max_y: i64;
+    min_z: i64;
+}
+
+// Construct a `PrintPartSpec` copying up to 32 ASCII bytes of `name`.
+public machine make_part_spec(
+    v_offset: u32,
+    v_count: u32,
+    i_offset: u32,
+    i_count: u32,
+    name: @[u8]
+) -> PrintPartSpec {
+    let name_length: u64 = match name.length > 32u64 {
+        true -> 32u64,
+        false -> name.length
+    };
+    mutable spec: PrintPartSpec = PrintPartSpec {
+        v_offset: v_offset,
+        v_count: v_count,
+        i_offset: i_offset,
+        i_count: i_count,
+        name_len: name_length as u32,
+        ..
+    };
+    let _copied: bool8 = |slice|::copy_bytes_range(name, @mutable spec.name[..], 0u64, 0u64, name_length);
+    spec
+}
+
+machine write_u64(
+    writer: @mutable |zip32|::Writer,
+    output: @mutable [u8],
+    value: u64
+) {
+    mutable digits: [u8; 20];
+    match |strings_integer|::format_u64(value, @mutable digits[..]) {
+        |strings_integer|::FormatResult::Ok { length } ->
+            match length <= digits.length {
+                true -> |zip32|::write_bytes(writer, output, @digits[..length]),
+                false -> {}
+            },
+        |strings_integer|::FormatResult::BufferTooSmall -> {}
+    };
+}
+
+machine write_um_mm(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    um: i64
+) {
+    let neg: bool8 = um < 0i64;
+    match neg {
+        true -> |zip32|::write_byte(w, out, 45u8),
+        false -> {}
+    };
+    let mag: u64 = match neg {
+        true -> (0i64 -| um) as u64,
+        false -> um as u64
+    };
+    write_u64(w, out, mag / 1000u64);
+    let frac: u64 = mag % 1000u64;
+    match frac > 0u64 {
+        true -> {
+            |zip32|::write_byte(w, out, 46u8);
+            let d1: u8 = (48u64 + (frac / 100u64)) as u8;
+            let d2: u8 = (48u64 + ((frac / 10u64) % 10u64)) as u8;
+            let d3: u8 = (48u64 + (frac % 10u64)) as u8;
+            |zip32|::write_byte(w, out, d1);
+            match d2 != 48u8 || d3 != 48u8 {
+                true -> |zip32|::write_byte(w, out, d2),
+                false -> {}
+            };
+            match d3 != 48u8 {
+                true -> |zip32|::write_byte(w, out, d3),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine write_escaped_name(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    name: @[u8; 32],
+    nlen: u64,
+    i: u64
+)
+    requires nlen <= 32u64 && i <= nlen
+    terminates by nlen - i
+{
+    match i < nlen {
+        true -> {
+            let b: u8 = name[i];
+            match b {
+                38u8 -> |zip32|::write_bytes(w, out, "&amp;"),
+                60u8 -> |zip32|::write_bytes(w, out, "&lt;"),
+                62u8 -> |zip32|::write_bytes(w, out, "&gt;"),
+                34u8 -> |zip32|::write_bytes(w, out, "&quot;"),
+                39u8 -> |zip32|::write_bytes(w, out, "&apos;"),
+                _ -> |zip32|::write_byte(w, out, b)
+            };
+        },
+        false -> {}
+    };
+    transition i == nlen {
+        true -> {},
+        false -> write_escaped_name(w, out, name, nlen, i + 1u64)
+    }
+}
+
+machine validate_part_indices(
+    indices: @[u32],
+    i_off: u64,
+    i_end: u64,
+    v_off: u32,
+    v_end: u32,
+    k: u64
+) -> bool8
+    requires i_end <= indices.length && k <= i_end
+    terminates by i_end - k
+{
+    let bad: bool8 = match k < i_end {
+        true -> {
+            let idx: u32 = indices[k];
+            idx < v_off || idx >= v_end
+        },
+        false -> false
+    };
+    transition {
+        bad -> false,
+        k == i_end -> true,
+        _ -> validate_part_indices(indices, i_off, i_end, v_off, v_end, k + 1u64)
+    }
+}
+
+machine validate_all_parts(
+    verts: @[|loft|::LoftVertex],
+    indices: @[u32],
+    parts: @[PrintPartSpec],
+    p: u64
+) -> bool8
+    requires p <= parts.length
+    terminates by parts.length - p
+{
+    let part_ok: bool8 = match p < parts.length {
+        true -> {
+            let sp: PrintPartSpec = parts[p];
+            let v0: u64 = sp.v_offset as u64;
+            let vc: u64 = sp.v_count as u64;
+            let i0: u64 = sp.i_offset as u64;
+            let ic: u64 = sp.i_count as u64;
+            let i_end: u64 = i0 + ic;
+            let v_end: u64 = v0 + vc;
+            let bounds_ok: bool8 = vc >= 3u64 && ic >= 3u64 && (ic % 3u64) == 0u64 && v_end <= verts.length && i_end <= indices.length && (sp.name_len as u64) <= 32u64;
+            match bounds_ok {
+                true -> validate_part_indices(indices, i0, i_end, sp.v_offset, sp.v_offset +| sp.v_count, i0),
+                false -> false
+            }
+        },
+        false -> true
+    };
+    transition {
+        p == parts.length -> true,
+        !part_ok -> false,
+        _ -> validate_all_parts(verts, indices, parts, p + 1u64)
+    }
+}
+
+machine scan_part_bbox(
+    verts: @[|loft|::LoftVertex],
+    v_end: u64,
+    i: u64,
+    acc: BBox64
+) -> BBox64
+    requires v_end <= verts.length && i <= v_end
+    terminates by v_end - i
+{
+    let next: BBox64 = match i < v_end {
+        true -> {
+            let v: |loft|::LoftVertex = verts[i];
+            let vx: i64 = |loft|::cm_to_um(v.px) as i64;
+            let vy: i64 = |loft|::cm_to_um(v.py) as i64;
+            let vz: i64 = |loft|::cm_to_um(v.pz) as i64;
+            BBox64 {
+                min_x: match vx < acc.min_x {
+                    true -> vx,
+                    false -> acc.min_x
+                },
+                max_x: match vx > acc.max_x {
+                    true -> vx,
+                    false -> acc.max_x
+                },
+                min_y: match vy < acc.min_y {
+                    true -> vy,
+                    false -> acc.min_y
+                },
+                max_y: match vy > acc.max_y {
+                    true -> vy,
+                    false -> acc.max_y
+                },
+                min_z: match vz < acc.min_z {
+                    true -> vz,
+                    false -> acc.min_z
+                }
+            }
+        },
+        false -> acc
+    };
+    transition i == v_end {
+        true -> acc,
+        false -> scan_part_bbox(verts, v_end, i + 1u64, next)
+    }
+}
+
+// Pack multiple parts from a shared `LoftVertex` + index pool flat onto `z = 0`
+// with `spacing_um` side-by-side gap and write a complete `.3mf` ZIP32 archive.
+// Note: each part's indices in `indices[i_offset .. i_offset + i_count)` refer
+// to global vertex slots `[v_offset .. v_offset + v_count)`.
+// Returns total archive byte length written, or `0` on invalid input / overflow.
+public machine write_multi_part_plate_3mf(
+    verts: @[|loft|::LoftVertex],
+    indices: @[u32],
+    parts: @[PrintPartSpec],
+    spacing_um: i32,
+    out: @mutable [u8]
+) -> u64 {
+    let pcnt: u64 = parts.length;
+    let ok: bool8 = pcnt >= 1u64 && pcnt <= MAX_PLATE_PARTS && spacing_um >= 0 && validate_all_parts(verts, indices, parts, 0u64);
+    let written: u64 = match !ok {
+        true -> 0u64,
+        false -> {
+            mutable layouts: [PartLayout; 16];
+            let gap: i64 = spacing_um as i64;
+            pack_parts(verts, parts, pcnt, gap, @mutable layouts, gap, gap, 0i64, 0u64);
+
+            mutable w: |zip32|::Writer = |zip32|::open();
+            let types_xml: @[u8] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/></Types>";
+            let rels_xml: @[u8] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"r1\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\" Target=\"/3D/3dmodel.model\"/></Relationships>";
+            let ok_types: bool8 = |zip32|::add_entry(@mutable w, out, "[Content_Types].xml", types_xml);
+            let ok_rels: bool8 = match ok_types {
+                true -> |zip32|::add_entry(@mutable w, out, "_rels/.rels", rels_xml),
+                false -> false
+            };
+            let handle: |zip32|::EntryHandle = match ok_rels {
+                true -> |zip32|::begin_entry(@mutable w, out, "3D/3dmodel.model"),
+                false -> |zip32|::EntryHandle { .. }
+            };
+            match handle.ok {
+                true -> {
+                    |zip32|::write_bytes(
+                        @mutable w,
+                        out,
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"><resources>"
+                    );
+                    emit_objects(@mutable w, out, verts, indices, parts, @layouts, pcnt, 0u64);
+                    |zip32|::write_bytes(@mutable w, out, "</resources><build>");
+                    emit_build_items(@mutable w, out, @layouts, pcnt, 0u64);
+                    |zip32|::write_bytes(@mutable w, out, "</build></model>");
+                },
+                false -> {}
+            };
+            let ok_model: bool8 = match handle.ok && !w.overflow {
+                true -> |zip32|::end_entry(@mutable w, out, handle),
+                false -> false
+            };
+            match ok_model {
+                true -> |zip32|::finish(@mutable w, out),
+                false -> 0u64
+            }
+        }
+    };
+    written
+
+    machine pack_parts(
+        verts: @[|loft|::LoftVertex],
+        parts: @[PrintPartSpec],
+        pcnt: u64,
+        gap: i64,
+        layouts: @mutable [PartLayout; 16],
+        cur_x: i64,
+        cur_y: i64,
+        row_d: i64,
+        p: u64
+    )
+        requires pcnt <= 16u64 && pcnt == parts.length && p <= pcnt
+        terminates by pcnt - p
+    {
+        let active: bool8 = p < pcnt;
+        let next_state: [i64; 3] = match active {
+            true -> {
+                let sp: PrintPartSpec = parts[p];
+                let v0: u64 = sp.v_offset as u64;
+                let v1: u64 = v0 + (sp.v_count as u64);
+                let bb: BBox64 = match v0 < verts.length && v0 + 1u64 <= v1 && v1 <= verts.length {
+                    true -> {
+                        let fv: |loft|::LoftVertex = verts[v0];
+                        let fx: i64 = |loft|::cm_to_um(fv.px) as i64;
+                        let fy: i64 = |loft|::cm_to_um(fv.py) as i64;
+                        let fz: i64 = |loft|::cm_to_um(fv.pz) as i64;
+                        scan_part_bbox(verts, v1, v0 + 1u64, BBox64 { min_x: fx, max_x: fx, min_y: fy, max_y: fy, min_z: fz })
+                    },
+                    false -> BBox64 { .. }
+                };
+                let pw: i64 = bb.max_x -| bb.min_x;
+                let pd: i64 = bb.max_y -| bb.min_y;
+                let wrap: bool8 = cur_x > gap && (cur_x +| pw) > PLATE_ROW_MAX_UM;
+                let px: i64 = match wrap {
+                    true -> gap,
+                    false -> cur_x
+                };
+                let py: i64 = match wrap {
+                    true -> cur_y +| row_d +| gap,
+                    false -> cur_y
+                };
+                let next_row_d: i64 = match wrap {
+                    true -> pd,
+                    false ->
+                        match pd > row_d {
+                            true -> pd,
+                            false -> row_d
+                        }
+                };
+                layouts[p] = PartLayout {
+                    min_x: bb.min_x,
+                    min_y: bb.min_y,
+                    min_z: bb.min_z,
+                    tx_um: px,
+                    ty_um: py
+                };
+                [px +| pw +| gap, py, next_row_d]
+            },
+            false -> [cur_x, cur_y, row_d]
+        };
+        transition p == pcnt {
+            true -> {},
+            false -> pack_parts(verts, parts, pcnt, gap, layouts, next_state[0], next_state[1], next_state[2], p + 1u64)
+        }
+    }
+
+    machine emit_part_verts(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        verts: @[|loft|::LoftVertex],
+        v_end: u64,
+        ox: i64,
+        oy: i64,
+        oz: i64,
+        i: u64
+    )
+        requires v_end <= verts.length && i <= v_end
+        terminates by v_end - i
+    {
+        match !w.overflow && i < v_end {
+            true -> {
+                let v: |loft|::LoftVertex = verts[i];
+                |zip32|::write_bytes(w, out, "<vertex x=\"");
+                write_um_mm(w, out, (|loft|::cm_to_um(v.px) as i64) -| ox);
+                |zip32|::write_bytes(w, out, "\" y=\"");
+                write_um_mm(w, out, (|loft|::cm_to_um(v.py) as i64) -| oy);
+                |zip32|::write_bytes(w, out, "\" z=\"");
+                write_um_mm(w, out, (|loft|::cm_to_um(v.pz) as i64) -| oz);
+                |zip32|::write_bytes(w, out, "\"/>");
+            },
+            false -> {}
+        };
+        transition i == v_end || w.overflow {
+            true -> {},
+            false -> emit_part_verts(w, out, verts, v_end, ox, oy, oz, i + 1u64)
+        }
+    }
+
+    machine emit_part_tris(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        indices: @[u32],
+        i_off: u64,
+        v_off: u32,
+        tc: u64,
+        t: u64
+    )
+        requires t <= tc
+        terminates by tc - t
+    {
+        match !w.overflow && t < tc {
+            true -> {
+                let k0: u64 = i_off +| (t *| 3u64);
+                let k1: u64 = k0 +| 1u64;
+                let k2: u64 = k0 +| 2u64;
+                match k0 < indices.length && k1 < indices.length && k2 < indices.length {
+                    true -> {
+                        let a: u64 = (indices[k0] -| v_off) as u64;
+                        let b: u64 = (indices[k1] -| v_off) as u64;
+                        let c: u64 = (indices[k2] -| v_off) as u64;
+                        |zip32|::write_bytes(w, out, "<triangle v1=\"");
+                        write_u64(w, out, a);
+                        |zip32|::write_bytes(w, out, "\" v2=\"");
+                        write_u64(w, out, b);
+                        |zip32|::write_bytes(w, out, "\" v3=\"");
+                        write_u64(w, out, c);
+                        |zip32|::write_bytes(w, out, "\"/>");
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition t == tc || w.overflow {
+            true -> {},
+            false -> emit_part_tris(w, out, indices, i_off, v_off, tc, t + 1u64)
+        }
+    }
+
+    machine emit_objects(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        verts: @[|loft|::LoftVertex],
+        indices: @[u32],
+        parts: @[PrintPartSpec],
+        layouts: @[PartLayout; 16],
+        pcnt: u64,
+        p: u64
+    )
+        requires pcnt <= 16u64 && pcnt == parts.length && p <= pcnt
+        terminates by pcnt - p
+    {
+        match !w.overflow && p < pcnt {
+            true -> {
+                let sp: PrintPartSpec = parts[p];
+                let lay: PartLayout = layouts[p];
+                let v0: u64 = sp.v_offset as u64;
+                let v1: u64 = v0 + (sp.v_count as u64);
+                let i0: u64 = sp.i_offset as u64;
+                let tc: u64 = (sp.i_count as u64) / 3u64;
+                let nlen: u64 = match (sp.name_len as u64) <= 32u64 {
+                    true -> sp.name_len as u64,
+                    false -> 32u64
+                };
+                |zip32|::write_bytes(w, out, "<object id=\"");
+                write_u64(w, out, p + 1u64);
+                |zip32|::write_bytes(w, out, "\" type=\"model\" name=\"");
+                match nlen > 0u64 {
+                    true -> write_escaped_name(w, out, @sp.name, nlen, 0u64),
+                    false -> {
+                        |zip32|::write_bytes(w, out, "Part ");
+                        write_u64(w, out, p + 1u64);
+                    }
+                };
+                |zip32|::write_bytes(w, out, "\"><mesh><vertices>");
+                match v0 <= v1 && v1 <= verts.length {
+                    true -> emit_part_verts(w, out, verts, v1, lay.min_x, lay.min_y, lay.min_z, v0),
+                    false -> {}
+                };
+                |zip32|::write_bytes(w, out, "</vertices><triangles>");
+                emit_part_tris(w, out, indices, i0, sp.v_offset, tc, 0u64);
+                |zip32|::write_bytes(w, out, "</triangles></mesh></object>");
+            },
+            false -> {}
+        };
+        transition p == pcnt || w.overflow {
+            true -> {},
+            false -> emit_objects(w, out, verts, indices, parts, layouts, pcnt, p + 1u64)
+        }
+    }
+
+    machine emit_build_items(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        layouts: @[PartLayout; 16],
+        pcnt: u64,
+        p: u64
+    )
+        requires pcnt <= 16u64 && p <= pcnt
+        terminates by pcnt - p
+    {
+        match !w.overflow && p < pcnt {
+            true -> {
+                let lay: PartLayout = layouts[p];
+                |zip32|::write_bytes(w, out, "<item objectid=\"");
+                write_u64(w, out, p + 1u64);
+                |zip32|::write_bytes(w, out, "\" transform=\"1 0 0 0 1 0 0 0 1 ");
+                write_um_mm(w, out, lay.tx_um);
+                |zip32|::write_byte(w, out, 32u8);
+                write_um_mm(w, out, lay.ty_um);
+                |zip32|::write_bytes(w, out, " 0\"/>");
+            },
+            false -> {}
+        };
+        transition p == pcnt || w.overflow {
+            true -> {},
+            false -> emit_build_items(w, out, layouts, pcnt, p + 1u64)
+        }
+    }
+}

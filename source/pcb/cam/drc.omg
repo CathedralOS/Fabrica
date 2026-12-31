@@ -1,0 +1,815 @@
+// Exact integer-geometry Design Rule Checker (DRC) for 2-layer and 4-layer PCBs.
+// Checks board outline bounds, layer stackup, copper zones, trace widths,
+// trace-to-trace clearance, pad-to-pad clearance, trace-to-pad clearance, via clearance, and holes.
+use core/board.omg as pcb;
+
+public const DRC_OK: u32 = 0u32;
+public const DRC_OUTLINE_INVALID: u32 = 1u32;
+public const DRC_FOOTPRINT_OUT_OF_BOUNDS: u32 = 2u32;
+public const DRC_PAD_OUT_OF_BOUNDS: u32 = 3u32;
+public const DRC_TRACE_OUT_OF_BOUNDS: u32 = 4u32;
+public const DRC_TRACE_TOO_NARROW: u32 = 5u32;
+public const DRC_TRACE_CLEARANCE: u32 = 6u32;
+public const DRC_PAD_CLEARANCE: u32 = 7u32;
+public const DRC_HOLE_OUT_OF_BOUNDS: u32 = 8u32;
+public const DRC_VIA_OUT_OF_BOUNDS: u32 = 9u32;
+public const DRC_VIA_CLEARANCE: u32 = 10u32;
+public const DRC_TRACE_PAD_CLEARANCE: u32 = 11u32;
+public const DRC_OVERFLOW: u32 = 12u32;
+public const DRC_ZONE_OUT_OF_BOUNDS: u32 = 13u32;
+
+public data DrcReport [copy] {
+    passed: bool8;
+    violation_count: u32;
+    first_code: u32;
+    first_a: u32;
+    first_b: u32;
+}
+
+machine record_violation(
+    report: @mutable DrcReport,
+    code: u32,
+    a: u32,
+    b: u32
+) {
+    match report.violation_count == 0u32 {
+        true -> {
+            report.first_code = code;
+            report.first_a = a;
+            report.first_b = b;
+        },
+        false -> {}
+    };
+    report.violation_count = report.violation_count +| 1u32;
+    report.passed = false;
+}
+
+machine abs_i64(
+    x: i64
+) -> i64 {
+    transition x < 0 {
+        true -> 0 -| x,
+        false -> x
+    }
+}
+
+machine max_i64(
+    a: i64,
+    b: i64
+) -> i64 {
+    transition a > b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine min_i64(
+    a: i64,
+    b: i64
+) -> i64 {
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+// Check if an axis-aligned box centered at (x, y) of size (w, h) fits inside
+// [0, width] x [0, height] with edge clearance and stays clear of all board cutout notches.
+// Uses doubled coordinates to stay exact for odd dimensions.
+machine box_clear_of_notches(
+    outline: |pcb|::BoardOutline,
+    x2: i64,
+    y2: i64,
+    w64: i64,
+    h64: i64,
+    c2: i64,
+    i: u64
+) -> bool8
+    terminates by outline.notches.length -| i
+{
+    let count: u64 = outline.notch_count as u64;
+    let active: bool8 = i < count && i < outline.notches.length;
+    let ok: bool8 = match active {
+        true -> {
+            let n: |pcb|::BoardNotch = outline.notches[i];
+            let nx0: i64 = (n.x_um as i64) *| 2 -| c2;
+            let nx1: i64 = ((n.x_um as i64) +| (n.w_um as i64)) *| 2 +| c2;
+            let ny0: i64 = (n.y_um as i64) *| 2 -| c2;
+            let ny1: i64 = ((n.y_um as i64) +| (n.h_um as i64)) *| 2 +| c2;
+            (x2 +| w64) <= nx0 || (x2 -| w64) >= nx1 || (y2 +| h64) <= ny0 || (y2 -| h64) >= ny1
+        },
+        false -> true
+    };
+    transition {
+        !active -> true,
+        !ok -> false,
+        _ -> box_clear_of_notches(outline, x2, y2, w64, h64, c2, i + 1)
+    }
+}
+
+machine box_inside(
+    outline: |pcb|::BoardOutline,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32
+) -> bool8 {
+    let x2: i64 = (x as i64) *| 2;
+    let y2: i64 = (y as i64) *| 2;
+    let w64: i64 = w as i64;
+    let h64: i64 = h as i64;
+    let c2: i64 = (outline.min_clearance_um as i64) *| 2;
+    let bw2: i64 = (outline.width_um as i64) *| 2;
+    let bh2: i64 = (outline.height_um as i64) *| 2;
+    let in_rect: bool8 = w64 > 0 && h64 > 0 && (x2 -| w64) >= c2 && (x2 +| w64) <= (bw2 -| c2) && (y2 -| h64) >= c2 && (y2 +| h64) <= (bh2 -| c2);
+    in_rect && box_clear_of_notches(outline, x2, y2, w64, h64, c2, 0)
+}
+
+machine orient(
+    ax: i64,
+    ay: i64,
+    bx: i64,
+    by: i64,
+    cx: i64,
+    cy: i64
+) -> i64 {
+    let val: i64 = (bx -| ax) *| (cy -| ay) -| (by -| ay) *| (cx -| ax);
+    transition {
+        val > 0 -> 1,
+        val < 0 -> -1,
+        _ -> 0
+    }
+}
+
+machine on_segment(
+    ax: i64,
+    ay: i64,
+    bx: i64,
+    by: i64,
+    px: i64,
+    py: i64
+) -> bool8 {
+    px >= min_i64(ax, bx) && px <= max_i64(ax, bx) && py >= min_i64(ay, by) && py <= max_i64(ay, by)
+}
+
+machine segments_intersect(
+    ax0: i64,
+    ay0: i64,
+    ax1: i64,
+    ay1: i64,
+    bx0: i64,
+    by0: i64,
+    bx1: i64,
+    by1: i64
+) -> bool8 {
+    let o1: i64 = orient(ax0, ay0, ax1, ay1, bx0, by0);
+    let o2: i64 = orient(ax0, ay0, ax1, ay1, bx1, by1);
+    let o3: i64 = orient(bx0, by0, bx1, by1, ax0, ay0);
+    let o4: i64 = orient(bx0, by0, bx1, by1, ax1, ay1);
+    let cross: bool8 = ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0));
+    let touch1: bool8 = (o1 == 0 && on_segment(ax0, ay0, ax1, ay1, bx0, by0)) || (o2 == 0 && on_segment(ax0, ay0, ax1, ay1, bx1, by1));
+    let touch2: bool8 = (o3 == 0 && on_segment(bx0, by0, bx1, by1, ax0, ay0)) || (o4 == 0 && on_segment(bx0, by0, bx1, by1, ax1, ay1));
+    cross || touch1 || touch2
+}
+
+// Exact overflow-free test for: 2 * dist(P, segment(S0, S1)) < two_d.
+machine point_to_segment_closer_than(
+    px: i64,
+    py: i64,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    two_d: i64
+) -> bool8 {
+    let ux: i64 = x1 -| x0;
+    let uy: i64 = y1 -| y0;
+    let vx: i64 = px -| x0;
+    let vy: i64 = py -| y0;
+    let l2: i64 = ux *| ux +| uy *| uy;
+    let dot: i64 = vx *| ux +| vy *| uy;
+    let closer: bool8 = match {
+        two_d <= 0 -> false,
+        l2 == 0 || dot <= 0 -> {
+            let d2: i64 = vx *| vx +| vy *| vy;
+            4 *| d2 < two_d *| two_d
+        },
+        dot >= l2 -> {
+            let wx: i64 = px -| x1;
+            let wy: i64 = py -| y1;
+            let d2: i64 = wx *| wx +| wy *| wy;
+            4 *| d2 < two_d *| two_d
+        },
+        _ -> {
+            let cross: i64 = abs_i64(ux *| vy -| uy *| vx);
+            let two_c: i64 = 2 *| cross;
+            let q: i64 = two_c / two_d;
+            let r: i64 = two_c % two_d;
+            match {
+                q > 2000000000 -> false,
+                q *| q >= l2 -> false,
+                (q +| 1) *| (q +| 1) <= l2 -> true,
+                _ -> {
+                    let q2: i64 = q *| q;
+                    let lhs: i64 = 2 *| q *| r *| two_d +| r *| r;
+                    let rhs: i64 = two_d *| two_d *| (l2 -| q2);
+                    lhs < rhs
+                }
+            }
+        }
+    };
+    closer
+}
+
+// Exact test for: 2 * dist(segment A, segment B) < two_d.
+machine segments_closer_than(
+    ax0: i64,
+    ay0: i64,
+    ax1: i64,
+    ay1: i64,
+    bx0: i64,
+    by0: i64,
+    bx1: i64,
+    by1: i64,
+    two_d: i64
+) -> bool8 {
+    let hit: bool8 = segments_intersect(ax0, ay0, ax1, ay1, bx0, by0, bx1, by1);
+    let e1: bool8 = point_to_segment_closer_than(ax0, ay0, bx0, by0, bx1, by1, two_d);
+    let e2: bool8 = point_to_segment_closer_than(ax1, ay1, bx0, by0, bx1, by1, two_d);
+    let e3: bool8 = point_to_segment_closer_than(bx0, by0, ax0, ay0, ax1, ay1, two_d);
+    let e4: bool8 = point_to_segment_closer_than(bx1, by1, ax0, ay0, ax1, ay1, two_d);
+    hit || e1 || e2 || e3 || e4
+}
+
+machine point_to_rect_closer_than(
+    px: i64,
+    py: i64,
+    rx0: i64,
+    ry0: i64,
+    rx1: i64,
+    ry1: i64,
+    two_d: i64
+) -> bool8 {
+    let dx: i64 = max_i64(0, max_i64(rx0 -| px, px -| rx1));
+    let dy: i64 = max_i64(0, max_i64(ry0 -| py, py -| ry1));
+    let d2: i64 = dx *| dx +| dy *| dy;
+    two_d > 0 && 4 *| d2 < two_d *| two_d
+}
+
+// Check if a trace violates clearance to a pad rectangle on the same layer.
+// Scales all coordinates by 2 so pad half-sizes are exact integers.
+machine trace_pad_violates(
+    tr: |pcb|::Trace,
+    pad: |pcb|::Pad,
+    min_clearance_um: i32
+) -> bool8 {
+    let ax0: i64 = (tr.x0_um as i64) *| 2;
+    let ay0: i64 = (tr.y0_um as i64) *| 2;
+    let ax1: i64 = (tr.x1_um as i64) *| 2;
+    let ay1: i64 = (tr.y1_um as i64) *| 2;
+    let rx0: i64 = (pad.x_um as i64) *| 2 -| (pad.w_um as i64);
+    let rx1: i64 = (pad.x_um as i64) *| 2 +| (pad.w_um as i64);
+    let ry0: i64 = (pad.y_um as i64) *| 2 -| (pad.h_um as i64);
+    let ry1: i64 = (pad.y_um as i64) *| 2 +| (pad.h_um as i64);
+    // Required distance in doubled coordinates is (w_trace + 2 * clearance);
+    // point_to_segment_closer_than expects 2 * that threshold.
+    let two_d: i64 = 2 *| ((tr.width_um as i64) +| 2 *| (min_clearance_um as i64));
+
+    let edge_hit: bool8 = segments_intersect(ax0, ay0, ax1, ay1, rx0, ry0, rx1, ry0) || segments_intersect(ax0, ay0, ax1, ay1, rx1, ry0, rx1, ry1)
+        || segments_intersect(ax0, ay0, ax1, ay1, rx1, ry1, rx0, ry1) || segments_intersect(ax0, ay0, ax1, ay1, rx0, ry1, rx0, ry0);
+    let end_close: bool8 = point_to_rect_closer_than(ax0, ay0, rx0, ry0, rx1, ry1, two_d) || point_to_rect_closer_than(ax1, ay1, rx0, ry0, rx1, ry1, two_d);
+    let corner_close: bool8 = point_to_segment_closer_than(rx0, ry0, ax0, ay0, ax1, ay1, two_d) || point_to_segment_closer_than(
+        rx1,
+        ry0,
+        ax0,
+        ay0,
+        ax1,
+        ay1,
+        two_d
+    ) || point_to_segment_closer_than(rx1, ry1, ax0, ay0, ax1, ay1, two_d) || point_to_segment_closer_than(rx0, ry1, ax0, ay0, ax1, ay1, two_d);
+    edge_hit || end_close || corner_close
+}
+
+machine pads_violate(
+    a: |pcb|::Pad,
+    b: |pcb|::Pad,
+    min_clearance_um: i32
+) -> bool8 {
+    let ax0: i64 = (a.x_um as i64) *| 2 -| (a.w_um as i64);
+    let ax1: i64 = (a.x_um as i64) *| 2 +| (a.w_um as i64);
+    let ay0: i64 = (a.y_um as i64) *| 2 -| (a.h_um as i64);
+    let ay1: i64 = (a.y_um as i64) *| 2 +| (a.h_um as i64);
+    let bx0: i64 = (b.x_um as i64) *| 2 -| (b.w_um as i64);
+    let bx1: i64 = (b.x_um as i64) *| 2 +| (b.w_um as i64);
+    let by0: i64 = (b.y_um as i64) *| 2 -| (b.h_um as i64);
+    let by1: i64 = (b.y_um as i64) *| 2 +| (b.h_um as i64);
+    let dx2: i64 = max_i64(0, max_i64(ax0 -| bx1, bx0 -| ax1));
+    let dy2: i64 = max_i64(0, max_i64(ay0 -| by1, by0 -| ay1));
+    let c2: i64 = 2 *| (min_clearance_um as i64);
+    (dx2 *| dx2 +| dy2 *| dy2) < (c2 *| c2)
+}
+
+machine vias_violate(
+    a: |pcb|::Via,
+    b: |pcb|::Via,
+    min_clearance_um: i32
+) -> bool8 {
+    let dx: i64 = (a.x_um as i64) -| (b.x_um as i64);
+    let dy: i64 = (a.y_um as i64) -| (b.y_um as i64);
+    let oa: i64 = (a.drill_um as i64) +| 2 *| (a.annular_um as i64);
+    let ob: i64 = (b.drill_um as i64) +| 2 *| (b.annular_um as i64);
+    let two_d: i64 = oa +| ob +| 2 *| (min_clearance_um as i64);
+    4 *| (dx *| dx +| dy *| dy) < (two_d *| two_d)
+}
+
+machine check_footprints(
+    board: @|pcb|::Board,
+    report: @mutable DrcReport,
+    i: u64
+)
+    terminates by board.footprints.length -| i
+{
+    let count: u64 = board.footprint_count as u64;
+    let active: bool8 = i < count && i < board.footprints.length;
+    match active {
+        true -> {
+            let fp: |pcb|::Footprint = board.footprints[i];
+            let layer_ok: bool8 = fp.layer <= |pcb|::LAYER_BOTTOM;
+            let in_bounds: bool8 = layer_ok && box_inside(board.outline, fp.x_um, fp.y_um, fp.w_um, fp.h_um);
+            match !in_bounds {
+                true -> record_violation(report, DRC_FOOTPRINT_OUT_OF_BOUNDS, i as u32, fp.id),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> check_footprints(board, report, i + 1),
+        false -> {}
+    }
+}
+
+machine check_pads_bounds(
+    board: @|pcb|::Board,
+    report: @mutable DrcReport,
+    i: u64
+)
+    terminates by board.pads.length -| i
+{
+    let count: u64 = board.pad_count as u64;
+    let active: bool8 = i < count && i < board.pads.length;
+    match active {
+        true -> {
+            let p: |pcb|::Pad = board.pads[i];
+            let eff_layers: u32 = |pcb|::effective_layer_count(board.outline);
+            let ok: bool8 = p.layer < eff_layers && box_inside(board.outline, p.x_um, p.y_um, p.w_um, p.h_um);
+            match !ok {
+                true -> record_violation(report, DRC_PAD_OUT_OF_BOUNDS, i as u32, p.footprint_id),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> check_pads_bounds(board, report, i + 1),
+        false -> {}
+    }
+}
+
+machine trace_clear_of_notches(
+    outline: |pcb|::BoardOutline,
+    tr: |pcb|::Trace,
+    i: u64
+) -> bool8
+    terminates by outline.notches.length -| i
+{
+    let count: u64 = outline.notch_count as u64;
+    let active: bool8 = i < count && i < outline.notches.length;
+    let violates: bool8 = match active {
+        true -> {
+            let n: |pcb|::BoardNotch = outline.notches[i];
+            let ax0: i64 = (tr.x0_um as i64) *| 2;
+            let ay0: i64 = (tr.y0_um as i64) *| 2;
+            let ax1: i64 = (tr.x1_um as i64) *| 2;
+            let ay1: i64 = (tr.y1_um as i64) *| 2;
+            let rx0: i64 = (n.x_um as i64) *| 2;
+            let rx1: i64 = ((n.x_um as i64) +| (n.w_um as i64)) *| 2;
+            let ry0: i64 = (n.y_um as i64) *| 2;
+            let ry1: i64 = ((n.y_um as i64) +| (n.h_um as i64)) *| 2;
+            let two_d: i64 = 2 *| ((tr.width_um as i64) +| 2 *| (outline.min_clearance_um as i64));
+            let edge_hit: bool8 = segments_intersect(ax0, ay0, ax1, ay1, rx0, ry0, rx1, ry0) || segments_intersect(ax0, ay0, ax1, ay1, rx1, ry0, rx1, ry1)
+                || segments_intersect(ax0, ay0, ax1, ay1, rx1, ry1, rx0, ry1) || segments_intersect(ax0, ay0, ax1, ay1, rx0, ry1, rx0, ry0);
+            let end_close: bool8 = point_to_rect_closer_than(ax0, ay0, rx0, ry0, rx1, ry1, two_d) || point_to_rect_closer_than(
+                ax1,
+                ay1,
+                rx0,
+                ry0,
+                rx1,
+                ry1,
+                two_d
+            );
+            let corner_close: bool8 = point_to_segment_closer_than(rx0, ry0, ax0, ay0, ax1, ay1, two_d) || point_to_segment_closer_than(
+                rx1,
+                ry0,
+                ax0,
+                ay0,
+                ax1,
+                ay1,
+                two_d
+            ) || point_to_segment_closer_than(rx1, ry1, ax0, ay0, ax1, ay1, two_d) || point_to_segment_closer_than(rx0, ry1, ax0, ay0, ax1, ay1, two_d);
+            edge_hit || end_close || corner_close
+        },
+        false -> false
+    };
+    transition {
+        !active -> true,
+        violates -> false,
+        _ -> trace_clear_of_notches(outline, tr, i + 1)
+    }
+}
+
+machine check_traces_basic(
+    board: @|pcb|::Board,
+    report: @mutable DrcReport,
+    i: u64
+)
+    terminates by board.traces.length -| i
+{
+    let count: u64 = board.trace_count as u64;
+    let active: bool8 = i < count && i < board.traces.length;
+    match active {
+        true -> {
+            let t: |pcb|::Trace = board.traces[i];
+            match t.width_um < board.outline.min_trace_um {
+                true -> record_violation(report, DRC_TRACE_TOO_NARROW, i as u32, t.net_id),
+                false -> {}
+            };
+            let end0_ok: bool8 = box_inside(board.outline, t.x0_um, t.y0_um, t.width_um, t.width_um);
+            let end1_ok: bool8 = box_inside(board.outline, t.x1_um, t.y1_um, t.width_um, t.width_um);
+            let notch_ok: bool8 = trace_clear_of_notches(board.outline, t, 0);
+            let eff_layers: u32 = |pcb|::effective_layer_count(board.outline);
+            let layer_ok: bool8 = t.layer < eff_layers;
+            match !(layer_ok && end0_ok && end1_ok && notch_ok) {
+                true -> record_violation(report, DRC_TRACE_OUT_OF_BOUNDS, i as u32, t.net_id),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> check_traces_basic(board, report, i + 1),
+        false -> {}
+    }
+}
+
+machine check_holes(
+    board: @|pcb|::Board,
+    report: @mutable DrcReport,
+    i: u64
+)
+    terminates by board.holes.length -| i
+{
+    let count: u64 = board.hole_count as u64;
+    let active: bool8 = i < count && i < board.holes.length;
+    match active {
+        true -> {
+            let h: |pcb|::Hole = board.holes[i];
+            let ok: bool8 = box_inside(board.outline, h.x_um, h.y_um, h.diameter_um, h.diameter_um);
+            match !ok {
+                true -> record_violation(report, DRC_HOLE_OUT_OF_BOUNDS, i as u32, 0u32),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> check_holes(board, report, i + 1),
+        false -> {}
+    }
+}
+
+machine check_vias_bounds(
+    board: @|pcb|::Board,
+    report: @mutable DrcReport,
+    i: u64
+)
+    terminates by board.vias.length -| i
+{
+    let count: u64 = board.via_count as u64;
+    let active: bool8 = i < count && i < board.vias.length;
+    match active {
+        true -> {
+            let v: |pcb|::Via = board.vias[i];
+            let outer: i32 = v.drill_um +| (v.annular_um *| 2);
+            let ok: bool8 = v.drill_um > 0 && v.annular_um > 0 && box_inside(board.outline, v.x_um, v.y_um, outer, outer);
+            match !ok {
+                true -> record_violation(report, DRC_VIA_OUT_OF_BOUNDS, i as u32, v.net_id),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> check_vias_bounds(board, report, i + 1),
+        false -> {}
+    }
+}
+
+machine check_trace_pairs(
+    board: @|pcb|::Board,
+    report: @mutable DrcReport,
+    i: u64
+)
+    terminates by board.traces.length -| i
+{
+    let count: u64 = board.trace_count as u64;
+    let active: bool8 = i < count && i < board.traces.length;
+    match active {
+        true -> inner(board, report, i, i + 1),
+        false -> {}
+    };
+    transition active {
+        true -> check_trace_pairs(board, report, i + 1),
+        false -> {}
+    }
+
+    machine inner(
+        board: @|pcb|::Board,
+        report: @mutable DrcReport,
+        i: u64,
+        j: u64
+    )
+        terminates by board.traces.length -| j
+    {
+        let count: u64 = board.trace_count as u64;
+        let active: bool8 = i < board.traces.length && j < count && j < board.traces.length;
+        match active {
+            true -> {
+                let a: |pcb|::Trace = board.traces[i];
+                let b: |pcb|::Trace = board.traces[j];
+                let compare: bool8 = a.layer == b.layer && a.net_id != b.net_id;
+                match compare {
+                    true -> {
+                        let two_d: i64 = (a.width_um as i64) +| (b.width_um as i64) +| 2 *| (board.outline.min_clearance_um as i64);
+                        let bad: bool8 = segments_closer_than(
+                            a.x0_um as i64,
+                            a.y0_um as i64,
+                            a.x1_um as i64,
+                            a.y1_um as i64,
+                            b.x0_um as i64,
+                            b.y0_um as i64,
+                            b.x1_um as i64,
+                            b.y1_um as i64,
+                            two_d
+                        );
+                        match bad {
+                            true -> record_violation(report, DRC_TRACE_CLEARANCE, i as u32, j as u32),
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> inner(board, report, i, j + 1),
+            false -> {}
+        }
+    }
+}
+
+machine check_pad_pairs(
+    board: @|pcb|::Board,
+    report: @mutable DrcReport,
+    i: u64
+)
+    terminates by board.pads.length -| i
+{
+    let count: u64 = board.pad_count as u64;
+    let active: bool8 = i < count && i < board.pads.length;
+    match active {
+        true -> inner(board, report, i, i + 1),
+        false -> {}
+    };
+    transition active {
+        true -> check_pad_pairs(board, report, i + 1),
+        false -> {}
+    }
+
+    machine inner(
+        board: @|pcb|::Board,
+        report: @mutable DrcReport,
+        i: u64,
+        j: u64
+    )
+        terminates by board.pads.length -| j
+    {
+        let count: u64 = board.pad_count as u64;
+        let active: bool8 = i < board.pads.length && j < count && j < board.pads.length;
+        match active {
+            true -> {
+                let a: |pcb|::Pad = board.pads[i];
+                let b: |pcb|::Pad = board.pads[j];
+                let compare: bool8 = a.layer == b.layer && a.net_id != b.net_id;
+                match compare && pads_violate(a, b, board.outline.min_clearance_um) {
+                    true -> record_violation(report, DRC_PAD_CLEARANCE, i as u32, j as u32),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> inner(board, report, i, j + 1),
+            false -> {}
+        }
+    }
+}
+
+machine check_via_pairs(
+    board: @|pcb|::Board,
+    report: @mutable DrcReport,
+    i: u64
+)
+    terminates by board.vias.length -| i
+{
+    let count: u64 = board.via_count as u64;
+    let active: bool8 = i < count && i < board.vias.length;
+    match active {
+        true -> inner(board, report, i, i + 1),
+        false -> {}
+    };
+    transition active {
+        true -> check_via_pairs(board, report, i + 1),
+        false -> {}
+    }
+
+    machine inner(
+        board: @|pcb|::Board,
+        report: @mutable DrcReport,
+        i: u64,
+        j: u64
+    )
+        terminates by board.vias.length -| j
+    {
+        let count: u64 = board.via_count as u64;
+        let active: bool8 = i < board.vias.length && j < count && j < board.vias.length;
+        match active {
+            true -> {
+                let a: |pcb|::Via = board.vias[i];
+                let b: |pcb|::Via = board.vias[j];
+                match a.net_id != b.net_id && vias_violate(a, b, board.outline.min_clearance_um) {
+                    true -> record_violation(report, DRC_VIA_CLEARANCE, i as u32, j as u32),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> inner(board, report, i, j + 1),
+            false -> {}
+        }
+    }
+}
+
+machine check_trace_vs_pads(
+    board: @|pcb|::Board,
+    report: @mutable DrcReport,
+    i: u64
+)
+    terminates by board.traces.length -| i
+{
+    let tcount: u64 = board.trace_count as u64;
+    let active: bool8 = i < tcount && i < board.traces.length;
+    match active {
+        true -> inner(board, report, i, 0),
+        false -> {}
+    };
+    transition active {
+        true -> check_trace_vs_pads(board, report, i + 1),
+        false -> {}
+    }
+
+    machine inner(
+        board: @|pcb|::Board,
+        report: @mutable DrcReport,
+        i: u64,
+        j: u64
+    )
+        terminates by board.pads.length -| j
+    {
+        let pcount: u64 = board.pad_count as u64;
+        let active: bool8 = i < board.traces.length && j < pcount && j < board.pads.length;
+        match active {
+            true -> {
+                let t: |pcb|::Trace = board.traces[i];
+                let p: |pcb|::Pad = board.pads[j];
+                let compare: bool8 = t.layer == p.layer && t.net_id != p.net_id;
+                match compare && trace_pad_violates(t, p, board.outline.min_clearance_um) {
+                    true -> record_violation(report, DRC_TRACE_PAD_CLEARANCE, i as u32, j as u32),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> inner(board, report, i, j + 1),
+            false -> {}
+        }
+    }
+}
+
+machine notches_valid(
+    o: |pcb|::BoardOutline,
+    i: u64
+) -> bool8
+    terminates by o.notches.length -| i
+{
+    let count: u64 = o.notch_count as u64;
+    let active: bool8 = i < count && i < o.notches.length;
+    let ok: bool8 = match active {
+        true -> {
+            let n: |pcb|::BoardNotch = o.notches[i];
+            let x1: i64 = (n.x_um as i64) +| (n.w_um as i64);
+            let y1: i64 = (n.y_um as i64) +| (n.h_um as i64);
+            n.w_um > 0 && n.h_um > 0 && n.x_um >= 0 && n.y_um >= 0 && x1 <= (o.width_um as i64) && y1 <= (o.height_um as i64)
+        },
+        false -> true
+    };
+    transition {
+        !active -> true,
+        !ok -> false,
+        _ -> notches_valid(o, i + 1)
+    }
+}
+
+machine check_zones(
+    board: @|pcb|::Board,
+    report: @mutable DrcReport,
+    i: u64
+)
+    terminates by board.zones.length -| i
+{
+    let count: u64 = board.zone_count as u64;
+    let active: bool8 = i < count && i < board.zones.length;
+    match active {
+        true -> {
+            let z: |pcb|::CopperZone = board.zones[i];
+            let o: |pcb|::BoardOutline = board.outline;
+            let eff_layers: u32 = |pcb|::effective_layer_count(o);
+            let x1: i64 = (z.x_um as i64) +| (z.w_um as i64);
+            let y1: i64 = (z.y_um as i64) +| (z.h_um as i64);
+            let ok: bool8 = z.layer < eff_layers && z.w_um > 0 && z.h_um > 0 && z.clearance_um >= 0 && z.x_um >= 0 && z.y_um >= 0 && x1 <= (o.width_um as i64)
+                && y1 <= (o.height_um as i64);
+            match !ok {
+                true -> record_violation(report, DRC_ZONE_OUT_OF_BOUNDS, i as u32, z.net_id),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> check_zones(board, report, i + 1),
+        false -> {}
+    }
+}
+
+public machine check_board(
+    board: @|pcb|::Board
+) -> DrcReport {
+    mutable report: DrcReport = DrcReport {
+        passed: true,
+        violation_count: 0u32,
+        first_code: DRC_OK,
+        first_a: 0u32,
+        first_b: 0u32
+    };
+    let o: |pcb|::BoardOutline = board.outline;
+    let layers_valid: bool8 = o.layer_count == 0u32 || o.layer_count == 2u32 || o.layer_count == 4u32;
+    let outline_ok: bool8 = o.width_um > 0 && o.height_um > 0 && o.thickness_um > 0 && o.min_trace_um > 0 && o.min_clearance_um > 0 && layers_valid
+        && (o.notch_count as u64) <= o.notches.length && (board.zone_count as u64) <= board.zones.length && notches_valid(o, 0);
+    match !outline_ok {
+        true -> record_violation(@mutable report, DRC_OUTLINE_INVALID, 0u32, 0u32),
+        false -> {}
+    };
+    match board.overflow {
+        true -> record_violation(@mutable report, DRC_OVERFLOW, 0u32, 0u32),
+        false -> {}
+    };
+    match outline_ok {
+        true -> {
+            check_footprints(board, @mutable report, 0);
+            check_pads_bounds(board, @mutable report, 0);
+            check_traces_basic(board, @mutable report, 0);
+            check_holes(board, @mutable report, 0);
+            check_vias_bounds(board, @mutable report, 0);
+            check_zones(board, @mutable report, 0);
+            check_trace_pairs(board, @mutable report, 0);
+            check_pad_pairs(board, @mutable report, 0);
+            check_via_pairs(board, @mutable report, 0);
+            check_trace_vs_pads(board, @mutable report, 0);
+        },
+        false -> {}
+    };
+    report
+}

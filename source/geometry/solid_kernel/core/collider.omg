@@ -1,0 +1,709 @@
+// Karras 2012 Binary Radix BVH on 30-bit Morton-sorted triangle AABBs (manifold/src/collider.h).
+// Zero heap allocation (`reaches none`), exact f64 AABBs, stack[64] non-recursive traversal,
+// u32 tagged child refs (`BVH_LEAF_BIT`), and `2 * tol` query padding (manifold Trap #2).
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use solid_kernel/core/types.omg as ty;
+
+public const BVH_INVALID: u32 = 0xffffffffu32;
+public const BVH_LEAF_BIT: u32 = 0x80000000u32;
+const BVH_IDX_MASK: u32 = 0x7fffffffu32;
+
+public data BvhNode [copy] {
+    box: |ty|::Aabb3;
+    left: u32;
+    right: u32;
+}
+
+public data BvhLeaf [copy] {
+    morton: u32;
+    prim_id: u32;
+    box: |ty|::Aabb3;
+}
+
+public data BvhTree [copy] {
+    leaf_count: u32;
+    node_count: u32;
+    root: u32;
+    overflow: bool8;
+}
+
+public data OverlapPair [copy] {
+    a: u32;
+    b: u32;
+}
+
+machine expand_bits_10(
+    v_in: u32
+) -> u32
+    reaches none
+{
+    let v: u32 = v_in & 0x000003ffu32;
+    let b0: u32 = v & 1u32;
+    let b1: u32 = ((v >> 1u32) & 1u32) << 3u32;
+    let b2: u32 = ((v >> 2u32) & 1u32) << 6u32;
+    let b3: u32 = ((v >> 3u32) & 1u32) << 9u32;
+    let b4: u32 = ((v >> 4u32) & 1u32) << 12u32;
+    let b5: u32 = ((v >> 5u32) & 1u32) << 15u32;
+    let b6: u32 = ((v >> 6u32) & 1u32) << 18u32;
+    let b7: u32 = ((v >> 7u32) & 1u32) << 21u32;
+    let b8: u32 = ((v >> 8u32) & 1u32) << 24u32;
+    let b9: u32 = ((v >> 9u32) & 1u32) << 27u32;
+    |ty|::min_u32(b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7 | b8 | b9, 0x09249249u32)
+}
+
+machine quantize_10(
+    val: f64,
+    lo: f64,
+    inv_span: f64
+) -> u32
+    reaches none
+{
+    let t: f64 = |ty|::clamp_f64((val - lo) * inv_span, 0.0, 1.0);
+    let sat: u32 in |numeric_policy|::Saturating = |floats|::U32::from_f64(t * 1023.0);
+    let q: u32 = sat as - |numeric_policy|::Saturating;
+    |ty|::min_u32(q, 1023u32)
+}
+
+public machine morton3d(
+    p: |ty|::Vec3,
+    bounds: |ty|::Aabb3
+) -> u32
+    reaches none
+{
+    let sx: f64 = bounds.max.x - bounds.min.x;
+    let sy: f64 = bounds.max.y - bounds.min.y;
+    let sz: f64 = bounds.max.z - bounds.min.z;
+    let ix: f64 = match sx > 1.0e-12 {
+        true -> 1.0 / sx,
+        false -> 0.0
+    };
+    let iy: f64 = match sy > 1.0e-12 {
+        true -> 1.0 / sy,
+        false -> 0.0
+    };
+    let iz: f64 = match sz > 1.0e-12 {
+        true -> 1.0 / sz,
+        false -> 0.0
+    };
+    let qx: u32 = quantize_10(p.x, bounds.min.x, ix);
+    let qy: u32 = quantize_10(p.y, bounds.min.y, iy);
+    let qz: u32 = quantize_10(p.z, bounds.min.z, iz);
+    let ex: u32 = |ty|::min_u32(expand_bits_10(qx), 0x09249249u32);
+    let ey: u32 = |ty|::min_u32(expand_bits_10(qy), 0x09249249u32);
+    let ez: u32 = |ty|::min_u32(expand_bits_10(qz), 0x09249249u32);
+    (ex << 2u32) | (ey << 1u32) | ez
+}
+
+machine leaf_less(
+    a: @BvhLeaf,
+    b: @BvhLeaf
+) -> bool8
+    reaches none
+{
+    a.morton < b.morton || (a.morton == b.morton && a.prim_id < b.prim_id)
+}
+
+machine sort_leaves_morton(
+    leaves: @mutable [BvhLeaf],
+    n: u32
+)
+    reaches none
+{
+    match n > 1u32 && (n as u64) <= leaves.length {
+        true -> {
+            build_heap(leaves, n, n / 2u32);
+            extract_all(leaves, n -| 1u32);
+        },
+        false -> {}
+    };
+
+    machine sift_down(
+        a: @mutable [BvhLeaf],
+        root: u32,
+        end_excl: u32,
+        budget: u32
+    )
+        reaches none
+        terminates by budget
+    {
+        let left: u32 = root *| 2u32 +| 1u32;
+        let has_left: bool8 = budget > 0u32 && root < end_excl && left < end_excl && (root as u64) < a.length && (left as u64) < a.length;
+        let swap_idx: u32 = match has_left {
+            true -> {
+                let s1: u32 = match leaf_less(@a[root as u64], @a[left as u64]) {
+                    true -> left,
+                    false -> root
+                };
+                let right: u32 = left +| 1u32;
+                match right < end_excl && (right as u64) < a.length && (s1 as u64) < a.length && leaf_less(@a[s1 as u64], @a[right as u64]) {
+                    true -> right,
+                    false -> s1
+                }
+            },
+            false -> root
+        };
+        let do_swap: bool8 = has_left && swap_idx != root && (swap_idx as u64) < a.length;
+        match do_swap {
+            true -> {
+                let tmp: BvhLeaf = a[root as u64];
+                a[root as u64] = a[swap_idx as u64];
+                a[swap_idx as u64] = tmp;
+            },
+            false -> {}
+        };
+        transition do_swap {
+            true -> sift_down(a, swap_idx, end_excl, budget - 1u32),
+            false -> {}
+        }
+    }
+
+    machine build_heap(
+        a: @mutable [BvhLeaf],
+        n: u32,
+        rem: u32
+    )
+        reaches none
+        terminates by rem
+    {
+        let act: bool8 = rem > 0u32;
+        match act {
+            true -> {
+                let idx: u32 = rem - 1u32;
+                sift_down(a, idx, n, 32u32);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> build_heap(a, n, rem - 1u32),
+            false -> {}
+        }
+    }
+
+    machine extract_all(
+        a: @mutable [BvhLeaf],
+        end_idx: u32
+    )
+        reaches none
+        terminates by end_idx
+    {
+        let act: bool8 = end_idx > 0u32 && (end_idx as u64) < a.length;
+        match act {
+            true -> {
+                let tmp: BvhLeaf = a[0u64];
+                a[0u64] = a[end_idx as u64];
+                a[end_idx as u64] = tmp;
+                sift_down(a, 0u32, end_idx, 32u32);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> extract_all(a, end_idx - 1u32),
+            false -> {}
+        }
+    }
+}
+
+public machine build_solid_bvh(
+    hdr: @|ty|::SolidHeader,
+    verts: @[|ty|::Vec3],
+    hes: @[|ty|::HalfEdge],
+    leaves: @mutable [BvhLeaf],
+    nodes: @mutable [BvhNode]
+) -> BvhTree
+    reaches none
+{
+    let n: u32 = hdr.tcount;
+    let ok: bool8 = n < 0x1fffffffu32 && (n as u64) <= leaves.length && (n as u64) <= nodes.length;
+    mutable tree: BvhTree = BvhTree {
+        leaf_count: 0u32,
+        node_count: 0u32,
+        root: BVH_INVALID,
+        overflow: !ok
+    };
+    match ok && n > 0u32 {
+        true -> {
+            fill_leaves(hdr, verts, hes, leaves, 0u32);
+            sort_leaves_morton(leaves, n);
+            tree.leaf_count = n;
+            match n == 1u32 {
+                true -> {
+                    tree.root = BVH_LEAF_BIT;
+                    tree.node_count = 0u32;
+                },
+                false -> {
+                    build_iterative(@leaves[..], nodes, n, @mutable tree);
+                }
+            };
+        },
+        false -> {}
+    };
+    tree
+
+    machine fill_leaves(
+        hdr: @|ty|::SolidHeader,
+        verts: @[|ty|::Vec3],
+        hes: @[|ty|::HalfEdge],
+        leaves: @mutable [BvhLeaf],
+        t: u32
+    )
+        reaches none
+        terminates by hdr.tcount -| t
+    {
+        let h0: u64 = (t as u64) *| 3u64;
+        let h1: u64 = h0 +| 1u64;
+        let h2: u64 = h0 +| 2u64;
+        let act: bool8 = t < hdr.tcount && (t as u64) < leaves.length && h0 < hes.length && h1 < hes.length && h2 < hes.length;
+        match act {
+            true -> {
+                let v0: u32 = hes[h0].start_vert;
+                let v1: u32 = hes[h1].start_vert;
+                let v2: u32 = hes[h2].start_vert;
+                let a: |ty|::Vec3 = match (v0 as u64) < verts.length {
+                    true -> verts[v0 as u64],
+                    false -> |ty|::v3_zero()
+                };
+                let b: |ty|::Vec3 = match (v1 as u64) < verts.length {
+                    true -> verts[v1 as u64],
+                    false -> |ty|::v3_zero()
+                };
+                let c: |ty|::Vec3 = match (v2 as u64) < verts.length {
+                    true -> verts[v2 as u64],
+                    false -> |ty|::v3_zero()
+                };
+                let bx: |ty|::Aabb3 = |ty|::aabb_include(|ty|::aabb_include(|ty|::aabb_point(a), b), c);
+                let ctr: |ty|::Vec3 = |ty|::v3_scale(|ty|::v3_add(|ty|::v3_add(a, b), c), 1.0 / 3.0);
+                leaves[t as u64] = BvhLeaf { morton: morton3d(ctr, hdr.bounds), prim_id: t, box: bx };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> fill_leaves(hdr, verts, hes, leaves, t + 1u32),
+            false -> {}
+        }
+    }
+
+    machine find_split(
+        leaves: @[BvhLeaf],
+        first: u32,
+        last: u32
+    ) -> u32
+        reaches none
+    {
+        let mid: u32 = first +| ((last -| first) >> 1u32);
+        let ok: bool8 = (first as u64) < leaves.length && (last as u64) < leaves.length && first < last;
+        let res: u32 = match ok {
+            true -> {
+                let c0: u32 = leaves[first as u64].morton;
+                let c1: u32 = leaves[last as u64].morton;
+                match c0 == c1 {
+                    true -> mid,
+                    false -> {
+                        let common: u32 = clz32(c0 ^ c1);
+                        bsearch(leaves, first, last, c0, common, first, last -| first)
+                    }
+                }
+            },
+            false -> mid
+        };
+        res
+
+        machine clz32(
+            x: u32
+        ) -> u32
+            reaches none
+        {
+            count_z(x, 0u32)
+
+            machine count_z(
+                v: u32,
+                acc: u32
+            ) -> u32
+                reaches none
+                terminates by 32u32 -| acc
+            {
+                let stop: bool8 = acc >= 32u32 || ((v & (0x80000000u32 >> acc)) != 0u32);
+                transition stop {
+                    true -> acc,
+                    false -> count_z(v, acc + 1u32)
+                }
+            }
+        }
+
+        machine bsearch(
+            leaves: @[BvhLeaf],
+            first: u32,
+            last: u32,
+            c0: u32,
+            common: u32,
+            split: u32,
+            step: u32
+        ) -> u32
+            reaches none
+            terminates by step
+        {
+            let next_step: u32 = (step +| 1u32) >> 1u32;
+            let cand: u32 = split +| next_step;
+            let ok_move: bool8 = step > 0u32 && cand < last && (cand as u64) < leaves.length && clz32(c0 ^ leaves[cand as u64].morton) > common;
+            let new_split: u32 = match ok_move {
+                true -> cand,
+                false -> split
+            };
+            transition step > 1u32 && next_step < step {
+                true -> bsearch(leaves, first, last, c0, common, new_split, next_step),
+                false -> new_split
+            }
+        }
+    }
+
+    machine build_iterative(
+        leaves: @[BvhLeaf],
+        nodes: @mutable [BvhNode],
+        n: u32,
+        tree: @mutable BvhTree
+    )
+        reaches none
+    {
+        mutable st_node: [u32; 64];
+        mutable st_lo: [u32; 64];
+        mutable st_hi: [u32; 64];
+        st_node[0u64] = 0u32;
+        st_lo[0u64] = 0u32;
+        st_hi[0u64] = n -| 1u32;
+        tree.root = 0u32;
+        tree.node_count = 1u32;
+        expand_stack(leaves, nodes, tree, @mutable st_node[..], @mutable st_lo[..], @mutable st_hi[..], 1u64, n *| 2u32);
+        refit_bottom_up(leaves, nodes, tree.node_count);
+
+        machine expand_stack(
+            leaves: @[BvhLeaf],
+            nodes: @mutable [BvhNode],
+            tree: @mutable BvhTree,
+            st_n: @mutable [u32],
+            st_lo: @mutable [u32],
+            st_hi: @mutable [u32],
+            sp: u64,
+            budget: u32
+        )
+            reaches none
+            terminates by budget
+        {
+            let act: bool8 = budget > 0u32 && sp > 0u64 && sp <= 64u64 && st_n.length >= 64u64 && st_lo.length >= 64u64 && st_hi.length >= 64u64;
+            let next_sp: u64 = match act {
+                true -> {
+                    let top: u64 = sp - 1u64;
+                    let ni: u32 = st_n[top];
+                    let lo: u32 = st_lo[top];
+                    let hi: u32 = st_hi[top];
+                    let split: u32 = find_split(leaves, lo, hi);
+                    mutable nsp: u64 = top;
+                    let left_ref: u32 = match split <= lo {
+                        true -> BVH_LEAF_BIT | (lo & BVH_IDX_MASK),
+                        false -> {
+                            let child: u32 = tree.node_count;
+                            match (child as u64) < nodes.length && child < BVH_LEAF_BIT && nsp < 64u64 {
+                                true -> {
+                                    tree.node_count = child +| 1u32;
+                                    st_n[nsp] = child;
+                                    st_lo[nsp] = lo;
+                                    st_hi[nsp] = split;
+                                    nsp = nsp + 1u64;
+                                    child
+                                },
+                                false -> {
+                                    tree.overflow = true;
+                                    BVH_LEAF_BIT | (lo & BVH_IDX_MASK)
+                                }
+                            }
+                        }
+                    };
+                    let right_ref: u32 = match split +| 1u32 >= hi {
+                        true -> BVH_LEAF_BIT | (hi & BVH_IDX_MASK),
+                        false -> {
+                            let child: u32 = tree.node_count;
+                            match (child as u64) < nodes.length && child < BVH_LEAF_BIT && nsp < 64u64 {
+                                true -> {
+                                    tree.node_count = child +| 1u32;
+                                    st_n[nsp] = child;
+                                    st_lo[nsp] = split +| 1u32;
+                                    st_hi[nsp] = hi;
+                                    nsp = nsp + 1u64;
+                                    child
+                                },
+                                false -> {
+                                    tree.overflow = true;
+                                    BVH_LEAF_BIT | (hi & BVH_IDX_MASK)
+                                }
+                            }
+                        }
+                    };
+                    match (ni as u64) < nodes.length {
+                        true -> {
+                            nodes[ni as u64] = BvhNode { box: |ty|::aabb_empty(), left: left_ref, right: right_ref };
+                        },
+                        false -> {}
+                    };
+                    nsp
+                },
+                false -> 0u64
+            };
+            transition act {
+                true -> expand_stack(leaves, nodes, tree, st_n, st_lo, st_hi, next_sp, budget - 1u32),
+                false -> {}
+            }
+        }
+
+        machine child_box(
+            leaves: @[BvhLeaf],
+            nodes: @[BvhNode],
+            r: u32
+        ) -> |ty|::Aabb3
+            reaches none
+        {
+            let res: |ty|::Aabb3 = match (r & BVH_LEAF_BIT) != 0u32 {
+                true -> {
+                    let li: u64 = (r & BVH_IDX_MASK) as u64;
+                    match li < leaves.length {
+                        true -> leaves[li].box,
+                        false -> |ty|::aabb_empty()
+                    }
+                },
+                false -> {
+                    let ni: u64 = r as u64;
+                    match ni < nodes.length {
+                        true -> nodes[ni].box,
+                        false -> |ty|::aabb_empty()
+                    }
+                }
+            };
+            res
+        }
+
+        machine refit_bottom_up(
+            leaves: @[BvhLeaf],
+            nodes: @mutable [BvhNode],
+            rem: u32
+        )
+            reaches none
+            terminates by rem
+        {
+            let act: bool8 = rem > 0u32 && ((rem - 1u32) as u64) < nodes.length;
+            match act {
+                true -> {
+                    let idx: u64 = (rem - 1u32) as u64;
+                    let lb: |ty|::Aabb3 = child_box(leaves, @nodes[..], nodes[idx].left);
+                    let rb: |ty|::Aabb3 = child_box(leaves, @nodes[..], nodes[idx].right);
+                    nodes[idx].box = |ty|::aabb_union(lb, rb);
+                },
+                false -> {}
+            };
+            transition act {
+                true -> refit_bottom_up(leaves, nodes, rem - 1u32),
+                false -> {}
+            }
+        }
+    }
+}
+
+public machine bvh_query_box(
+    tree: @BvhTree,
+    leaves: @[BvhLeaf],
+    nodes: @[BvhNode],
+    qbox_raw: |ty|::Aabb3,
+    tol_mm: f64,
+    out_prims: @mutable [u32]
+) -> u32
+    reaches none
+{
+    let qbox: |ty|::Aabb3 = |ty|::aabb_expand(qbox_raw, 2.0 * tol_mm);
+    mutable count: u32 = 0u32;
+    match tree.leaf_count > 0u32 && tree.root != BVH_INVALID {
+        true -> {
+            mutable st: [u32; 64];
+            st[0u64] = tree.root;
+            traverse(leaves, nodes, qbox, out_prims, @mutable st[..], 1u64, @mutable count, tree.leaf_count *| 4u32 +| 4u32);
+        },
+        false -> {}
+    };
+    count
+
+    machine traverse(
+        leaves: @[BvhLeaf],
+        nodes: @[BvhNode],
+        qbox: |ty|::Aabb3,
+        out_prims: @mutable [u32],
+        st: @mutable [u32],
+        sp: u64,
+        count: @mutable u32,
+        budget: u32
+    )
+        reaches none
+        terminates by budget
+    {
+        let act: bool8 = budget > 0u32 && sp > 0u64 && sp <= 64u64 && st.length >= 64u64;
+        let next_sp: u64 = match act {
+            true -> {
+                let top: u64 = sp - 1u64;
+                let r: u32 = st[top];
+                match (r & BVH_LEAF_BIT) != 0u32 {
+                    true -> {
+                        let li: u64 = (r & BVH_IDX_MASK) as u64;
+                        match li < leaves.length && |ty|::aabb_overlaps(qbox, leaves[li].box) {
+                            true -> {
+                                let c: u32 = $count;
+                                match (c as u64) < out_prims.length {
+                                    true -> {
+                                        out_prims[c as u64] = leaves[li].prim_id;
+                                        $count = c +| 1u32;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                        top
+                    },
+                    false -> {
+                        let ni: u64 = r as u64;
+                        match ni < nodes.length && |ty|::aabb_overlaps(qbox, nodes[ni].box) {
+                            true -> {
+                                mutable nsp: u64 = top;
+                                st[nsp] = nodes[ni].left;
+                                nsp = nsp + 1u64;
+                                match nsp < 64u64 {
+                                    true -> {
+                                        st[nsp] = nodes[ni].right;
+                                        nsp = nsp + 1u64;
+                                    },
+                                    false -> {}
+                                };
+                                nsp
+                            },
+                            false -> top
+                        }
+                    }
+                }
+            },
+            false -> 0u64
+        };
+        transition act {
+            true -> traverse(leaves, nodes, qbox, out_prims, st, next_sp, count, budget - 1u32),
+            false -> {}
+        }
+    }
+}
+
+public machine bvh_query_pairs(
+    tree_a: @BvhTree,
+    leaves_a: @[BvhLeaf],
+    nodes_a: @[BvhNode],
+    tree_b: @BvhTree,
+    leaves_b: @[BvhLeaf],
+    nodes_b: @[BvhNode],
+    tol_mm: f64,
+    out_pairs: @mutable [OverlapPair]
+) -> u32
+    reaches none
+{
+    mutable count: u32 = 0u32;
+    let ok: bool8 = tree_a.leaf_count > 0u32 && tree_b.leaf_count > 0u32 && tree_b.root != BVH_INVALID;
+    match ok {
+        true -> {
+            scan_a(leaves_a, tree_a.leaf_count, tree_b, leaves_b, nodes_b, tol_mm, out_pairs, @mutable count, 0u32);
+        },
+        false -> {}
+    };
+    count
+
+    machine scan_a(
+        la: @[BvhLeaf],
+        na: u32,
+        tb: @BvhTree,
+        lb: @[BvhLeaf],
+        nb: @[BvhNode],
+        tol_mm: f64,
+        out_pairs: @mutable [OverlapPair],
+        count: @mutable u32,
+        i: u32
+    )
+        reaches none
+        terminates by na -| i
+    {
+        let act: bool8 = i < na && (i as u64) < la.length && ($count as u64) < out_pairs.length;
+        match act {
+            true -> {
+                let qa: |ty|::Aabb3 = |ty|::aabb_expand(la[i as u64].box, 2.0 * tol_mm);
+                let pa: u32 = la[i as u64].prim_id;
+                mutable st: [u32; 64];
+                st[0u64] = tb.root;
+                walk_b(lb, nb, qa, pa, out_pairs, @mutable st[..], 1u64, count, tb.leaf_count *| 4u32 +| 4u32);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> scan_a(la, na, tb, lb, nb, tol_mm, out_pairs, count, i + 1u32),
+            false -> {}
+        }
+    }
+
+    machine walk_b(
+        lb: @[BvhLeaf],
+        nb: @[BvhNode],
+        qa: |ty|::Aabb3,
+        pa: u32,
+        out_pairs: @mutable [OverlapPair],
+        st: @mutable [u32],
+        sp: u64,
+        count: @mutable u32,
+        budget: u32
+    )
+        reaches none
+        terminates by budget
+    {
+        let act: bool8 = budget > 0u32 && sp > 0u64 && sp <= 64u64 && st.length >= 64u64 && ($count as u64) < out_pairs.length;
+        let next_sp: u64 = match act {
+            true -> {
+                let top: u64 = sp - 1u64;
+                let r: u32 = st[top];
+                match (r & BVH_LEAF_BIT) != 0u32 {
+                    true -> {
+                        let li: u64 = (r & BVH_IDX_MASK) as u64;
+                        match li < lb.length && |ty|::aabb_overlaps(qa, lb[li].box) {
+                            true -> {
+                                let c: u32 = $count;
+                                out_pairs[c as u64] = OverlapPair { a: pa, b: lb[li].prim_id };
+                                $count = c +| 1u32;
+                            },
+                            false -> {}
+                        };
+                        top
+                    },
+                    false -> {
+                        let ni: u64 = r as u64;
+                        match ni < nb.length && |ty|::aabb_overlaps(qa, nb[ni].box) {
+                            true -> {
+                                mutable nsp: u64 = top;
+                                st[nsp] = nb[ni].left;
+                                nsp = nsp + 1u64;
+                                match nsp < 64u64 {
+                                    true -> {
+                                        st[nsp] = nb[ni].right;
+                                        nsp = nsp + 1u64;
+                                    },
+                                    false -> {}
+                                };
+                                nsp
+                            },
+                            false -> top
+                        }
+                    }
+                }
+            },
+            false -> 0u64
+        };
+        transition act {
+            true -> walk_b(lb, nb, qa, pa, out_pairs, st, next_sp, count, budget - 1u32),
+            false -> {}
+        }
+    }
+}

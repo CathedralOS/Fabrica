@@ -1,0 +1,692 @@
+// Pure-Omega zero-allocation JSON-RPC 2.0 / MCP request parser & response emitter.
+// Handles nested JSON objects/arrays, full string escape decoding, raw `id` preservation,
+// and compact RFC 8259 response serialization using `json.omg`.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {strings}/operations/integer.omg as strings_integer;
+use mcp/json.omg;
+
+public data JsonRange [copy] {
+    found: bool8;
+    start: u64;
+    end: u64;
+}
+
+public data JsonString [copy] {
+    found: bool8;
+    len: u64;
+    overflow: bool8;
+}
+
+public data JsonBool [copy] {
+    found: bool8;
+    value: bool8;
+}
+
+public data JsonNumber [copy] {
+    found: bool8;
+    value: f64;
+}
+
+machine min_u64(
+    a: u64,
+    b: u64
+) -> u64
+    ensures result <= a && result <= b
+{
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+public machine is_ws(
+    b: u8
+) -> bool8 {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+public machine skip_ws(
+    src: @[u8],
+    pos: u64
+) -> u64
+    requires pos <= src.length
+    ensures result >= pos && result <= src.length
+    terminates by src.length - pos
+{
+    let adv: bool8 = match pos < src.length {
+        true -> is_ws(src[pos]),
+        false -> false
+    };
+    transition adv {
+        true -> skip_ws(src, pos + 1u64),
+        false -> pos
+    }
+}
+
+public machine trim_ws_end(
+    src: @[u8],
+    end: u64
+) -> u64
+    requires end <= src.length
+    ensures result <= end
+    terminates by end
+{
+    let adv: bool8 = match end > 0u64 {
+        true -> is_ws(src[end - 1u64]),
+        false -> false
+    };
+    transition adv {
+        true -> trim_ws_end(src, end - 1u64),
+        false -> end
+    }
+}
+
+machine skip_string(
+    src: @[u8],
+    pos: u64
+) -> u64
+    requires pos <= src.length
+    ensures result >= pos && result <= src.length
+{
+    transition pos < src.length && src[pos] == 34u8 {
+        false -> pos,
+        true -> scan(src, pos + 1u64, false)
+    }
+
+    machine scan(
+        src: @[u8],
+        p: u64,
+        esc: bool8
+    ) -> u64
+        requires p <= src.length
+        ensures result >= p && result <= src.length
+        terminates by src.length - p
+    {
+        let at_end: bool8 = p == src.length;
+        let b: u8 = match at_end {
+            true -> 0u8,
+            false -> src[p]
+        };
+        transition {
+            at_end -> p,
+            esc -> scan(src, p + 1u64, false),
+            b == 92u8 -> scan(src, p + 1u64, true),
+            b == 34u8 -> p + 1u64,
+            _ -> scan(src, p + 1u64, false)
+        }
+    }
+}
+
+machine skip_composite(
+    src: @[u8],
+    pos: u64,
+    depth: u64
+) -> u64
+    requires pos <= src.length
+    ensures result >= pos && result <= src.length
+{
+    let r: u64 = scan(src, pos, depth);
+    transition r >= pos {
+        true -> r,
+        false -> pos
+    }
+
+    machine scan(
+        src: @[u8],
+        p: u64,
+        d: u64
+    ) -> u64
+        requires p <= src.length
+        ensures result <= src.length
+        terminates by src.length - p
+    {
+        transition p == src.length {
+            true -> p,
+            false -> step_comp(src, p, d)
+        }
+    }
+
+    machine step_comp(
+        src: @[u8],
+        p: u64,
+        d: u64
+    ) -> u64
+        requires p < src.length
+        ensures result <= src.length
+        terminates by src.length - p
+    {
+        let b: u8 = src[p];
+        let str_next: u64 = match b == 34u8 {
+            true -> skip_string(src, p),
+            false -> p
+        };
+        let is_open: bool8 = b == 123u8 || b == 91u8;
+        let is_close: bool8 = b == 125u8 || b == 93u8;
+        let next1: u64 = p + 1u64;
+        transition {
+            b == 34u8 && str_next > p && str_next <= src.length -> scan(src, str_next, d),
+            b == 34u8 -> src.length,
+            is_open -> scan(src, next1, d +| 1u64),
+            is_close && d <= 1u64 -> next1,
+            is_close -> scan(src, next1, d - 1u64),
+            _ -> scan(src, next1, d)
+        }
+    }
+}
+
+machine skip_primitive(
+    src: @[u8],
+    pos: u64
+) -> u64
+    requires pos <= src.length
+    ensures result >= pos && result <= src.length
+    terminates by src.length - pos
+{
+    let stop: bool8 = pos == src.length || is_ws(src[pos]) || src[pos] == 44u8 || src[pos] == 125u8 || src[pos] == 93u8;
+    transition stop {
+        true -> pos,
+        false -> skip_primitive(src, pos + 1u64)
+    }
+}
+
+public machine skip_value(
+    src: @[u8],
+    pos: u64
+) -> u64
+    requires pos <= src.length
+    ensures result >= pos && result <= src.length
+{
+    let p: u64 = skip_ws(src, pos);
+    let end: u64 = match p == src.length {
+        true -> p,
+        false -> {
+            let b: u8 = src[p];
+            match {
+                b == 34u8 -> skip_string(src, p),
+                b == 123u8 || b == 91u8 -> skip_composite(src, p, 0u64),
+                _ -> skip_primitive(src, p)
+            }
+        }
+    };
+    end
+}
+
+machine hex_val(
+    b: u8
+) -> u32
+    ensures result < 16u32
+{
+    transition {
+        b >= 48u8 && b <= 57u8 -> (b - 48u8) as u32,
+        b >= 65u8 && b <= 70u8 -> (b - 55u8) as u32,
+        b >= 97u8 && b <= 102u8 -> (b - 87u8) as u32,
+        _ -> 0u32
+    }
+}
+
+public machine unescape_string(
+    raw: @[u8],
+    out: @mutable [u8]
+) -> JsonString {
+    let valid: bool8 = raw.length >= 2u64 && raw[0] == 34u8 && raw[raw.length - 1u64] == 34u8;
+    transition valid {
+        false -> JsonString { found: false, len: 0u64, overflow: false },
+        true -> decode(raw, 1u64, raw.length - 1u64, out, 0u64, false)
+    }
+
+    machine push_ch(
+        out: @mutable [u8],
+        pos: u64,
+        ch: u8,
+        ovf: bool8
+    ) -> [u64; 2] {
+        let res: [u64; 2] = match !ovf && pos < out.length {
+            true -> {
+                out[pos] = ch;
+                [pos + 1u64, 0u64]
+            },
+            false -> [pos, 1u64]
+        };
+        res
+    }
+
+    machine decode(
+        src: @[u8],
+        p: u64,
+        end: u64,
+        out: @mutable [u8],
+        wp: u64,
+        ovf: bool8
+    ) -> JsonString
+        requires p <= end && end <= src.length && wp <= out.length
+        terminates by end - p
+    {
+        transition p == end {
+            true -> JsonString { found: true, len: wp, overflow: ovf },
+            false -> step_byte(src, p, end, out, wp, ovf)
+        }
+    }
+
+    machine step_byte(
+        src: @[u8],
+        p: u64,
+        end: u64,
+        out: @mutable [u8],
+        wp: u64,
+        ovf: bool8
+    ) -> JsonString
+        requires p < end && end <= src.length && wp <= out.length
+        terminates by end - p
+    {
+        let b: u8 = src[p];
+        let e: u8 = match end >= 2u64 && p <= end - 2u64 {
+            true -> src[p + 1u64],
+            false -> 0u8
+        };
+        let ch_u4: u8 = match end >= 6u64 && p <= end - 6u64 {
+            true -> {
+                let cp: u32 = (hex_val(src[p + 2u64]) <<% 12u32) | (hex_val(src[p + 3u64]) <<% 8u32) | (hex_val(src[p + 4u64]) <<% 4u32) | hex_val(src[p + 5u64]);
+                match cp < 128u32 {
+                    true -> cp as u8,
+                    false -> 63u8
+                }
+            },
+            false -> 63u8
+        };
+        let ch_esc: u8 = match e {
+            34u8 -> 34u8,
+            92u8 -> 92u8,
+            47u8 -> 47u8,
+            98u8 -> 8u8,
+            102u8 -> 12u8,
+            110u8 -> 10u8,
+            114u8 -> 13u8,
+            116u8 -> 9u8,
+            _ -> e
+        };
+        let ch: u8 = match {
+            b == 92u8 && e == 117u8 && end >= 6u64 && p <= end - 6u64 -> ch_u4,
+            b == 92u8 && end >= 2u64 && p <= end - 2u64 -> ch_esc,
+            _ -> b
+        };
+        let wr: [u64; 2] = push_ch(out, wp, ch, ovf);
+        let nwp: u64 = min_u64(wr[0], out.length);
+        let novf: bool8 = ovf || wr[1] != 0u64;
+        transition {
+            b == 92u8 && e == 117u8 && end >= 6u64 && p <= end - 6u64 -> decode(src, p + 6u64, end, out, nwp, novf),
+            b == 92u8 && end >= 2u64 && p <= end - 2u64 -> decode(src, p + 2u64, end, out, nwp, novf),
+            _ -> decode(src, p + 1u64, end, out, nwp, novf)
+        }
+    }
+}
+
+public machine find_field(
+    obj: @[u8],
+    key: @[u8]
+) -> JsonRange
+    ensures result.start <= result.end && result.end <= obj.length
+{
+    let p0: u64 = skip_ws(obj, 0u64);
+    transition p0 < obj.length && obj[p0] == 123u8 {
+        false -> JsonRange { found: false, start: 0u64, end: 0u64 },
+        true -> scan_fields(obj, key, p0 + 1u64)
+    }
+
+    machine scan_fields(
+        src: @[u8],
+        key: @[u8],
+        pos: u64
+    ) -> JsonRange
+        requires pos <= src.length
+        ensures result.start <= result.end && result.end <= src.length
+        terminates by src.length - pos
+    {
+        let p: u64 = skip_ws(src, pos);
+        let at_end: bool8 = p >= src.length || src[p] == 125u8 || src[p] != 34u8;
+        transition at_end {
+            true -> JsonRange { found: false, start: 0u64, end: 0u64 },
+            false -> step_field(src, key, pos, p)
+        }
+    }
+
+    machine step_field(
+        src: @[u8],
+        key: @[u8],
+        pos: u64,
+        p: u64
+    ) -> JsonRange
+        requires pos <= p && p < src.length
+        ensures result.start <= result.end && result.end <= src.length
+        terminates by src.length - pos
+    {
+        let k_end: u64 = skip_string(src, p);
+        let after_k: u64 = skip_ws(src, k_end);
+        let has_colon: bool8 = after_k < src.length && src[after_k] == 58u8;
+        let v_start: u64 = match has_colon {
+            true -> skip_ws(src, after_k + 1u64),
+            false -> src.length
+        };
+        let v_end: u64 = match has_colon {
+            true -> skip_value(src, v_start),
+            false -> src.length
+        };
+        mutable kbuf: [u8; 64];
+        let kdec: JsonString = match has_colon {
+            true -> unescape_string(@src[p..k_end], @mutable kbuf[..]),
+            false -> JsonString { found: false, len: 0u64, overflow: false }
+        };
+        let matched: bool8 = has_colon && kdec.found && !kdec.overflow && |slice|::bytes_equal(@kbuf[..min_u64(kdec.len, 64u64)], key);
+        let after_v: u64 = match has_colon {
+            true -> skip_ws(src, v_end),
+            false -> src.length
+        };
+        let next_p: u64 = match has_colon && after_v < src.length && src[after_v] == 44u8 {
+            true -> after_v + 1u64,
+            false -> src.length
+        };
+        transition {
+            !has_colon -> JsonRange { found: false, start: 0u64, end: 0u64 },
+            matched -> JsonRange { found: true, start: v_start, end: v_end },
+            next_p > pos && next_p <= src.length -> scan_fields(src, key, next_p),
+            _ -> JsonRange { found: false, start: 0u64, end: 0u64 }
+        }
+    }
+}
+
+public machine get_object_field(
+    obj: @[u8],
+    key: @[u8]
+) -> JsonRange
+    ensures result.start <= result.end && result.end <= obj.length
+{
+    let r: JsonRange = find_field(obj, key);
+    let ok: bool8 = r.found && r.start < r.end && r.end <= obj.length && obj[r.start] == 123u8 && obj[r.end - 1u64] == 125u8;
+    transition ok {
+        true -> r,
+        false -> JsonRange { found: false, start: 0u64, end: 0u64 }
+    }
+}
+
+public machine get_string_field(
+    obj: @[u8],
+    key: @[u8],
+    out: @mutable [u8]
+) -> JsonString {
+    let r: JsonRange = find_field(obj, key);
+    let ok: bool8 = r.found && r.start <= r.end && r.end <= obj.length;
+    transition ok {
+        true -> unescape_string(@obj[r.start..r.end], out),
+        false -> JsonString { found: false, len: 0u64, overflow: false }
+    }
+}
+
+public machine get_bool_field(
+    obj: @[u8],
+    key: @[u8]
+) -> JsonBool {
+    let r: JsonRange = find_field(obj, key);
+    let ok: bool8 = r.found && r.start < r.end && r.end <= obj.length;
+    let res: JsonBool = match ok {
+        false -> JsonBool { found: false, value: false },
+        true -> {
+            let tok: @[u8] = @obj[r.start..r.end];
+            match {
+                |slice|::bytes_equal(tok, "true") -> JsonBool { found: true, value: true },
+                |slice|::bytes_equal(tok, "false") -> JsonBool { found: true, value: false },
+                _ -> JsonBool { found: false, value: false }
+            }
+        }
+    };
+    res
+}
+
+public machine parse_f64(
+    tok: @[u8]
+) -> JsonNumber {
+    let s: u64 = skip_ws(tok, 0u64);
+    let e: u64 = trim_ws_end(tok, tok.length);
+    let res: JsonNumber = match s >= e {
+        true -> JsonNumber { found: false, value: 0.0 },
+        false -> {
+            let neg: bool8 = tok[s] == 45u8;
+            let p0: u64 = match neg || tok[s] == 43u8 {
+                true -> s + 1u64,
+                false -> s
+            };
+            parse_digits(tok, p0, e, neg, 0.0, false, 0.1, false)
+        }
+    };
+    res
+
+    machine parse_digits(
+        src: @[u8],
+        p: u64,
+        end: u64,
+        neg: bool8,
+        acc: f64,
+        in_frac: bool8,
+        scale: f64,
+        saw_digit: bool8
+    ) -> JsonNumber
+        requires p <= end && end <= src.length
+        terminates by end - p
+    {
+        let signed: f64 = match neg {
+            true -> 0.0 - acc,
+            false -> acc
+        };
+        transition p == end {
+            true -> JsonNumber { found: saw_digit, value: signed },
+            false -> step_digit(src, p, end, neg, acc, in_frac, scale, saw_digit)
+        }
+    }
+
+    machine step_digit(
+        src: @[u8],
+        p: u64,
+        end: u64,
+        neg: bool8,
+        acc: f64,
+        in_frac: bool8,
+        scale: f64,
+        saw_digit: bool8
+    ) -> JsonNumber
+        requires p < end && end <= src.length
+        terminates by end - p
+    {
+        let b: u8 = src[p];
+        let is_dig: bool8 = b >= 48u8 && b <= 57u8;
+        let d: f64 = match is_dig {
+            true -> |floats|::F64::from_u64((b - 48u8) as u64),
+            false -> 0.0
+        };
+        transition {
+            is_dig && !in_frac -> parse_digits(src, p + 1u64, end, neg, acc * 10.0 + d, false, scale, true),
+            is_dig -> parse_digits(src, p + 1u64, end, neg, acc + d * scale, true, scale * 0.1, true),
+            b == 46u8 && !in_frac -> parse_digits(src, p + 1u64, end, neg, acc, true, 0.1, saw_digit),
+            _ -> JsonNumber { found: false, value: 0.0 }
+        }
+    }
+}
+
+public machine get_number_field(
+    obj: @[u8],
+    key: @[u8]
+) -> JsonNumber {
+    let r: JsonRange = find_field(obj, key);
+    let ok: bool8 = r.found && r.start < r.end && r.end <= obj.length;
+    transition ok {
+        true -> parse_f64(@obj[r.start..r.end]),
+        false -> JsonNumber { found: false, value: 0.0 }
+    }
+}
+
+public machine parse_u64_ascii(
+    token: @[u8]
+) -> [u64; 2] {
+    let start_offset: u64 = skip_ws(token, 0u64);
+    let end_offset: u64 = trim_ws_end(token, token.length);
+    let parsed_pair: [u64; 2] = match start_offset < end_offset && end_offset <= token.length {
+        false -> [0u64, 0u64],
+        true ->
+            match |strings_integer|::parse_u64(@token[start_offset..end_offset]) {
+                |strings_integer|::ParseUnsignedResult::Ok { value } -> [1u64, value],
+                |strings_integer|::ParseUnsignedResult::Empty -> [0u64, 0u64],
+                |strings_integer|::ParseUnsignedResult::InvalidDigit { .. } -> [0u64, 0u64],
+                |strings_integer|::ParseUnsignedResult::Overflow -> [0u64, 0u64],
+                |strings_integer|::ParseUnsignedResult::InvalidRadix -> [0u64, 0u64]
+            }
+    };
+    parsed_pair
+}
+
+// === JSON-RPC 2.0 & MCP Response Writers ===
+
+machine put_raw(
+    out: @mutable [u8],
+    w: @mutable |json|::Writer,
+    raw: @[u8]
+) {
+    let ok: bool8 = !w.failed && w.used <= out.length && raw.length <= out.length - w.used;
+    match ok {
+        true -> {
+            _ = |slice|::copy_range::<u8>(raw, out, 0u64, w.used, raw.length);
+            w.used = w.used + raw.length;
+        },
+        false -> {
+            w.failed = true;
+        }
+    };
+}
+
+machine open_rpc_envelope(
+    out: @mutable [u8],
+    w: @mutable |json|::Writer,
+    id_raw: @[u8]
+) {
+    |json|::open_object(out, w);
+    |json|::kv_str(out, w, "jsonrpc", "2.0");
+    |json|::comma(out, w);
+    |json|::key(out, w, "id");
+    match id_raw.length > 0u64 {
+        true -> put_raw(out, w, id_raw),
+        false -> |json|::null_val(out, w)
+    };
+    |json|::comma(out, w);
+}
+
+public machine write_initialize_result(
+    out: @mutable [u8],
+    id_raw: @[u8]
+) -> u64 {
+    mutable w: |json|::Writer = |json|::new_writer();
+    open_rpc_envelope(out, @mutable w, id_raw);
+    |json|::key(out, @mutable w, "result");
+    |json|::open_object(out, @mutable w);
+    |json|::kv_str(out, @mutable w, "protocolVersion", "2024-11-05");
+    |json|::comma(out, @mutable w);
+    |json|::key(out, @mutable w, "capabilities");
+    |json|::open_object(out, @mutable w);
+    |json|::key(out, @mutable w, "tools");
+    |json|::open_object(out, @mutable w);
+    |json|::close_object(out, @mutable w);
+    |json|::close_object(out, @mutable w);
+    |json|::comma(out, @mutable w);
+    |json|::key(out, @mutable w, "serverInfo");
+    |json|::open_object(out, @mutable w);
+    |json|::kv_str(out, @mutable w, "name", "fabrica-mcp");
+    |json|::comma(out, @mutable w);
+    |json|::kv_str(out, @mutable w, "version", "1.0.0");
+    |json|::close_object(out, @mutable w);
+    |json|::close_object(out, @mutable w);
+    |json|::close_object(out, @mutable w);
+    transition w.failed {
+        true -> 0u64,
+        false -> min_u64(w.used, out.length)
+    }
+}
+
+public machine write_ping_result(
+    out: @mutable [u8],
+    id_raw: @[u8]
+) -> u64 {
+    mutable w: |json|::Writer = |json|::new_writer();
+    open_rpc_envelope(out, @mutable w, id_raw);
+    |json|::key(out, @mutable w, "result");
+    |json|::open_object(out, @mutable w);
+    |json|::close_object(out, @mutable w);
+    |json|::close_object(out, @mutable w);
+    transition w.failed {
+        true -> 0u64,
+        false -> min_u64(w.used, out.length)
+    }
+}
+
+public machine write_tools_list_result(
+    out: @mutable [u8],
+    id_raw: @[u8]
+) -> u64 {
+    mutable w: |json|::Writer = |json|::new_writer();
+    open_rpc_envelope(out, @mutable w, id_raw);
+    |json|::key(out, @mutable w, "result");
+    put_raw(
+        out,
+        @mutable w,
+        "{\"tools\":[{\"name\":\"eval\",\"description\":\"Evaluate Fabrica-Pipe CAD script in persistent session with transactional auto-rollback on error.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Fabrica-Pipe script lines\"},\"strict\":{\"type\":\"boolean\",\"description\":\"Enable strict DFM checks\"}},\"required\":[\"code\"]}},{\"name\":\"inspect\",\"description\":\"Return compact geometry, bore-fit, and pairwise assembly contact lint for live scene or built-in device.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\",\"description\":\"Optional scene, part name, or built-in device (flashlight|handheld|ags_sp|concert_piano)\"}}}},{\"name\":\"render\",\"description\":\"Write a dimensioned 4-quadrant orthographic + cross-section SVG blueprint and return verified bytes and bbox.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out\":{\"type\":\"string\",\"description\":\"Output .svg path\"},\"part\":{\"type\":\"string\",\"description\":\"Optional part name or built-in device\"},\"section_z_mm\":{\"type\":\"number\",\"description\":\"Optional cross-section Z plane in mm\"}},\"required\":[\"out\"]}},{\"name\":\"export\",\"description\":\"Export and self-verify STEP, 3MF, STL, OBJ, SVG, or calibration coupon 3MF.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out\":{\"type\":\"string\",\"description\":\"Output file path\"},\"format\":{\"type\":\"string\",\"enum\":[\"step\",\"3mf\",\"stl\",\"obj\",\"svg\",\"coupon\"]},\"part\":{\"type\":\"string\",\"description\":\"Optional part name, built-in device, or process (fdm|sla|mjf) for coupon\"}},\"required\":[\"out\",\"format\"]}}]}"
+    );
+    |json|::close_object(out, @mutable w);
+    transition w.failed {
+        true -> 0u64,
+        false -> min_u64(w.used, out.length)
+    }
+}
+
+public machine write_tool_result(
+    out: @mutable [u8],
+    id_raw: @[u8],
+    text: @[u8],
+    is_error: bool8
+) -> u64 {
+    mutable w: |json|::Writer = |json|::new_writer();
+    open_rpc_envelope(out, @mutable w, id_raw);
+    |json|::key(out, @mutable w, "result");
+    |json|::open_object(out, @mutable w);
+    |json|::key(out, @mutable w, "content");
+    |json|::open_array(out, @mutable w);
+    |json|::open_object(out, @mutable w);
+    |json|::kv_str(out, @mutable w, "type", "text");
+    |json|::comma(out, @mutable w);
+    |json|::kv_str(out, @mutable w, "text", text);
+    |json|::close_object(out, @mutable w);
+    |json|::close_array(out, @mutable w);
+    |json|::comma(out, @mutable w);
+    |json|::kv_bool(out, @mutable w, "isError", is_error);
+    |json|::close_object(out, @mutable w);
+    |json|::close_object(out, @mutable w);
+    transition w.failed {
+        true -> 0u64,
+        false -> min_u64(w.used, out.length)
+    }
+}
+
+public machine write_rpc_error(
+    out: @mutable [u8],
+    id_raw: @[u8],
+    code: i64,
+    message: @[u8]
+) -> u64 {
+    mutable w: |json|::Writer = |json|::new_writer();
+    open_rpc_envelope(out, @mutable w, id_raw);
+    |json|::key(out, @mutable w, "error");
+    |json|::open_object(out, @mutable w);
+    |json|::kv_int(out, @mutable w, "code", code);
+    |json|::comma(out, @mutable w);
+    |json|::kv_str(out, @mutable w, "message", message);
+    |json|::close_object(out, @mutable w);
+    |json|::close_object(out, @mutable w);
+    transition w.failed {
+        true -> 0u64,
+        false -> min_u64(w.used, out.length)
+    }
+}

@@ -1,0 +1,929 @@
+// Automatic `pcb::Board` -> Populated 3D PCBA Generator (pure Omega, zero heap).
+//
+// Transforms any dimensioned `pcb::Board` into a complete, multi-material 3D
+// populated PCBA directly inside a `MeshScene`:
+//   1. FR-4 board substrate slab with exact `MAT_PCB_TEXTURED` UVs (0..1, 0..1)
+//      matching `pcb_texture.omg` pixel-for-pixel.
+//   2. Every footprint (`0..board.footprint_count`) automatically mapped from
+//      `(fp.x_um, fp.y_um, fp.layer)` into 3D world space, deterministically
+//      classified by `fp.ref_des` and `fp.kind`, and rendered via `parts_3d.omg`
+//      and `parts_connectors_3d.omg`.
+//   3. Emits a `PcbaEmitReport` containing exact world-space bounding boxes for
+//      every component body and every board-edge I/O connector `(cx, cy, cz,
+//      w, h, d, face, kind)` ready for `aperture.omg` and `device_audit.omg`.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {strings}/encodings/ascii.omg as strings_ascii;
+use {fabrica_pcb}/core/board.omg as pcb;
+use core/math3d.omg as m3;
+use mesh/primitives.omg as prim;
+use mesh/mesh_packet.omg as mp;
+use mesh/mesh_scene.omg as ms;
+use parts/parts_3d.omg as p3;
+use parts/parts_connectors_3d.omg as conn;
+
+// Board world orientation axes (all strictly right-handed: u x v = w).
+public const BOARD_XY_UP: u32 = 0u32; // +X right, +Y up, +Z top normal
+public const BOARD_XZ_UP: u32 = 1u32; // +X right, -Z rear, +Y top normal (horizontal deck)
+public const BOARD_XZ_DOWN: u32 = 2u32; // +X right, +Z front, -Y top normal (inverted deck)
+public const BOARD_XY_BACK: u32 = 3u32; // -X right, +Y up, -Z top normal (rear vertical)
+
+// Deterministic component classification codes.
+public const COMP_QFP: u32 = 1u32;
+public const COMP_BGA: u32 = 2u32;
+public const COMP_DIP: u32 = 3u32;
+public const COMP_SOIC: u32 = 4u32;
+public const COMP_CAP_ELEC: u32 = 5u32;
+public const COMP_CAP_SMD: u32 = 6u32;
+public const COMP_RES_SMD: u32 = 7u32;
+public const COMP_CRYSTAL: u32 = 8u32;
+public const COMP_INDUCTOR: u32 = 9u32;
+public const COMP_TO220_HEATSINK: u32 = 10u32;
+public const COMP_TACT_SWITCH: u32 = 11u32;
+public const COMP_SLIDE_SWITCH: u32 = 12u32;
+public const COMP_LED: u32 = 13u32;
+public const COMP_SCREW: u32 = 14u32;
+
+// Connector kind codes (also recorded in `PcbaConnectorRecord.kind`).
+public const CONN_NONE: u32 = 0u32;
+public const CONN_XLR3: u32 = 101u32;
+public const CONN_TRS_QUARTER: u32 = 102u32;
+public const CONN_TRS_35: u32 = 103u32;
+public const CONN_MIDI_DIN5: u32 = 104u32;
+public const CONN_USB_B: u32 = 105u32;
+public const CONN_USB_C: u32 = 106u32;
+public const CONN_HDMI: u32 = 107u32;
+public const CONN_DISPLAYPORT: u32 = 108u32;
+public const CONN_TOSLINK: u32 = 109u32;
+public const CONN_IEC_C14: u32 = 110u32;
+public const CONN_ROCKER_SWITCH: u32 = 111u32;
+public const CONN_RCA: u32 = 112u32;
+public const CONN_MULTIOUT: u32 = 113u32;
+public const CONN_NINTENDO_7PIN: u32 = 114u32;
+public const CONN_DC_BARREL: u32 = 115u32;
+public const CONN_CART_SLOT: u32 = 116u32;
+public const CONN_HEADER: u32 = 117u32;
+
+public const MAX_REPORT_BODIES: u64 = 96u64;
+public const MAX_REPORT_CONNECTORS: u64 = 32u64;
+
+const COL_FR4_EDGE: u32 = 0x3b4934u32;
+
+public data PcbaPlacement [copy] {
+    ox: f64;
+    oy: f64;
+    oz: f64;
+    orientation: u32;
+    mm_per_unit: f64;
+    board_part_id: u32;
+    component_part_id: u32;
+    use_footprint_part_ids: bool8;
+    center_origin: bool8;
+}
+
+public data PcbaBodyRecord [copy] {
+    footprint_id: u32;
+    part_id: u32;
+    comp_class: u32;
+    layer: u32;
+    cx: f64;
+    cy: f64;
+    cz: f64;
+    w: f64;
+    h: f64;
+    d: f64;
+    ref_des: |pcb|::Label;
+}
+
+public data PcbaConnectorRecord [copy] {
+    footprint_id: u32;
+    part_id: u32;
+    kind: u32;
+    face: u32;
+    cx: f64;
+    cy: f64;
+    cz: f64;
+    w: f64;
+    h: f64;
+    d: f64;
+    ref_des: |pcb|::Label;
+}
+
+public data PcbaEmitReport [copy] {
+    footprints_emitted: u32;
+    body_count: u32;
+    connector_count: u32;
+    verts_added: u32;
+    tris_added: u32;
+    board_bounds: |m3|::Bounds;
+    total_bounds: |m3|::Bounds;
+    overflow: bool8;
+    bodies: [PcbaBodyRecord; 96];
+    connectors: [PcbaConnectorRecord; 32];
+}
+
+public machine default_placement(
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    orientation: u32,
+    board_part_id: u32
+) -> PcbaPlacement {
+    PcbaPlacement {
+        ox: ox,
+        oy: oy,
+        oz: oz,
+        orientation: orientation,
+        mm_per_unit: 1.0,
+        board_part_id: board_part_id,
+        component_part_id: 0u32,
+        use_footprint_part_ids: false,
+        center_origin: false
+    }
+}
+
+public machine scaled_placement(
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    orientation: u32,
+    mm_per_unit: f64,
+    board_part_id: u32,
+    center_origin: bool8
+) -> PcbaPlacement {
+    PcbaPlacement {
+        ox: ox,
+        oy: oy,
+        oz: oz,
+        orientation: orientation,
+        mm_per_unit: mm_per_unit,
+        board_part_id: board_part_id,
+        component_part_id: 0u32,
+        use_footprint_part_ids: false,
+        center_origin: center_origin
+    }
+}
+
+machine um_to_mm(
+    um: i32
+) -> f64 {
+    |floats|::F64::from_i32(um) * 0.001
+}
+
+machine f64_of(
+    v: f32
+) -> f64 {
+    |floats|::F64::from_f32(v)
+}
+
+// ============================================================================
+// Case-Insensitive RefDes Classification Helpers
+// ============================================================================
+machine label_starts_ci(
+    label: @|pcb|::Label,
+    prefix: @[u8]
+) -> bool8 {
+    let used_length: u64 = label.used as u64;
+    let prefix_length: u64 = prefix.length;
+    transition prefix_length <= used_length && used_length <= label.bytes.length {
+        true -> |strings_ascii|::ascii_equal_ignore_case(@label.bytes[..prefix_length], prefix),
+        false -> false
+    }
+}
+
+machine label_contains_ci(
+    label: @|pcb|::Label,
+    needle: @[u8]
+) -> bool8 {
+    let used_length: u64 = label.used as u64;
+    let needle_length: u64 = needle.length;
+    transition needle_length > 0u64 && needle_length <= used_length && used_length <= label.bytes.length {
+        true -> scan_positions(@label.bytes[..used_length], needle, used_length - needle_length, 0u64),
+        false -> false
+    }
+
+    machine scan_positions(
+        haystack: @[u8],
+        needle: @[u8],
+        max_offset: u64,
+        offset: u64
+    ) -> bool8
+        requires needle.length <= haystack.length && max_offset == haystack.length - needle.length && offset <= max_offset
+        terminates by max_offset - offset
+    {
+        let matched: bool8 = |strings_ascii|::ascii_equal_ignore_case(@haystack[offset..(offset + needle.length)], needle);
+        transition {
+            matched -> true,
+            offset == max_offset -> false,
+            _ -> scan_positions(haystack, needle, max_offset, offset + 1u64)
+        }
+    }
+}
+
+public machine is_connector_class(
+    cls: u32
+) -> bool8 {
+    cls >= CONN_XLR3 && cls <= CONN_HEADER
+}
+
+// Deterministic footprint classifier using `fp.ref_des`, `fp.kind`, and physical dimensions.
+public machine classify_footprint(
+    fp: @|pcb|::Footprint
+) -> u32 {
+    let r: @|pcb|::Label = @fp.ref_des;
+    let has_xlr: bool8 = label_contains_ci(r, "XLR");
+    let has_trs35: bool8 = label_contains_ci(r, "TRS35") || label_contains_ci(r, "35MM") || label_contains_ci(r, "AUX") || label_starts_ci(r, "PJ")
+        || label_contains_ci(r, "AUD");
+    let has_trs: bool8 = label_contains_ci(r, "TRS") || label_contains_ci(r, "HP") || label_contains_ci(r, "PHONE");
+    let has_midi: bool8 = label_contains_ci(r, "MIDI") || label_contains_ci(r, "DIN");
+    let has_usbc: bool8 = label_contains_ci(r, "USBC") || label_contains_ci(r, "USB_C") || label_contains_ci(r, "USB-C") || label_contains_ci(r, "TYPEC");
+    let has_usbb: bool8 = label_contains_ci(r, "USB");
+    let has_hdmi: bool8 = label_contains_ci(r, "HDMI");
+    let has_dp: bool8 = label_contains_ci(r, "DP") || label_contains_ci(r, "DISP");
+    let has_opt: bool8 = label_contains_ci(r, "OPT") || label_contains_ci(r, "TOS") || label_contains_ci(r, "SPDIF");
+    let has_iec: bool8 = label_contains_ci(r, "IEC") || label_contains_ci(r, "C14") || label_contains_ci(r, "MAINS");
+    let has_rocker: bool8 = label_contains_ci(r, "ROCK") || label_contains_ci(r, "RCK");
+    let has_rca: bool8 = label_contains_ci(r, "RCA") || label_contains_ci(r, "PHONO");
+    let has_multi: bool8 = label_contains_ci(r, "MULTI") || label_contains_ci(r, "AV");
+    let has_ctrl7: bool8 = label_contains_ci(r, "CTRL") || label_contains_ci(r, "NES7") || label_contains_ci(r, "JOY") || label_starts_ci(r, "P1")
+        || label_starts_ci(r, "P2");
+    let has_dc: bool8 = (label_contains_ci(r, "DC") || label_contains_ci(r, "BARREL") || label_contains_ci(r, "PWR") || label_contains_ci(r, "VIN"))
+        && !label_starts_ci(r, "SW") && fp.kind != |pcb|::SLIDE_SWITCH && fp.kind != |pcb|::TACTILE_SWITCH;
+    let has_cart: bool8 = label_contains_ci(r, "CART") || label_contains_ci(r, "SLOT") || fp.kind == |pcb|::CART_CONNECTOR;
+    let has_to220: bool8 = label_starts_ci(r, "VR") || label_contains_ci(r, "7805") || label_contains_ci(r, "7812") || label_contains_ci(r, "TO220")
+        || (label_contains_ci(r, "REG") && fp.z_height_um >= 7000);
+    let has_bga: bool8 = label_contains_ci(r, "BGA") || label_contains_ci(r, "QFN") || label_contains_ci(r, "SOC") || label_contains_ci(r, "FPGA");
+    let has_dip: bool8 = label_contains_ci(r, "DIP") || label_contains_ci(r, "2A03") || label_contains_ci(r, "2C02") || label_contains_ci(r, "6502")
+        || ((fp.kind == |pcb|::IC_SOIC || fp.kind == |pcb|::IC_QFP) && fp.z_height_um >= 3400);
+    let has_xtal: bool8 = label_starts_ci(r, "Y") || label_starts_ci(r, "X") || label_contains_ci(r, "XTAL") || label_contains_ci(r, "OSC");
+    let has_ind: bool8 = label_starts_ci(r, "L") && !label_starts_ci(r, "LED") && !label_starts_ci(r, "LDO") && !label_starts_ci(r, "LINK") && fp.kind != |pcb|::LED_SMD;
+    let has_elec: bool8 = label_starts_ci(r, "CP") || label_starts_ci(r, "CE") || label_starts_ci(r, "EC") || (fp.kind == |pcb|::CAPACITOR_SMD
+        && fp.z_height_um >= 3500);
+    let has_scr: bool8 = label_starts_ci(r, "SCR") || label_starts_ci(r, "MH");
+    let has_slide: bool8 = fp.kind == |pcb|::SLIDE_SWITCH || label_contains_ci(r, "SLD") || label_contains_ci(r, "SLIDE");
+    let has_tact: bool8 = fp.kind == |pcb|::TACTILE_SWITCH || label_starts_ci(r, "SW") || label_starts_ci(r, "BTN");
+    let has_led: bool8 = fp.kind == |pcb|::LED_SMD || label_starts_ci(r, "LED");
+    let has_j: bool8 = label_starts_ci(r, "J") || fp.kind == |pcb|::LCD_HEADER;
+    let starts_u: bool8 = label_starts_ci(r, "U");
+    let starts_c: bool8 = label_starts_ci(r, "C");
+    let starts_r: bool8 = label_starts_ci(r, "R");
+    transition {
+        has_xlr -> CONN_XLR3,
+        has_trs35 -> CONN_TRS_35,
+        has_trs -> CONN_TRS_QUARTER,
+        has_midi -> CONN_MIDI_DIN5,
+        has_usbc -> CONN_USB_C,
+        has_usbb -> CONN_USB_B,
+        has_hdmi -> CONN_HDMI,
+        has_dp -> CONN_DISPLAYPORT,
+        has_opt -> CONN_TOSLINK,
+        has_iec -> CONN_IEC_C14,
+        has_rocker -> CONN_ROCKER_SWITCH,
+        has_rca -> CONN_RCA,
+        has_multi -> CONN_MULTIOUT,
+        has_ctrl7 -> CONN_NINTENDO_7PIN,
+        has_dc -> CONN_DC_BARREL,
+        has_cart -> CONN_CART_SLOT,
+        has_to220 -> COMP_TO220_HEATSINK,
+        has_bga -> COMP_BGA,
+        has_dip -> COMP_DIP,
+        has_xtal -> COMP_CRYSTAL,
+        has_ind -> COMP_INDUCTOR,
+        has_elec -> COMP_CAP_ELEC,
+        has_scr -> COMP_SCREW,
+        has_slide -> COMP_SLIDE_SWITCH,
+        has_tact -> COMP_TACT_SWITCH,
+        has_led -> COMP_LED,
+        fp.kind == |pcb|::IC_QFP -> COMP_QFP,
+        fp.kind == |pcb|::IC_SOIC -> COMP_SOIC,
+        fp.kind == |pcb|::CAPACITOR_SMD -> COMP_CAP_SMD,
+        fp.kind == |pcb|::RESISTOR_SMD -> COMP_RES_SMD,
+        fp.kind == |pcb|::BATTERY_CONTACT -> CONN_DC_BARREL,
+        has_j -> CONN_HEADER,
+        starts_u -> COMP_SOIC,
+        starts_c -> COMP_CAP_SMD,
+        starts_r -> COMP_RES_SMD,
+        _ -> COMP_RES_SMD
+    }
+}
+
+// ============================================================================
+// Board Frame, Coordinate Mapping, Face Detection & Textured FR-4 Substrate
+// ============================================================================
+public machine board_frame(
+    place: PcbaPlacement,
+    bw_mm: f64,
+    bh_mm: f64,
+    th_mm: f64
+) -> |p3|::PartFrame {
+    let sc: f64 = match place.mm_per_unit > 0.0001 {
+        true -> 1.0 / place.mm_per_unit,
+        false -> 1.0
+    };
+    let orig: |m3|::Vec3 = |m3|::vec3(place.ox * sc, place.oy * sc, place.oz * sc);
+    let base: |p3|::PartFrame = match {
+        place.orientation == BOARD_XZ_UP ->
+            |p3|::PartFrame {
+                o: orig,
+                u: |m3|::vec3(1.0, 0.0, 0.0),
+                v: |m3|::vec3(0.0, 0.0, -1.0),
+                w: |m3|::vec3(0.0, 1.0, 0.0),
+                inv_scale: sc
+            },
+        place.orientation == BOARD_XZ_DOWN ->
+            |p3|::PartFrame {
+                o: orig,
+                u: |m3|::vec3(1.0, 0.0, 0.0),
+                v: |m3|::vec3(0.0, 0.0, 1.0),
+                w: |m3|::vec3(0.0, -1.0, 0.0),
+                inv_scale: sc
+            },
+        place.orientation == BOARD_XY_BACK ->
+            |p3|::PartFrame {
+                o: orig,
+                u: |m3|::vec3(-1.0, 0.0, 0.0),
+                v: |m3|::vec3(0.0, 1.0, 0.0),
+                w: |m3|::vec3(0.0, 0.0, -1.0),
+                inv_scale: sc
+            },
+        _ -> |p3|::PartFrame {
+                o: orig,
+                u: |m3|::vec3(1.0, 0.0, 0.0),
+                v: |m3|::vec3(0.0, 1.0, 0.0),
+                w: |m3|::vec3(0.0, 0.0, 1.0),
+                inv_scale: sc
+            }
+    };
+    transition place.center_origin {
+        true -> |p3|::frame_sub(base, 0.0 - bw_mm * 0.5, 0.0 - bh_mm * 0.5, 0.0 - th_mm * 0.5),
+        false -> base
+    }
+}
+
+// Compute outward-facing yaw_deg in board plane for a board-edge connector.
+//   0 deg -> faces board +Y; 90 deg -> faces board -X; 180 deg -> -Y; 270 deg -> +X.
+machine nearest_edge_yaw(
+    bx: f64,
+    by: f64,
+    bw: f64,
+    bh: f64
+) -> f64 {
+    let d_top: f64 = |m3|::abs_f64(bh - by);
+    let d_bot: f64 = |m3|::abs_f64(by);
+    let d_left: f64 = |m3|::abs_f64(bx);
+    let d_right: f64 = |m3|::abs_f64(bw - bx);
+    transition {
+        d_top <= d_bot && d_top <= d_left && d_top <= d_right -> 0.0,
+        d_bot <= d_left && d_bot <= d_right -> 180.0,
+        d_left <= d_right -> 90.0,
+        _ -> 270.0
+    }
+}
+
+machine dir_to_face(
+    d: |m3|::Vec3
+) -> u32 {
+    let ax: f64 = |m3|::abs_f64(d.x);
+    let ay: f64 = |m3|::abs_f64(d.y);
+    let az: f64 = |m3|::abs_f64(d.z);
+    transition {
+        ax >= ay && ax >= az && d.x >= 0.0 -> |prim|::FACE_POS_X,
+        ax >= ay && ax >= az -> |prim|::FACE_NEG_X,
+        ay >= az && d.y >= 0.0 -> |prim|::FACE_POS_Y,
+        ay >= az -> |prim|::FACE_NEG_Y,
+        d.z >= 0.0 -> |prim|::FACE_POS_Z,
+        _ -> |prim|::FACE_NEG_Z
+    }
+}
+
+// Emit 3D FR-4 board substrate with exact MAT_PCB_TEXTURED UVs (0..1, 0..1) on top & bottom faces.
+machine emit_board_substrate(
+    s: @mutable |ms|::MeshScene,
+    verts: @mutable [|mp|::MeshVertex],
+    opaque_idx: @mutable [u32],
+    bf: |p3|::PartFrame,
+    bw: f64,
+    bh: f64,
+    th: f64,
+    mask_rgb: u32,
+    part_id: u32
+) {
+    let col_tex: u32 = |mp|::pack_rgba(255u8, 255u8, 255u8, 255u8);
+    let meta_tex: u32 = |mp|::pack_meta(part_id, |prim|::MAT_PCB_TEXTURED, 0u32);
+    // Top textured face (lz = th, normal +w) with UVs matching pcb_texture.omg:
+    //   x=0..bw -> u=0..1, y=0 -> v=1 (bottom of texture), y=bh -> v=0 (top of texture)
+    let t0: u32 = |p3|::push_local_v(s, verts, bf, 0.0, 0.0, th, 0.0, 0.0, 1.0, 0.0, 1.0, col_tex, meta_tex);
+    let t1: u32 = |p3|::push_local_v(s, verts, bf, bw, 0.0, th, 0.0, 0.0, 1.0, 1.0, 1.0, col_tex, meta_tex);
+    let t2: u32 = |p3|::push_local_v(s, verts, bf, bw, bh, th, 0.0, 0.0, 1.0, 1.0, 0.0, col_tex, meta_tex);
+    let t3: u32 = |p3|::push_local_v(s, verts, bf, 0.0, bh, th, 0.0, 0.0, 1.0, 0.0, 0.0, col_tex, meta_tex);
+    |p3|::emit_tri(s, opaque_idx, t0, t1, t2);
+    |p3|::emit_tri(s, opaque_idx, t0, t2, t3);
+    // Bottom textured face (lz = 0, normal -w, outward CCW)
+    let b0: u32 = |p3|::push_local_v(s, verts, bf, 0.0, bh, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, col_tex, meta_tex);
+    let b1: u32 = |p3|::push_local_v(s, verts, bf, bw, bh, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0, col_tex, meta_tex);
+    let b2: u32 = |p3|::push_local_v(s, verts, bf, bw, 0.0, 0.0, 0.0, 0.0, -1.0, 1.0, 1.0, col_tex, meta_tex);
+    let b3: u32 = |p3|::push_local_v(s, verts, bf, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, col_tex, meta_tex);
+    |p3|::emit_tri(s, opaque_idx, b0, b1, b2);
+    |p3|::emit_tri(s, opaque_idx, b0, b2, b3);
+    // 4 milled FR-4 board perimeter edges
+    let edge_rgb: u32 = match mask_rgb == 0u32 {
+        true -> COL_FR4_EDGE,
+        false -> COL_FR4_EDGE
+    };
+    let col_edge: u32 = |mp|::pack_rgb_hex(edge_rgb, 255u8);
+    let meta_edge: u32 = |mp|::pack_meta(part_id, |prim|::MAT_PCB_MASK, 0u32);
+    let p000: |m3|::Vec3 = |m3|::vec3(0.0, 0.0, 0.0);
+    let p100: |m3|::Vec3 = |m3|::vec3(bw, 0.0, 0.0);
+    let p110: |m3|::Vec3 = |m3|::vec3(bw, bh, 0.0);
+    let p010: |m3|::Vec3 = |m3|::vec3(0.0, bh, 0.0);
+    let p001: |m3|::Vec3 = |m3|::vec3(0.0, 0.0, th);
+    let p101: |m3|::Vec3 = |m3|::vec3(bw, 0.0, th);
+    let p111: |m3|::Vec3 = |m3|::vec3(bw, bh, th);
+    let p011: |m3|::Vec3 = |m3|::vec3(0.0, bh, th);
+    |p3|::emit_quad_pts(s, verts, opaque_idx, bf, p000, p100, p101, p001, col_edge, meta_edge); // -Y
+    |p3|::emit_quad_pts(s, verts, opaque_idx, bf, p110, p010, p011, p111, col_edge, meta_edge); // +Y
+    |p3|::emit_quad_pts(s, verts, opaque_idx, bf, p100, p110, p111, p101, col_edge, meta_edge); // +X
+    |p3|::emit_quad_pts(s, verts, opaque_idx, bf, p010, p000, p001, p011, col_edge, meta_edge); // -X
+    |ms|::set_has_pcb_texture(s, true);
+}
+
+// Measure exact world-space AABB across verts[v_start .. v_end].
+machine measure_vert_bounds(
+    verts: @[|mp|::MeshVertex],
+    v_start: u32,
+    v_end: u32
+) -> |m3|::Bounds {
+    let s0: u64 = v_start as u64;
+    let e0: u64 = match (v_end as u64) <= verts.length {
+        true -> v_end as u64,
+        false -> verts.length
+    };
+    let empty: |m3|::Bounds = |m3|::bounds_empty();
+    transition s0 < e0 {
+        true -> loop_b(verts, e0, s0, empty),
+        false -> empty
+    }
+
+    machine loop_b(
+        verts: @[|mp|::MeshVertex],
+        end: u64,
+        i: u64,
+        acc: |m3|::Bounds
+    ) -> |m3|::Bounds
+        requires end <= verts.length && i <= end
+        terminates by end - i
+    {
+        let next: |m3|::Bounds = match i < end {
+            true -> {
+                let v: |mp|::MeshVertex = verts[i];
+                let fx: f64 = f64_of(v.px);
+                let fy: f64 = f64_of(v.py);
+                let fz: f64 = f64_of(v.pz);
+                |m3|::bounds_include(acc, fx, fy, fz, fx, fy, fz)
+            },
+            false -> acc
+        };
+        transition i == end {
+            true -> acc,
+            false -> loop_b(verts, end, i + 1u64, next)
+        }
+    }
+}
+
+machine rca_color_for_ref(
+    r: @|pcb|::Label
+) -> u32 {
+    let is_y: bool8 = label_contains_ci(r, "YEL") || label_contains_ci(r, "VID") || label_contains_ci(r, "_Y");
+    let is_w: bool8 = label_contains_ci(r, "WHT") || label_contains_ci(r, "WHITE") || label_contains_ci(r, "_W") || label_contains_ci(r, "_L");
+    transition {
+        is_y -> |p3|::COL_RCA_YELLOW,
+        is_w -> |p3|::COL_RCA_WHITE,
+        _ -> |p3|::COL_RCA_RED
+    }
+}
+
+machine cart_pins_for_span(
+    span_mm: f64
+) -> u32 {
+    transition {
+        span_mm >= 72.0 -> 72u32,
+        span_mm >= 60.0 -> 62u32,
+        span_mm >= 48.0 -> 50u32,
+        _ -> 32u32
+    }
+}
+
+machine resolve_part_id(
+    place: PcbaPlacement,
+    fp: @|pcb|::Footprint
+) -> u32 {
+    transition {
+        place.component_part_id > 0u32 -> place.component_part_id,
+        place.use_footprint_part_ids && fp.part_id > 0u32 && fp.part_id < 128u32 -> fp.part_id,
+        _ -> place.board_part_id
+    }
+}
+
+machine emit_one_component(
+    s: @mutable |ms|::MeshScene,
+    verts: @mutable [|mp|::MeshVertex],
+    opaque_idx: @mutable [u32],
+    cf: |p3|::PartFrame,
+    fp: @|pcb|::Footprint,
+    cls: u32,
+    pid: u32,
+    w_mm: f64,
+    d_mm: f64,
+    h_mm: f64
+) {
+    let long_mm: f64 = |m3|::max_f64(w_mm, d_mm);
+    let short_mm: f64 = |m3|::min_f64(w_mm, d_mm);
+    let rot90: |p3|::PartFrame = match d_mm > w_mm {
+        true -> |p3|::frame_rotate_yaw(cf, 90.0),
+        false -> cf
+    };
+    match {
+        cls == COMP_QFP -> |p3|::add_ic_qfp_framed(s, verts, opaque_idx, cf, pid, w_mm, d_mm, h_mm, 8u32),
+        cls == COMP_BGA -> |p3|::add_ic_bga_framed(s, verts, opaque_idx, cf, pid, w_mm, d_mm, h_mm),
+        cls == COMP_DIP -> {
+            let pins: u32 = match {
+                long_mm >= 46.0 -> 40u32,
+                long_mm >= 32.0 -> 28u32,
+                long_mm >= 18.0 -> 16u32,
+                _ -> 8u32
+            };
+            |p3|::add_ic_dip_framed(s, verts, opaque_idx, rot90, pid, long_mm, short_mm, |m3|::max_f64(h_mm, 3.8), pins);
+        },
+        cls == COMP_SOIC -> |p3|::add_ic_soic_framed(s, verts, opaque_idx, cf, pid, w_mm, d_mm, h_mm, 6u32),
+        cls == COMP_CAP_ELEC -> |p3|::add_cap_electrolytic_framed(s, verts, opaque_idx, cf, pid, short_mm, |m3|::max_f64(h_mm, 5.0), |p3|::COL_CAP_BLUE),
+        cls == COMP_CAP_SMD -> |p3|::add_smd_passive_framed(s, verts, opaque_idx, rot90, pid, long_mm, short_mm, |m3|::max_f64(h_mm, 0.55), true),
+        cls == COMP_RES_SMD -> |p3|::add_smd_passive_framed(s, verts, opaque_idx, rot90, pid, long_mm, short_mm, |m3|::max_f64(h_mm, 0.5), false),
+        cls == COMP_CRYSTAL -> |p3|::add_crystal_framed(s, verts, opaque_idx, rot90, pid, long_mm, short_mm, |m3|::max_f64(h_mm, 1.2)),
+        cls == COMP_INDUCTOR -> |p3|::add_inductor_framed(s, verts, opaque_idx, cf, pid, w_mm, d_mm, |m3|::max_f64(h_mm, 2.0)),
+        cls == COMP_TO220_HEATSINK -> |p3|::add_to220_heatsink_framed(s, verts, opaque_idx, cf, pid, true),
+        cls == COMP_TACT_SWITCH -> |conn|::add_tact_switch_framed(s, verts, opaque_idx, cf, pid, short_mm, |m3|::max_f64(h_mm, 3.2)),
+        cls == COMP_SLIDE_SWITCH -> |conn|::add_slide_switch_framed(s, verts, opaque_idx, rot90, pid, long_mm, short_mm, |m3|::max_f64(h_mm, 3.0)),
+        cls == COMP_LED -> |p3|::add_smd_led_framed(s, verts, opaque_idx, rot90, pid, long_mm, short_mm, |m3|::max_f64(h_mm, 0.6), |p3|::COL_LED_GREEN),
+        cls == COMP_SCREW -> |conn|::add_screw_framed(s, verts, opaque_idx, cf, pid, |m3|::max_f64(short_mm, 3.6), |m3|::max_f64(h_mm, 1.3)),
+        cls == CONN_XLR3 -> |conn|::add_conn_xlr3_framed(s, verts, opaque_idx, cf, pid, false),
+        cls == CONN_TRS_QUARTER -> |conn|::add_conn_trs_quarter_framed(s, verts, opaque_idx, cf, pid),
+        cls == CONN_TRS_35 -> |conn|::add_conn_trs_35_framed(s, verts, opaque_idx, cf, pid),
+        cls == CONN_MIDI_DIN5 -> |conn|::add_conn_midi_din5_framed(s, verts, opaque_idx, cf, pid),
+        cls == CONN_USB_B -> |conn|::add_conn_usb_b_framed(s, verts, opaque_idx, cf, pid),
+        cls == CONN_USB_C -> |conn|::add_conn_usb_c_framed(s, verts, opaque_idx, cf, pid),
+        cls == CONN_HDMI -> |conn|::add_conn_hdmi_framed(s, verts, opaque_idx, cf, pid),
+        cls == CONN_DISPLAYPORT -> |conn|::add_conn_displayport_framed(s, verts, opaque_idx, cf, pid),
+        cls == CONN_TOSLINK -> |conn|::add_conn_toslink_framed(s, verts, opaque_idx, cf, pid),
+        cls == CONN_IEC_C14 -> |conn|::add_conn_iec_c14_framed(s, verts, opaque_idx, cf, pid),
+        cls == CONN_ROCKER_SWITCH -> |conn|::add_conn_rocker_switch_framed(s, verts, opaque_idx, cf, pid, true),
+        cls == CONN_RCA -> |conn|::add_conn_rca_framed(s, verts, opaque_idx, cf, pid, rca_color_for_ref(@fp.ref_des)),
+        cls == CONN_MULTIOUT -> |conn|::add_conn_multiout_framed(s, verts, opaque_idx, cf, pid),
+        cls == CONN_NINTENDO_7PIN -> |conn|::add_conn_nintendo_7pin_framed(s, verts, opaque_idx, cf, pid),
+        cls == CONN_DC_BARREL -> |conn|::add_conn_dc_barrel_framed(s, verts, opaque_idx, cf, pid),
+        cls == CONN_CART_SLOT -> |conn|::add_conn_cart_slot_framed(s, verts, opaque_idx, rot90, pid, cart_pins_for_span(long_mm), long_mm),
+        _ -> |conn|::add_conn_header_framed(s, verts, opaque_idx, rot90, pid, long_mm, short_mm, |m3|::max_f64(h_mm, 3.0))
+    };
+}
+
+// ============================================================================
+// Public Entry Point: Emit Complete Populated 3D PCBA from `pcb::Board`
+// ============================================================================
+public machine emit_pcba_from_board(
+    scene: @mutable |ms|::MeshScene,
+    verts: @mutable [|mp|::MeshVertex],
+    opaque_idx: @mutable [u32],
+    board: @|pcb|::Board,
+    place: PcbaPlacement,
+    out_report: @mutable PcbaEmitReport
+) -> bool8 {
+    $out_report = PcbaEmitReport {
+        board_bounds: |m3|::bounds_empty(),
+        total_bounds: |m3|::bounds_empty(),
+        ..
+    };
+    let bw: f64 = |p3|::clamp_pos(um_to_mm(board.outline.width_um), 1.0);
+    let bh: f64 = |p3|::clamp_pos(um_to_mm(board.outline.height_um), 1.0);
+    let th: f64 = |p3|::clamp_pos(um_to_mm(board.outline.thickness_um), 0.8);
+    let bf: |p3|::PartFrame = board_frame(place, bw, bh, th);
+    let v_begin: u32 = scene.vcount;
+    let i_begin: u32 = scene.opaque_icount;
+
+    // 1. Emit 3D FR-4 substrate with MAT_PCB_TEXTURED UVs (0..1, 0..1)
+    emit_board_substrate(scene, verts, opaque_idx, bf, bw, bh, th, board.outline.solder_mask_color, place.board_part_id);
+    out_report.board_bounds = measure_vert_bounds(@verts[..], v_begin, scene.vcount);
+
+    // 2. Iterate over ALL `board.footprint_count` footprints and emit real 3D geometry
+    let count: u32 = match (board.footprint_count as u64) <= board.footprints.length {
+        true -> board.footprint_count,
+        false -> board.footprints.length as u32
+    };
+    emit_all_fps(scene, verts, opaque_idx, board, place, bf, bw, bh, th, out_report, count, 0u32);
+
+    out_report.verts_added = scene.vcount -| v_begin;
+    out_report.tris_added = (scene.opaque_icount -| i_begin) / 3u32;
+    out_report.total_bounds = measure_vert_bounds(@verts[..], v_begin, scene.vcount);
+    out_report.overflow = scene.overflow;
+    !scene.overflow
+
+    machine emit_all_fps(
+        scene: @mutable |ms|::MeshScene,
+        verts: @mutable [|mp|::MeshVertex],
+        opaque_idx: @mutable [u32],
+        board: @|pcb|::Board,
+        place: PcbaPlacement,
+        bf: |p3|::PartFrame,
+        bw: f64,
+        bh: f64,
+        th: f64,
+        rep: @mutable PcbaEmitReport,
+        count: u32,
+        idx: u32
+    )
+        requires (count as u64) <= board.footprints.length && idx <= count
+        terminates by count - idx
+    {
+        match idx < count {
+            true -> {
+                let fp: |pcb|::Footprint = board.footprints[idx as u64];
+                let cls: u32 = classify_footprint(@fp);
+                let bx: f64 = um_to_mm(fp.x_um);
+                let by: f64 = um_to_mm(fp.y_um);
+                let w_mm: f64 = |p3|::clamp_pos(um_to_mm(fp.w_um), 1.0);
+                let d_mm: f64 = |p3|::clamp_pos(um_to_mm(fp.h_um), 1.0);
+                let h_mm: f64 = |p3|::clamp_pos(um_to_mm(fp.z_height_um), 0.6);
+                let is_bot: bool8 = fp.layer == |pcb|::LAYER_BOTTOM;
+                let bz: f64 = match is_bot {
+                    true -> 0.0,
+                    false -> th
+                };
+                // Build right-handed component frame at (bx, by, bz); flip around local Y for LAYER_BOTTOM.
+                let mounted: |p3|::PartFrame = |p3|::frame_sub(bf, bx, by, bz);
+                let oriented: |p3|::PartFrame = match is_bot {
+                    true ->
+                        |p3|::PartFrame {
+                            o: mounted.o,
+                            u: |m3|::vec3(0.0 - mounted.u.x, 0.0 - mounted.u.y, 0.0 - mounted.u.z),
+                            v: mounted.v,
+                            w: |m3|::vec3(0.0 - mounted.w.x, 0.0 - mounted.w.y, 0.0 - mounted.w.z),
+                            inv_scale: mounted.inv_scale
+                        },
+                    false -> mounted
+                };
+                let is_conn: bool8 = is_connector_class(cls);
+                let yaw: f64 = match is_conn {
+                    true -> {
+                        let raw_yaw: f64 = nearest_edge_yaw(bx, by, bw, bh);
+                        match is_bot {
+                            true -> 0.0 - raw_yaw,
+                            false -> raw_yaw
+                        }
+                    },
+                    false -> 0.0
+                };
+                let cf: |p3|::PartFrame = |p3|::frame_rotate_yaw(oriented, yaw);
+                let pid: u32 = resolve_part_id(place, @fp);
+                let vs: u32 = scene.vcount;
+                emit_one_component(scene, verts, opaque_idx, cf, @fp, cls, pid, w_mm, d_mm, h_mm);
+                let bb: |m3|::Bounds = measure_vert_bounds(@verts[..], vs, scene.vcount);
+                let valid_bb: bool8 = |m3|::bounds_valid(bb);
+                let cx_w: f64 = match valid_bb {
+                    true -> (bb.min_x + bb.max_x) * 0.5,
+                    false -> cf.o.x
+                };
+                let cy_w: f64 = match valid_bb {
+                    true -> (bb.min_y + bb.max_y) * 0.5,
+                    false -> cf.o.y
+                };
+                let cz_w: f64 = match valid_bb {
+                    true -> (bb.min_z + bb.max_z) * 0.5,
+                    false -> cf.o.z
+                };
+                let wx_w: f64 = match valid_bb {
+                    true -> bb.max_x - bb.min_x,
+                    false -> 0.0
+                };
+                let wy_w: f64 = match valid_bb {
+                    true -> bb.max_y - bb.min_y,
+                    false -> 0.0
+                };
+                let wz_w: f64 = match valid_bb {
+                    true -> bb.max_z - bb.min_z,
+                    false -> 0.0
+                };
+                rep.footprints_emitted = rep.footprints_emitted +| 1u32;
+                let b_idx: u64 = rep.body_count as u64;
+                match b_idx < MAX_REPORT_BODIES {
+                    true -> {
+                        rep.bodies[b_idx] = PcbaBodyRecord {
+                            footprint_id: fp.id,
+                            part_id: pid,
+                            comp_class: cls,
+                            layer: fp.layer,
+                            cx: cx_w,
+                            cy: cy_w,
+                            cz: cz_w,
+                            w: wx_w,
+                            h: wy_w,
+                            d: wz_w,
+                            ref_des: fp.ref_des
+                        };
+                        rep.body_count = rep.body_count +| 1u32;
+                    },
+                    false -> {}
+                };
+                match is_conn {
+                    true -> {
+                        let c_idx: u64 = rep.connector_count as u64;
+                        match c_idx < MAX_REPORT_CONNECTORS {
+                            true -> {
+                                let out_dir: |m3|::Vec3 = |p3|::frame_dir(cf, 0.0, 1.0, 0.0);
+                                rep.connectors[c_idx] = PcbaConnectorRecord {
+                                    footprint_id: fp.id,
+                                    part_id: pid,
+                                    kind: cls,
+                                    face: dir_to_face(out_dir),
+                                    cx: cx_w,
+                                    cy: cy_w,
+                                    cz: cz_w,
+                                    w: wx_w,
+                                    h: wy_w,
+                                    d: wz_w,
+                                    ref_des: fp.ref_des
+                                };
+                                rep.connector_count = rep.connector_count +| 1u32;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition idx == count {
+            true -> {},
+            false -> emit_all_fps(scene, verts, opaque_idx, board, place, bf, bw, bh, th, rep, count, idx + 1u32)
+        }
+    }
+}
+
+// ============================================================================
+// Flush Board-Mounted PCBA Geometry Helpers (0.00 mm Air Gap, 0 Coplanar Z-Fights)
+// ============================================================================
+
+// Open-bottom box seated strictly flush at `z_board` (for top-side parts: `top_side = true` extends
+// `[z_board .. z_board + sz]`, omitting the hidden face at `z_board`; for bottom-side parts:
+// `top_side = false` extends `[z_board - sz .. z_board]`, omitting the hidden face at `z_board`).
+public machine box_flush_on_board_s(
+    scene: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    frame: |p3|::PartFrame,
+    cx: f64,
+    cy: f64,
+    z_board: f64,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    top_side: bool8,
+    st: |p3|::PartStyle
+) {
+    let hx: f64 = |p3|::clamp_pos(sx, 0.02) * 0.5;
+    let hy: f64 = |p3|::clamp_pos(sy, 0.02) * 0.5;
+    let h: f64 = |p3|::clamp_pos(sz, 0.02);
+    let z0: f64 = match top_side {
+        true -> z_board,
+        false -> z_board - h
+    };
+    let z1: f64 = match top_side {
+        true -> z_board + h,
+        false -> z_board
+    };
+    let c000: |m3|::Vec3 = |m3|::vec3(cx - hx, cy - hy, z0);
+    let c100: |m3|::Vec3 = |m3|::vec3(cx + hx, cy - hy, z0);
+    let c110: |m3|::Vec3 = |m3|::vec3(cx + hx, cy + hy, z0);
+    let c010: |m3|::Vec3 = |m3|::vec3(cx - hx, cy + hy, z0);
+    let c001: |m3|::Vec3 = |m3|::vec3(cx - hx, cy - hy, z1);
+    let c101: |m3|::Vec3 = |m3|::vec3(cx + hx, cy - hy, z1);
+    let c111: |m3|::Vec3 = |m3|::vec3(cx + hx, cy + hy, z1);
+    let c011: |m3|::Vec3 = |m3|::vec3(cx - hx, cy + hy, z1);
+    match top_side {
+        true -> |p3|::emit_quad_pts(scene, v, ix, frame, c001, c101, c111, c011, st.color, st.meta),
+        false -> |p3|::emit_quad_pts(scene, v, ix, frame, c010, c110, c100, c000, st.color, st.meta)
+    };
+    |p3|::emit_quad_pts(scene, v, ix, frame, c000, c100, c101, c001, st.color, st.meta);
+    |p3|::emit_quad_pts(scene, v, ix, frame, c110, c010, c011, c111, st.color, st.meta);
+    |p3|::emit_quad_pts(scene, v, ix, frame, c100, c110, c111, c101, st.color, st.meta);
+    |p3|::emit_quad_pts(scene, v, ix, frame, c010, c000, c001, c011, st.color, st.meta);
+}
+
+// QFP IC package seated flush on `z_board` with physically contiguous 4-sided sloped gull-wing
+// lead skirts (touching BOTH the epoxy package sidewall and the PCB solder pads, 0 air gap, 0 zfights!).
+public machine qfp_flush_with_leads_s(
+    scene: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    frame: |p3|::PartFrame,
+    cx: f64,
+    cy: f64,
+    z_board: f64,
+    sx: f64,
+    sy: f64,
+    hz: f64,
+    lead_out: f64,
+    st_body: |p3|::PartStyle,
+    st_lead: |p3|::PartStyle
+) {
+    let hx: f64 = |p3|::clamp_pos(sx, 1.0) * 0.5;
+    let hy: f64 = |p3|::clamp_pos(sy, 1.0) * 0.5;
+    let h: f64 = |p3|::clamp_pos(hz, 0.4);
+    let lo: f64 = |p3|::clamp_pos(lead_out, 0.4);
+    let lh_in: f64 = |m3|::min_f64(h * 0.55, 0.95);
+    let lh_out: f64 = 0.28;
+    let span_x: f64 = |m3|::max_f64(hx - 1.0, 0.5);
+    let span_y: f64 = |m3|::max_f64(hy - 1.0, 0.5);
+    // 1. Flush open-bottom epoxy package seated at `z_board`
+    box_flush_on_board_s(scene, v, ix, frame, cx, cy, z_board, sx, sy, h, true, st_body);
+    // 2. Four sloped gull-wing lead skirts (open bottom at `z_board`, open inner wall against epoxy body!)
+    emit_skirt_x(scene, v, ix, frame, cx + hx, cx + hx + lo, cy - span_y, cy + span_y, z_board, lh_in, lh_out, true, st_lead);
+    emit_skirt_x(scene, v, ix, frame, cx - hx, cx - hx - lo, cy - span_y, cy + span_y, z_board, lh_in, lh_out, false, st_lead);
+    emit_skirt_y(scene, v, ix, frame, cy + hy, cy + hy + lo, cx - span_x, cx + span_x, z_board, lh_in, lh_out, true, st_lead);
+    emit_skirt_y(scene, v, ix, frame, cy - hy, cy - hy - lo, cx - span_x, cx + span_x, z_board, lh_in, lh_out, false, st_lead);
+
+    machine emit_skirt_x(
+        scene: @mutable |ms|::MeshScene,
+        v: @mutable [|mp|::MeshVertex],
+        ix: @mutable [u32],
+        frame: |p3|::PartFrame,
+        xi: f64,
+        xo: f64,
+        y0: f64,
+        y1: f64,
+        zb: f64,
+        hi: f64,
+        ho: f64,
+        pos_x: bool8,
+        st: |p3|::PartStyle
+    ) {
+        let i0: |m3|::Vec3 = |m3|::vec3(xi, y0, zb);
+        let i1: |m3|::Vec3 = |m3|::vec3(xi, y1, zb);
+        let it0: |m3|::Vec3 = |m3|::vec3(xi, y0, zb + hi);
+        let it1: |m3|::Vec3 = |m3|::vec3(xi, y1, zb + hi);
+        let o0: |m3|::Vec3 = |m3|::vec3(xo, y0, zb);
+        let o1: |m3|::Vec3 = |m3|::vec3(xo, y1, zb);
+        let ot0: |m3|::Vec3 = |m3|::vec3(xo, y0, zb + ho);
+        let ot1: |m3|::Vec3 = |m3|::vec3(xo, y1, zb + ho);
+        match pos_x {
+            true -> {
+                |p3|::emit_quad_pts(scene, v, ix, frame, it0, ot0, ot1, it1, st.color, st.meta);
+                |p3|::emit_quad_pts(scene, v, ix, frame, o0, o1, ot1, ot0, st.color, st.meta);
+                |p3|::emit_quad_pts(scene, v, ix, frame, i0, o0, ot0, it0, st.color, st.meta);
+                |p3|::emit_quad_pts(scene, v, ix, frame, o1, i1, it1, ot1, st.color, st.meta);
+            },
+            false -> {
+                |p3|::emit_quad_pts(scene, v, ix, frame, ot0, it0, it1, ot1, st.color, st.meta);
+                |p3|::emit_quad_pts(scene, v, ix, frame, o1, o0, ot0, ot1, st.color, st.meta);
+                |p3|::emit_quad_pts(scene, v, ix, frame, o0, i0, it0, ot0, st.color, st.meta);
+                |p3|::emit_quad_pts(scene, v, ix, frame, i1, o1, ot1, it1, st.color, st.meta);
+            }
+        };
+    }
+
+    machine emit_skirt_y(
+        scene: @mutable |ms|::MeshScene,
+        v: @mutable [|mp|::MeshVertex],
+        ix: @mutable [u32],
+        frame: |p3|::PartFrame,
+        yi: f64,
+        yo: f64,
+        x0: f64,
+        x1: f64,
+        zb: f64,
+        hi: f64,
+        ho: f64,
+        pos_y: bool8,
+        st: |p3|::PartStyle
+    ) {
+        let i0: |m3|::Vec3 = |m3|::vec3(x0, yi, zb);
+        let i1: |m3|::Vec3 = |m3|::vec3(x1, yi, zb);
+        let it0: |m3|::Vec3 = |m3|::vec3(x0, yi, zb + hi);
+        let it1: |m3|::Vec3 = |m3|::vec3(x1, yi, zb + hi);
+        let o0: |m3|::Vec3 = |m3|::vec3(x0, yo, zb);
+        let o1: |m3|::Vec3 = |m3|::vec3(x1, yo, zb);
+        let ot0: |m3|::Vec3 = |m3|::vec3(x0, yo, zb + ho);
+        let ot1: |m3|::Vec3 = |m3|::vec3(x1, yo, zb + ho);
+        match pos_y {
+            true -> {
+                |p3|::emit_quad_pts(scene, v, ix, frame, ot0, ot1, it1, it0, st.color, st.meta);
+                |p3|::emit_quad_pts(scene, v, ix, frame, o1, o0, ot0, ot1, st.color, st.meta);
+                |p3|::emit_quad_pts(scene, v, ix, frame, o0, i0, it0, ot0, st.color, st.meta);
+                |p3|::emit_quad_pts(scene, v, ix, frame, i1, o1, ot1, it1, st.color, st.meta);
+            },
+            false -> {
+                |p3|::emit_quad_pts(scene, v, ix, frame, it0, it1, ot1, ot0, st.color, st.meta);
+                |p3|::emit_quad_pts(scene, v, ix, frame, o0, o1, ot1, ot0, st.color, st.meta);
+                |p3|::emit_quad_pts(scene, v, ix, frame, i0, o0, ot0, it0, st.color, st.meta);
+                |p3|::emit_quad_pts(scene, v, ix, frame, o1, i1, it1, ot1, st.color, st.meta);
+            }
+        };
+    }
+}

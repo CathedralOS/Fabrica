@@ -1,0 +1,361 @@
+// Pure-Omega ZIP32 archive writer (stored entries, ASCII paths, fixed DOS
+// timestamp 1980-01-01 matching source/manufacturing/three-mf.js).
+// Supports both one-shot entries (add_entry) and zero-copy streaming entries
+// (begin_entry .. write_bytes .. end_entry) directly into a caller-owned buffer.
+use archive/crc32.omg;
+
+public const MAX_ENTRIES: u64 = 16;
+
+const LOCAL_SIG: u32 = 0x04034b50u32;
+const CENTRAL_SIG: u32 = 0x02014b50u32;
+const EOCD_SIG: u32 = 0x06054b50u32;
+const VERSION: u16 = 20u16;
+const DOS_TIME: u16 = 0u16;
+const DOS_DATE: u16 = 33u16;
+const ZIP32_MAX: u64 = 0xffffffffu64;
+
+public data EntryMeta [copy] {
+    name_offset: u64;
+    name_len: u16;
+    local_offset: u32;
+    data_len: u32;
+    crc: u32;
+}
+
+public data EntryHandle [copy] {
+    local_offset: u64;
+    name_offset: u64;
+    name_len: u16;
+    data_start: u64;
+    ok: bool8;
+}
+
+public data Writer [copy] {
+    pos: u64;
+    entry_count: u64;
+    entries: [EntryMeta; 16];
+    overflow: bool8;
+}
+
+public machine open(
+) -> Writer {
+    Writer { .. }
+}
+
+public machine write_byte(
+    w: @mutable Writer,
+    out: @mutable [u8],
+    value: u8
+) {
+    let pos: u64 = w.pos;
+    match !w.overflow && pos < out.length {
+        true -> {
+            out[pos] = value;
+            w.pos = pos + 1u64;
+        },
+        false -> {
+            w.overflow = true;
+        }
+    };
+}
+
+public machine write_u16_le(
+    w: @mutable Writer,
+    out: @mutable [u8],
+    value: u16
+) {
+    write_byte(w, out, (value & 255u16) as u8);
+    write_byte(w, out, ((value >> 8u16) & 255u16) as u8);
+}
+
+public machine write_u32_le(
+    w: @mutable Writer,
+    out: @mutable [u8],
+    value: u32
+) {
+    write_byte(w, out, (value & 255u32) as u8);
+    write_byte(w, out, ((value >> 8u32) & 255u32) as u8);
+    write_byte(w, out, ((value >> 16u32) & 255u32) as u8);
+    write_byte(w, out, ((value >> 24u32) & 255u32) as u8);
+}
+
+public machine write_bytes(
+    w: @mutable Writer,
+    out: @mutable [u8],
+    bytes: @[u8]
+) {
+    let fits: bool8 = !w.overflow && w.pos <= out.length && bytes.length <= out.length - w.pos;
+    match fits {
+        true -> copy_in(w, out, bytes, 0u64),
+        false -> {
+            w.overflow = true;
+        }
+    };
+
+    machine copy_in(
+        w: @mutable Writer,
+        out: @mutable [u8],
+        bytes: @[u8],
+        i: u64
+    )
+        requires i <= bytes.length
+        terminates by bytes.length - i
+    {
+        match i < bytes.length {
+            true -> write_byte(w, out, bytes[i]),
+            false -> {}
+        };
+        transition i == bytes.length {
+            true -> {},
+            false -> copy_in(w, out, bytes, i + 1u64)
+        }
+    }
+}
+
+machine patch_u32_le(
+    out: @mutable [u8],
+    offset: u64,
+    value: u32
+) -> bool8 {
+    let done: bool8 = match out.length >= 4u64 && offset <= out.length - 4u64 {
+        true -> {
+            out[offset] = (value & 255u32) as u8;
+            out[offset + 1u64] = ((value >> 8u32) & 255u32) as u8;
+            out[offset + 2u64] = ((value >> 16u32) & 255u32) as u8;
+            out[offset + 3u64] = ((value >> 24u32) & 255u32) as u8;
+            true
+        },
+        false -> false
+    };
+    done
+}
+
+machine write_common_header(
+    w: @mutable Writer,
+    out: @mutable [u8],
+    crc: u32,
+    size: u32,
+    name_len: u16
+) {
+    write_u16_le(w, out, VERSION);
+    write_u16_le(w, out, 0u16);
+    write_u16_le(w, out, 0u16);
+    write_u16_le(w, out, DOS_TIME);
+    write_u16_le(w, out, DOS_DATE);
+    write_u32_le(w, out, crc);
+    write_u32_le(w, out, size);
+    write_u32_le(w, out, size);
+    write_u16_le(w, out, name_len);
+    write_u16_le(w, out, 0u16);
+}
+
+// Start a streaming entry. After this returns handle.ok == true, write payload
+// bytes directly via write_byte / write_bytes, then call end_entry.
+public machine begin_entry(
+    w: @mutable Writer,
+    out: @mutable [u8],
+    name: @[u8]
+) -> EntryHandle {
+    let ok_start: bool8 = !w.overflow && w.entry_count < MAX_ENTRIES && name.length > 0u64 && name.length <= 65535u64 && w.pos <= ZIP32_MAX;
+    let handle: EntryHandle = match ok_start {
+        false -> {
+            w.overflow = true;
+            EntryHandle { .. }
+        },
+        true -> {
+            let local_offset: u64 = w.pos;
+            let name_len: u16 = name.length as u16;
+            write_u32_le(w, out, LOCAL_SIG);
+            write_common_header(w, out, 0u32, 0u32, name_len);
+            let name_offset: u64 = w.pos;
+            write_bytes(w, out, name);
+            EntryHandle {
+                local_offset: local_offset,
+                name_offset: name_offset,
+                name_len: name_len,
+                data_start: w.pos,
+                ok: !w.overflow
+            }
+        }
+    };
+    handle
+}
+
+// Finish a streaming entry: compute CRC-32 over the bytes written since
+// begin_entry, backpatch the local header, and record central directory metadata.
+public machine end_entry(
+    w: @mutable Writer,
+    out: @mutable [u8],
+    handle: EntryHandle
+) -> bool8 {
+    let can: bool8 = !w.overflow && handle.ok && w.entry_count < MAX_ENTRIES && handle.data_start <= w.pos && w.pos <= out.length && handle.local_offset <= ZIP32_MAX;
+    let data_len_64: u64 = match can {
+        true -> w.pos - handle.data_start,
+        false -> 0u64
+    };
+    let size_ok: bool8 = can && data_len_64 <= ZIP32_MAX;
+    let done: bool8 = match size_ok {
+        false -> {
+            w.overflow = true;
+            false
+        },
+        true -> {
+            let crc: u32 = |crc32|::checksum(@out[handle.data_start..w.pos]);
+            let data_len: u32 = data_len_64 as u32;
+            let p1: bool8 = patch_u32_le(out, handle.local_offset +| 14u64, crc);
+            let p2: bool8 = patch_u32_le(out, handle.local_offset +| 18u64, data_len);
+            let p3: bool8 = patch_u32_le(out, handle.local_offset +| 22u64, data_len);
+            let idx: u64 = w.entry_count;
+            w.entries[idx] = EntryMeta {
+                name_offset: handle.name_offset,
+                name_len: handle.name_len,
+                local_offset: handle.local_offset as u32,
+                data_len: data_len,
+                crc: crc
+            };
+            w.entry_count = idx + 1u64;
+            let ok: bool8 = p1 && p2 && p3;
+            match ok {
+                true -> {},
+                false -> {
+                    w.overflow = true;
+                }
+            };
+            ok
+        }
+    };
+    done
+}
+
+// Add a complete stored entry from an existing byte slice.
+public machine add_entry(
+    w: @mutable Writer,
+    out: @mutable [u8],
+    name: @[u8],
+    data: @[u8]
+) -> bool8 {
+    let handle: EntryHandle = begin_entry(w, out, name);
+    match handle.ok {
+        true -> write_bytes(w, out, data),
+        false -> {}
+    };
+    end_entry(w, out, handle)
+}
+
+machine copy_internal(
+    w: @mutable Writer,
+    out: @mutable [u8],
+    src: u64,
+    len: u64
+) {
+    step(w, out, src, len, 0u64)
+
+    machine step(
+        w: @mutable Writer,
+        out: @mutable [u8],
+        src: u64,
+        len: u64,
+        i: u64
+    )
+        requires i <= len
+        terminates by len - i
+    {
+        match i < len {
+            true -> {
+                let idx: u64 = src +| i;
+                let ok: bool8 = idx < out.length;
+                match ok {
+                    true -> {
+                        let b: u8 = out[idx];
+                        write_byte(w, out, b);
+                    },
+                    false -> {
+                        w.overflow = true;
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition i == len {
+            true -> {},
+            false -> step(w, out, src, len, i + 1u64)
+        }
+    }
+}
+
+// Write Central Directory and End of Central Directory records.
+// Returns total ZIP archive byte length, or 0 if overflow/error occurred.
+public machine finish(
+    w: @mutable Writer,
+    out: @mutable [u8]
+) -> u64 {
+    let valid_start: bool8 = !w.overflow && w.entry_count <= MAX_ENTRIES && w.pos <= ZIP32_MAX;
+    let total: u64 = match valid_start {
+        false -> {
+            w.overflow = true;
+            0u64
+        },
+        true -> {
+            let dir_start: u64 = w.pos;
+            let count: u64 = w.entry_count;
+            write_cd(w, out, count, 0u64);
+            let dir_end: u64 = w.pos;
+            let dir_ok: bool8 = !w.overflow && dir_start <= dir_end && dir_end - dir_start <= ZIP32_MAX && count <= MAX_ENTRIES;
+            match dir_ok {
+                false -> {
+                    w.overflow = true;
+                    0u64
+                },
+                true -> {
+                    let dir_size: u32 = (dir_end - dir_start) as u32;
+                    let dir_offset: u32 = dir_start as u32;
+                    let count16: u16 = count as u16;
+                    write_u32_le(w, out, EOCD_SIG);
+                    write_u16_le(w, out, 0u16);
+                    write_u16_le(w, out, 0u16);
+                    write_u16_le(w, out, count16);
+                    write_u16_le(w, out, count16);
+                    write_u32_le(w, out, dir_size);
+                    write_u32_le(w, out, dir_offset);
+                    write_u16_le(w, out, 0u16);
+                    match !w.overflow && w.pos <= ZIP32_MAX {
+                        true -> w.pos,
+                        false -> 0u64
+                    }
+                }
+            }
+        }
+    };
+    total
+
+    machine write_cd(
+        w: @mutable Writer,
+        out: @mutable [u8],
+        count: u64,
+        i: u64
+    )
+        requires count <= MAX_ENTRIES
+        requires i <= count
+        terminates by count - i
+    {
+        match i < count {
+            true -> {
+                let e: EntryMeta = w.entries[i];
+                write_u32_le(w, out, CENTRAL_SIG);
+                write_u16_le(w, out, VERSION);
+                write_common_header(w, out, e.crc, e.data_len, e.name_len);
+                write_u16_le(w, out, 0u16);
+                write_u16_le(w, out, 0u16);
+                write_u16_le(w, out, 0u16);
+                write_u32_le(w, out, 0u32);
+                write_u32_le(w, out, e.local_offset);
+                copy_internal(w, out, e.name_offset, e.name_len as u64);
+            },
+            false -> {}
+        };
+        transition i == count {
+            true -> {},
+            false -> write_cd(w, out, count, i + 1u64)
+        }
+    }
+}

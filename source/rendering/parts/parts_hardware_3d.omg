@@ -1,0 +1,989 @@
+// Authentic Retro-Console Electro-Mechanical Sockets, Octagonal Analog Gate &
+// Recessed Security Fastener Library (pure Omega, zero heap allocation).
+//
+// Emits watertight, outward-wound multi-material triangle meshes directly into
+// caller-owned `MeshScene` + vertex/opaque index slices via `PartFrame`.
+//
+// Canonical local coordinate conventions (millimetres):
+//   Front-panel sockets (`add_n64_joybus_port*`, `add_gcn_controller_port*`):
+//     +X : width (centered at 0)
+//     +Y : outward mating face direction (y = 0 sits flush with panel face)
+//     +Z : height UP
+//   Surface-mounted hardware (`add_recessed_fastener_well*`, `add_octagonal_analog_gate*`):
+//     +X, +Y : panel surface plane (centered at 0)
+//     +Z     : outward panel normal (z = 0 flush; recesses extend into -Z)
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use core/math3d.omg as m3;
+use mesh/primitives.omg as prim;
+use mesh/mesh_packet.omg as mp;
+use mesh/mesh_scene.omg as ms;
+use parts/parts_3d.omg as p3;
+
+public const FASTENER_PHILLIPS: u32 = 0u32;
+public const FASTENER_GAMEBIT_45: u32 = 1u32;
+public const FASTENER_TRIWING_Y0: u32 = 2u32;
+
+public const COL_N64_PORT_GRAY: u32 = 0xb4b8beu32;
+public const COL_N64_PORT_ISLAND: u32 = 0xa8adb4u32;
+public const COL_GCN_FACEPLATE: u32 = 0xc9cdd2u32;
+public const COL_N64_GATE_DARK: u32 = 0x3e4248u32;
+public const COL_N64_STICK_LIGHT: u32 = 0xd6d9deu32;
+public const COL_N64_STICK_RING: u32 = 0xc5c9cfu32;
+public const COL_SCREW_STEEL: u32 = 0xbfc6d0u32;
+public const COL_SCREW_BRASS: u32 = 0xcfa442u32;
+
+const PI: f64 = 3.14159265358979324;
+const HALF_PI: f64 = 1.57079632679489662;
+const OCT_STEP: f64 = 0.78539816339744831;
+const OCT_START: f64 = 0.39269908169872415;
+
+data DProfPt [copy] {
+    x: f64;
+    z: f64;
+    nx: f64;
+    nz: f64;
+}
+
+data RingPair [copy] {
+    base0: u32;
+    base1: u32;
+    n: u32;
+    flip: bool8;
+}
+
+machine f64_u32(
+    coord_v: u32
+) -> f64 {
+    |floats|::F64::from_u32(coord_v)
+}
+
+machine link_rings(
+    scene: @mutable |ms|::MeshScene,
+    ix: @mutable [u32],
+    rp: RingPair,
+    step_idx: u32
+)
+    requires rp.n >= 6u32 && step_idx <= rp.n
+    terminates by rp.n - step_idx
+{
+    match step_idx < rp.n {
+        true -> {
+            let col_idx: u32 = match step_idx +| 1u32 == rp.n {
+                true -> 0u32,
+                false -> step_idx +| 1u32
+            };
+            let alpha_val: u32 = rp.base0 +| step_idx;
+            let beta_val: u32 = rp.base0 +| col_idx;
+            let color_val: u32 = rp.base1 +| col_idx;
+            let depth_val: u32 = rp.base1 +| step_idx;
+            match rp.flip {
+                false -> {
+                    |p3|::emit_tri(scene, ix, alpha_val, beta_val, color_val);
+                    |p3|::emit_tri(scene, ix, alpha_val, color_val, depth_val);
+                },
+                true -> {
+                    |p3|::emit_tri(scene, ix, alpha_val, color_val, beta_val);
+                    |p3|::emit_tri(scene, ix, alpha_val, depth_val, color_val);
+                }
+            };
+        },
+        false -> {}
+    };
+    transition step_idx == rp.n {
+        true -> {},
+        false -> link_rings(scene, ix, rp, step_idx + 1u32)
+    }
+}
+
+machine link_fan(
+    scene: @mutable |ms|::MeshScene,
+    ix: @mutable [u32],
+    ctr: u32,
+    ring: u32,
+    n: u32,
+    ccw: bool8,
+    step_idx: u32
+)
+    requires n >= 6u32 && step_idx <= n
+    terminates by n - step_idx
+{
+    match step_idx < n {
+        true -> {
+            let col_idx: u32 = match step_idx +| 1u32 == n {
+                true -> 0u32,
+                false -> step_idx +| 1u32
+            };
+            let vi: u32 = ring +| step_idx;
+            let vj: u32 = ring +| col_idx;
+            match ccw {
+                true -> |p3|::emit_tri(scene, ix, ctr, vi, vj),
+                false -> |p3|::emit_tri(scene, ix, ctr, vj, vi)
+            };
+        },
+        false -> {}
+    };
+    transition step_idx == n {
+        true -> {},
+        false -> link_fan(scene, ix, ctr, ring, n, ccw, step_idx + 1u32)
+    }
+}
+
+// Smooth hollow cylindrical sleeve along local +Z (open or capped ends).
+machine tube_z(
+    scene: @mutable |ms|::MeshScene,
+    coord_v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    frame: |p3|::PartFrame,
+    cx: f64,
+    cy: f64,
+    z0: f64,
+    z1: f64,
+    r_out: f64,
+    r_in: f64,
+    sides: u32,
+    st: |p3|::PartStyle
+) {
+    let n: u32 = |math|::clamp_u32(sides, 16u32, 64u32);
+    let ro: f64 = |p3|::clamp_pos(r_out, 0.1);
+    let ri: f64 = |m3|::min_f64(|p3|::clamp_pos(r_in, 0.04), ro * 0.94);
+    |p3|::cylz_s(scene, coord_v, ix, frame, cx, cy, z0, z1, ro, ro, n, false, false, st);
+    // Inner cylindrical wall (inward radial normal)
+    let in0: u32 = scene.vcount;
+    push_circ_z(scene, coord_v, frame, cx, cy, z0, ri, -1.0, 0.0, 0.0, n, st, 0u32);
+    let in1: u32 = scene.vcount;
+    push_circ_z(scene, coord_v, frame, cx, cy, z1, ri, -1.0, 0.0, 1.0, n, st, 0u32);
+    link_rings(scene, ix, RingPair { base0: in0, base1: in1, n: n, flip: true }, 0u32);
+    // Top annulus at z1 (+Z normal)
+    let t_in: u32 = scene.vcount;
+    push_circ_z(scene, coord_v, frame, cx, cy, z1, ri, 0.0, 1.0, 0.0, n, st, 0u32);
+    let t_out: u32 = scene.vcount;
+    push_circ_z(scene, coord_v, frame, cx, cy, z1, ro, 0.0, 1.0, 1.0, n, st, 0u32);
+    link_rings(scene, ix, RingPair { base0: t_out, base1: t_in, n: n, flip: false }, 0u32);
+    // Bottom annulus at z0 (-Z normal)
+    let b_in: u32 = scene.vcount;
+    push_circ_z(scene, coord_v, frame, cx, cy, z0, ri, 0.0, -1.0, 0.0, n, st, 0u32);
+    let b_out: u32 = scene.vcount;
+    push_circ_z(scene, coord_v, frame, cx, cy, z0, ro, 0.0, -1.0, 1.0, n, st, 0u32);
+    link_rings(scene, ix, RingPair { base0: b_in, base1: b_out, n: n, flip: false }, 0u32);
+}
+
+machine push_circ_z(
+    scene: @mutable |ms|::MeshScene,
+    coord_v: @mutable [|mp|::MeshVertex],
+    frame: |p3|::PartFrame,
+    cx: f64,
+    cy: f64,
+    z: f64,
+    radius_val: f64,
+    nrs: f64,
+    nz: f64,
+    vc: f64,
+    n: u32,
+    st: |p3|::PartStyle,
+    step_idx: u32
+)
+    requires n >= 6u32 && step_idx <= n
+    terminates by n - step_idx
+{
+    match step_idx < n {
+        true -> {
+            let coord_u: f64 = f64_u32(step_idx) / f64_u32(n);
+            let ang: f64 = coord_u * |p3|::TWO_PI_F64;
+            let ca: f64 = |math|::cos(ang);
+            let sa: f64 = |math|::sin(ang);
+            _ = |p3|::push_local_v(scene, coord_v, frame, cx + radius_val * ca, cy + radius_val * sa, z, ca * nrs, sa * nrs, nz, coord_u, vc, st.color, st.meta);
+        },
+        false -> {}
+    };
+    transition step_idx == n {
+        true -> {},
+        false -> push_circ_z(scene, coord_v, frame, cx, cy, z, radius_val, nrs, nz, vc, n, st, step_idx + 1u32)
+    }
+}
+
+// Smooth hollow cylindrical sleeve along local +Y.
+machine tube_y(
+    scene: @mutable |ms|::MeshScene,
+    coord_v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    frame: |p3|::PartFrame,
+    cx: f64,
+    y0: f64,
+    y1: f64,
+    cz: f64,
+    r_out: f64,
+    r_in: f64,
+    sides: u32,
+    st: |p3|::PartStyle
+) {
+    tube_z(scene, coord_v, ix, |p3|::frame_y_as_z(frame), cx, 0.0 - cz, y0, y1, r_out, r_in, sides, st);
+}
+
+machine disc_y(
+    scene: @mutable |ms|::MeshScene,
+    coord_v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    frame: |p3|::PartFrame,
+    cx: f64,
+    y: f64,
+    cz: f64,
+    radius_val: f64,
+    sides: u32,
+    st: |p3|::PartStyle
+) {
+    |p3|::disc_z(scene, coord_v, ix, |p3|::frame_y_as_z(frame), cx, 0.0 - cz, y, radius_val, sides, st);
+}
+
+// Evaluate 48-point smooth rounded-D cross-section in XZ (arched semicircular
+// top over +Z, crisp rounded lower corners, flat bottom lip at z_bot).
+machine eval_rounded_d(
+    step_idx: u32,
+    hw: f64,
+    z_bot: f64,
+    z_top: f64,
+    r_corner: f64
+) -> DProfPt {
+    // 48 segments: [0..24) top arch (0..pi), [24..30) left lower corner, [30..42) flat bottom, [42..48) right lower corner
+    let rc: f64 = |m3|::min_f64(r_corner, |m3|::min_f64(hw * 0.42, (z_top - z_bot) * 0.35));
+    let z_mid: f64 = z_bot + rc + (z_top - z_bot - rc) * 0.22;
+    let arch_rz: f64 = |m3|::max_f64(z_top - z_mid, 1.0);
+    let res: DProfPt = match {
+        step_idx < 24u32 -> {
+            let alpha_val: f64 = (f64_u32(step_idx) / 24.0) * PI;
+            let ca: f64 = |math|::cos(alpha_val);
+            let sa: f64 = |math|::sin(alpha_val);
+            let nlen: f64 = |math|::sqrt_f64((ca / hw) * (ca / hw) + (sa / arch_rz) * (sa / arch_rz));
+            DProfPt {
+                x: hw * ca,
+                z: z_mid + arch_rz * sa,
+                nx: (ca / hw) / nlen,
+                nz: (sa / arch_rz) / nlen
+            }
+        },
+        step_idx < 30u32 -> {
+            let alpha_val: f64 = PI + (f64_u32(step_idx -| 24u32) / 6.0) * HALF_PI;
+            let ca: f64 = |math|::cos(alpha_val);
+            let sa: f64 = |math|::sin(alpha_val);
+            DProfPt {
+                x: (0.0 - hw + rc) + rc * ca,
+                z: (z_bot + rc) + rc * sa,
+                nx: ca,
+                nz: sa
+            }
+        },
+        step_idx < 42u32 -> {
+            let thick_val: f64 = f64_u32(step_idx -| 30u32) / 12.0;
+            let x: f64 = (0.0 - hw + rc) + (2.0 * (hw - rc)) * thick_val;
+            DProfPt { x: x, z: z_bot, nx: 0.0, nz: -1.0 }
+        },
+        _ -> {
+            let alpha_val: f64 = (0.0 - HALF_PI) + (f64_u32(step_idx -| 42u32) / 6.0) * HALF_PI;
+            let ca: f64 = |math|::cos(alpha_val);
+            let sa: f64 = |math|::sin(alpha_val);
+            DProfPt {
+                x: (hw - rc) + rc * ca,
+                z: (z_bot + rc) + rc * sa,
+                nx: ca,
+                nz: sa
+            }
+        }
+    };
+    res
+}
+
+machine emit_d_ring(
+    scene: @mutable |ms|::MeshScene,
+    coord_v: @mutable [|mp|::MeshVertex],
+    frame: |p3|::PartFrame,
+    y: f64,
+    hw: f64,
+    zb: f64,
+    zt: f64,
+    rc: f64,
+    n_rad: f64,
+    n_y: f64,
+    vc: f64,
+    st: |p3|::PartStyle,
+    step_idx: u32
+)
+    requires step_idx <= 48u32
+    terminates by 48u32 - step_idx
+{
+    match step_idx < 48u32 {
+        true -> {
+            let pt: DProfPt = eval_rounded_d(step_idx, hw, zb, zt, rc);
+            _ = |p3|::push_local_v(scene, coord_v, frame, pt.x, y, pt.z, pt.nx * n_rad, n_y, pt.nz * n_rad, f64_u32(step_idx) / 48.0, vc, st.color, st.meta);
+        },
+        false -> {}
+    };
+    transition step_idx == 48u32 {
+        true -> {},
+        false -> emit_d_ring(scene, coord_v, frame, y, hw, zb, zt, rc, n_rad, n_y, vc, st, step_idx + 1u32)
+    }
+}
+
+// ============================================================================
+// 1. Nintendo 64 Joybus Controller Port (`add_n64_joybus_port_framed`)
+// ============================================================================
+// Exact match to `N64_ControllerPort_Female.step` & Evan-Amos `NUS-001` photo:
+//   - Light-gray rounded-D outer bezel (27.0 x 15.5 mm, arched top + flat bottom)
+//   - Deep dark recessed inner D-cavity (21.6 x 10.6 mm)
+//   - Central horizontal keying island with 3 crisp circular contact pin bores
+//   - `port_num` (1..4) embossed circular pip dots molded on the lower bezel lip
+public machine add_n64_joybus_port_framed(
+    scene: @mutable |ms|::MeshScene,
+    coord_v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    frame: |p3|::PartFrame,
+    pid: u32,
+    port_num: u32
+) {
+    let pnum: u32 = |math|::clamp_u32(port_num, 1u32, 4u32);
+    let st_gray: |p3|::PartStyle = |p3|::style(pid, COL_N64_PORT_GRAY, |prim|::MAT_ABS_PLASTIC);
+    let st_isl: |p3|::PartStyle = |p3|::style(pid, COL_N64_PORT_ISLAND, |prim|::MAT_ABS_PLASTIC);
+    let st_cav: |p3|::PartStyle = |p3|::style(pid, |p3|::COL_CAVITY_DARK, |prim|::MAT_MATTE);
+    let st_pin: |p3|::PartStyle = |p3|::style(pid, |p3|::COL_TIN_LEAD, |prim|::MAT_METAL);
+    let st_rear: |p3|::PartStyle = |p3|::style(pid, |p3|::COL_HOUSING_DARK, |prim|::MAT_ABS_PLASTIC);
+
+    // Rear internal PCB housing shroud behind console panel
+    |p3|::box_s(scene, coord_v, ix, frame, 0.0, -5.2, 7.75, 25.0, 9.6, 14.0, st_rear);
+
+    // Outer 48-segment rounded-D bezel (27.0 x 15.5 mm, y = -0.4..+2.6 mm, front chamfer)
+    let o_b: u32 = scene.vcount;
+    emit_d_ring(scene, coord_v, frame, -0.4, 13.5, 0.0, 15.5, 3.0, 1.0, 0.0, 0.0, st_gray, 0u32);
+    let o_m: u32 = scene.vcount;
+    emit_d_ring(scene, coord_v, frame, 1.9, 13.5, 0.0, 15.5, 3.0, 1.0, 0.0, 0.75, st_gray, 0u32);
+    let o_f: u32 = scene.vcount;
+    emit_d_ring(scene, coord_v, frame, 2.6, 12.85, 0.55, 14.95, 2.5, 0.65, 0.76, 1.0, st_gray, 0u32);
+    // In XZ plane, D-profile walks CCW looking from -Y (CW looking from +Y),
+    // so `flip = true` yields outward-pointing normals on bezel, face, and inner cavity.
+    link_rings(scene, ix, RingPair { base0: o_b, base1: o_m, n: 48u32, flip: true }, 0u32);
+    link_rings(scene, ix, RingPair { base0: o_m, base1: o_f, n: 48u32, flip: true }, 0u32);
+
+    // Flat front D-bezel face connecting outer chamfer rim to inner recessed D-cavity (21.6 x 10.2 mm)
+    let f_out: u32 = scene.vcount;
+    emit_d_ring(scene, coord_v, frame, 2.6, 12.85, 0.55, 14.95, 2.5, 0.0, 1.0, 0.0, st_gray, 0u32);
+    let f_in: u32 = scene.vcount;
+    emit_d_ring(scene, coord_v, frame, 2.6, 10.6, 3.2, 13.3, 2.0, 0.0, 1.0, 1.0, st_gray, 0u32);
+    link_rings(scene, ix, RingPair { base0: f_out, base1: f_in, n: 48u32, flip: true }, 0u32);
+
+    // Deep dark recessed inner D-cavity walls (y = +2.6 back to y = -5.4 mm)
+    let c_f: u32 = scene.vcount;
+    emit_d_ring(scene, coord_v, frame, 2.6, 10.6, 3.2, 13.3, 2.0, -1.0, 0.0, 0.0, st_cav, 0u32);
+    let c_b: u32 = scene.vcount;
+    emit_d_ring(scene, coord_v, frame, -5.4, 10.6, 3.2, 13.3, 2.0, -1.0, 0.0, 1.0, st_cav, 0u32);
+    link_rings(scene, ix, RingPair { base0: c_f, base1: c_b, n: 48u32, flip: true }, 0u32);
+
+    // Dark recessed cavity backplate disc at y = -5.35 mm
+    let bp_ring: u32 = scene.vcount;
+    emit_d_ring(scene, coord_v, frame, -5.35, 10.7, 3.15, 13.35, 2.0, 0.0, 1.0, 0.5, st_cav, 0u32);
+    let bp_ctr: u32 = |p3|::push_local_v(scene, coord_v, frame, 0.0, -5.35, 7.9, 0.0, 1.0, 0.0, 0.5, 0.5, st_cav.color, st_cav.meta);
+    link_fan(scene, ix, bp_ctr, bp_ring, 48u32, false, 0u32);
+
+    // Central horizontal light-gray keying island (14.4 x 4.4 mm with rounded ends) + 3 circular pin bores
+    let iz: f64 = 7.75;
+    |p3|::box_s(scene, coord_v, ix, frame, 0.0, -1.8, iz, 10.2, 6.8, 4.4, st_isl);
+    |p3|::cyly_s(scene, coord_v, ix, frame, -5.1, -5.2, 1.6, iz, 2.2, 2.2, 24u32, false, true, st_isl);
+    |p3|::cyly_s(scene, coord_v, ix, frame, 5.1, -5.2, 1.6, iz, 2.2, 2.2, 24u32, false, true, st_isl);
+    // 3 crisp circular contact pin bores across the island (`-3.8, 0.0, +3.8 mm`)
+    n64_pin_bore(scene, coord_v, ix, frame, -3.8, iz, st_isl, st_cav, st_pin);
+    n64_pin_bore(scene, coord_v, ix, frame, 0.0, iz, st_isl, st_cav, st_pin);
+    n64_pin_bore(scene, coord_v, ix, frame, 3.8, iz, st_isl, st_cav, st_pin);
+
+    // Embossed circular port-number pip dots (`1..4`) on lower light-gray bezel lip
+    emit_pip_dots(scene, coord_v, ix, frame, 2.55, 2.98, 1.85, 0.50, 1.85, pnum, st_gray, 0u32);
+
+    machine n64_pin_bore(
+        scene: @mutable |ms|::MeshScene,
+        coord_v: @mutable [|mp|::MeshVertex],
+        ix: @mutable [u32],
+        frame: |p3|::PartFrame,
+        px: f64,
+        pz: f64,
+        st_ring: |p3|::PartStyle,
+        st_hole: |p3|::PartStyle,
+        st_metal: |p3|::PartStyle
+    ) {
+        tube_y(scene, coord_v, ix, frame, px, 0.2, 1.78, pz, 1.50, 1.05, 20u32, st_ring);
+        disc_y(scene, coord_v, ix, frame, px, 0.55, pz, 1.08, 20u32, st_hole);
+        |p3|::cyly_s(scene, coord_v, ix, frame, px, 0.5, 1.35, pz, 0.42, 0.36, 16u32, false, true, st_metal);
+    }
+}
+
+public machine add_n64_joybus_port(
+    scene: @mutable |ms|::MeshScene,
+    coord_v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    yaw_deg: f64,
+    pid: u32,
+    port_num: u32
+) {
+    add_n64_joybus_port_framed(scene, coord_v, ix, |p3|::frame_xy_up(cx, cy, cz, yaw_deg, 1.0), pid, port_num);
+}
+
+machine emit_pip_dots(
+    scene: @mutable |ms|::MeshScene,
+    coord_v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    frame: |p3|::PartFrame,
+    y0: f64,
+    y1: f64,
+    cz: f64,
+    radius_val: f64,
+    pitch: f64,
+    count: u32,
+    st: |p3|::PartStyle,
+    step_idx: u32
+)
+    requires count >= 1u32 && count <= 4u32 && step_idx <= count
+    terminates by count - step_idx
+{
+    match step_idx < count {
+        true -> {
+            let span: f64 = f64_u32(count -| 1u32) * pitch;
+            let px: f64 = (0.0 - span * 0.5) + f64_u32(step_idx) * pitch;
+            |p3|::cyly_s(scene, coord_v, ix, frame, px, y0, y1, cz, radius_val, radius_val * 0.80, 16u32, false, true, st);
+        },
+        false -> {}
+    };
+    transition step_idx == count {
+        true -> {},
+        false -> emit_pip_dots(scene, coord_v, ix, frame, y0, y1, cz, radius_val, pitch, count, st, step_idx + 1u32)
+    }
+}
+
+// ============================================================================
+// 2. GameCube Controller Port (`add_gcn_controller_port_framed`)
+// ============================================================================
+// Exact match to `GCN_ControllerPort_Female_Vertical.step` & Evan-Amos DOL-001:
+//   - Smooth 40-side circular dark recessed socket (dia 16.0 mm)
+//   - Semicircular bottom flat keying shelf
+//   - Inner central horizontal contact tongue with 6 brass pin contacts (3+3)
+//   - `port_num` (1..4) embossed pip dots directly above on the faceplate
+public machine add_gcn_controller_port_framed(
+    scene: @mutable |ms|::MeshScene,
+    coord_v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    frame: |p3|::PartFrame,
+    pid: u32,
+    port_num: u32
+) {
+    let pnum: u32 = |math|::clamp_u32(port_num, 1u32, 4u32);
+    let cz: f64 = 8.0;
+    let st_dark: |p3|::PartStyle = |p3|::style(pid, |p3|::COL_HOUSING_DARK, |prim|::MAT_ABS_PLASTIC);
+    let st_char: |p3|::PartStyle = |p3|::style(pid, |p3|::COL_HOUSING_CHARCOAL, |prim|::MAT_ABS_PLASTIC);
+    let st_cav: |p3|::PartStyle = |p3|::style(pid, |p3|::COL_CAVITY_DARK, |prim|::MAT_MATTE);
+    let st_br: |p3|::PartStyle = |p3|::style(pid, |p3|::COL_BRASS_PRONG, |prim|::MAT_GOLD_ENIG);
+    let st_fp: |p3|::PartStyle = |p3|::style(pid, COL_GCN_FACEPLATE, |prim|::MAT_ABS_PLASTIC);
+
+    // Rear internal PCB body behind faceplate
+    |p3|::box_s(scene, coord_v, ix, frame, 0.0, -6.2, cz, 16.2, 10.5, 16.2, st_dark);
+
+    // Smooth 40-side circular dark recessed socket (OD 16.0 mm, ID 14.0 mm, recessed 7.5 mm)
+    tube_y(scene, coord_v, ix, frame, 0.0, -7.5, 0.35, cz, 8.0, 7.0, 40u32, st_dark);
+    disc_y(scene, coord_v, ix, frame, 0.0, -7.2, cz, 7.05, 40u32, st_cav);
+
+    // Semicircular bottom flat keying shelf inside the circular socket
+    |p3|::box_s(scene, coord_v, ix, frame, 0.0, -4.0, cz - 5.55, 10.2, 6.4, 2.3, st_char);
+
+    // Central horizontal contact tongue + 6 brass contact pins (3 top, 3 bottom)
+    |p3|::box_s(scene, coord_v, ix, frame, 0.0, -4.2, cz + 0.35, 9.6, 6.2, 2.0, st_char);
+    gcn_pins(scene, coord_v, ix, frame, cz + 0.35, st_br, 0u32);
+
+    // `port_num` (1..4) embossed pip dots directly ABOVE socket on the faceplate
+    emit_pip_dots(scene, coord_v, ix, frame, -0.05, 0.45, cz + 10.6, 0.55, 2.0, pnum, st_fp, 0u32);
+
+    machine gcn_pins(
+        scene: @mutable |ms|::MeshScene,
+        coord_v: @mutable [|mp|::MeshVertex],
+        ix: @mutable [u32],
+        frame: |p3|::PartFrame,
+        tz: f64,
+        st: |p3|::PartStyle,
+        step_idx: u32
+    )
+        requires step_idx <= 3u32
+        terminates by 3u32 - step_idx
+    {
+        match step_idx < 3u32 {
+            true -> {
+                let px: f64 = -2.8 + f64_u32(step_idx) * 2.8;
+                |p3|::box_s(scene, coord_v, ix, frame, px, -3.5, tz + 1.08, 0.95, 5.0, 0.24, st);
+                |p3|::box_s(scene, coord_v, ix, frame, px, -3.5, tz - 1.08, 0.95, 5.0, 0.24, st);
+            },
+            false -> {}
+        };
+        transition step_idx == 3u32 {
+            true -> {},
+            false -> gcn_pins(scene, coord_v, ix, frame, tz, st, step_idx + 1u32)
+        }
+    }
+}
+
+public machine add_gcn_controller_port(
+    scene: @mutable |ms|::MeshScene,
+    coord_v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    yaw_deg: f64,
+    pid: u32,
+    port_num: u32
+) {
+    add_gcn_controller_port_framed(scene, coord_v, ix, |p3|::frame_xy_up(cx, cy, cz, yaw_deg, 1.0), pid, port_num);
+}
+
+// ============================================================================
+// 3. Counterbored Recessed Security Fastener Well (`add_recessed_fastener_well_framed`)
+// ============================================================================
+// Real counterbored 36-side cylindrical screw well with chamfered entrance rim,
+// dark shaded interior wall, flat counterbore seat, and machined metallic screw:
+//   - `FASTENER_PHILLIPS`   : domed pan head + crisp recessed cross slot
+//   - `FASTENER_GAMEBIT_45` : authentic N64/SNES/GCN 4.5 mm 6-flute splined head
+//   - `FASTENER_TRIWING_Y0` : authentic GBA/GBC/SP Y0 3-flute (120-deg) head
+public machine add_recessed_fastener_well_framed(
+    scene: @mutable |ms|::MeshScene,
+    coord_v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    frame: |p3|::PartFrame,
+    pid: u32,
+    well_r_mm: f64,
+    well_depth_mm: f64,
+    drive_kind: u32
+) {
+    let wr: f64 = |p3|::clamp_pos(well_r_mm, 1.4);
+    let wd: f64 = |p3|::clamp_pos(well_depth_mm, 1.2);
+    let cham: f64 = |m3|::min_f64(0.40, |m3|::min_f64(wr * 0.16, wd * 0.25));
+    let st_wall: |p3|::PartStyle = |p3|::style(pid, |p3|::COL_HOUSING_DARK, |prim|::MAT_ABS_PLASTIC);
+    let st_seat: |p3|::PartStyle = |p3|::style(pid, |p3|::COL_CAVITY_DARK, |prim|::MAT_MATTE);
+    let st_met: |p3|::PartStyle = match drive_kind == FASTENER_GAMEBIT_45 {
+        true -> |p3|::style(pid, COL_SCREW_BRASS, |prim|::MAT_METAL),
+        false -> |p3|::style(pid, COL_SCREW_STEEL, |prim|::MAT_METAL)
+    };
+
+    // 1. 36-side chamfered entrance bezel + dark counterbored cylindrical well wall
+    let rim0: u32 = scene.vcount;
+    push_circ_z(scene, coord_v, frame, 0.0, 0.0, 0.0, wr + cham, -0.707, 0.707, 0.0, 36u32, st_wall, 0u32);
+    let rim1: u32 = scene.vcount;
+    push_circ_z(scene, coord_v, frame, 0.0, 0.0, 0.0 - cham, wr, -0.707, 0.707, 0.2, 36u32, st_wall, 0u32);
+    link_rings(scene, ix, RingPair { base0: rim0, base1: rim1, n: 36u32, flip: false }, 0u32);
+
+    let w_top: u32 = scene.vcount;
+    push_circ_z(scene, coord_v, frame, 0.0, 0.0, 0.0 - cham, wr, -1.0, 0.0, 0.0, 36u32, st_wall, 0u32);
+    let w_bot: u32 = scene.vcount;
+    push_circ_z(scene, coord_v, frame, 0.0, 0.0, 0.0 - wd, wr, -1.0, 0.0, 1.0, 36u32, st_wall, 0u32);
+    link_rings(scene, ix, RingPair { base0: w_top, base1: w_bot, n: 36u32, flip: false }, 0u32);
+
+    // 2. Flat counterbore seat floor at z = -wd
+    |p3|::disc_z(scene, coord_v, ix, frame, 0.0, 0.0, 0.0 - wd, wr + 0.02, 36u32, st_seat);
+
+    // 3. Machined metallic fastener head resting on counterbore seat
+    let hr: f64 = |m3|::min_f64(wr * 0.84, 2.45);
+    let hh: f64 = |m3|::min_f64(wd * 0.62, hr * 0.72);
+    let z0: f64 = 0.0 - wd;
+    match drive_kind {
+        FASTENER_GAMEBIT_45 -> emit_gamebit_head(scene, coord_v, ix, frame, z0, hr, hh, st_met, st_seat),
+        FASTENER_TRIWING_Y0 -> emit_triwing_head(scene, coord_v, ix, frame, z0, hr, hh, st_met, st_seat),
+        _ -> emit_phillips_head(scene, coord_v, ix, frame, z0, hr, hh, st_met, st_seat)
+    };
+
+    machine emit_phillips_head(
+        scene: @mutable |ms|::MeshScene,
+        coord_v: @mutable [|mp|::MeshVertex],
+        ix: @mutable [u32],
+        frame: |p3|::PartFrame,
+        z0: f64,
+        hr: f64,
+        hh: f64,
+        st_m: |p3|::PartStyle,
+        st_c: |p3|::PartStyle
+    ) {
+        |p3|::cylz_s(scene, coord_v, ix, frame, 0.0, 0.0, z0, z0 + hh * 0.55, hr, hr, 36u32, true, false, st_m);
+        |p3|::cylz_s(scene, coord_v, ix, frame, 0.0, 0.0, z0 + hh * 0.55, z0 + hh * 0.85, hr, hr * 0.86, 36u32, false, false, st_m);
+        |p3|::cylz_s(scene, coord_v, ix, frame, 0.0, 0.0, z0 + hh * 0.85, z0 + hh, hr * 0.86, hr * 0.62, 36u32, false, true, st_m);
+        // Crisp recessed cross slot
+        let sw: f64 = |m3|::max_f64(0.32, hr * 0.24);
+        let sl: f64 = hr * 1.18;
+        |p3|::box_s(scene, coord_v, ix, frame, 0.0, 0.0, z0 + hh + 0.03, sl, sw, 0.14, st_c);
+        |p3|::box_s(scene, coord_v, ix, frame, 0.0, 0.0, z0 + hh + 0.03, sw, sl, 0.14, st_c);
+    }
+
+    // Authentic 4.5 mm 6-flute notched external-splined Gamebit security screw head!
+    machine emit_gamebit_head(
+        scene: @mutable |ms|::MeshScene,
+        coord_v: @mutable [|mp|::MeshVertex],
+        ix: @mutable [u32],
+        frame: |p3|::PartFrame,
+        z0: f64,
+        hr: f64,
+        hh: f64,
+        st_m: |p3|::PartStyle,
+        st_c: |p3|::PartStyle
+    ) {
+        // Integrated washer flange + 36-side 6-flute notched splined perimeter + domed top crown
+        |p3|::cylz_s(scene, coord_v, ix, frame, 0.0, 0.0, z0, z0 + hh * 0.22, hr * 1.04, hr * 1.02, 36u32, true, true, st_m);
+        let zb: f64 = z0 + hh * 0.20;
+        let zt: f64 = z0 + hh * 0.86;
+        let g0: u32 = scene.vcount;
+        push_gamebit_ring(scene, coord_v, frame, zb, hr, 0.0, 0.0, st_m, 0u32);
+        let g1: u32 = scene.vcount;
+        push_gamebit_ring(scene, coord_v, frame, zt, hr * 0.96, 0.0, 1.0, st_m, 0u32);
+        link_rings(scene, ix, RingPair { base0: g0, base1: g1, n: 36u32, flip: false }, 0u32);
+        // Flat notched shoulder ring bridging spline perimeter to domed center crown
+        let gt: u32 = scene.vcount;
+        push_gamebit_ring(scene, coord_v, frame, zt, hr * 0.96, 1.0, 0.5, st_m, 0u32);
+        let crown_r: f64 = hr * 0.66;
+        let gc: u32 = scene.vcount;
+        push_circ_z(scene, coord_v, frame, 0.0, 0.0, zt, crown_r, 0.0, 1.0, 0.5, 36u32, st_m, 0u32);
+        link_rings(scene, ix, RingPair { base0: gt, base1: gc, n: 36u32, flip: false }, 0u32);
+        |p3|::cylz_s(scene, coord_v, ix, frame, 0.0, 0.0, zt, z0 + hh, crown_r, crown_r * 0.52, 36u32, false, true, st_m);
+        // Subtle dark shading inside the 6 machined radial drive flutes
+        gamebit_flutes(scene, coord_v, ix, frame, zb, zt, hr, st_c, 0u32);
+    }
+
+    machine push_gamebit_ring(
+        scene: @mutable |ms|::MeshScene,
+        coord_v: @mutable [|mp|::MeshVertex],
+        frame: |p3|::PartFrame,
+        z: f64,
+        hr: f64,
+        nz_flat: f64,
+        vc: f64,
+        st: |p3|::PartStyle,
+        step_idx: u32
+    )
+        requires step_idx <= 36u32
+        terminates by 36u32 - step_idx
+    {
+        match step_idx < 36u32 {
+            true -> {
+                let coord_u: f64 = f64_u32(step_idx) / 36.0;
+                let ang: f64 = coord_u * |p3|::TWO_PI_F64;
+                let ca: f64 = |math|::cos(ang);
+                let sa: f64 = |math|::sin(ang);
+                // 6 splines around 36 verts -> 6 verts per lobe: 0,1 = outer land, 2,3,4 = carved flute, 5 = outer land
+                let phase: u32 = step_idx % 6u32;
+                let rad: f64 = match {
+                    phase == 2u32 || phase == 4u32 -> hr * 0.80,
+                    phase == 3u32 -> hr * 0.72,
+                    _ -> hr
+                };
+                let nrs: f64 = match nz_flat > 0.5 {
+                    true -> 0.0,
+                    false -> 1.0
+                };
+                _ = |p3|::push_local_v(scene, coord_v, frame, rad * ca, rad * sa, z, ca * nrs, sa * nrs, nz_flat, coord_u, vc, st.color, st.meta);
+            },
+            false -> {}
+        };
+        transition step_idx == 36u32 {
+            true -> {},
+            false -> push_gamebit_ring(scene, coord_v, frame, z, hr, nz_flat, vc, st, step_idx + 1u32)
+        }
+    }
+
+    machine gamebit_flutes(
+        scene: @mutable |ms|::MeshScene,
+        coord_v: @mutable [|mp|::MeshVertex],
+        ix: @mutable [u32],
+        frame: |p3|::PartFrame,
+        zb: f64,
+        zt: f64,
+        hr: f64,
+        st_c: |p3|::PartStyle,
+        seg_idx: u32
+    )
+        requires seg_idx <= 6u32
+        terminates by 6u32 - seg_idx
+    {
+        match seg_idx < 6u32 {
+            true -> {
+                let ang: f64 = (f64_u32(seg_idx *| 6u32 +| 3u32) / 36.0) * |p3|::TWO_PI_F64;
+                let fx: f64 = hr * 0.83 * |math|::cos(ang);
+                let fy: f64 = hr * 0.83 * |math|::sin(ang);
+                |p3|::cylz_s(scene, coord_v, ix, frame, fx, fy, zb + 0.05, zt - 0.02, hr * 0.14, hr * 0.14, 12u32, false, true, st_c);
+            },
+            false -> {}
+        };
+        transition seg_idx == 6u32 {
+            true -> {},
+            false -> gamebit_flutes(scene, coord_v, ix, frame, zb, zt, hr, st_c, seg_idx + 1u32)
+        }
+    }
+
+    // Authentic GBA / GBA SP / GBC Y0 Tri-Wing 3-flute (120-deg spaced) screw head!
+    machine emit_triwing_head(
+        scene: @mutable |ms|::MeshScene,
+        coord_v: @mutable [|mp|::MeshVertex],
+        ix: @mutable [u32],
+        frame: |p3|::PartFrame,
+        z0: f64,
+        hr: f64,
+        hh: f64,
+        st_m: |p3|::PartStyle,
+        st_c: |p3|::PartStyle
+    ) {
+        |p3|::cylz_s(scene, coord_v, ix, frame, 0.0, 0.0, z0, z0 + hh * 0.58, hr, hr, 36u32, true, false, st_m);
+        |p3|::cylz_s(scene, coord_v, ix, frame, 0.0, 0.0, z0 + hh * 0.58, z0 + hh, hr, hr * 0.78, 36u32, false, true, st_m);
+        // Central triangular pocket hub + 3 radial 120-deg drive wings
+        |p3|::cylz_s(scene, coord_v, ix, frame, 0.0, 0.0, z0 + hh - 0.04, z0 + hh + 0.05, hr * 0.22, hr * 0.22, 18u32, false, true, st_c);
+        triwing_arms(scene, coord_v, ix, frame, z0 + hh, hr, st_c, 0u32);
+    }
+
+    machine triwing_arms(
+        scene: @mutable |ms|::MeshScene,
+        coord_v: @mutable [|mp|::MeshVertex],
+        ix: @mutable [u32],
+        frame: |p3|::PartFrame,
+        zt: f64,
+        hr: f64,
+        st_c: |p3|::PartStyle,
+        seg_idx: u32
+    )
+        requires seg_idx <= 3u32
+        terminates by 3u32 - seg_idx
+    {
+        match seg_idx < 3u32 {
+            true -> {
+                let arm_f: |p3|::PartFrame = |p3|::frame_rotate_yaw(frame, f64_u32(seg_idx) * 120.0);
+                let arm_l: f64 = hr * 0.68;
+                let arm_w: f64 = |m3|::max_f64(0.28, hr * 0.21);
+                |p3|::box_s(scene, coord_v, ix, arm_f, arm_l * 0.5, 0.0, zt + 0.02, arm_l, arm_w, 0.12, st_c);
+            },
+            false -> {}
+        };
+        transition seg_idx == 3u32 {
+            true -> {},
+            false -> triwing_arms(scene, coord_v, ix, frame, zt, hr, st_c, seg_idx + 1u32)
+        }
+    }
+}
+
+public machine add_recessed_fastener_well(
+    scene: @mutable |ms|::MeshScene,
+    coord_v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    yaw_deg: f64,
+    pid: u32,
+    well_r_mm: f64,
+    well_depth_mm: f64,
+    drive_kind: u32
+) {
+    add_recessed_fastener_well_framed(scene, coord_v, ix, |p3|::frame_xy_up(cx, cy, cz, yaw_deg, 1.0), pid, well_r_mm, well_depth_mm, drive_kind);
+}
+
+// ============================================================================
+// 4. N64 Octagonal Analog Stick Gate & Concentric Thumbstick (`add_octagonal_analog_gate_framed`)
+// ============================================================================
+// Exact match to `NUS-005` / `Nintendo-64-Controller-Gray-Flat.jpg`:
+//   - Dark-gray circular collar (dia 25.5 mm, r = 12.75 mm)
+//   - Deep sunken sharp 8-sided octagonal restrictor wall (14.8 mm flat-to-flat)
+//   - Smooth tilted/vertical stem + concave concentric-ringed light-gray
+//     thumbstick cap (dia 15.5 mm) with dark center gate dimple!
+public machine add_octagonal_analog_gate_framed(
+    scene: @mutable |ms|::MeshScene,
+    coord_v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    frame: |p3|::PartFrame,
+    pid: u32,
+    tilt_x_deg: f64,
+    tilt_y_deg: f64
+) {
+    let st_gate: |p3|::PartStyle = |p3|::style(pid, COL_N64_GATE_DARK, |prim|::MAT_ABS_PLASTIC);
+    let st_wall: |p3|::PartStyle = |p3|::style(pid, |p3|::COL_HOUSING_DARK, |prim|::MAT_ABS_PLASTIC);
+    let st_cav: |p3|::PartStyle = |p3|::style(pid, |p3|::COL_CAVITY_DARK, |prim|::MAT_MATTE);
+    let st_stk: |p3|::PartStyle = |p3|::style(pid, COL_N64_STICK_LIGHT, |prim|::MAT_ABS_PLASTIC);
+    let st_rng: |p3|::PartStyle = |p3|::style(pid, COL_N64_STICK_RING, |prim|::MAT_ABS_PLASTIC);
+
+    let r_out: f64 = 12.75; // dia 25.5 mm
+    let oct_apothem: f64 = 7.40; // 14.8 mm flat-to-flat
+    let r_oct: f64 = oct_apothem / |math|::cos(OCT_START); // ~8.0097 mm circumradius
+    let z_well: f64 = -5.4;
+
+    // 1. Dark-gray 48-side outer circular collar rim (z = -0.3..+0.65 mm, chamfered lip)
+    |p3|::cylz_s(scene, coord_v, ix, frame, 0.0, 0.0, -0.3, 0.40, r_out, r_out, 48u32, false, false, st_gate);
+    let c_lip0: u32 = scene.vcount;
+    push_circ_z(scene, coord_v, frame, 0.0, 0.0, 0.40, r_out, 0.707, 0.707, 0.0, 48u32, st_gate, 0u32);
+    let c_lip1: u32 = scene.vcount;
+    push_circ_z(scene, coord_v, frame, 0.0, 0.0, 0.65, r_out - 0.35, 0.0, 1.0, 0.5, 48u32, st_gate, 0u32);
+    link_rings(scene, ix, RingPair { base0: c_lip0, base1: c_lip1, n: 48u32, flip: false }, 0u32);
+
+    // 2. Smooth conical collar deck seamlessly bridging 48-side circle -> 8-sided octagon (6 segs/side, zero T-junctions!)
+    let deck_o: u32 = scene.vcount;
+    push_circ_z(scene, coord_v, frame, 0.0, 0.0, 0.65, r_out - 0.35, -0.18, 0.984, 0.0, 48u32, st_gate, 0u32);
+    let deck_i: u32 = scene.vcount;
+    push_oct48_ring(scene, coord_v, frame, 0.15, r_oct, -0.18, 0.984, 1.0, st_gate, 0u32);
+    link_rings(scene, ix, RingPair { base0: deck_o, base1: deck_i, n: 48u32, flip: false }, 0u32);
+
+    // 3. Crisp flat-shaded 8-sided octagonal inner restrictor walls descending to z_well
+    emit_oct_walls(scene, coord_v, ix, frame, r_oct, 0.15, z_well, st_wall, 0u32);
+
+    // 4. Dark recessed pivot well floor + dark hemispherical pivot dome inside gate
+    |p3|::disc_z(scene, coord_v, ix, frame, 0.0, 0.0, z_well, r_oct + 0.1, 32u32, st_cav);
+    |p3|::cylz_s(scene, coord_v, ix, frame, 0.0, 0.0, z_well, z_well + 2.2, 5.2, 3.6, 32u32, false, true, st_cav);
+
+    // 5. Tilted stick sub-frame pivoted at (0, 0, -4.0 mm)
+    let tx: f64 = |math|::clamp_f64(tilt_x_deg, -24.0, 24.0) * |p3|::DEG_TO_RAD;
+    let ty: f64 = |math|::clamp_f64(tilt_y_deg, -24.0, 24.0) * |p3|::DEG_TO_RAD;
+    let sf: |p3|::PartFrame = make_tilted_frame(frame, 0.0, 0.0, -4.0, tx, ty);
+
+    // 6. Smooth light-gray cylindrical stem (dia 5.4 mm, r = 2.7 mm)
+    |p3|::cylz_s(scene, coord_v, ix, sf, 0.0, 0.0, 0.5, 13.6, 2.75, 2.65, 32u32, false, false, st_stk);
+
+    // 7. Concave concentric-ringed light-gray thumbstick cap (dia 15.5 mm, r = 7.75 mm)
+    let r_cap: f64 = 7.75;
+    let z_cap0: f64 = 12.6;
+    let z_cap_rim: f64 = 15.2;
+    let z_cap_ctr: f64 = 14.35;
+    // Tapered stem flare -> cap underside -> rounded outer rim -> concave dish top
+    |p3|::cylz_s(scene, coord_v, ix, sf, 0.0, 0.0, z_cap0, z_cap0 + 1.4, 2.65, r_cap * 0.94, 48u32, false, false, st_stk);
+    |p3|::cylz_s(scene, coord_v, ix, sf, 0.0, 0.0, z_cap0 + 1.4, z_cap_rim - 0.45, r_cap * 0.94, r_cap, 48u32, false, false, st_stk);
+    // Smooth rounded upper rim + concave thumb dish (6 radial rings -> flat center)
+    let cap_r0: u32 = scene.vcount;
+    push_circ_z(scene, coord_v, sf, 0.0, 0.0, z_cap_rim - 0.45, r_cap, 0.85, 0.52, 0.0, 48u32, st_stk, 0u32);
+    let cap_r1: u32 = scene.vcount;
+    push_circ_z(scene, coord_v, sf, 0.0, 0.0, z_cap_rim, r_cap - 0.45, 0.15, 0.99, 0.2, 48u32, st_stk, 0u32);
+    let cap_r2: u32 = scene.vcount;
+    push_circ_z(scene, coord_v, sf, 0.0, 0.0, z_cap_rim - 0.24, r_cap * 0.74, -0.18, 0.98, 0.45, 48u32, st_stk, 0u32);
+    let cap_r3: u32 = scene.vcount;
+    push_circ_z(scene, coord_v, sf, 0.0, 0.0, z_cap_rim - 0.56, r_cap * 0.48, -0.16, 0.987, 0.70, 48u32, st_stk, 0u32);
+    let cap_r4: u32 = scene.vcount;
+    push_circ_z(scene, coord_v, sf, 0.0, 0.0, z_cap_ctr + 0.06, r_cap * 0.22, -0.08, 0.996, 0.90, 48u32, st_stk, 0u32);
+    link_rings(scene, ix, RingPair { base0: cap_r0, base1: cap_r1, n: 48u32, flip: false }, 0u32);
+    link_rings(scene, ix, RingPair { base0: cap_r1, base1: cap_r2, n: 48u32, flip: false }, 0u32);
+    link_rings(scene, ix, RingPair { base0: cap_r2, base1: cap_r3, n: 48u32, flip: false }, 0u32);
+    link_rings(scene, ix, RingPair { base0: cap_r3, base1: cap_r4, n: 48u32, flip: false }, 0u32);
+    let cap_ctr: u32 = |p3|::push_local_v(scene, coord_v, sf, 0.0, 0.0, z_cap_ctr, 0.0, 0.0, 1.0, 0.5, 0.5, st_stk.color, st_stk.meta);
+    link_fan(scene, ix, cap_ctr, cap_r4, 48u32, true, 0u32);
+
+    // 3 crisp raised concentric grip rings molded into the concave thumb dish
+    tube_z(scene, coord_v, ix, sf, 0.0, 0.0, z_cap_rim - 0.34, z_cap_rim - 0.08, 5.85, 5.35, 48u32, st_rng);
+    tube_z(scene, coord_v, ix, sf, 0.0, 0.0, z_cap_rim - 0.62, z_cap_rim - 0.34, 4.15, 3.65, 48u32, st_rng);
+    tube_z(scene, coord_v, ix, sf, 0.0, 0.0, z_cap_ctr - 0.02, z_cap_ctr + 0.24, 2.45, 1.95, 40u32, st_rng);
+
+    // Iconic tiny dark central injection-gate dimple at the exact center of the cap
+    |p3|::disc_z(scene, coord_v, ix, sf, 0.0, 0.0, z_cap_ctr + 0.04, 0.68, 24u32, st_cav);
+
+    // Push 48 vertices lying cleanly on the exact 8-sided octagon (6 subdivisions per flat edge).
+    machine push_oct48_ring(
+        scene: @mutable |ms|::MeshScene,
+        coord_v: @mutable [|mp|::MeshVertex],
+        frame: |p3|::PartFrame,
+        z: f64,
+        roct: f64,
+        nrs: f64,
+        nz: f64,
+        vc: f64,
+        st: |p3|::PartStyle,
+        step_idx: u32
+    )
+        requires step_idx <= 48u32
+        terminates by 48u32 - step_idx
+    {
+        match step_idx < 48u32 {
+            true -> {
+                let seg_idx: u32 = step_idx +| 3u32;
+                let side: u32 = (seg_idx / 6u32) % 8u32;
+                let sub: u32 = seg_idx % 6u32;
+                let a0: f64 = (0.0 - OCT_START) + f64_u32(side) * OCT_STEP;
+                let a1: f64 = a0 + OCT_STEP;
+                let thick_val: f64 = f64_u32(sub) / 6.0;
+                let px: f64 = roct * (|math|::cos(a0) * (1.0 - thick_val) + |math|::cos(a1) * thick_val);
+                let py: f64 = roct * (|math|::sin(a0) * (1.0 - thick_val) + |math|::sin(a1) * thick_val);
+                let am: f64 = a0 + OCT_STEP * 0.5;
+                _ = |p3|::push_local_v(scene, coord_v, frame, px, py, z, |math|::cos(am) * nrs, |math|::sin(am) * nrs, nz, f64_u32(step_idx) / 48.0, vc, st.color, st.meta);
+            },
+            false -> {}
+        };
+        transition step_idx == 48u32 {
+            true -> {},
+            false -> push_oct48_ring(scene, coord_v, frame, z, roct, nrs, nz, vc, st, step_idx + 1u32)
+        }
+    }
+
+    // Crisp flat-shaded 8-sided octagonal inner restrictor wall (normals pointing inward).
+    machine emit_oct_walls(
+        scene: @mutable |ms|::MeshScene,
+        coord_v: @mutable [|mp|::MeshVertex],
+        ix: @mutable [u32],
+        frame: |p3|::PartFrame,
+        roct: f64,
+        z_top: f64,
+        z_bot: f64,
+        st: |p3|::PartStyle,
+        seg_idx: u32
+    )
+        requires seg_idx <= 8u32
+        terminates by 8u32 - seg_idx
+    {
+        match seg_idx < 8u32 {
+            true -> {
+                let a0: f64 = OCT_START + f64_u32(seg_idx) * OCT_STEP;
+                let a1: f64 = a0 + OCT_STEP;
+                let x0: f64 = roct * |math|::cos(a0);
+                let y0: f64 = roct * |math|::sin(a0);
+                let x1: f64 = roct * |math|::cos(a1);
+                let y1: f64 = roct * |math|::sin(a1);
+                let p0: |m3|::Vec3 = |m3|::vec3(x0, y0, z_top);
+                let p1: |m3|::Vec3 = |m3|::vec3(x1, y1, z_top);
+                let p2: |m3|::Vec3 = |m3|::vec3(x1, y1, z_bot);
+                let p3v: |m3|::Vec3 = |m3|::vec3(x0, y0, z_bot);
+                |p3|::emit_quad_pts(scene, coord_v, ix, frame, p0, p1, p2, p3v, st.color, st.meta);
+            },
+            false -> {}
+        };
+        transition seg_idx == 8u32 {
+            true -> {},
+            false -> emit_oct_walls(scene, coord_v, ix, frame, roct, z_top, z_bot, st, seg_idx + 1u32)
+        }
+    }
+
+    // Orthonormal right-handed tilted PartFrame around local pivot (px, py, pz).
+    machine make_tilted_frame(
+        frame: |p3|::PartFrame,
+        px: f64,
+        py: f64,
+        pz: f64,
+        tx_rad: f64,
+        ty_rad: f64
+    ) -> |p3|::PartFrame {
+        let cx: f64 = |math|::cos(tx_rad);
+        let sx: f64 = |math|::sin(tx_rad);
+        let cy: f64 = |math|::cos(ty_rad);
+        let sy: f64 = |math|::sin(ty_rad);
+        // Local tilted basis: rotate by Ry(tx) then Rx(-ty) so +tx tilts stem toward +X, +ty toward +Y
+        let lu: |m3|::Vec3 = |m3|::vec3(cx, 0.0, 0.0 - sx);
+        let lv: |m3|::Vec3 = |m3|::vec3(sx * sy, cy, cx * sy);
+        let lw: |m3|::Vec3 = |m3|::vec3(sx * cy, 0.0 - sy, cx * cy);
+        |p3|::PartFrame {
+            o: |p3|::frame_point(frame, px, py, pz),
+            u: |p3|::frame_dir(frame, lu.x, lu.y, lu.z),
+            v: |p3|::frame_dir(frame, lv.x, lv.y, lv.z),
+            w: |p3|::frame_dir(frame, lw.x, lw.y, lw.z),
+            inv_scale: frame.inv_scale
+        }
+    }
+}
+
+public machine add_octagonal_analog_gate(
+    scene: @mutable |ms|::MeshScene,
+    coord_v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    yaw_deg: f64,
+    pid: u32,
+    tilt_x_deg: f64,
+    tilt_y_deg: f64
+) {
+    add_octagonal_analog_gate_framed(scene, coord_v, ix, |p3|::frame_xy_up(cx, cy, cz, yaw_deg, 1.0), pid, tilt_x_deg, tilt_y_deg);
+}

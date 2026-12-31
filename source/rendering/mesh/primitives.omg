@@ -1,0 +1,1522 @@
+// Analytic ray-primitive intersections with exact normals, UVs, cutaway
+// plane slicing, and per-primitive explode offsets.
+use {omega}/language/core/math/math.omg;
+use core/math3d.omg as m3;
+
+public const PRIM_NONE: u32 = 0u32;
+public const PRIM_BOX: u32 = 1u32;
+public const PRIM_HOLLOW_BOX: u32 = 2u32;
+public const PRIM_TUBE: u32 = 3u32;
+public const PRIM_CONE_TUBE: u32 = 4u32;
+public const PRIM_SCREEN: u32 = 5u32;
+public const PRIM_ROUNDED_BOX: u32 = 6u32;
+public const PRIM_CAPSULE: u32 = 7u32;
+
+public const AXIS_X: u32 = 0u32;
+public const AXIS_Y: u32 = 1u32;
+public const AXIS_Z: u32 = 2u32;
+
+public const FACE_POS_Z: u32 = 0u32;
+public const FACE_NEG_Z: u32 = 1u32;
+public const FACE_POS_Y: u32 = 2u32;
+public const FACE_NEG_Y: u32 = 3u32;
+public const FACE_POS_X: u32 = 4u32;
+public const FACE_NEG_X: u32 = 5u32;
+
+public const MAT_MATTE: u32 = 1u32;
+public const MAT_WOOD_SATIN: u32 = 1u32;
+public const MAT_METAL: u32 = 2u32;
+public const MAT_PCB_MASK: u32 = 4u32;
+public const MAT_COPPER: u32 = 8u32;
+public const MAT_GLASS: u32 = 16u32;
+public const MAT_EMISSIVE: u32 = 32u32;
+public const MAT_SCREEN: u32 = 64u32;
+public const MAT_CUTAWAY: u32 = 128u32;
+public const MAT_XRAY: u32 = 256u32;
+public const MAT_ABS_PLASTIC: u32 = 512u32;
+public const MAT_GLACIER_SHELL: u32 = 1024u32;
+public const MAT_RUBBER: u32 = 2048u32;
+public const MAT_GOLD_ENIG: u32 = 4096u32;
+public const MAT_EPOXY_IC: u32 = 8192u32;
+public const MAT_BRUSHED_METAL: u32 = 16384u32;
+public const MAT_PCB_TEXTURED: u32 = 32768u32;
+
+// Calibrated multi-material plastic & painted finishes (non-colliding bit combinations
+// of mutually exclusive base materials, 100% compatible with MAT_CUTAWAY & MAT_XRAY):
+//   - MAT_PLASTIC / MAT_SATIN_ABS : realistic satin injection-molded ABS
+//   - MAT_MATTE_TEXTURED_ABS      : bead-blasted matte ABS (N64 charcoal, Xbox/PS2)
+//   - MAT_SEMI_GLOSS_TRIM         : polished semi-gloss trim/buttons/badges/Wii slab
+//   - MAT_METALLIC_PAINT          : metallic-flake lacquered shell (GBA SP Cobalt)
+//   - MAT_FLAG_DECAL_BIASED       : clip-space depth-bias modifier bit for decals/stickers
+//   - MAT_DECAL                   : standalone depth-biased matte-satin printed decal
+public const MAT_PLASTIC: u32 = 512u32;
+public const MAT_SATIN_ABS: u32 = 512u32;
+public const MAT_MATTE_TEXTURED_ABS: u32 = 2560u32;
+public const MAT_SEMI_GLOSS_TRIM: u32 = 8704u32;
+public const MAT_METALLIC_PAINT: u32 = 514u32;
+public const MAT_FLAG_DECAL_BIASED: u32 = 65536u32;
+public const MAT_DECAL: u32 = 65536u32;
+
+public data Cutaway [copy] {
+    enabled: bool8;
+    axis: u32;
+    plane: f64;
+    keep_less: bool8;
+}
+
+public data Primitive [copy] {
+    kind: u32;
+    part_id: u32;
+    color: u32;
+    material: u32;
+    axis: u32;
+    x0: f64;
+    y0: f64;
+    z0: f64;
+    x1: f64;
+    y1: f64;
+    z1: f64;
+    p0: f64;
+    p1: f64;
+    p2: f64;
+    p3: f64;
+    p4: f64;
+    ex: f64;
+    ey: f64;
+    ez: f64;
+}
+
+data CutSpan [copy] {
+    valid: bool8;
+    t_min: f64;
+    t_max: f64;
+    cut_near: bool8;
+    t_cut: f64;
+    cnx: f64;
+    cny: f64;
+    cnz: f64;
+}
+
+data Interval [copy] {
+    valid: bool8;
+    t0: f64;
+    t1: f64;
+}
+
+machine axis_value(
+    axis: u32,
+    x: f64,
+    y: f64,
+    z: f64
+) -> f64 {
+    transition {
+        axis == AXIS_X -> x,
+        axis == AXIS_Y -> y,
+        _ -> z
+    }
+}
+
+// Compute the world-space cutaway half-space constraint for a ray.
+machine cutaway_span(
+    r: @|m3|::Ray,
+    cut: Cutaway,
+    eligible: bool8
+) -> CutSpan {
+    let res: CutSpan = match !cut.enabled || !eligible {
+        true -> CutSpan {
+                valid: true,
+                t_min: 0.0 - |m3|::FAR_T,
+                t_max: |m3|::FAR_T,
+                cut_near: false,
+                t_cut: 0.0 - |m3|::FAR_T,
+                ..
+            },
+        false -> {
+            let o: f64 = axis_value(cut.axis, r.ox, r.oy, r.oz);
+            let d: f64 = axis_value(cut.axis, r.dx, r.dy, r.dz);
+            let inv: f64 = axis_value(cut.axis, r.ix, r.iy, r.iz);
+            let sign: f64 = match cut.keep_less {
+                true -> 1.0,
+                false -> -1.0
+            };
+            let cnx: f64 = match cut.axis == AXIS_X {
+                true -> sign,
+                false -> 0.0
+            };
+            let cny: f64 = match cut.axis == AXIS_Y {
+                true -> sign,
+                false -> 0.0
+            };
+            let cnz: f64 = match cut.axis == AXIS_Z {
+                true -> sign,
+                false -> 0.0
+            };
+            let eps: f64 = 0.000000001;
+            match |m3|::abs_f64(d) < eps {
+                true -> {
+                    let ok: bool8 = match cut.keep_less {
+                        true -> o <= cut.plane,
+                        false -> o >= cut.plane
+                    };
+                    CutSpan {
+                        valid: ok,
+                        t_min: 0.0 - |m3|::FAR_T,
+                        t_max: |m3|::FAR_T,
+                        cut_near: false,
+                        t_cut: 0.0 - |m3|::FAR_T,
+                        cnx: cnx,
+                        cny: cny,
+                        cnz: cnz
+                    }
+                },
+                false -> {
+                    let tc: f64 = (cut.plane - o) * inv;
+                    let entering: bool8 = match cut.keep_less {
+                        true -> d < 0.0,
+                        false -> d > 0.0
+                    };
+                    match entering {
+                        true -> CutSpan {
+                                valid: true,
+                                t_min: tc,
+                                t_max: |m3|::FAR_T,
+                                cut_near: true,
+                                t_cut: tc,
+                                cnx: cnx,
+                                cny: cny,
+                                cnz: cnz
+                            },
+                        false -> CutSpan {
+                                valid: true,
+                                t_min: 0.0 - |m3|::FAR_T,
+                                t_max: tc,
+                                cut_near: false,
+                                t_cut: tc,
+                                cnx: cnx,
+                                cny: cny,
+                                cnz: cnz
+                            }
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+machine intersect_aabb_raw(
+    r: @|m3|::Ray,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    cs: CutSpan,
+    h: @mutable |m3|::Hit,
+    part_id: u32,
+    color: u32,
+    material: u32,
+    prim_index: u32
+) {
+    match cs.valid && x0 < x1 && y0 < y1 && z0 < z1 {
+        false -> {},
+        true -> {
+            let ax: f64 = (x0 - ox) * r.ix;
+            let bx: f64 = (x1 - ox) * r.ix;
+            let ay: f64 = (y0 - oy) * r.iy;
+            let by: f64 = (y1 - oy) * r.iy;
+            let az: f64 = (z0 - oz) * r.iz;
+            let bz: f64 = (z1 - oz) * r.iz;
+            let nx0: f64 = |m3|::min_f64(ax, bx);
+            let fx0: f64 = |m3|::max_f64(ax, bx);
+            let ny0: f64 = |m3|::min_f64(ay, by);
+            let fy0: f64 = |m3|::max_f64(ay, by);
+            let nz0: f64 = |m3|::min_f64(az, bz);
+            let fz0: f64 = |m3|::max_f64(az, bz);
+            let box_near: f64 = |m3|::max_f64(|m3|::max_f64(nx0, ny0), nz0);
+            let box_far: f64 = |m3|::min_f64(|m3|::min_f64(fx0, fy0), fz0);
+            let near: f64 = |m3|::max_f64(box_near, cs.t_min);
+            let far: f64 = |m3|::min_f64(box_far, cs.t_max);
+            match near < far && near > |m3|::EPS_T && near < h.t {
+                true -> {
+                    let hit_cut: bool8 = cs.cut_near && near == cs.t_cut && cs.t_cut > box_near;
+                    let hx: f64 = ox + r.dx * near;
+                    let hy: f64 = oy + r.dy * near;
+                    let hz: f64 = oz + r.dz * near;
+                    h.t = near;
+                    match hit_cut {
+                        true -> {
+                            h.nx = cs.cnx;
+                            h.ny = cs.cny;
+                            h.nz = cs.cnz;
+                            h.u = 0.0;
+                            h.v = 0.0;
+                        },
+                        false -> {
+                            let hit_x: bool8 = near == ax || near == bx;
+                            let hit_y: bool8 = !hit_x && (near == ay || near == by);
+                            h.nx = match {
+                                near == ax -> -1.0,
+                                near == bx -> 1.0,
+                                _ -> 0.0
+                            };
+                            h.ny = match {
+                                !hit_x && near == ay -> -1.0,
+                                !hit_x && near == by -> 1.0,
+                                _ -> 0.0
+                            };
+                            h.nz = match {
+                                !hit_x && !hit_y && near == az -> -1.0,
+                                !hit_x && !hit_y && near == bz -> 1.0,
+                                _ -> 0.0
+                            };
+                            h.u = match {
+                                hit_x -> |m3|::clamp01((hz - z0) / (z1 - z0)),
+                                _ -> |m3|::clamp01((hx - x0) / (x1 - x0))
+                            };
+                            h.v = match {
+                                hit_y -> |m3|::clamp01((hz - z0) / (z1 - z0)),
+                                _ -> |m3|::clamp01((y1 - hy) / (y1 - y0))
+                            };
+                        }
+                    };
+                    h.part_id = part_id;
+                    h.color = color;
+                    h.material = material;
+                    h.prim_index = prim_index;
+                },
+                false -> {}
+            };
+        }
+    };
+}
+
+machine aabb_overlaps(
+    r: @|m3|::Ray,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    cs: CutSpan,
+    max_t: f64
+) -> bool8 {
+    let res: bool8 = match !cs.valid {
+        true -> false,
+        false -> {
+            let ax: f64 = (x0 - ox) * r.ix;
+            let bx: f64 = (x1 - ox) * r.ix;
+            let ay: f64 = (y0 - oy) * r.iy;
+            let by: f64 = (y1 - oy) * r.iy;
+            let az: f64 = (z0 - oz) * r.iz;
+            let bz: f64 = (z1 - oz) * r.iz;
+            let near: f64 = |m3|::max_f64(|m3|::max_f64(|m3|::min_f64(ax, bx), |m3|::min_f64(ay, by)), |m3|::max_f64(|m3|::min_f64(az, bz), cs.t_min));
+            let far: f64 = |m3|::min_f64(|m3|::min_f64(|m3|::max_f64(ax, bx), |m3|::max_f64(ay, by)), |m3|::min_f64(|m3|::max_f64(az, bz), cs.t_max));
+            near < far && far > |m3|::EPS_T && near < max_t
+        }
+    };
+    res
+}
+
+// Test one wall slab with an optional rectangular opening [cu0, cu1] x [cv0, cv1]
+// in that face's tangent coordinates.
+machine intersect_wall_with_cutout_z(
+    r: @|m3|::Ray,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    has_cut: bool8,
+    cu0: f64,
+    cv0: f64,
+    cu1: f64,
+    cv1: f64,
+    cs: CutSpan,
+    h: @mutable |m3|::Hit,
+    p: @Primitive,
+    prim_index: u32
+) {
+    match has_cut {
+        false -> intersect_aabb_raw(r, ox, oy, oz, x0, y0, z0, x1, y1, z1, cs, h, p.part_id, p.color, p.material, prim_index),
+        true -> {
+            let ux0: f64 = |m3|::max_f64(x0, |m3|::min_f64(x1, cu0));
+            let ux1: f64 = |m3|::max_f64(ux0, |m3|::min_f64(x1, cu1));
+            let vy0: f64 = |m3|::max_f64(y0, |m3|::min_f64(y1, cv0));
+            let vy1: f64 = |m3|::max_f64(vy0, |m3|::min_f64(y1, cv1));
+            intersect_aabb_raw(r, ox, oy, oz, x0, y0, z0, ux0, y1, z1, cs, h, p.part_id, p.color, p.material, prim_index);
+            intersect_aabb_raw(r, ox, oy, oz, ux1, y0, z0, x1, y1, z1, cs, h, p.part_id, p.color, p.material, prim_index);
+            intersect_aabb_raw(r, ox, oy, oz, ux0, y0, z0, ux1, vy0, z1, cs, h, p.part_id, p.color, p.material, prim_index);
+            intersect_aabb_raw(r, ox, oy, oz, ux0, vy1, z0, ux1, y1, z1, cs, h, p.part_id, p.color, p.material, prim_index);
+        }
+    };
+}
+
+machine intersect_wall_with_cutout_y(
+    r: @|m3|::Ray,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    has_cut: bool8,
+    cu0: f64,
+    cv0: f64,
+    cu1: f64,
+    cv1: f64,
+    cs: CutSpan,
+    h: @mutable |m3|::Hit,
+    p: @Primitive,
+    prim_index: u32
+) {
+    match has_cut {
+        false -> intersect_aabb_raw(r, ox, oy, oz, x0, y0, z0, x1, y1, z1, cs, h, p.part_id, p.color, p.material, prim_index),
+        true -> {
+            let ux0: f64 = |m3|::max_f64(x0, |m3|::min_f64(x1, cu0));
+            let ux1: f64 = |m3|::max_f64(ux0, |m3|::min_f64(x1, cu1));
+            let vz0: f64 = |m3|::max_f64(z0, |m3|::min_f64(z1, cv0));
+            let vz1: f64 = |m3|::max_f64(vz0, |m3|::min_f64(z1, cv1));
+            intersect_aabb_raw(r, ox, oy, oz, x0, y0, z0, ux0, y1, z1, cs, h, p.part_id, p.color, p.material, prim_index);
+            intersect_aabb_raw(r, ox, oy, oz, ux1, y0, z0, x1, y1, z1, cs, h, p.part_id, p.color, p.material, prim_index);
+            intersect_aabb_raw(r, ox, oy, oz, ux0, y0, z0, ux1, y1, vz0, cs, h, p.part_id, p.color, p.material, prim_index);
+            intersect_aabb_raw(r, ox, oy, oz, ux0, y0, vz1, ux1, y1, z1, cs, h, p.part_id, p.color, p.material, prim_index);
+        }
+    };
+}
+
+machine intersect_wall_with_cutout_x(
+    r: @|m3|::Ray,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    has_cut: bool8,
+    cu0: f64,
+    cv0: f64,
+    cu1: f64,
+    cv1: f64,
+    cs: CutSpan,
+    h: @mutable |m3|::Hit,
+    p: @Primitive,
+    prim_index: u32
+) {
+    match has_cut {
+        false -> intersect_aabb_raw(r, ox, oy, oz, x0, y0, z0, x1, y1, z1, cs, h, p.part_id, p.color, p.material, prim_index),
+        true -> {
+            let uz0: f64 = |m3|::max_f64(z0, |m3|::min_f64(z1, cu0));
+            let uz1: f64 = |m3|::max_f64(uz0, |m3|::min_f64(z1, cu1));
+            let vy0: f64 = |m3|::max_f64(y0, |m3|::min_f64(y1, cv0));
+            let vy1: f64 = |m3|::max_f64(vy0, |m3|::min_f64(y1, cv1));
+            intersect_aabb_raw(r, ox, oy, oz, x0, y0, z0, x1, y1, uz0, cs, h, p.part_id, p.color, p.material, prim_index);
+            intersect_aabb_raw(r, ox, oy, oz, x0, y0, uz1, x1, y1, z1, cs, h, p.part_id, p.color, p.material, prim_index);
+            intersect_aabb_raw(r, ox, oy, oz, x0, y0, uz0, x1, vy0, uz1, cs, h, p.part_id, p.color, p.material, prim_index);
+            intersect_aabb_raw(r, ox, oy, oz, x0, vy1, uz0, x1, y1, uz1, cs, h, p.part_id, p.color, p.material, prim_index);
+        }
+    };
+}
+
+machine intersect_hollow_box(
+    r: @|m3|::Ray,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    p: @Primitive,
+    cs: CutSpan,
+    h: @mutable |m3|::Hit,
+    prim_index: u32
+) {
+    match aabb_overlaps(r, ox, oy, oz, p.x0, p.y0, p.z0, p.x1, p.y1, p.z1, cs, h.t) {
+        false -> {},
+        true -> {
+            let max_w: f64 = |m3|::min_f64(p.x1 - p.x0, |m3|::min_f64(p.y1 - p.y0, p.z1 - p.z0)) * 0.48;
+            let w: f64 = |m3|::min_f64(p.p0, max_w);
+            match w <= 0.0 {
+                true -> intersect_aabb_raw(r, ox, oy, oz, p.x0, p.y0, p.z0, p.x1, p.y1, p.z1, cs, h, p.part_id, p.color, p.material, prim_index),
+                false -> {
+                    let cut: bool8 = p.p1 < p.p3 && p.p2 < p.p4;
+                    let ix0: f64 = p.x0 + w;
+                    let ix1: f64 = p.x1 - w;
+                    let iy0: f64 = p.y0 + w;
+                    let iy1: f64 = p.y1 - w;
+                    let iz0: f64 = p.z0 + w;
+                    let iz1: f64 = p.z1 - w;
+                    // -X and +X walls
+                    intersect_wall_with_cutout_x(
+                        r,
+                        ox,
+                        oy,
+                        oz,
+                        p.x0,
+                        p.y0,
+                        p.z0,
+                        ix0,
+                        p.y1,
+                        p.z1,
+                        cut && p.axis == FACE_NEG_X,
+                        p.p1,
+                        p.p2,
+                        p.p3,
+                        p.p4,
+                        cs,
+                        h,
+                        p,
+                        prim_index
+                    );
+                    intersect_wall_with_cutout_x(
+                        r,
+                        ox,
+                        oy,
+                        oz,
+                        ix1,
+                        p.y0,
+                        p.z0,
+                        p.x1,
+                        p.y1,
+                        p.z1,
+                        cut && p.axis == FACE_POS_X,
+                        p.p1,
+                        p.p2,
+                        p.p3,
+                        p.p4,
+                        cs,
+                        h,
+                        p,
+                        prim_index
+                    );
+                    // -Y and +Y walls
+                    intersect_wall_with_cutout_y(
+                        r,
+                        ox,
+                        oy,
+                        oz,
+                        ix0,
+                        p.y0,
+                        p.z0,
+                        ix1,
+                        iy0,
+                        p.z1,
+                        cut && p.axis == FACE_NEG_Y,
+                        p.p1,
+                        p.p2,
+                        p.p3,
+                        p.p4,
+                        cs,
+                        h,
+                        p,
+                        prim_index
+                    );
+                    intersect_wall_with_cutout_y(
+                        r,
+                        ox,
+                        oy,
+                        oz,
+                        ix0,
+                        iy1,
+                        p.z0,
+                        ix1,
+                        p.y1,
+                        p.z1,
+                        cut && p.axis == FACE_POS_Y,
+                        p.p1,
+                        p.p2,
+                        p.p3,
+                        p.p4,
+                        cs,
+                        h,
+                        p,
+                        prim_index
+                    );
+                    // -Z and +Z walls
+                    intersect_wall_with_cutout_z(
+                        r,
+                        ox,
+                        oy,
+                        oz,
+                        ix0,
+                        iy0,
+                        p.z0,
+                        ix1,
+                        iy1,
+                        iz0,
+                        cut && p.axis == FACE_NEG_Z,
+                        p.p1,
+                        p.p2,
+                        p.p3,
+                        p.p4,
+                        cs,
+                        h,
+                        p,
+                        prim_index
+                    );
+                    intersect_wall_with_cutout_z(
+                        r,
+                        ox,
+                        oy,
+                        oz,
+                        ix0,
+                        iy0,
+                        iz1,
+                        ix1,
+                        iy1,
+                        p.z1,
+                        cut && p.axis == FACE_POS_Z,
+                        p.p1,
+                        p.p2,
+                        p.p3,
+                        p.p4,
+                        cs,
+                        h,
+                        p,
+                        prim_index
+                    );
+                }
+            };
+        }
+    };
+}
+
+// Compute the single convex interval [t0, t1] where the ray lies inside the
+// circular frustum of radius r0 at lo linearly varying to r1 at hi, clipped
+// to the precomputed axial+cutaway slab [s0, s1].
+machine frustum_interval(
+    ro_a: f64,
+    ro_u: f64,
+    ro_v: f64,
+    rd_a: f64,
+    rd_u: f64,
+    rd_v: f64,
+    lo: f64,
+    hi: f64,
+    r0: f64,
+    r1: f64,
+    s0: f64,
+    s1: f64
+) -> Interval {
+    let invalid: Interval = Interval { valid: false, t0: 0.0, t1: 0.0 };
+    let res: Interval = match s0 >= s1 || hi <= lo || (r0 <= 0.0 && r1 <= 0.0) {
+        true -> invalid,
+        false -> {
+            let k: f64 = (r1 - r0) / (hi - lo);
+            let ra0: f64 = r0 + k * (ro_a - lo);
+            let dr: f64 = k * rd_a;
+            let a_coef: f64 = rd_u * rd_u + rd_v * rd_v - dr * dr;
+            let b_coef: f64 = ro_u * rd_u + ro_v * rd_v - ra0 * dr;
+            let c_coef: f64 = ro_u * ro_u + ro_v * ro_v - ra0 * ra0;
+            let eps: f64 = 0.000000000001;
+            match {
+                a_coef > eps -> {
+                    let disc: f64 = b_coef * b_coef - a_coef * c_coef;
+                    match disc <= 0.0 {
+                        true -> invalid,
+                        false -> {
+                            let sq: f64 = |math|::sqrt_f64(disc);
+                            let inv: f64 = 1.0 / a_coef;
+                            let t0: f64 = |m3|::max_f64(s0, (0.0 - b_coef - sq) * inv);
+                            let t1: f64 = |m3|::min_f64(s1, (0.0 - b_coef + sq) * inv);
+                            Interval { valid: t0 < t1, t0: t0, t1: t1 }
+                        }
+                    }
+                },
+                a_coef < 0.0 - eps -> {
+                    let disc: f64 = b_coef * b_coef - a_coef * c_coef;
+                    match disc <= 0.0 {
+                        true -> Interval { valid: true, t0: s0, t1: s1 },
+                        false -> {
+                            let sq: f64 = |math|::sqrt_f64(disc);
+                            let inv: f64 = 1.0 / a_coef;
+                            // Since a_coef < 0, (-b + sq)/a <= (-b - sq)/a.
+                            let r_lo: f64 = (0.0 - b_coef + sq) * inv;
+                            let r_hi: f64 = (0.0 - b_coef - sq) * inv;
+                            let f_s0: f64 = (a_coef * s0 + 2.0 * b_coef) * s0 + c_coef;
+                            let f_s1: f64 = (a_coef * s1 + 2.0 * b_coef) * s1 + c_coef;
+                            match {
+                                f_s0 <= 0.0 && f_s1 <= 0.0 -> Interval { valid: true, t0: s0, t1: s1 },
+                                f_s0 <= 0.0 -> {
+                                    let t1: f64 = |m3|::min_f64(s1, r_lo);
+                                    Interval { valid: s0 < t1, t0: s0, t1: t1 }
+                                },
+                                f_s1 <= 0.0 -> {
+                                    let t0: f64 = |m3|::max_f64(s0, r_hi);
+                                    Interval { valid: t0 < s1, t0: t0, t1: s1 }
+                                },
+                                _ -> invalid
+                            }
+                        }
+                    }
+                },
+                b_coef > eps -> {
+                    let root: f64 = (0.0 - c_coef) / (2.0 * b_coef);
+                    let t1: f64 = |m3|::min_f64(s1, root);
+                    Interval { valid: s0 < t1, t0: s0, t1: t1 }
+                },
+                b_coef < 0.0 - eps -> {
+                    let root: f64 = (0.0 - c_coef) / (2.0 * b_coef);
+                    let t0: f64 = |m3|::max_f64(s0, root);
+                    Interval { valid: t0 < s1, t0: t0, t1: s1 }
+                },
+                _ -> Interval { valid: c_coef <= 0.0, t0: s0, t1: s1 }
+            }
+        }
+    };
+    res
+}
+
+machine map_local_normal(
+    axis: u32,
+    na: f64,
+    nu: f64,
+    nv: f64
+) -> |m3|::Vec3 {
+    transition {
+        axis == AXIS_X -> |m3|::Vec3 { x: na, y: nu, z: nv },
+        axis == AXIS_Y -> |m3|::Vec3 { x: nu, y: na, z: nv },
+        _ -> |m3|::Vec3 { x: nu, y: nv, z: na }
+    }
+}
+
+machine intersect_revolved(
+    r: @|m3|::Ray,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    p: @Primitive,
+    r0: f64,
+    r1: f64,
+    b0: f64,
+    b1: f64,
+    cs: CutSpan,
+    h: @mutable |m3|::Hit,
+    prim_index: u32
+) {
+    let lo: f64 = p.x0;
+    let hi: f64 = p.x1;
+    let cu: f64 = p.y0;
+    let cv: f64 = p.z0;
+    match !cs.valid || hi <= lo || (r0 <= 0.0 && r1 <= 0.0) {
+        true -> {},
+        false -> {
+            let ro_a: f64 = axis_value(p.axis, ox, oy, oz);
+            let rd_a: f64 = axis_value(p.axis, r.dx, r.dy, r.dz);
+            let ri_a: f64 = axis_value(p.axis, r.ix, r.iy, r.iz);
+            let ro_u: f64 = match p.axis == AXIS_X {
+                true -> oy - cu,
+                false -> ox - cu
+            };
+            let ro_v: f64 = match p.axis == AXIS_Z {
+                true -> oy - cv,
+                false -> oz - cv
+            };
+            let rd_u: f64 = match p.axis == AXIS_X {
+                true -> r.dy,
+                false -> r.dx
+            };
+            let rd_v: f64 = match p.axis == AXIS_Z {
+                true -> r.dy,
+                false -> r.dz
+            };
+            let ta: f64 = (lo - ro_a) * ri_a;
+            let tb: f64 = (hi - ro_a) * ri_a;
+            let slab_lo: f64 = |m3|::min_f64(ta, tb);
+            let slab_hi: f64 = |m3|::max_f64(ta, tb);
+            let s0: f64 = |m3|::max_f64(slab_lo, cs.t_min);
+            let s1: f64 = |m3|::min_f64(slab_hi, cs.t_max);
+            match s0 < s1 && s0 < h.t && s1 > |m3|::EPS_T {
+                false -> {},
+                true -> {
+                    let outer: Interval = frustum_interval(ro_a, ro_u, ro_v, rd_a, rd_u, rd_v, lo, hi, r0, r1, s0, s1);
+                    match outer.valid && outer.t0 < h.t && outer.t1 > |m3|::EPS_T {
+                        false -> {},
+                        true -> {
+                            let has_bore: bool8 = b0 > 0.0 || b1 > 0.0;
+                            let bore: Interval = match has_bore {
+                                true -> frustum_interval(ro_a, ro_u, ro_v, rd_a, rd_u, rd_v, lo, hi, b0, b1, outer.t0, outer.t1),
+                                false -> Interval { valid: false, t0: 0.0, t1: 0.0 }
+                            };
+                            let pick_outer: bool8 = outer.t0 > |m3|::EPS_T && (!bore.valid || outer.t0 < bore.t0 - 0.000001 || outer.t0 > bore.t1 + 0.000001);
+                            let pick_bore: bool8 = !pick_outer && bore.valid && bore.t1 > |m3|::EPS_T && bore.t1 < outer.t1 - 0.000001;
+                            let hit_ok: bool8 = pick_outer || pick_bore;
+                            let t_hit: f64 = match pick_outer {
+                                true -> outer.t0,
+                                false -> bore.t1
+                            };
+                            match hit_ok && t_hit < h.t {
+                                false -> {},
+                                true -> {
+                                    let a_hit: f64 = ro_a + t_hit * rd_a;
+                                    let u_hit: f64 = ro_u + t_hit * rd_u;
+                                    let v_hit: f64 = ro_v + t_hit * rd_v;
+                                    let hit_cut: bool8 = pick_outer && cs.cut_near && |m3|::abs_f64(t_hit - cs.t_cut) < 0.000001 && cs.t_cut > slab_lo;
+                                    let hit_lo: bool8 = pick_outer && !hit_cut && |m3|::abs_f64(t_hit - ta) < 0.000001;
+                                    let hit_hi: bool8 = pick_outer && !hit_cut && !hit_lo && |m3|::abs_f64(t_hit - tb) < 0.000001;
+                                    h.t = t_hit;
+                                    match {
+                                        hit_cut -> {
+                                            h.nx = cs.cnx;
+                                            h.ny = cs.cny;
+                                            h.nz = cs.cnz;
+                                        },
+                                        hit_lo -> {
+                                            let n: |m3|::Vec3 = map_local_normal(p.axis, -1.0, 0.0, 0.0);
+                                            h.nx = n.x;
+                                            h.ny = n.y;
+                                            h.nz = n.z;
+                                        },
+                                        hit_hi -> {
+                                            let n: |m3|::Vec3 = map_local_normal(p.axis, 1.0, 0.0, 0.0);
+                                            h.nx = n.x;
+                                            h.ny = n.y;
+                                            h.nz = n.z;
+                                        },
+                                        pick_bore -> {
+                                            let kb: f64 = (b1 - b0) / (hi - lo);
+                                            let rad: f64 = |math|::sqrt_f64(u_hit * u_hit + v_hit * v_hit);
+                                            let n_loc: |m3|::Vec3 = |m3|::normalize(|m3|::Vec3 { x: kb * rad, y: 0.0 - u_hit, z: 0.0 - v_hit });
+                                            let n: |m3|::Vec3 = map_local_normal(p.axis, n_loc.x, n_loc.y, n_loc.z);
+                                            h.nx = n.x;
+                                            h.ny = n.y;
+                                            h.nz = n.z;
+                                        },
+                                        _ -> {
+                                            let ko: f64 = (r1 - r0) / (hi - lo);
+                                            let rad: f64 = |math|::sqrt_f64(u_hit * u_hit + v_hit * v_hit);
+                                            let n_loc: |m3|::Vec3 = |m3|::normalize(|m3|::Vec3 { x: 0.0 - ko * rad, y: u_hit, z: v_hit });
+                                            let n: |m3|::Vec3 = map_local_normal(p.axis, n_loc.x, n_loc.y, n_loc.z);
+                                            h.nx = n.x;
+                                            h.ny = n.y;
+                                            h.nz = n.z;
+                                        }
+                                    };
+                                    h.u = |m3|::clamp01((a_hit - lo) / (hi - lo));
+                                    h.v = 0.5;
+                                    h.part_id = p.part_id;
+                                    h.color = p.color;
+                                    h.material = p.material;
+                                    h.prim_index = prim_index;
+                                }
+                            };
+                        }
+                    };
+                }
+            };
+        }
+    };
+}
+
+machine intersect_screen(
+    r: @|m3|::Ray,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    p: @Primitive,
+    cs: CutSpan,
+    h: @mutable |m3|::Hit,
+    prim_index: u32
+) {
+    match !cs.valid {
+        true -> {},
+        false -> {
+            let plane_val: f64 = match {
+                p.axis == FACE_POS_Z -> p.z1,
+                p.axis == FACE_NEG_Z -> p.z0,
+                p.axis == FACE_POS_Y -> p.y1,
+                p.axis == FACE_NEG_Y -> p.y0,
+                p.axis == FACE_POS_X -> p.x1,
+                _ -> p.x0
+            };
+            let o_val: f64 = match {
+                p.axis == FACE_POS_Z || p.axis == FACE_NEG_Z -> oz,
+                p.axis == FACE_POS_Y || p.axis == FACE_NEG_Y -> oy,
+                _ -> ox
+            };
+            let d_val: f64 = match {
+                p.axis == FACE_POS_Z || p.axis == FACE_NEG_Z -> r.dz,
+                p.axis == FACE_POS_Y || p.axis == FACE_NEG_Y -> r.dy,
+                _ -> r.dx
+            };
+            let inv_val: f64 = match {
+                p.axis == FACE_POS_Z || p.axis == FACE_NEG_Z -> r.iz,
+                p.axis == FACE_POS_Y || p.axis == FACE_NEG_Y -> r.iy,
+                _ -> r.ix
+            };
+            match |m3|::abs_f64(d_val) > 0.000000001 {
+                false -> {},
+                true -> {
+                    let t: f64 = (plane_val - o_val) * inv_val;
+                    match t > |m3|::EPS_T && t < h.t && t >= cs.t_min && t <= cs.t_max {
+                        false -> {},
+                        true -> {
+                            let hx: f64 = ox + r.dx * t;
+                            let hy: f64 = oy + r.dy * t;
+                            let hz: f64 = oz + r.dz * t;
+                            let inside: bool8 = match {
+                                p.axis == FACE_POS_Z || p.axis == FACE_NEG_Z ->
+                                    hx >= p.x0 && hx <= p.x1 && hy >= p.y0 && hy <= p.y1 && p.x1 > p.x0 && p.y1 > p.y0,
+                                p.axis == FACE_POS_Y || p.axis == FACE_NEG_Y ->
+                                    hx >= p.x0 && hx <= p.x1 && hz >= p.z0 && hz <= p.z1 && p.x1 > p.x0 && p.z1 > p.z0,
+                                _ -> hz >= p.z0 && hz <= p.z1 && hy >= p.y0 && hy <= p.y1 && p.z1 > p.z0 && p.y1 > p.y0
+                            };
+                            match inside {
+                                false -> {},
+                                true -> {
+                                    let raw_u: f64 = match {
+                                        p.axis == FACE_POS_Z -> (hx - p.x0) / (p.x1 - p.x0),
+                                        p.axis == FACE_NEG_Z -> (p.x1 - hx) / (p.x1 - p.x0),
+                                        p.axis == FACE_POS_Y || p.axis == FACE_NEG_Y -> (hx - p.x0) / (p.x1 - p.x0),
+                                        p.axis == FACE_POS_X -> (p.z1 - hz) / (p.z1 - p.z0),
+                                        _ -> (hz - p.z0) / (p.z1 - p.z0)
+                                    };
+                                    let raw_v: f64 = match {
+                                        p.axis == FACE_POS_Y -> (hz - p.z0) / (p.z1 - p.z0),
+                                        p.axis == FACE_NEG_Y -> (p.z1 - hz) / (p.z1 - p.z0),
+                                        _ -> (p.y1 - hy) / (p.y1 - p.y0)
+                                    };
+                                    let sub_uv: bool8 = p.p3 > p.p1 && p.p4 > p.p2;
+                                    let u: f64 = match sub_uv {
+                                        true -> p.p1 + raw_u * (p.p3 - p.p1),
+                                        false -> raw_u
+                                    };
+                                    let v: f64 = match sub_uv {
+                                        true -> p.p2 + raw_v * (p.p4 - p.p2),
+                                        false -> raw_v
+                                    };
+                                    let fnx: f64 = match {
+                                        p.axis == FACE_POS_X -> 1.0,
+                                        p.axis == FACE_NEG_X -> -1.0,
+                                        _ -> 0.0
+                                    };
+                                    let fny: f64 = match {
+                                        p.axis == FACE_POS_Y -> 1.0,
+                                        p.axis == FACE_NEG_Y -> -1.0,
+                                        _ -> 0.0
+                                    };
+                                    let fnz: f64 = match {
+                                        p.axis == FACE_POS_Z -> 1.0,
+                                        p.axis == FACE_NEG_Z -> -1.0,
+                                        _ -> 0.0
+                                    };
+                                    let front_facing: bool8 = (r.dx * fnx + r.dy * fny + r.dz * fnz) < 0.0;
+                                    h.t = t;
+                                    h.nx = match front_facing {
+                                        true -> fnx,
+                                        false -> 0.0 - fnx
+                                    };
+                                    h.ny = match front_facing {
+                                        true -> fny,
+                                        false -> 0.0 - fny
+                                    };
+                                    h.nz = match front_facing {
+                                        true -> fnz,
+                                        false -> 0.0 - fnz
+                                    };
+                                    h.u = |m3|::clamp01(u);
+                                    h.v = |m3|::clamp01(v);
+                                    h.part_id = p.part_id;
+                                    h.color = match front_facing {
+                                        true -> p.color,
+                                        false -> 0x1e242eu32
+                                    };
+                                    h.material = match front_facing {
+                                        true -> p.material | MAT_SCREEN,
+                                        false -> MAT_METAL
+                                    };
+                                    h.prim_index = prim_index;
+                                }
+                            };
+                        }
+                    };
+                }
+            };
+        }
+    };
+}
+
+machine eval_rbox_sdf(
+    px: f64,
+    py: f64,
+    pz: f64,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    ix: f64,
+    iy: f64,
+    iz: f64,
+    rad: f64
+) -> f64 {
+    let qx: f64 = |m3|::abs_f64(px - cx) - ix;
+    let qy: f64 = |m3|::abs_f64(py - cy) - iy;
+    let qz: f64 = |m3|::abs_f64(pz - cz) - iz;
+    let mx: f64 = |m3|::max_f64(qx, 0.0);
+    let my: f64 = |m3|::max_f64(qy, 0.0);
+    let mz: f64 = |m3|::max_f64(qz, 0.0);
+    let outside: f64 = |math|::sqrt_f64(mx * mx + my * my + mz * mz);
+    let inside: f64 = |m3|::min_f64(|m3|::max_f64(qx, |m3|::max_f64(qy, qz)), 0.0);
+    outside + inside - rad
+}
+
+machine eval_cut2d_sdf(
+    face: u32,
+    px: f64,
+    py: f64,
+    pz: f64,
+    cu0: f64,
+    cv0: f64,
+    cu1: f64,
+    cv1: f64
+) -> f64 {
+    let u: f64 = match face == FACE_POS_X || face == FACE_NEG_X {
+        true -> pz,
+        false -> px
+    };
+    let v: f64 = match face == FACE_POS_Y || face == FACE_NEG_Y {
+        true -> pz,
+        false -> py
+    };
+    let cu_c: f64 = (cu0 + cu1) * 0.5;
+    let cv_c: f64 = (cv0 + cv1) * 0.5;
+    let cu_h: f64 = (cu1 - cu0) * 0.5;
+    let cv_h: f64 = (cv1 - cv0) * 0.5;
+    let qu: f64 = |m3|::abs_f64(u - cu_c) - cu_h;
+    let qv: f64 = |m3|::abs_f64(v - cv_c) - cv_h;
+    let mu: f64 = |m3|::max_f64(qu, 0.0);
+    let mv: f64 = |m3|::max_f64(qv, 0.0);
+    |math|::sqrt_f64(mu * mu + mv * mv) + |m3|::min_f64(|m3|::max_f64(qu, qv), 0.0)
+}
+
+machine rbox_cutout_normal(
+    face: u32,
+    px: f64,
+    py: f64,
+    pz: f64,
+    cu0: f64,
+    cv0: f64,
+    cu1: f64,
+    cv1: f64
+) -> |m3|::Vec3 {
+    let u: f64 = match face == FACE_POS_X || face == FACE_NEG_X {
+        true -> pz,
+        false -> px
+    };
+    let v: f64 = match face == FACE_POS_Y || face == FACE_NEG_Y {
+        true -> pz,
+        false -> py
+    };
+    let cu_c: f64 = (cu0 + cu1) * 0.5;
+    let cv_c: f64 = (cv0 + cv1) * 0.5;
+    let cu_h: f64 = (cu1 - cu0) * 0.5;
+    let cv_h: f64 = (cv1 - cv0) * 0.5;
+    let qu: f64 = |m3|::abs_f64(u - cu_c) - cu_h;
+    let qv: f64 = |m3|::abs_f64(v - cv_c) - cv_h;
+    let su: f64 = match u < cu_c {
+        true -> 1.0,
+        false -> -1.0
+    };
+    let sv: f64 = match v < cv_c {
+        true -> 1.0,
+        false -> -1.0
+    };
+    let nu: f64 = match qu >= qv {
+        true -> su,
+        false -> 0.0
+    };
+    let nv: f64 = match qu >= qv {
+        true -> 0.0,
+        false -> sv
+    };
+    transition {
+        face == FACE_POS_X || face == FACE_NEG_X -> |m3|::Vec3 { x: 0.0, y: nv, z: nu },
+        face == FACE_POS_Y || face == FACE_NEG_Y -> |m3|::Vec3 { x: nu, y: 0.0, z: nv },
+        _ -> |m3|::Vec3 { x: nu, y: nv, z: 0.0 }
+    }
+}
+
+machine rbox_outer_normal(
+    px: f64,
+    py: f64,
+    pz: f64,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    ix: f64,
+    iy: f64,
+    iz: f64
+) -> |m3|::Vec3 {
+    let rx: f64 = px - cx;
+    let ry: f64 = py - cy;
+    let rz: f64 = pz - cz;
+    let sx: f64 = match rx < 0.0 {
+        true -> -1.0,
+        false -> 1.0
+    };
+    let sy: f64 = match ry < 0.0 {
+        true -> -1.0,
+        false -> 1.0
+    };
+    let sz: f64 = match rz < 0.0 {
+        true -> -1.0,
+        false -> 1.0
+    };
+    let qx: f64 = |m3|::abs_f64(rx) - ix;
+    let qy: f64 = |m3|::abs_f64(ry) - iy;
+    let qz: f64 = |m3|::abs_f64(rz) - iz;
+    let mx: f64 = |m3|::max_f64(qx, 0.0);
+    let my: f64 = |m3|::max_f64(qy, 0.0);
+    let mz: f64 = |m3|::max_f64(qz, 0.0);
+    let m2: f64 = mx * mx + my * my + mz * mz;
+    transition {
+        m2 > 0.000000000001 -> |m3|::normalize(|m3|::Vec3 { x: sx * mx, y: sy * my, z: sz * mz }),
+        qx >= qy && qx >= qz -> |m3|::Vec3 { x: sx, y: 0.0, z: 0.0 },
+        qy >= qz -> |m3|::Vec3 { x: 0.0, y: sy, z: 0.0 },
+        _ -> |m3|::Vec3 { x: 0.0, y: 0.0, z: sz }
+    }
+}
+
+machine march_rounded_box(
+    r: @|m3|::Ray,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    p: @Primitive,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    ix: f64,
+    iy: f64,
+    iz: f64,
+    rad: f64,
+    has_cut: bool8,
+    box_near: f64,
+    cs: CutSpan,
+    t: f64,
+    t_end: f64,
+    step: u32,
+    h: @mutable |m3|::Hit,
+    prim_index: u32
+)
+    terminates by 16u32 -| step
+{
+    let active: bool8 = step < 16u32 && t <= t_end;
+    let hx: f64 = ox + r.dx * t;
+    let hy: f64 = oy + r.dy * t;
+    let hz: f64 = oz + r.dz * t;
+    let d_box: f64 = match active {
+        true -> eval_rbox_sdf(hx, hy, hz, cx, cy, cz, ix, iy, iz, rad),
+        false -> 1.0
+    };
+    let d_cut: f64 = match active && has_cut {
+        true -> eval_cut2d_sdf(p.axis, hx, hy, hz, p.p1, p.p2, p.p3, p.p4),
+        false -> 100000.0
+    };
+    let d: f64 = match has_cut {
+        true -> |m3|::max_f64(d_box, 0.0 - d_cut),
+        false -> d_box
+    };
+    let hit_now: bool8 = active && d < 0.0005;
+    match hit_now && t > |m3|::EPS_T && t < h.t {
+        true -> {
+            let hit_cut: bool8 = step == 0u32 && cs.cut_near && |m3|::abs_f64(t - cs.t_cut) < 0.001 && cs.t_cut > box_near;
+            let hit_inner_wall: bool8 = !hit_cut && has_cut && (0.0 - d_cut) > d_box - 0.001;
+            let n: |m3|::Vec3 = match {
+                hit_cut -> |m3|::Vec3 { x: cs.cnx, y: cs.cny, z: cs.cnz },
+                hit_inner_wall -> rbox_cutout_normal(p.axis, hx, hy, hz, p.p1, p.p2, p.p3, p.p4),
+                _ -> rbox_outer_normal(hx, hy, hz, cx, cy, cz, ix, iy, iz)
+            };
+            h.t = t;
+            h.nx = n.x;
+            h.ny = n.y;
+            h.nz = n.z;
+            h.u = |m3|::clamp01((hx - p.x0) / (p.x1 - p.x0));
+            h.v = |m3|::clamp01((p.y1 - hy) / (p.y1 - p.y0));
+            h.part_id = p.part_id;
+            h.color = p.color;
+            h.material = p.material;
+            h.prim_index = prim_index;
+        },
+        false -> {}
+    };
+    let next_t: f64 = t + |m3|::max_f64(d, 0.0004);
+    transition active && !hit_now {
+        true -> march_rounded_box(r, ox, oy, oz, p, cx, cy, cz, ix, iy, iz, rad, has_cut, box_near, cs, next_t, t_end, step + 1u32, h, prim_index),
+        false -> {}
+    }
+}
+
+machine intersect_rounded_box(
+    r: @|m3|::Ray,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    p: @Primitive,
+    cs: CutSpan,
+    h: @mutable |m3|::Hit,
+    prim_index: u32
+) {
+    match cs.valid && p.x0 < p.x1 && p.y0 < p.y1 && p.z0 < p.z1 {
+        false -> {},
+        true -> {
+            let ax: f64 = (p.x0 - ox) * r.ix;
+            let bx: f64 = (p.x1 - ox) * r.ix;
+            let ay: f64 = (p.y0 - oy) * r.iy;
+            let by: f64 = (p.y1 - oy) * r.iy;
+            let az: f64 = (p.z0 - oz) * r.iz;
+            let bz: f64 = (p.z1 - oz) * r.iz;
+            let box_near: f64 = |m3|::max_f64(|m3|::max_f64(|m3|::min_f64(ax, bx), |m3|::min_f64(ay, by)), |m3|::min_f64(az, bz));
+            let box_far: f64 = |m3|::min_f64(|m3|::min_f64(|m3|::max_f64(ax, bx), |m3|::max_f64(ay, by)), |m3|::max_f64(az, bz));
+            let t_start: f64 = |m3|::max_f64(|m3|::max_f64(box_near, cs.t_min), |m3|::EPS_T);
+            let t_end: f64 = |m3|::min_f64(|m3|::min_f64(box_far, cs.t_max), h.t);
+            match t_start < t_end {
+                false -> {},
+                true -> {
+                    let cx: f64 = (p.x0 + p.x1) * 0.5;
+                    let cy: f64 = (p.y0 + p.y1) * 0.5;
+                    let cz: f64 = (p.z0 + p.z1) * 0.5;
+                    let hx: f64 = (p.x1 - p.x0) * 0.5;
+                    let hy: f64 = (p.y1 - p.y0) * 0.5;
+                    let hz: f64 = (p.z1 - p.z0) * 0.5;
+                    let max_r: f64 = |m3|::min_f64(hx, |m3|::min_f64(hy, hz)) * 0.98;
+                    let rad: f64 = |m3|::max_f64(0.0, |m3|::min_f64(p.p0, max_r));
+                    let has_cut: bool8 = p.p3 > p.p1 && p.p4 > p.p2;
+                    march_rounded_box(
+                        r,
+                        ox,
+                        oy,
+                        oz,
+                        p,
+                        cx,
+                        cy,
+                        cz,
+                        hx - rad,
+                        hy - rad,
+                        hz - rad,
+                        rad,
+                        has_cut,
+                        box_near,
+                        cs,
+                        t_start,
+                        t_end,
+                        0u32,
+                        h,
+                        prim_index
+                    );
+                }
+            };
+        }
+    };
+}
+
+machine march_capsule(
+    r: @|m3|::Ray,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    p: @Primitive,
+    mid: f64,
+    inner_r: f64,
+    inner_h: f64,
+    cap_r: f64,
+    radius: f64,
+    box_near: f64,
+    cs: CutSpan,
+    t: f64,
+    t_end: f64,
+    step: u32,
+    h: @mutable |m3|::Hit,
+    prim_index: u32
+)
+    terminates by 16u32 -| step
+{
+    let active: bool8 = step < 16u32 && t <= t_end;
+    let hx: f64 = ox + r.dx * t;
+    let hy: f64 = oy + r.dy * t;
+    let hz: f64 = oz + r.dz * t;
+    let a_loc: f64 = axis_value(p.axis, hx, hy, hz) - mid;
+    let u_loc: f64 = match p.axis == AXIS_X {
+        true -> hy - p.y0,
+        false -> hx - p.y0
+    };
+    let v_loc: f64 = match p.axis == AXIS_Z {
+        true -> hy - p.z0,
+        false -> hz - p.z0
+    };
+    let rho: f64 = match active {
+        true -> |math|::sqrt_f64(u_loc * u_loc + v_loc * v_loc),
+        false -> 0.0
+    };
+    let dr: f64 = rho - inner_r;
+    let da: f64 = |m3|::abs_f64(a_loc) - inner_h;
+    let mr: f64 = |m3|::max_f64(dr, 0.0);
+    let ma: f64 = |m3|::max_f64(da, 0.0);
+    let d: f64 = match active {
+        true -> |math|::sqrt_f64(mr * mr + ma * ma) + |m3|::min_f64(|m3|::max_f64(dr, da), 0.0) - cap_r,
+        false -> 1.0
+    };
+    let hit_now: bool8 = active && d < 0.0005;
+    match hit_now && t > |m3|::EPS_T && t < h.t {
+        true -> {
+            let hit_cut: bool8 = step == 0u32 && cs.cut_near && |m3|::abs_f64(t - cs.t_cut) < 0.001 && cs.t_cut > box_near;
+            let n: |m3|::Vec3 = match hit_cut {
+                true -> |m3|::Vec3 { x: cs.cnx, y: cs.cny, z: cs.cnz },
+                false -> {
+                    let sa: f64 = match a_loc < 0.0 {
+                        true -> -1.0,
+                        false -> 1.0
+                    };
+                    let nl: |m3|::Vec3 = match {
+                        (mr > 0.0 || ma > 0.0) && rho > 0.000001 -> |m3|::normalize(|m3|::Vec3 { x: sa * ma, y: mr * (u_loc / rho), z: mr * (v_loc / rho) }),
+                        mr > 0.0 || ma > 0.0 -> |m3|::Vec3 { x: sa, y: 0.0, z: 0.0 },
+                        da >= dr || rho <= 0.000001 -> |m3|::Vec3 { x: sa, y: 0.0, z: 0.0 },
+                        _ -> |m3|::Vec3 { x: 0.0, y: u_loc / rho, z: v_loc / rho }
+                    };
+                    map_local_normal(p.axis, nl.x, nl.y, nl.z)
+                }
+            };
+            h.t = t;
+            h.nx = n.x;
+            h.ny = n.y;
+            h.nz = n.z;
+            h.u = |m3|::clamp01(0.5 + 0.5 * (u_loc / radius));
+            h.v = |m3|::clamp01(0.5 + 0.5 * (v_loc / radius));
+            h.part_id = p.part_id;
+            h.color = p.color;
+            h.material = p.material;
+            h.prim_index = prim_index;
+        },
+        false -> {}
+    };
+    let next_t: f64 = t + |m3|::max_f64(d, 0.0004);
+    transition active && !hit_now {
+        true -> march_capsule(r, ox, oy, oz, p, mid, inner_r, inner_h, cap_r, radius, box_near, cs, next_t, t_end, step + 1u32, h, prim_index),
+        false -> {}
+    }
+}
+
+machine intersect_capsule(
+    r: @|m3|::Ray,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    p: @Primitive,
+    cs: CutSpan,
+    h: @mutable |m3|::Hit,
+    prim_index: u32
+) {
+    let lo: f64 = p.x0;
+    let hi: f64 = p.x1;
+    let radius: f64 = p.p0;
+    match cs.valid && hi > lo && radius > 0.0 {
+        false -> {},
+        true -> {
+            let bx0: f64 = match p.axis == AXIS_X {
+                true -> lo,
+                false -> p.y0 - radius
+            };
+            let bx1: f64 = match p.axis == AXIS_X {
+                true -> hi,
+                false -> p.y0 + radius
+            };
+            let by0: f64 = match {
+                p.axis == AXIS_Y -> lo,
+                p.axis == AXIS_X -> p.y0 - radius,
+                _ -> p.z0 - radius
+            };
+            let by1: f64 = match {
+                p.axis == AXIS_Y -> hi,
+                p.axis == AXIS_X -> p.y0 + radius,
+                _ -> p.z0 + radius
+            };
+            let bz0: f64 = match p.axis == AXIS_Z {
+                true -> lo,
+                false -> p.z0 - radius
+            };
+            let bz1: f64 = match p.axis == AXIS_Z {
+                true -> hi,
+                false -> p.z0 + radius
+            };
+            let ax: f64 = (bx0 - ox) * r.ix;
+            let bx: f64 = (bx1 - ox) * r.ix;
+            let ay: f64 = (by0 - oy) * r.iy;
+            let by: f64 = (by1 - oy) * r.iy;
+            let az: f64 = (bz0 - oz) * r.iz;
+            let bz: f64 = (bz1 - oz) * r.iz;
+            let box_near: f64 = |m3|::max_f64(|m3|::max_f64(|m3|::min_f64(ax, bx), |m3|::min_f64(ay, by)), |m3|::min_f64(az, bz));
+            let box_far: f64 = |m3|::min_f64(|m3|::min_f64(|m3|::max_f64(ax, bx), |m3|::max_f64(ay, by)), |m3|::max_f64(az, bz));
+            let t_start: f64 = |m3|::max_f64(|m3|::max_f64(box_near, cs.t_min), |m3|::EPS_T);
+            let t_end: f64 = |m3|::min_f64(|m3|::min_f64(box_far, cs.t_max), h.t);
+            match t_start < t_end {
+                false -> {},
+                true -> {
+                    let mid: f64 = (lo + hi) * 0.5;
+                    let half_h: f64 = (hi - lo) * 0.5;
+                    let cap_r: f64 = match p.p1 > 0.0 {
+                        true -> |m3|::min_f64(radius * 0.25, half_h * 0.45),
+                        false -> |m3|::min_f64(radius, half_h * 0.99)
+                    };
+                    let inner_r: f64 = |m3|::max_f64(0.0, radius - cap_r);
+                    let inner_h: f64 = |m3|::max_f64(0.0, half_h - cap_r);
+                    march_capsule(r, ox, oy, oz, p, mid, inner_r, inner_h, cap_r, radius, box_near, cs, t_start, t_end, 0u32, h, prim_index);
+                }
+            };
+        }
+    };
+}
+
+public machine intersect(
+    r: @|m3|::Ray,
+    p: @Primitive,
+    cut: Cutaway,
+    explode_amount: f64,
+    prim_index: u32,
+    h: @mutable |m3|::Hit
+) {
+    let ox: f64 = r.ox - p.ex * explode_amount;
+    let oy: f64 = r.oy - p.ey * explode_amount;
+    let oz: f64 = r.oz - p.ez * explode_amount;
+    let eligible: bool8 = (p.material & MAT_CUTAWAY) != 0u32;
+    let cs: CutSpan = cutaway_span(r, cut, eligible);
+    match {
+        p.kind == PRIM_BOX -> intersect_aabb_raw(r, ox, oy, oz, p.x0, p.y0, p.z0, p.x1, p.y1, p.z1, cs, h, p.part_id, p.color, p.material, prim_index),
+        p.kind == PRIM_HOLLOW_BOX -> intersect_hollow_box(r, ox, oy, oz, p, cs, h, prim_index),
+        p.kind == PRIM_TUBE -> intersect_revolved(r, ox, oy, oz, p, p.z1, p.z1, p.y1, p.y1, cs, h, prim_index),
+        p.kind == PRIM_CONE_TUBE -> intersect_revolved(r, ox, oy, oz, p, p.z1, p.p1, p.y1, p.p0, cs, h, prim_index),
+        p.kind == PRIM_SCREEN -> intersect_screen(r, ox, oy, oz, p, cs, h, prim_index),
+        p.kind == PRIM_ROUNDED_BOX -> intersect_rounded_box(r, ox, oy, oz, p, cs, h, prim_index),
+        p.kind == PRIM_CAPSULE -> intersect_capsule(r, ox, oy, oz, p, cs, h, prim_index),
+        _ -> {}
+    };
+}
+
+public machine primitive_bounds(
+    p: @Primitive,
+    explode_amount: f64
+) -> |m3|::Bounds {
+    let dx: f64 = p.ex * explode_amount;
+    let dy: f64 = p.ey * explode_amount;
+    let dz: f64 = p.ez * explode_amount;
+    let res: |m3|::Bounds = match {
+        p.kind == PRIM_TUBE -> {
+            let rad: f64 = |m3|::max_f64(0.0, p.z1);
+            match {
+                p.axis == AXIS_X ->
+                    |m3|::Bounds {
+                        min_x: p.x0 + dx,
+                        min_y: p.y0 - rad + dy,
+                        min_z: p.z0 - rad + dz,
+                        max_x: p.x1 + dx,
+                        max_y: p.y0 + rad + dy,
+                        max_z: p.z0 + rad + dz
+                    },
+                p.axis == AXIS_Y ->
+                    |m3|::Bounds {
+                        min_x: p.y0 - rad + dx,
+                        min_y: p.x0 + dy,
+                        min_z: p.z0 - rad + dz,
+                        max_x: p.y0 + rad + dx,
+                        max_y: p.x1 + dy,
+                        max_z: p.z0 + rad + dz
+                    },
+                _ ->
+                    |m3|::Bounds {
+                        min_x: p.y0 - rad + dx,
+                        min_y: p.z0 - rad + dy,
+                        min_z: p.x0 + dz,
+                        max_x: p.y0 + rad + dx,
+                        max_y: p.z0 + rad + dy,
+                        max_z: p.x1 + dz
+                    }
+            }
+        },
+        p.kind == PRIM_CONE_TUBE -> {
+            let rad: f64 = |m3|::max_f64(0.0, |m3|::max_f64(p.z1, p.p1));
+            match {
+                p.axis == AXIS_X ->
+                    |m3|::Bounds {
+                        min_x: p.x0 + dx,
+                        min_y: p.y0 - rad + dy,
+                        min_z: p.z0 - rad + dz,
+                        max_x: p.x1 + dx,
+                        max_y: p.y0 + rad + dy,
+                        max_z: p.z0 + rad + dz
+                    },
+                p.axis == AXIS_Y ->
+                    |m3|::Bounds {
+                        min_x: p.y0 - rad + dx,
+                        min_y: p.x0 + dy,
+                        min_z: p.z0 - rad + dz,
+                        max_x: p.y0 + rad + dx,
+                        max_y: p.x1 + dy,
+                        max_z: p.z0 + rad + dz
+                    },
+                _ ->
+                    |m3|::Bounds {
+                        min_x: p.y0 - rad + dx,
+                        min_y: p.z0 - rad + dy,
+                        min_z: p.x0 + dz,
+                        max_x: p.y0 + rad + dx,
+                        max_y: p.z0 + rad + dy,
+                        max_z: p.x1 + dz
+                    }
+            }
+        },
+        p.kind == PRIM_CAPSULE -> {
+            let rad: f64 = |m3|::max_f64(0.0, p.p0);
+            match {
+                p.axis == AXIS_X ->
+                    |m3|::Bounds {
+                        min_x: p.x0 + dx,
+                        min_y: p.y0 - rad + dy,
+                        min_z: p.z0 - rad + dz,
+                        max_x: p.x1 + dx,
+                        max_y: p.y0 + rad + dy,
+                        max_z: p.z0 + rad + dz
+                    },
+                p.axis == AXIS_Y ->
+                    |m3|::Bounds {
+                        min_x: p.y0 - rad + dx,
+                        min_y: p.x0 + dy,
+                        min_z: p.z0 - rad + dz,
+                        max_x: p.y0 + rad + dx,
+                        max_y: p.x1 + dy,
+                        max_z: p.z0 + rad + dz
+                    },
+                _ ->
+                    |m3|::Bounds {
+                        min_x: p.y0 - rad + dx,
+                        min_y: p.z0 - rad + dy,
+                        min_z: p.x0 + dz,
+                        max_x: p.y0 + rad + dx,
+                        max_y: p.z0 + rad + dy,
+                        max_z: p.x1 + dz
+                    }
+            }
+        },
+        _ -> |m3|::Bounds {
+                min_x: p.x0 + dx,
+                min_y: p.y0 + dy,
+                min_z: p.z0 + dz,
+                max_x: p.x1 + dx,
+                max_y: p.y1 + dy,
+                max_z: p.z1 + dz
+            }
+    };
+    res
+}
