@@ -1,0 +1,1074 @@
+// ISO 10303-21 STEP B-Rep Entity Parser (`cad_ingest/step_import.omg`).
+//
+// Parses AP214/AP203 `DATA;` sections into caller-owned flat entity tables:
+//   - `CARTESIAN_POINT`, `DIRECTION`, `AXIS2_PLACEMENT_3D`, `VERTEX_POINT`
+//   - `LINE`, `CIRCLE`, `ELLIPSE`, `B_SPLINE_CURVE_WITH_KNOTS`
+//   - `EDGE_CURVE`, `ORIENTED_EDGE`, `EDGE_LOOP`, `FACE_OUTER_BOUND`, `FACE_BOUND`
+//   - `PLANE`, `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`, `SPHERICAL_SURFACE`, `TOROIDAL_SURFACE`
+//   - `ADVANCED_FACE`
+//
+// Pure Omega (`reaches none`), zero heap allocation.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use loft/loft_core.omg as core;
+
+public const STEP_NONE: u32 = 0u32;
+public const STEP_POINT: u32 = 1u32;
+public const STEP_DIR: u32 = 2u32;
+public const STEP_AXIS2: u32 = 3u32;
+public const STEP_VERTEX: u32 = 4u32;
+public const STEP_LINE: u32 = 5u32;
+public const STEP_CIRCLE: u32 = 6u32;
+public const STEP_ELLIPSE: u32 = 7u32;
+public const STEP_BSPLINE_CURVE: u32 = 8u32;
+public const STEP_EDGE_CURVE: u32 = 9u32;
+public const STEP_ORIENTED_EDGE: u32 = 10u32;
+public const STEP_EDGE_LOOP: u32 = 11u32;
+public const STEP_FACE_OUTER_BOUND: u32 = 12u32;
+public const STEP_FACE_BOUND: u32 = 13u32;
+public const STEP_PLANE: u32 = 14u32;
+public const STEP_CYLINDER: u32 = 15u32;
+public const STEP_CONE: u32 = 16u32;
+public const STEP_SPHERE: u32 = 17u32;
+public const STEP_TORUS: u32 = 18u32;
+public const STEP_ADV_FACE: u32 = 19u32;
+public const STEP_BSPLINE_SURFACE: u32 = 20u32;
+
+public data StepEntity [copy] {
+    kind: u32;
+    // References (#id): r0..r3 (or list_start/list_count for loops, faces, b-spline control points)
+    r0: u32;
+    r1: u32;
+    r2: u32;
+    r3: u32;
+    // Scalar values (x, y, z or radius, semi_angle, major_r, minor_r)
+    f0: f64;
+    f1: f64;
+    f2: f64;
+    // Orientation flag (`.T.` -> true, `.F.` -> false)
+    sense: bool8;
+}
+
+public data StepParseStats [copy] {
+    max_id: u32;
+    entity_count: u32;
+    face_count: u32;
+    ref_list_used: u32;
+    overflow: bool8;
+}
+
+machine is_space(
+    c: u8
+) -> bool8
+    reaches none
+{
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+machine is_digit(
+    c: u8
+) -> bool8
+    reaches none
+{
+    c >= 48u8 && c <= 57u8
+}
+
+machine is_ident(
+    c: u8
+) -> bool8
+    reaches none
+{
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || is_digit(c) || c == 95u8
+}
+
+machine skip_ws_and_comments(
+    s: @[u8],
+    pos0: u64
+) -> u64
+    requires pos0 <= s.length
+    ensures result <= s.length
+    reaches none
+{
+    step(s, pos0)
+
+    machine step(
+        s: @[u8],
+        p: u64
+    ) -> u64
+        requires p <= s.length
+        ensures result <= s.length
+        terminates by s.length - p
+        reaches none
+    {
+        let ws: bool8 = p < s.length && is_space(s[p]);
+        let has2: bool8 = s.length >= 2u64 && p <= s.length - 2u64;
+        let cmt: bool8 = !ws && has2 && s[p] == 47u8 && s[p + 1u64] == 42u8;
+        transition {
+            ws -> step(s, p + 1u64),
+            cmt -> skip_comment(s, p + 2u64),
+            _ -> p
+        }
+    }
+
+    machine skip_comment(
+        s: @[u8],
+        p: u64
+    ) -> u64
+        requires p <= s.length
+        ensures result <= s.length
+        terminates by s.length - p
+        reaches none
+    {
+        let has2: bool8 = s.length >= 2u64 && p <= s.length - 2u64;
+        let end_c: bool8 = has2 && s[p] == 42u8 && s[p + 1u64] == 47u8;
+        transition {
+            p >= s.length -> s.length,
+            end_c -> step(s, p + 2u64),
+            _ -> skip_comment(s, p + 1u64)
+        }
+    }
+}
+
+machine parse_u32_at(
+    s: @[u8],
+    pos0: u64,
+    next_out: @mutable u64
+) -> u32
+    requires pos0 <= s.length
+    reaches none
+{
+    $next_out = pos0;
+    step(s, pos0, 0u64, next_out)
+
+    machine step(
+        s: @[u8],
+        p: u64,
+        acc: u64,
+        nout: @mutable u64
+    ) -> u32
+        requires p <= s.length
+        terminates by s.length - p
+        reaches none
+    {
+        let d: bool8 = p < s.length && is_digit(s[p]);
+        let na: u64 = match d {
+            true -> acc *| 10u64 +| ((s[p] -| 48u8) as u64),
+            false -> acc
+        };
+        match !d {
+            true -> {
+                $nout = p;
+            },
+            false -> {}
+        };
+        transition d {
+            true -> step(s, p + 1u64, na, nout),
+            false -> |cv|::narrow_u64_to_u32_saturating(acc)
+        }
+    }
+}
+
+machine parse_f64_at(
+    s: @[u8],
+    pos0: u64,
+    next_out: @mutable u64
+) -> f64
+    requires pos0 <= s.length
+    reaches none
+{
+    let p0: u64 = skip_ws_and_comments(s, pos0);
+    let neg: bool8 = p0 < s.length && s[p0] == 45u8;
+    let p1: u64 = match neg || (p0 < s.length && s[p0] == 43u8) {
+        true -> p0 + 1u64,
+        false -> p0
+    };
+    mutable p2: u64 = p1;
+    let int_part: f64 = read_int(s, p1, 0.0, @mutable p2);
+    mutable frac_part: f64 = 0.0;
+    mutable p3: u64 = p2;
+    match p2 < s.length && s[p2] == 46u8 {
+        true -> {
+            frac_part = read_frac(s, p2 + 1u64, 0.1, 0.0, @mutable p3);
+        },
+        false -> {}
+    };
+    mutable exp_val: i32 = 0;
+    mutable p4: u64 = p3;
+    match p3 < s.length && (s[p3] == 69u8 || s[p3] == 101u8) {
+        true -> {
+            let pe: u64 = p3 + 1u64;
+            let eneg: bool8 = pe < s.length && s[pe] == 45u8;
+            let pe1: u64 = match eneg || (pe < s.length && s[pe] == 43u8) {
+                true -> pe + 1u64,
+                false -> pe
+            };
+            let ev: u32 = parse_u32_at(s, pe1, @mutable p4);
+            let ei: i32 = |cv|::narrow_u32_to_i32_saturating(ev);
+            exp_val = match eneg {
+                true -> 0 -% ei,
+                false -> ei
+            };
+        },
+        false -> {}
+    };
+    $next_out = p4;
+    let mag: f64 = apply_pow10(int_part + frac_part, exp_val);
+    transition neg {
+        true -> 0.0 - mag,
+        false -> mag
+    }
+
+    machine read_int(
+        s: @[u8],
+        p: u64,
+        acc: f64,
+        nout: @mutable u64
+    ) -> f64
+        requires p <= s.length
+        terminates by s.length - p
+        reaches none
+    {
+        let d: bool8 = p < s.length && is_digit(s[p]);
+        let na: f64 = match d {
+            true -> acc * 10.0 + |floats|::F64::from_u32((s[p] -| 48u8) as u32),
+            false -> acc
+        };
+        match !d {
+            true -> {
+                $nout = p;
+            },
+            false -> {}
+        };
+        transition d {
+            true -> read_int(s, p + 1u64, na, nout),
+            false -> acc
+        }
+    }
+
+    machine read_frac(
+        s: @[u8],
+        p: u64,
+        sc: f64,
+        acc: f64,
+        nout: @mutable u64
+    ) -> f64
+        requires p <= s.length
+        terminates by s.length - p
+        reaches none
+    {
+        let d: bool8 = p < s.length && is_digit(s[p]);
+        let na: f64 = match d {
+            true -> acc + |floats|::F64::from_u32((s[p] -| 48u8) as u32) * sc,
+            false -> acc
+        };
+        match !d {
+            true -> {
+                $nout = p;
+            },
+            false -> {}
+        };
+        transition d {
+            true -> read_frac(s, p + 1u64, sc * 0.1, na, nout),
+            false -> acc
+        }
+    }
+
+    machine apply_pow10(
+        v: f64,
+        e: i32
+    ) -> f64
+        reaches none
+    {
+        let cl: i32 = |core|::clamp_i32(e, -30, 30);
+        let mag_n: u32 = match cl >= 0 {
+            true -> |cv|::narrow_i32_to_u32_saturating(cl),
+            false -> |cv|::narrow_i32_to_u32_saturating(0 -% cl)
+        };
+        transition cl >= 0 {
+            true -> mul_loop(v, mag_n),
+            false -> div_loop(v, mag_n)
+        }
+
+        machine mul_loop(
+            x: f64,
+            n: u32
+        ) -> f64
+            terminates by n
+            reaches none
+        {
+            transition n == 0u32 {
+                true -> x,
+                false -> mul_loop(x * 10.0, n - 1u32)
+            }
+        }
+
+        machine div_loop(
+            x: f64,
+            n: u32
+        ) -> f64
+            terminates by n
+            reaches none
+        {
+            transition n == 0u32 {
+                true -> x,
+                false -> div_loop(x * 0.1, n - 1u32)
+            }
+        }
+    }
+}
+
+machine slice_eq(
+    s: @[u8],
+    a: u64,
+    b: u64,
+    lit: @[u8]
+) -> bool8
+    requires a <= b && b <= s.length
+    reaches none
+{
+    let len: u64 = b - a;
+    transition len == lit.length {
+        false -> false,
+        true -> cmp(s, a, b, lit, 0u64, len)
+    }
+
+    machine cmp(
+        s: @[u8],
+        a: u64,
+        b: u64,
+        lit: @[u8],
+        i: u64,
+        n: u64
+    ) -> bool8
+        requires a <= b && b <= s.length && n == b - a && n <= lit.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        let eq: bool8 = i < n && s[a + i] == lit[i];
+        transition {
+            i == n -> true,
+            !eq -> false,
+            _ -> cmp(s, a, b, lit, i + 1u64, n)
+        }
+    }
+}
+
+machine classify_entity_name(
+    s: @[u8],
+    a: u64,
+    b: u64
+) -> u32
+    requires a <= b && b <= s.length
+    reaches none
+{
+    let kind: u32 = match {
+        slice_eq(s, a, b, "CARTESIAN_POINT") -> STEP_POINT,
+        slice_eq(s, a, b, "DIRECTION") -> STEP_DIR,
+        slice_eq(s, a, b, "AXIS2_PLACEMENT_3D") -> STEP_AXIS2,
+        slice_eq(s, a, b, "VERTEX_POINT") -> STEP_VERTEX,
+        slice_eq(s, a, b, "LINE") -> STEP_LINE,
+        slice_eq(s, a, b, "CIRCLE") -> STEP_CIRCLE,
+        slice_eq(s, a, b, "ELLIPSE") -> STEP_ELLIPSE,
+        slice_eq(s, a, b, "B_SPLINE_CURVE_WITH_KNOTS") -> STEP_BSPLINE_CURVE,
+        slice_eq(s, a, b, "EDGE_CURVE") -> STEP_EDGE_CURVE,
+        slice_eq(s, a, b, "ORIENTED_EDGE") -> STEP_ORIENTED_EDGE,
+        slice_eq(s, a, b, "EDGE_LOOP") -> STEP_EDGE_LOOP,
+        slice_eq(s, a, b, "FACE_OUTER_BOUND") -> STEP_FACE_OUTER_BOUND,
+        slice_eq(s, a, b, "FACE_BOUND") -> STEP_FACE_BOUND,
+        slice_eq(s, a, b, "PLANE") -> STEP_PLANE,
+        slice_eq(s, a, b, "CYLINDRICAL_SURFACE") -> STEP_CYLINDER,
+        slice_eq(s, a, b, "CONICAL_SURFACE") -> STEP_CONE,
+        slice_eq(s, a, b, "SPHERICAL_SURFACE") -> STEP_SPHERE,
+        slice_eq(s, a, b, "TOROIDAL_SURFACE") -> STEP_TORUS,
+        slice_eq(s, a, b, "ADVANCED_FACE") -> STEP_ADV_FACE,
+        slice_eq(s, a, b, "B_SPLINE_SURFACE_WITH_KNOTS") -> STEP_BSPLINE_SURFACE,
+        slice_eq(s, a, b, "B_SPLINE_SURFACE") -> STEP_BSPLINE_SURFACE,
+        slice_eq(s, a, b, "B_SPLINE_CURVE") -> STEP_BSPLINE_CURVE,
+        _ -> STEP_NONE
+    };
+    kind
+}
+
+// Parse an entire STEP file (`bytes`) into direct-indexed `entities[id]` + `ref_lists` pool.
+public machine parse_step_brep(
+    bytes: @[u8],
+    entities: @mutable [StepEntity],
+    ref_lists: @mutable [u32],
+    face_ids: @mutable [u32]
+) -> StepParseStats
+    reaches none
+{
+    clear_ents(entities, 0u64, entities.length);
+    mutable max_id: u32 = 0u32;
+    mutable ecnt: u32 = 0u32;
+    mutable fcnt: u32 = 0u32;
+    mutable rused: u32 = 0u32;
+    mutable ov: bool8 = false;
+
+    scan_loop(bytes, 0u64, entities, ref_lists, face_ids, @mutable max_id, @mutable ecnt, @mutable fcnt, @mutable rused, @mutable ov);
+    StepParseStats {
+        max_id: max_id,
+        entity_count: ecnt,
+        face_count: fcnt,
+        ref_list_used: rused,
+        overflow: ov
+    }
+
+    machine clear_ents(
+        e: @mutable [StepEntity],
+        i: u64,
+        n: u64
+    )
+        requires n <= e.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n {
+            true -> {
+                e[i] = StepEntity { .. };
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> clear_ents(e, i + 1u64, n)
+        }
+    }
+
+    machine find_char(
+        s: @[u8],
+        p: u64,
+        ch: u8
+    ) -> u64
+        requires p <= s.length
+        ensures result <= s.length
+        terminates by s.length - p
+        reaches none
+    {
+        let hit: bool8 = p < s.length && s[p] == ch;
+        let q: bool8 = p < s.length && s[p] == 39u8; // skip single-quoted string
+        transition {
+            p >= s.length -> s.length,
+            hit -> p,
+            q -> skip_str(s, p + 1u64, ch),
+            _ -> find_char(s, p + 1u64, ch)
+        }
+
+        machine skip_str(
+            s: @[u8],
+            p: u64,
+            ch: u8
+        ) -> u64
+            requires p <= s.length
+            ensures result <= s.length
+            terminates by s.length - p
+            reaches none
+        {
+            let done_q: bool8 = p < s.length && s[p] == 39u8;
+            transition {
+                p >= s.length -> s.length,
+                done_q -> find_char(s, p + 1u64, ch),
+                _ -> skip_str(s, p + 1u64, ch)
+            }
+        }
+    }
+
+    machine skip_ident(
+        s: @[u8],
+        p: u64
+    ) -> u64
+        requires p <= s.length
+        ensures result <= s.length
+        terminates by s.length - p
+        reaches none
+    {
+        let ok: bool8 = p < s.length && is_ident(s[p]);
+        transition ok {
+            true -> skip_ident(s, p + 1u64),
+            false -> p
+        }
+    }
+
+    // Parse a 2D B-spline surface control-point grid `((#p00, #p01, ...), (#p10, ...))` plus `deg_u, deg_v`.
+    // Stores: `r0 = list_start`, `r1 = nu (rows)`, `r2 = nv (cols)`, `r3 = total_pts`, `f0 = deg_u`, `f1 = deg_v`.
+    machine parse_bspline_surf_args(
+        s: @[u8],
+        a: u64,
+        b: u64,
+        ref_lists: @mutable [u32],
+        rused: @mutable u32,
+        ov: @mutable bool8
+    ) -> StepEntity
+        requires a <= b && b <= s.length
+        reaches none
+    {
+        mutable ent: StepEntity = StepEntity { kind: STEP_BSPLINE_SURFACE, sense: true, f0: 3.0, f1: 3.0, .. };
+        let list_start: u32 = $rused;
+        mutable nu: u32 = 0u32;
+        mutable nv: u32 = 0u32;
+        mutable cur_row: u32 = 0u32;
+        mutable tot: u32 = 0u32;
+        mutable flt_i: u32 = 0u32;
+        mutable depth: u32 = 0u32;
+        mutable done_grid: bool8 = false;
+        scan_bs(
+            s,
+            a,
+            b,
+            ref_lists,
+            rused,
+            ov,
+            @mutable ent,
+            @mutable nu,
+            @mutable nv,
+            @mutable cur_row,
+            @mutable tot,
+            @mutable flt_i,
+            @mutable depth,
+            @mutable done_grid
+        );
+        ent.r0 = list_start;
+        ent.r1 = nu;
+        ent.r2 = nv;
+        ent.r3 = tot;
+        ent
+
+        machine scan_bs(
+            s: @[u8],
+            p: u64,
+            b: u64,
+            rl: @mutable [u32],
+            ru: @mutable u32,
+            ov: @mutable bool8,
+            ent: @mutable StepEntity,
+            nu: @mutable u32,
+            nv: @mutable u32,
+            cur_row: @mutable u32,
+            tot: @mutable u32,
+            flt_i: @mutable u32,
+            depth: @mutable u32,
+            done_grid: @mutable bool8
+        )
+            requires p <= b && b <= s.length
+            terminates by b - p
+            reaches none
+        {
+            let p0: u64 = skip_ws_and_comments(s, p);
+            let active: bool8 = p0 < b && !($done_grid);
+            mutable nxt: u64 = match active {
+                true -> p0 +| 1u64,
+                false -> b
+            };
+            match active {
+                true -> {
+                    let c: u8 = s[p0];
+                    match {
+                        c == 39u8 -> {
+                            let qe: u64 = find_q_bs(s, p0 + 1u64, b);
+                            nxt = match qe < b {
+                                true -> qe + 1u64,
+                                false -> b
+                            };
+                        },
+                        c == 40u8 -> {
+                            $depth = ($depth) +| 1u32;
+                            match ($depth) == 2u32 {
+                                true -> {
+                                    $cur_row = 0u32;
+                                },
+                                false -> {}
+                            };
+                        },
+                        c == 41u8 -> {
+                            match ($depth) == 2u32 && ($cur_row) > 0u32 {
+                                true -> {
+                                    $nu = ($nu) +| 1u32;
+                                    match ($nv) == 0u32 {
+                                        true -> {
+                                            $nv = $cur_row;
+                                        },
+                                        false -> {}
+                                    };
+                                },
+                                false -> {}
+                            };
+                            match ($depth) == 1u32 && ($tot) > 0u32 {
+                                true -> {
+                                    $done_grid = true;
+                                },
+                                false -> {}
+                            };
+                            match ($depth) > 0u32 {
+                                true -> {
+                                    $depth = ($depth) - 1u32;
+                                },
+                                false -> {}
+                            };
+                        },
+                        c == 35u8 && ($depth) >= 2u32 -> {
+                            mutable np: u64 = p0 + 1u64;
+                            let rid: u32 = parse_u32_at(s, p0 + 1u64, @mutable np);
+                            nxt = match np <= b {
+                                true -> np,
+                                false -> b
+                            };
+                            let slot: u64 = ($ru) as u64;
+                            match slot < rl.length {
+                                true -> {
+                                    rl[slot] = rid;
+                                    $ru = ($ru) +| 1u32;
+                                    $cur_row = ($cur_row) +| 1u32;
+                                    $tot = ($tot) +| 1u32;
+                                },
+                                false -> {
+                                    $ov = true;
+                                }
+                            };
+                        },
+                        ($depth) == 0u32 && (is_digit(c) || c == 45u8 || c == 43u8) -> {
+                            mutable np: u64 = p0;
+                            let fv: f64 = parse_f64_at(s, p0, @mutable np);
+                            nxt = match np > p0 && np <= b {
+                                true -> np,
+                                false -> p0 +| 1u64
+                            };
+                            let fi: u32 = $flt_i;
+                            match fi {
+                                0u32 -> {
+                                    ent.f0 = fv;
+                                },
+                                1u32 -> {
+                                    ent.f1 = fv;
+                                },
+                                _ -> {}
+                            };
+                            $flt_i = fi +| 1u32;
+                        },
+                        _ -> {}
+                    };
+                },
+                false -> {}
+            };
+            let adv: u64 = match nxt > p && nxt <= b {
+                true -> nxt,
+                false -> b
+            };
+            transition adv <= p || adv >= b || ($done_grid) {
+                true -> {},
+                false -> scan_bs(s, adv, b, rl, ru, ov, ent, nu, nv, cur_row, tot, flt_i, depth, done_grid)
+            }
+
+            machine find_q_bs(
+                s: @[u8],
+                p: u64,
+                b: u64
+            ) -> u64
+                requires p <= b && b <= s.length
+                ensures result <= b
+                terminates by b - p
+                reaches none
+            {
+                let hit: bool8 = p < b && s[p] == 39u8;
+                transition p >= b || hit {
+                    true -> p,
+                    false -> find_q_bs(s, p + 1u64, b)
+                }
+            }
+        }
+    }
+
+    // Locate `B_SPLINE_SURFACE(` or `B_SPLINE_CURVE(` inside a compound `#id=( ... );` STEP entity.
+    machine find_compound_entity(
+        s: @[u8],
+        p: u64,
+        semi: u64,
+        lp_out: @mutable u64
+    ) -> u32
+        requires p <= semi && semi <= s.length
+        terminates by semi - p
+        reaches none
+    {
+        let p0: u64 = skip_ws_and_comments(s, p);
+        let active: bool8 = p0 < semi;
+        let is_id: bool8 = active && is_ident(s[p0]);
+        let ne: u64 = match is_id {
+            true -> skip_ident(s, p0),
+            false -> p0
+        };
+        let is_bs_surf: bool8 = is_id && p0 <= ne && ne <= semi && slice_eq(s, p0, ne, "B_SPLINE_SURFACE");
+        let is_bs_curv: bool8 = is_id && p0 <= ne && ne <= semi && slice_eq(s, p0, ne, "B_SPLINE_CURVE");
+        let hit: bool8 = is_bs_surf || is_bs_curv;
+        match hit {
+            true -> {
+                $lp_out = find_char(s, ne, 40u8);
+            },
+            false -> {}
+        };
+        let adv: u64 = match {
+            !active -> semi,
+            is_id && ne > p0 && ne <= semi -> ne,
+            p0 + 1u64 <= semi -> p0 + 1u64,
+            _ -> semi
+        };
+        transition {
+            is_bs_surf -> STEP_BSPLINE_SURFACE,
+            is_bs_curv -> STEP_BSPLINE_CURVE,
+            adv <= p || adv >= semi -> STEP_NONE,
+            _ -> find_compound_entity(s, adv, semi, lp_out)
+        }
+    }
+
+    // Collect all `#id` references and `f64` numbers + `.T.`/`.F.` flags within `[args_a..args_b)`.
+    machine parse_entity_args(
+        s: @[u8],
+        kind: u32,
+        a: u64,
+        b: u64,
+        ref_lists: @mutable [u32],
+        rused: @mutable u32,
+        ov: @mutable bool8
+    ) -> StepEntity
+        requires a <= b && b <= s.length
+        reaches none
+    {
+        mutable ent: StepEntity = StepEntity { kind: kind, sense: true, .. };
+        let need_list: bool8 = kind == STEP_EDGE_LOOP || kind == STEP_ADV_FACE || kind == STEP_BSPLINE_CURVE;
+        let list_start: u32 = $rused;
+        mutable list_cnt: u32 = 0u32;
+        mutable ref_idx: u32 = 0u32;
+        mutable flt_idx: u32 = 0u32;
+        mutable in_list: bool8 = false;
+        mutable depth: u32 = 0u32;
+        scan_args(
+            s,
+            a,
+            b,
+            need_list,
+            ref_lists,
+            rused,
+            ov,
+            @mutable ent,
+            @mutable list_cnt,
+            @mutable ref_idx,
+            @mutable flt_idx,
+            @mutable in_list,
+            @mutable depth
+        );
+        match need_list {
+            true -> {
+                ent.r0 = list_start;
+                ent.r1 = list_cnt;
+            },
+            false -> {}
+        };
+        ent
+
+        machine scan_args(
+            s: @[u8],
+            p: u64,
+            b: u64,
+            need_list: bool8,
+            ref_lists: @mutable [u32],
+            rused: @mutable u32,
+            ov: @mutable bool8,
+            ent: @mutable StepEntity,
+            list_cnt: @mutable u32,
+            ref_idx: @mutable u32,
+            flt_idx: @mutable u32,
+            in_list: @mutable bool8,
+            depth: @mutable u32
+        )
+            requires p <= b && b <= s.length
+            terminates by b - p
+            reaches none
+        {
+            let p0: u64 = skip_ws_and_comments(s, p);
+            let active: bool8 = p0 < b;
+            mutable nxt: u64 = match active {
+                true -> p0 +| 1u64,
+                false -> b
+            };
+            match active {
+                true -> {
+                    let c: u8 = s[p0];
+                    match {
+                        // Single-quoted string '...' -> skip
+                        c == 39u8 -> {
+                            let qend: u64 = find_quote_end(s, p0 + 1u64, b);
+                            nxt = match qend < b {
+                                true -> qend + 1u64,
+                                false -> b
+                            };
+                        },
+                        c == 40u8 -> { // '('
+                            $depth = ($depth) +| 1u32;
+                            match ($depth) == 1u32 {
+                                true -> {
+                                    $in_list = true;
+                                },
+                                false -> {}
+                            };
+                        },
+                        c == 41u8 -> { // ')'
+                            match ($depth) == 1u32 {
+                                true -> {
+                                    $in_list = false;
+                                },
+                                false -> {}
+                            };
+                            match ($depth) > 0u32 {
+                                true -> {
+                                    $depth = ($depth) - 1u32;
+                                },
+                                false -> {}
+                            };
+                        },
+                        c == 35u8 -> { // '#' reference
+                            mutable np: u64 = p0 + 1u64;
+                            let rid: u32 = parse_u32_at(s, p0 + 1u64, @mutable np);
+                            nxt = match np <= b {
+                                true -> np,
+                                false -> b
+                            };
+                            match need_list && ($in_list) {
+                                true -> {
+                                    let slot: u64 = ($rused) as u64;
+                                    match slot < ref_lists.length {
+                                        true -> {
+                                            ref_lists[slot] = rid;
+                                            $rused = ($rused) +| 1u32;
+                                            $list_cnt = ($list_cnt) +| 1u32;
+                                        },
+                                        false -> {
+                                            $ov = true;
+                                        }
+                                    };
+                                },
+                                false -> {
+                                    // For ADV_FACE, the single surface #ref appears AFTER the bound list -> store in r2!
+                                    match ent.kind == STEP_ADV_FACE {
+                                        true -> {
+                                            ent.r2 = rid;
+                                        },
+                                        false -> {
+                                            let ri: u32 = $ref_idx;
+                                            match ri {
+                                                0u32 -> {
+                                                    ent.r0 = rid;
+                                                },
+                                                1u32 -> {
+                                                    ent.r1 = rid;
+                                                },
+                                                2u32 -> {
+                                                    ent.r2 = rid;
+                                                },
+                                                3u32 -> {
+                                                    ent.r3 = rid;
+                                                },
+                                                _ -> {}
+                                            };
+                                            $ref_idx = ri +| 1u32;
+                                        }
+                                    };
+                                }
+                            };
+                        },
+                        // Boolean `.T.` or `.F.`
+                        c == 46u8 && b >= 3u64 && p0 <= b - 3u64 && s[p0 + 2u64] == 46u8 -> {
+                            let ch: u8 = s[p0 + 1u64];
+                            match ch == 84u8 {
+                                true -> {
+                                    ent.sense = true;
+                                },
+                                false -> {}
+                            };
+                            match ch == 70u8 {
+                                true -> {
+                                    ent.sense = false;
+                                },
+                                false -> {}
+                            };
+                            nxt = p0 + 3u64;
+                        },
+                        // Numeric literal (`-`, `+`, or digit)
+                        is_digit(c) || c == 45u8 || c == 43u8 -> {
+                            mutable np: u64 = p0;
+                            let fv: f64 = parse_f64_at(s, p0, @mutable np);
+                            nxt = match np > p0 && np <= b {
+                                true -> np,
+                                false -> p0 +| 1u64
+                            };
+                            let fi: u32 = $flt_idx;
+                            match fi {
+                                0u32 -> {
+                                    ent.f0 = fv;
+                                },
+                                1u32 -> {
+                                    ent.f1 = fv;
+                                },
+                                2u32 -> {
+                                    ent.f2 = fv;
+                                },
+                                _ -> {}
+                            };
+                            $flt_idx = fi +| 1u32;
+                        },
+                        _ -> {}
+                    };
+                },
+                false -> {}
+            };
+            let adv: u64 = match nxt > p && nxt <= b {
+                true -> nxt,
+                false -> b
+            };
+            transition adv <= p || adv >= b {
+                true -> {},
+                false -> scan_args(s, adv, b, need_list, ref_lists, rused, ov, ent, list_cnt, ref_idx, flt_idx, in_list, depth)
+            }
+
+            machine find_quote_end(
+                s: @[u8],
+                p: u64,
+                b: u64
+            ) -> u64
+                requires p <= b && b <= s.length
+                ensures result <= b
+                terminates by b - p
+                reaches none
+            {
+                let hit: bool8 = p < b && s[p] == 39u8;
+                transition p >= b || hit {
+                    true -> p,
+                    false -> find_quote_end(s, p + 1u64, b)
+                }
+            }
+        }
+    }
+
+    machine scan_loop(
+        s: @[u8],
+        p: u64,
+        entities: @mutable [StepEntity],
+        ref_lists: @mutable [u32],
+        face_ids: @mutable [u32],
+        max_id: @mutable u32,
+        ecnt: @mutable u32,
+        fcnt: @mutable u32,
+        rused: @mutable u32,
+        ov: @mutable bool8
+    )
+        requires p <= s.length
+        terminates by s.length - p
+        reaches none
+    {
+        let p0: u64 = skip_ws_and_comments(s, p);
+        let active: bool8 = p0 < s.length;
+        mutable nxt: u64 = match active {
+            true -> p0 + 1u64,
+            false -> s.length
+        };
+        match active && s[p0] == 35u8 {
+            true -> {
+                mutable p1: u64 = p0 + 1u64;
+                let id: u32 = parse_u32_at(s, p0 + 1u64, @mutable p1);
+                let p1c: u64 = match p1 <= s.length {
+                    true -> p1,
+                    false -> s.length
+                };
+                let p2: u64 = skip_ws_and_comments(s, p1c);
+                let semi: u64 = find_char(s, p2, 59u8); // ';'
+                nxt = match semi < s.length {
+                    true -> semi + 1u64,
+                    false -> s.length
+                };
+                match p2 < semi && s[p2] == 61u8 { // '='
+                    true -> {
+                        let p3: u64 = skip_ws_and_comments(s, p2 + 1u64);
+                        mutable lp_found: u64 = semi;
+                        let is_compound: bool8 = p3 < semi && s[p3] == 40u8;
+                        let kind: u32 = match is_compound {
+                            true -> find_compound_entity(s, p3 + 1u64, semi, @mutable lp_found),
+                            false -> {
+                                let name_end: u64 = skip_ident(s, p3);
+                                let k0: u32 = match p3 <= name_end && name_end <= semi {
+                                    true -> classify_entity_name(s, p3, name_end),
+                                    false -> STEP_NONE
+                                };
+                                match k0 != STEP_NONE {
+                                    true -> {
+                                        lp_found = find_char(s, name_end, 40u8);
+                                    },
+                                    false -> {}
+                                };
+                                k0
+                            }
+                        };
+                        match kind != STEP_NONE && lp_found < semi {
+                            true -> {
+                                let ent: StepEntity = match kind == STEP_BSPLINE_SURFACE {
+                                    true -> parse_bspline_surf_args(s, lp_found + 1u64, semi, ref_lists, rused, ov),
+                                    false -> parse_entity_args(s, kind, lp_found + 1u64, semi, ref_lists, rused, ov)
+                                };
+                                let iu: u64 = id as u64;
+                                match iu < entities.length {
+                                    true -> {
+                                        entities[iu] = ent;
+                                        $ecnt = ($ecnt) +| 1u32;
+                                        match id >($max_id) {
+                                            true -> {
+                                                $max_id = id;
+                                            },
+                                            false -> {}
+                                        };
+                                        match kind == STEP_ADV_FACE {
+                                            true -> {
+                                                let fi: u64 = ($fcnt) as u64;
+                                                match fi < face_ids.length {
+                                                    true -> {
+                                                        face_ids[fi] = id;
+                                                        $fcnt = ($fcnt) +| 1u32;
+                                                    },
+                                                    false -> {
+                                                        $ov = true;
+                                                    }
+                                                };
+                                            },
+                                            false -> {}
+                                        };
+                                    },
+                                    false -> {
+                                        $ov = true;
+                                    }
+                                };
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {
+                match active {
+                    true -> {
+                        // Skip to next '#' or ';' quickly
+                        let sc: u64 = find_char(s, p0, 59u8);
+                        nxt = match sc < s.length {
+                            true -> sc +| 1u64,
+                            false -> s.length
+                        };
+                    },
+                    false -> {}
+                };
+            }
+        };
+        let adv: u64 = match nxt > p && nxt <= s.length {
+            true -> nxt,
+            false -> s.length
+        };
+        transition adv <= p || adv >= s.length {
+            true -> {},
+            false -> scan_loop(s, adv, entities, ref_lists, face_ids, max_id, ecnt, fcnt, rused, ov)
+        }
+    }
+}

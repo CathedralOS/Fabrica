@@ -1,0 +1,1197 @@
+// Pipeline B: Hybrid Skin B-Rep — Form-Error Protection, G1 Blended-Normal Skin Fairing,
+// Analytic Cylinder Bore Splicing, and Pull-Axis Parting Seam (`cad_ingest/hybrid_skin.omg`).
+// Pure Omega (`reaches none`), zero heap allocation, `wasm32_freestanding`-compatible.
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use loft/loft_core.omg as core;
+use cad_ingest/bore_liner.omg as bl;
+use cad_ingest/crease_emit.omg as ce;
+use cad_ingest/fa_qem.omg as faq;
+use solid_kernel/core/types.omg as ty;
+
+public const FIDELITY_MESH_ONLY: u8 = 0u8;
+public const FIDELITY_HYBRID_PATCH_BREP: u8 = 1u8;
+public const FIDELITY_ANALYTIC_BREP: u8 = 2u8;
+
+public const REGION_FREEFORM: u8 = 0u8;
+public const REGION_PLANAR_PROTECTED: u8 = 1u8;
+public const REGION_CYL_PROTECTED: u8 = 2u8;
+public const REGION_CREASE_PROTECTED: u8 = 3u8;
+
+const DEG_TO_RAD: f64 = 0.017453292519943295;
+
+public data ProtectReport [copy] {
+    noise_sigma_mm: f64;
+    freeform_verts: u32;
+    planar_verts: u32;
+    cyl_verts: u32;
+    crease_verts: u32;
+}
+
+public data AnalyticSpliceRecord [copy] {
+    fidelity: u8;
+    _pad: [u8; 3];
+    spliced_bores: u32;
+    snapped_verts: u32;
+    subdivided_edges: u32;
+    min_rim_sides: u32;
+    max_snap_mm: f64;
+    max_radial_err_mm: f64;
+    watertight_manifold: bool8;
+}
+
+public data PartingProfile [copy] {
+    samples: u32;
+    pull_axis: u32;
+    u_min: f64;
+    u_max: f64;
+    z_seam: [f64; 64];
+    undercut_count: u32;
+    min_seam_mm: f64;
+    max_seam_mm: f64;
+}
+
+data BoreCtx [copy] {
+    c: |core|::Vec3F;
+    ax: |core|::Vec3F;
+    r_tgt: f64;
+    tol: f64;
+    want_sides: u32;
+    v_cap: u64;
+    t_cap: u64;
+    mask: u64;
+}
+
+data RingMetrics [copy] {
+    bow: f64;
+    min_dp: f64;
+    var_n: f64;
+    cyl_score: f64;
+}
+
+// =============================================================================
+// 1. Form-Error vs Freeform Discriminator (`classify_protected_regions`)
+// =============================================================================
+
+public machine classify_protected_regions(
+    vc: u32,
+    tc: u32,
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vf_off: @mutable [u32],
+    vf_idx: @mutable [u32],
+    v_region: @mutable [u8],
+    crease_deg: f64,
+    bow_thresh_mm: f64
+) -> ProtectReport
+    reaches none
+{
+    let vn: u64 = |math|::min_u64(vc as u64, |math|::min_u64(vx.length, |math|::min_u64(vy.length, |math|::min_u64(vz.length, v_region.length))));
+    let tn: u64 = |math|::min_u64(tc as u64, |math|::min_u64(ti0.length, |math|::min_u64(ti1.length, ti2.length)));
+    mutable rep: ProtectReport = ProtectReport { .. };
+    match vn > 0u64 && tn > 0u64 && vn < vf_off.length && tn *| 3u64 <= vf_idx.length {
+        true -> {
+            |ce|::build_live_vf_csr(vn, tn, ti0, ti1, ti2, vf_off, vf_idx);
+            let cos_cr: f64 = |math|::cos(|core|::clamp_range(crease_deg, 1.0, 175.0) * DEG_TO_RAD);
+            mutable nsum: f64 = 0.0;
+            mutable ncnt: u64 = 0u64;
+            cls_pass(0u32, vn, tn, vx, vy, vz, ti0, ti1, ti2, vf_off, vf_idx, cos_cr, bow_thresh_mm, v_region, @mutable nsum, @mutable ncnt, @mutable rep, 0u64);
+            let sig: f64 = |core|::clamp_range(
+                match ncnt > 0u64 {
+                    true -> nsum / |floats|::F64::from_u64(ncnt),
+                    false -> 0.01
+                },
+                0.005,
+                0.5
+            );
+            rep.noise_sigma_mm = sig;
+            cls_pass(
+                1u32,
+                vn,
+                tn,
+                vx,
+                vy,
+                vz,
+                ti0,
+                ti1,
+                ti2,
+                vf_off,
+                vf_idx,
+                cos_cr,
+                |math|::max_f64(bow_thresh_mm, 1.25 * sig),
+                v_region,
+                @mutable nsum,
+                @mutable ncnt,
+                @mutable rep,
+                0u64
+            );
+        },
+        false -> {}
+    };
+    rep
+
+    machine ring_m(
+        v: u64,
+        vn: u64,
+        tn: u64,
+        vx: @[f32],
+        vy: @[f32],
+        vz: @[f32],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vfo: @[u32],
+        vfi: @[u32]
+    ) -> RingMetrics
+        requires vn < vfo.length && v < vn
+        reaches none
+    {
+        let s0: u64 = vfo[v] as u64;
+        let s1: u64 = |math|::min_u64(vfo[v + 1u64] as u64, vfi.length);
+        mutable na: |core|::Vec3F = |core|::v3(0.0, 0.0, 0.0);
+        mutable ca: |core|::Vec3F = na;
+        mutable cnt: u64 = 0u64;
+        mutable mdp: f64 = 1.0;
+        mutable vsum: f64 = 0.0;
+        mutable axm: f64 = 0.0;
+        mutable axv: |core|::Vec3F = na;
+        match s0 < s1 {
+            true ->
+                rlp(
+                    0u32,
+                    s0,
+                    s1,
+                    tn,
+                    vx,
+                    vy,
+                    vz,
+                    ti0,
+                    ti1,
+                    ti2,
+                    vfi,
+                    na,
+                    @mutable na,
+                    @mutable ca,
+                    @mutable cnt,
+                    @mutable mdp,
+                    @mutable vsum,
+                    @mutable axv,
+                    @mutable axm
+                ),
+            false -> {}
+        };
+        let navg: |core|::Vec3F = |core|::v3_norm(na);
+        let pv: |core|::Vec3F = |faq|::v_pt(vx, vy, vz, v);
+        let bow: f64 = match cnt > 0u64 {
+            true -> {
+                let inv: f64 = 1.0 / |floats|::F64::from_u64(cnt);
+                |core|::abs_f64(|core|::v3_dot(|core|::v3(pv.x - ca.x * inv, pv.y - ca.y * inv, pv.z - ca.z * inv), navg))
+            },
+            false -> 0.0
+        };
+        match s0 < s1 && cnt > 0u64 {
+            true ->
+                rlp(
+                    1u32,
+                    s0,
+                    s1,
+                    tn,
+                    vx,
+                    vy,
+                    vz,
+                    ti0,
+                    ti1,
+                    ti2,
+                    vfi,
+                    navg,
+                    @mutable na,
+                    @mutable ca,
+                    @mutable cnt,
+                    @mutable mdp,
+                    @mutable vsum,
+                    @mutable axv,
+                    @mutable axm
+                ),
+            false -> {}
+        };
+        RingMetrics {
+            bow: bow,
+            min_dp: mdp,
+            var_n: match cnt > 0u64 {
+                true -> vsum / |floats|::F64::from_u64(cnt),
+                false -> 0.0
+            },
+            cyl_score: match axm > 1.0e-6 {
+                true -> |math|::sqrt_f64(|core|::v3_dot(axv, axv)) / axm,
+                false -> 0.0
+            }
+        }
+
+        machine rlp(
+            ph: u32,
+            k: u64,
+            s1: u64,
+            tn: u64,
+            vx: @[f32],
+            vy: @[f32],
+            vz: @[f32],
+            ti0: @[u32],
+            ti1: @[u32],
+            ti2: @[u32],
+            vfi: @[u32],
+            navg: |core|::Vec3F,
+            na: @mutable |core|::Vec3F,
+            ca: @mutable |core|::Vec3F,
+            cnt: @mutable u64,
+            mdp: @mutable f64,
+            vsum: @mutable f64,
+            axv: @mutable |core|::Vec3F,
+            axm: @mutable f64
+        )
+            requires s1 <= vfi.length && k <= s1
+            terminates by s1 - k
+            reaches none
+        {
+            match k < s1 {
+                true -> {
+                    let t: u64 = vfi[k] as u64;
+                    match t < tn && t < ti0.length && t < ti1.length && t < ti2.length && ti0[t] != |ce|::DEAD_TRI {
+                        true -> {
+                            mutable ar: f64 = 0.0;
+                            let a: u64 = ti0[t] as u64;
+                            let b: u64 = ti1[t] as u64;
+                            let c: u64 = ti2[t] as u64;
+                            let n: |core|::Vec3F = |ce|::tri_normal_area(vx, vy, vz, a, b, c, @mutable ar);
+                            match ph == 0u32 {
+                                true -> {
+                                    let w: f64 = |math|::max_f64(ar, 1.0e-5);
+                                    na.x = na.x + n.x * w;
+                                    na.y = na.y + n.y * w;
+                                    na.z = na.z + n.z * w;
+                                    let pa: |core|::Vec3F = |faq|::v_pt(vx, vy, vz, a);
+                                    let pb: |core|::Vec3F = |faq|::v_pt(vx, vy, vz, b);
+                                    let pc: |core|::Vec3F = |faq|::v_pt(vx, vy, vz, c);
+                                    ca.x = ca.x + (pa.x + pb.x + pc.x) / 3.0;
+                                    ca.y = ca.y + (pa.y + pb.y + pc.y) / 3.0;
+                                    ca.z = ca.z + (pa.z + pb.z + pc.z) / 3.0;
+                                    $cnt = ($cnt) +| 1u64;
+                                },
+                                false -> {
+                                    let dp: f64 = |core|::v3_dot(n, navg);
+                                    $mdp = |math|::min_f64($mdp, dp);
+                                    $vsum = ($vsum) + |math|::max_f64(0.0, 1.0 - dp);
+                                    let cr: |core|::Vec3F = |core|::v3_cross(navg, n);
+                                    let cm: f64 = |math|::sqrt_f64(|core|::v3_dot(cr, cr));
+                                    match cm > 1.0e-6 {
+                                        true -> {
+                                            let sg: f64 = match |core|::v3_dot(cr, $axv) < 0.0 {
+                                                true -> -1.0,
+                                                false -> 1.0
+                                            };
+                                            axv.x = axv.x + cr.x * sg;
+                                            axv.y = axv.y + cr.y * sg;
+                                            axv.z = axv.z + cr.z * sg;
+                                            $axm = ($axm) + cm;
+                                        },
+                                        false -> {}
+                                    };
+                                }
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition k == s1 {
+                true -> {},
+                false -> rlp(ph, k + 1u64, s1, tn, vx, vy, vz, ti0, ti1, ti2, vfi, navg, na, ca, cnt, mdp, vsum, axv, axm)
+            }
+        }
+    }
+
+    machine cls_pass(
+        ph: u32,
+        vn: u64,
+        tn: u64,
+        vx: @[f32],
+        vy: @[f32],
+        vz: @[f32],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vfo: @[u32],
+        vfi: @[u32],
+        ccr: f64,
+        ebow: f64,
+        vr: @mutable [u8],
+        ns: @mutable f64,
+        nc: @mutable u64,
+        rep: @mutable ProtectReport,
+        v: u64
+    )
+        requires vn < vfo.length && vn <= vr.length && v <= vn
+        terminates by vn - v
+        reaches none
+    {
+        match v < vn {
+            true -> {
+                let m: RingMetrics = ring_m(v, vn, tn, vx, vy, vz, ti0, ti1, ti2, vfo, vfi);
+                match ph == 0u32 {
+                    true ->
+                        match m.min_dp > 0.90 {
+                            true -> {
+                                $ns = ($ns) + m.bow;
+                                $nc = ($nc) +| 1u64;
+                            },
+                            false -> {}
+                        },
+                    false -> {
+                        let tag: u8 = match {
+                            m.min_dp < ccr -> REGION_CREASE_PROTECTED,
+                            m.bow <= ebow && m.var_n < 0.005 -> REGION_PLANAR_PROTECTED,
+                            m.var_n >= 0.005 && m.cyl_score >= 0.92 -> REGION_CYL_PROTECTED,
+                            _ -> REGION_FREEFORM
+                        };
+                        vr[v] = tag;
+                        match tag {
+                            REGION_CREASE_PROTECTED -> {
+                                rep.crease_verts = rep.crease_verts +| 1u32;
+                            },
+                            REGION_PLANAR_PROTECTED -> {
+                                rep.planar_verts = rep.planar_verts +| 1u32;
+                            },
+                            REGION_CYL_PROTECTED -> {
+                                rep.cyl_verts = rep.cyl_verts +| 1u32;
+                            },
+                            _ -> {
+                                rep.freeform_verts = rep.freeform_verts +| 1u32;
+                            }
+                        };
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition v == vn {
+            true -> {},
+            false -> cls_pass(ph, vn, tn, vx, vy, vz, ti0, ti1, ti2, vfo, vfi, ccr, ebow, vr, ns, nc, rep, v + 1u64)
+        }
+    }
+}
+
+// =============================================================================
+// 2. Immutable A-Surface Skin Fairing + Analytic Bore Splicing
+// =============================================================================
+
+public machine hybrid_skin_splice_bores(
+    vc: @mutable u32,
+    tc: @mutable u32,
+    vx: @mutable [f32],
+    vy: @mutable [f32],
+    vz: @mutable [f32],
+    ti0: @mutable [u32],
+    ti1: @mutable [u32],
+    ti2: @mutable [u32],
+    holes: @|faq|::VouchedHoleList,
+    v_region: @[u8],
+    vf_off: @mutable [u32],
+    vf_idx: @mutable [u32],
+    e_keys: @mutable [u64],
+    e_f0: @mutable [u32],
+    e_f1: @mutable [u32],
+    vnorm: @mutable [|core|::Vec3F],
+    fair_iters: u32,
+    splice_tol_mm: f64,
+    target_sagitta_mm: f64
+) -> AnalyticSpliceRecord
+    reaches none
+{
+    mutable rec: AnalyticSpliceRecord = AnalyticSpliceRecord {
+        fidelity: FIDELITY_HYBRID_PATCH_BREP,
+        min_rim_sides: 0xffffffffu32,
+        ..
+    };
+    let v_cap: u64 = |math|::min_u64(vx.length, |math|::min_u64(vy.length, |math|::min_u64(vz.length, vnorm.length)));
+    let t_cap: u64 = |math|::min_u64(ti0.length, |math|::min_u64(ti1.length, ti2.length));
+    let vn0: u64 = |math|::min_u64(($vc) as u64, v_cap);
+    let tn0: u64 = |math|::min_u64(($tc) as u64, t_cap);
+    let ok: bool8 = vn0 > 0u64 && tn0 > 0u64 && vn0 < vf_off.length && tn0 *| 3u64 <= vf_idx.length && e_keys.length >= 64u64 && e_keys.length == e_f0.length
+        && e_keys.length == e_f1.length;
+
+    match ok {
+        true -> {
+            let mask: u64 = e_keys.length -| 1u64;
+            |ce|::build_live_vf_csr(vn0, tn0, ti0, ti1, ti2, vf_off, vf_idx);
+            g1_fair(vn0, tn0, vx, vy, vz, ti0, ti1, ti2, v_region, vf_off, vf_idx, vnorm, 0u32, fair_iters);
+            let nh: u64 = |math|::min_u64(holes.count as u64, |faq|::MAX_VOUCHED_HOLES);
+            splice_loop(
+                nh,
+                holes,
+                v_cap,
+                t_cap,
+                mask,
+                splice_tol_mm,
+                target_sagitta_mm,
+                vc,
+                tc,
+                vx,
+                vy,
+                vz,
+                ti0,
+                ti1,
+                ti2,
+                vnorm,
+                e_keys,
+                e_f0,
+                e_f1,
+                @mutable rec,
+                0u64
+            );
+            mutable nm: u32 = 0u32;
+            |faq|::build_edge_table(|math|::min_u64(($tc) as u64, t_cap), ti0, ti1, ti2, e_keys, e_f0, e_f1, @mutable nm);
+            rec.watertight_manifold = nm == 0u32;
+            rec.min_rim_sides = match rec.spliced_bores == 0u32 {
+                true -> 0u32,
+                false -> rec.min_rim_sides
+            };
+        },
+        false -> {
+            rec.min_rim_sides = 0u32;
+        }
+    };
+    rec
+
+    machine g1_fair(
+        vn: u64,
+        tn: u64,
+        vx: @mutable [f32],
+        vy: @mutable [f32],
+        vz: @mutable [f32],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vr: @[u8],
+        vfo: @[u32],
+        vfi: @[u32],
+        vn_b: @mutable [|core|::Vec3F],
+        it: u32,
+        max_it: u32
+    )
+        requires it <= max_it
+        terminates by max_it - it
+        reaches none
+    {
+        v_pass(0u32, vn, tn, vx, vy, vz, ti0, ti1, ti2, vr, vfo, vfi, vn_b, 0u64);
+        match it < max_it {
+            true -> v_pass(1u32, vn, tn, vx, vy, vz, ti0, ti1, ti2, vr, vfo, vfi, vn_b, 0u64),
+            false -> {}
+        };
+        transition it == max_it {
+            true -> {},
+            false -> g1_fair(vn, tn, vx, vy, vz, ti0, ti1, ti2, vr, vfo, vfi, vn_b, it + 1u32, max_it)
+        }
+
+        machine v_pass(
+            ph: u32,
+            vn: u64,
+            tn: u64,
+            vx: @mutable [f32],
+            vy: @mutable [f32],
+            vz: @mutable [f32],
+            ti0: @[u32],
+            ti1: @[u32],
+            ti2: @[u32],
+            vr: @[u8],
+            vfo: @[u32],
+            vfi: @[u32],
+            vn_b: @mutable [|core|::Vec3F],
+            v: u64
+        )
+            requires v <= vn
+            terminates by vn - v
+            reaches none
+        {
+            match v < vn && v < vfo.length && v + 1u64 < vfo.length && v < vn_b.length {
+                true -> {
+                    let s0: u64 = vfo[v] as u64;
+                    let s1: u64 = |math|::min_u64(vfo[v + 1u64] as u64, vfi.length);
+                    match ph == 0u32 {
+                        true -> {
+                            mutable acc: |core|::Vec3F = |core|::v3(0.0, 0.0, 0.0);
+                            mutable dm: f64 = 0.0;
+                            match s0 < s1 {
+                                true -> rlp(0u32, s0, s1, v, vn, tn, vx, vy, vz, ti0, ti1, ti2, vfi, vn_b, acc, acc, @mutable acc, @mutable dm),
+                                false -> {}
+                            };
+                            vn_b[v] = |core|::v3_norm(acc);
+                        },
+                        false ->
+                            match v < vr.length && vr[v] == REGION_FREEFORM && v < vx.length && v < vy.length && v < vz.length {
+                                true -> {
+                                    let pv: |core|::Vec3F = |faq|::v_pt(vx, vy, vz, v);
+                                    let nv: |core|::Vec3F = vn_b[v];
+                                    mutable acc: |core|::Vec3F = |core|::v3(0.0, 0.0, 0.0);
+                                    mutable wa: f64 = 0.0;
+                                    match s0 < s1 {
+                                        true -> rlp(1u32, s0, s1, v, vn, tn, vx, vy, vz, ti0, ti1, ti2, vfi, vn_b, pv, nv, @mutable acc, @mutable wa),
+                                        false -> {}
+                                    };
+                                    match wa > 1.0e-9 {
+                                        true -> {
+                                            let st: f64 = |core|::clamp_range(0.35 * (acc.x / wa), -0.25, 0.25);
+                                            vx[v] = |core|::f32_of(pv.x + nv.x * st);
+                                            vy[v] = |core|::f32_of(pv.y + nv.y * st);
+                                            vz[v] = |core|::f32_of(pv.z + nv.z * st);
+                                        },
+                                        false -> {}
+                                    };
+                                },
+                                false -> {}
+                            }
+                    };
+                },
+                false -> {}
+            };
+            transition v == vn {
+                true -> {},
+                false -> v_pass(ph, vn, tn, vx, vy, vz, ti0, ti1, ti2, vr, vfo, vfi, vn_b, v + 1u64)
+            }
+
+            machine rlp(
+                ph: u32,
+                k: u64,
+                s1: u64,
+                v: u64,
+                vn: u64,
+                tn: u64,
+                vx: @[f32],
+                vy: @[f32],
+                vz: @[f32],
+                ti0: @[u32],
+                ti1: @[u32],
+                ti2: @[u32],
+                vfi: @[u32],
+                vn_b: @[|core|::Vec3F],
+                pv: |core|::Vec3F,
+                nv: |core|::Vec3F,
+                acc: @mutable |core|::Vec3F,
+                wa: @mutable f64
+            )
+                requires s1 <= vfi.length && k <= s1
+                terminates by s1 - k
+                reaches none
+            {
+                match k < s1 {
+                    true -> {
+                        let t: u64 = vfi[k] as u64;
+                        match t < tn && t < ti0.length && t < ti1.length && t < ti2.length && ti0[t] != |ce|::DEAD_TRI {
+                            true ->
+                                match ph == 0u32 {
+                                    true -> {
+                                        mutable ar: f64 = 0.0;
+                                        let n: |core|::Vec3F = |ce|::tri_normal_area(vx, vy, vz, ti0[t] as u64, ti1[t] as u64, ti2[t] as u64, @mutable ar);
+                                        let w: f64 = |math|::max_f64(ar, 1.0e-5);
+                                        acc.x = acc.x + n.x * w;
+                                        acc.y = acc.y + n.y * w;
+                                        acc.z = acc.z + n.z * w;
+                                    },
+                                    false -> {
+                                        nb(ti0[t] as u64, v, vn, vx, vy, vz, vn_b, pv, nv, acc, wa);
+                                        nb(ti1[t] as u64, v, vn, vx, vy, vz, vn_b, pv, nv, acc, wa);
+                                        nb(ti2[t] as u64, v, vn, vx, vy, vz, vn_b, pv, nv, acc, wa);
+                                    }
+                                },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                transition k == s1 {
+                    true -> {},
+                    false -> rlp(ph, k + 1u64, s1, v, vn, tn, vx, vy, vz, ti0, ti1, ti2, vfi, vn_b, pv, nv, acc, wa)
+                }
+
+                machine nb(
+                    q: u64,
+                    v: u64,
+                    vn: u64,
+                    vx: @[f32],
+                    vy: @[f32],
+                    vz: @[f32],
+                    vn_b: @[|core|::Vec3F],
+                    pv: |core|::Vec3F,
+                    nv: |core|::Vec3F,
+                    acc: @mutable |core|::Vec3F,
+                    wa: @mutable f64
+                )
+                    reaches none
+                {
+                    match q != v && q < vn && q < vn_b.length {
+                        true -> {
+                            let e: |core|::Vec3F = |core|::v3_sub(|faq|::v_pt(vx, vy, vz, q), pv);
+                            let nq: |core|::Vec3F = vn_b[q];
+                            acc.x = acc.x + 0.5 * (e.x * (nv.x + nq.x) + e.y * (nv.y + nq.y) + e.z * (nv.z + nq.z));
+                            $wa = ($wa) + 1.0;
+                        },
+                        false -> {}
+                    };
+                }
+            }
+        }
+    }
+
+    machine bore_rad_err(
+        p: |core|::Vec3F,
+        b: BoreCtx,
+        w_out: @mutable f64
+    ) -> f64
+        reaches none
+    {
+        let d: |core|::Vec3F = |core|::v3_sub(p, b.c);
+        let w: f64 = |core|::v3_dot(d, b.ax);
+        $w_out = w;
+        let rx: f64 = d.x - w * b.ax.x;
+        let ry: f64 = d.y - w * b.ax.y;
+        let rz: f64 = d.z - w * b.ax.z;
+        |core|::abs_f64(|math|::sqrt_f64(rx * rx + ry * ry + rz * rz) - b.r_tgt)
+    }
+
+    machine splice_loop(
+        nh: u64,
+        holes: @|faq|::VouchedHoleList,
+        v_cap: u64,
+        t_cap: u64,
+        mask: u64,
+        tol: f64,
+        sag: f64,
+        vc: @mutable u32,
+        tc: @mutable u32,
+        vx: @mutable [f32],
+        vy: @mutable [f32],
+        vz: @mutable [f32],
+        ti0: @mutable [u32],
+        ti1: @mutable [u32],
+        ti2: @mutable [u32],
+        vn_b: @[|core|::Vec3F],
+        ek: @mutable [u64],
+        f0: @mutable [u32],
+        f1: @mutable [u32],
+        rec: @mutable AnalyticSpliceRecord,
+        hi: u64
+    )
+        requires nh <= |faq|::MAX_VOUCHED_HOLES && hi <= nh && ek.length == f0.length && ek.length == f1.length
+        terminates by nh - hi
+        reaches none
+    {
+        match hi < nh {
+            true -> {
+                let h: |faq|::VouchedHole = holes.holes[hi];
+                let r_t: f64 = match h.vouched_radius_mm > 0.1 {
+                    true -> h.vouched_radius_mm,
+                    false -> h.radius_mm
+                };
+                let r_s: f64 = |math|::max_f64(r_t, 0.25);
+                let hth: f64 = |ty|::acos_f64(|core|::clamp_range(1.0 - |core|::clamp_range(sag, 0.002, r_s * 0.25) / r_s, -1.0, 1.0));
+                let sat: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(|ty|::PI / |math|::max_f64(hth, 1.0e-4) + 0.999999);
+                let ws_i: i64 = sat as - |numeric_policy|::Saturating;
+                let ws: u32 = match {
+                    ws_i < 24 -> 24u32,
+                    ws_i > 64 -> 64u32,
+                    _ -> ws_i as u32
+                };
+                let b: BoreCtx = BoreCtx {
+                    c: |core|::v3(h.cx, h.cy, h.cz),
+                    ax: |core|::v3_norm(|core|::v3(h.nx, h.ny, h.nz)),
+                    r_tgt: r_t,
+                    tol: tol,
+                    want_sides: ws,
+                    v_cap: v_cap,
+                    t_cap: t_cap,
+                    mask: mask
+                };
+                mutable sn_h: u32 = 0u32;
+                snap_v(|math|::min_u64(($vc) as u64, v_cap), b, vx, vy, vz, vn_b, rec, @mutable sn_h, 0u64);
+                subdiv_rnd(b, vc, tc, vx, vy, vz, ti0, ti1, ti2, ek, f0, f1, rec, 0u32);
+                mutable nm_t: u32 = 0u32;
+                mutable rim_e: u32 = 0u32;
+                |faq|::build_edge_table(|math|::min_u64(($tc) as u64, t_cap), ti0, ti1, ti2, ek, f0, f1, @mutable nm_t);
+                let open_n: u32 = |bl|::count_open_edges_near_bore(h.cx, h.cy, h.cz, h.nx, h.ny, h.nz, r_t, $vc, vx, vy, vz, ek, f1);
+                match open_n > 0u32 {
+                    true -> {
+                        let ls: u32 = |math|::max_u32(ws, |bl|::DEFAULT_LINER_SIDES);
+                        let em: u32 = |bl|::emit_analytic_bore_liner(
+                            h.cx,
+                            h.cy,
+                            h.cz,
+                            h.nx,
+                            h.ny,
+                            h.nz,
+                            r_t,
+                            -3.2,
+                            -0.20,
+                            ls,
+                            vc,
+                            tc,
+                            vx,
+                            vy,
+                            vz,
+                            ti0,
+                            ti1,
+                            ti2
+                        );
+                        match em > 0u32 {
+                            true -> |faq|::build_edge_table(|math|::min_u64(($tc) as u64, t_cap), ti0, ti1, ti2, ek, f0, f1, @mutable nm_t),
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                rim_scan(
+                    0u32,
+                    |math|::min_u64(($vc) as u64, v_cap),
+                    0u64,
+                    b,
+                    vc,
+                    tc,
+                    vx,
+                    vy,
+                    vz,
+                    ti0,
+                    ti1,
+                    ti2,
+                    ek,
+                    f0,
+                    f1,
+                    @mutable rim_e,
+                    rec,
+                    @mutable nm_t,
+                    0u64
+                );
+                match sn_h > 0u32 || rim_e > 0u32 {
+                    true -> {
+                        rec.spliced_bores = rec.spliced_bores +| 1u32;
+                        rec.min_rim_sides = match rim_e > 0u32 && rim_e < rec.min_rim_sides {
+                            true -> rim_e,
+                            false -> rec.min_rim_sides
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition hi == nh {
+            true -> {},
+            false -> splice_loop(nh, holes, v_cap, t_cap, mask, tol, sag, vc, tc, vx, vy, vz, ti0, ti1, ti2, vn_b, ek, f0, f1, rec, hi + 1u64)
+        }
+
+        machine snap_v(
+            vn: u64,
+            b: BoreCtx,
+            vx: @mutable [f32],
+            vy: @mutable [f32],
+            vz: @mutable [f32],
+            vn_b: @[|core|::Vec3F],
+            rec: @mutable AnalyticSpliceRecord,
+            sn: @mutable u32,
+            v: u64
+        )
+            requires v <= vn
+            terminates by vn - v
+            reaches none
+        {
+            match v < vn && v < vx.length && v < vy.length && v < vz.length && v < vn_b.length {
+                true -> {
+                    let p: |core|::Vec3F = |faq|::v_pt(vx, vy, vz, v);
+                    let d: |core|::Vec3F = |core|::v3_sub(p, b.c);
+                    let w: f64 = |core|::v3_dot(d, b.ax);
+                    let rx: f64 = d.x - w * b.ax.x;
+                    let ry: f64 = d.y - w * b.ax.y;
+                    let rz: f64 = d.z - w * b.ax.z;
+                    let rc: f64 = |math|::sqrt_f64(rx * rx + ry * ry + rz * rz);
+                    let rd: f64 = |core|::abs_f64(rc - b.r_tgt);
+                    let nax: f64 = |core|::abs_f64(|core|::v3_dot(vn_b[v], b.ax));
+                    match rc > 1.0e-5 && rd <= b.tol && (|core|::abs_f64(w) <= b.tol * 4.0 || (nax < 0.45 && w >= -6.0 && w <= 4.0)) {
+                        true -> {
+                            let sc: f64 = b.r_tgt / rc;
+                            vx[v] = |core|::f32_of(b.c.x + w * b.ax.x + rx * sc);
+                            vy[v] = |core|::f32_of(b.c.y + w * b.ax.y + ry * sc);
+                            vz[v] = |core|::f32_of(b.c.z + w * b.ax.z + rz * sc);
+                            rec.snapped_verts = rec.snapped_verts +| 1u32;
+                            $sn = ($sn) +| 1u32;
+                            rec.max_snap_mm = |math|::max_f64(rec.max_snap_mm, rd);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition v == vn {
+                true -> {},
+                false -> snap_v(vn, b, vx, vy, vz, vn_b, rec, sn, v + 1u64)
+            }
+        }
+
+        machine rim_scan(
+            mode: u32,
+            vn: u64,
+            tn0: u64,
+            b: BoreCtx,
+            vc: @mutable u32,
+            tc: @mutable u32,
+            vx: @mutable [f32],
+            vy: @mutable [f32],
+            vz: @mutable [f32],
+            ti0: @mutable [u32],
+            ti1: @mutable [u32],
+            ti2: @mutable [u32],
+            ek: @[u64],
+            f0: @[u32],
+            f1: @[u32],
+            rim_e: @mutable u32,
+            rec: @mutable AnalyticSpliceRecord,
+            did: @mutable u32,
+            s: u64
+        )
+            requires s <= ek.length
+            terminates by ek.length - s
+            reaches none
+        {
+            match s < ek.length && s < f0.length && s < f1.length && ek[s] != 0u64 && f1[s] == |ce|::DEAD_TRI {
+                true ->
+                    match mode == 0u32 {
+                        true -> {
+                            let u: u64 = (ek[s] >> 32u64) & 0x7fffffffu64;
+                            let v: u64 = (ek[s] >> 1u64) & 0x7fffffffu64;
+                            match u < vn && v < vn {
+                                true -> {
+                                    mutable w1: f64 = 0.0;
+                                    mutable w2: f64 = 0.0;
+                                    let e1: f64 = bore_rad_err(|faq|::v_pt(vx, vy, vz, u), b, @mutable w1);
+                                    let e2: f64 = bore_rad_err(|faq|::v_pt(vx, vy, vz, v), b, @mutable w2);
+                                    match e1 <= 0.02 && |core|::abs_f64(w1) <= b.tol * 2.5 && e2 <= 0.02 && |core|::abs_f64(w2) <= b.tol * 2.5 {
+                                        true -> {
+                                            $rim_e = ($rim_e) +| 1u32;
+                                            rec.max_radial_err_mm = |math|::max_f64(rec.max_radial_err_mm, |math|::max_f64(e1, e2));
+                                        },
+                                        false -> {}
+                                    };
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {
+                            let t0: u64 = f0[s] as u64;
+                            let nv: u64 = ($vc) as u64;
+                            let nt: u64 = ($tc) as u64;
+                            match t0 < tn0 && t0 < ti0.length && t0 < ti1.length && t0 < ti2.length && ti0[t0] != |ce|::DEAD_TRI && nv < b.v_cap
+                                    && nv < vx.length && nv < vy.length && nv < vz.length && nt < b.t_cap && nt < ti0.length && nt < ti1.length
+                                    && nt < ti2.length {
+                                true -> {
+                                    let a: u32 = ti0[t0];
+                                    let bb: u32 = ti1[t0];
+                                    let c: u32 = ti2[t0];
+                                    let k: u64 = ek[s];
+                                    let ab: bool8 = |faq|::edge_key(a, bb) == k;
+                                    let bc: bool8 = |faq|::edge_key(bb, c) == k;
+                                    match ab || bc || |faq|::edge_key(c, a) == k {
+                                        true -> {
+                                            let u: u32 = match {
+                                                ab -> a,
+                                                bc -> bb,
+                                                _ -> c
+                                            };
+                                            let v: u32 = match {
+                                                ab -> bb,
+                                                bc -> c,
+                                                _ -> a
+                                            };
+                                            let opp: u32 = match {
+                                                ab -> c,
+                                                bc -> a,
+                                                _ -> bb
+                                            };
+                                            let pu: |core|::Vec3F = |faq|::v_pt(vx, vy, vz, u as u64);
+                                            let pv: |core|::Vec3F = |faq|::v_pt(vx, vy, vz, v as u64);
+                                            mutable w1: f64 = 0.0;
+                                            mutable w2: f64 = 0.0;
+                                            match bore_rad_err(pu, b, @mutable w1) <= 0.02 && |core|::abs_f64(w1) <= b.tol * 2.5 && bore_rad_err(
+                                                    pv,
+                                                    b,
+                                                    @mutable w2
+                                                ) <= 0.02 && |core|::abs_f64(w2) <= b.tol * 2.5 {
+                                                true -> {
+                                                    let md: |core|::Vec3F = |core|::v3(
+                                                        0.5 * (pu.x + pv.x) - b.c.x,
+                                                        0.5 * (pu.y + pv.y) - b.c.y,
+                                                        0.5 * (pu.z + pv.z) - b.c.z
+                                                    );
+                                                    let mw: f64 = |core|::v3_dot(md, b.ax);
+                                                    let rx: f64 = md.x - mw * b.ax.x;
+                                                    let ry: f64 = md.y - mw * b.ax.y;
+                                                    let rz: f64 = md.z - mw * b.ax.z;
+                                                    let rl: f64 = |math|::sqrt_f64(rx * rx + ry * ry + rz * rz);
+                                                    match rl > 1.0e-5 {
+                                                        true -> {
+                                                            let sc: f64 = b.r_tgt / rl;
+                                                            let mid: u32 = $vc;
+                                                            vx[nv] = |core|::f32_of(b.c.x + mw * b.ax.x + rx * sc);
+                                                            vy[nv] = |core|::f32_of(b.c.y + mw * b.ax.y + ry * sc);
+                                                            vz[nv] = |core|::f32_of(b.c.z + mw * b.ax.z + rz * sc);
+                                                            $vc = mid +| 1u32;
+                                                            ti0[t0] = u;
+                                                            ti1[t0] = mid;
+                                                            ti2[t0] = opp;
+                                                            ti0[nt] = mid;
+                                                            ti1[nt] = v;
+                                                            ti2[nt] = opp;
+                                                            $tc = ($tc) +| 1u32;
+                                                            rec.subdivided_edges = rec.subdivided_edges +| 1u32;
+                                                            $did = 1u32;
+                                                        },
+                                                        false -> {}
+                                                    };
+                                                },
+                                                false -> {}
+                                            };
+                                        },
+                                        false -> {}
+                                    };
+                                },
+                                false -> {}
+                            };
+                        }
+                    },
+                false -> {}
+            };
+            transition s == ek.length {
+                true -> {},
+                false -> rim_scan(mode, vn, tn0, b, vc, tc, vx, vy, vz, ti0, ti1, ti2, ek, f0, f1, rim_e, rec, did, s + 1u64)
+            }
+        }
+
+        machine subdiv_rnd(
+            b: BoreCtx,
+            vc: @mutable u32,
+            tc: @mutable u32,
+            vx: @mutable [f32],
+            vy: @mutable [f32],
+            vz: @mutable [f32],
+            ti0: @mutable [u32],
+            ti1: @mutable [u32],
+            ti2: @mutable [u32],
+            ek: @mutable [u64],
+            f0: @mutable [u32],
+            f1: @mutable [u32],
+            rec: @mutable AnalyticSpliceRecord,
+            rnd: u32
+        )
+            requires ek.length == f0.length && ek.length == f1.length && rnd <= 3u32
+            terminates by 3u32 - rnd
+            reaches none
+        {
+            mutable did: u32 = 0u32;
+            match rnd < 3u32 {
+                true -> {
+                    let vn: u64 = |math|::min_u64(($vc) as u64, b.v_cap);
+                    let tn: u64 = |math|::min_u64(($tc) as u64, b.t_cap);
+                    mutable nm_t: u32 = 0u32;
+                    mutable cur_s: u32 = 0u32;
+                    |faq|::build_edge_table(tn, ti0, ti1, ti2, ek, f0, f1, @mutable nm_t);
+                    mutable dum: AnalyticSpliceRecord = AnalyticSpliceRecord { .. };
+                    rim_scan(0u32, vn, tn, b, vc, tc, vx, vy, vz, ti0, ti1, ti2, ek, f0, f1, @mutable cur_s, @mutable dum, @mutable did, 0u64);
+                    match cur_s > 0u32 && cur_s < b.want_sides {
+                        true -> rim_scan(1u32, vn, tn, b, vc, tc, vx, vy, vz, ti0, ti1, ti2, ek, f0, f1, @mutable cur_s, rec, @mutable did, 0u64),
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition did == 0u32 || rnd == 3u32 {
+                true -> {},
+                false -> subdiv_rnd(b, vc, tc, vx, vy, vz, ti0, ti1, ti2, ek, f0, f1, rec, rnd + 1u32)
+            }
+        }
+    }
+}
+
+// =============================================================================
+// 3. Pull-Axis Heightfield Parting Seam (`compute_parting_heightfield`)
+// =============================================================================
+
+public machine compute_parting_heightfield(
+    vc: u32,
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    pull_axis: u32,
+    sample_count: u32
+) -> PartingProfile
+    reaches none
+{
+    let vn: u64 = |math|::min_u64(vc as u64, |math|::min_u64(vx.length, |math|::min_u64(vy.length, vz.length)));
+    let ns: u64 = match {
+        sample_count < 4u32 -> 4u64,
+        sample_count > 64u32 -> 64u64,
+        _ -> sample_count as u64
+    };
+    mutable prof: PartingProfile = PartingProfile {
+        samples: |cv|::narrow_u64_to_u32_saturating(ns),
+        pull_axis: pull_axis,
+        u_min: 1.0e30,
+        u_max: -1.0e30,
+        min_seam_mm: 1.0e30,
+        max_seam_mm: -1.0e30,
+        ..
+    };
+    match vn > 0u64 {
+        true -> {
+            mutable mt: [f64; 64];
+            mutable hb: [u8; 64];
+            bin_pass(0u32, ns, @mutable mt[..], @mutable hb[..], @mutable prof, 0.0, false, 0u64);
+            vert_pass(0u32, vn, ns, 0.0, 1.0, vx, vy, vz, pull_axis, @mutable mt[..], @mutable hb[..], @mutable prof, 0u64);
+            let span: f64 = |math|::max_f64(prof.u_max - prof.u_min, 1.0e-6);
+            vert_pass(1u32, vn, ns, prof.u_min, span, vx, vy, vz, pull_axis, @mutable mt[..], @mutable hb[..], @mutable prof, 0u64);
+            bin_pass(1u32, ns, @mutable mt[..], @mutable hb[..], @mutable prof, 0.0, false, 0u64);
+            bin_pass(2u32, ns, @mutable mt[..], @mutable hb[..], @mutable prof, 0.0, false, 0u64);
+        },
+        false -> {
+            prof.u_min = 0.0;
+            prof.u_max = 0.0;
+            prof.min_seam_mm = 0.0;
+            prof.max_seam_mm = 0.0;
+        }
+    };
+    prof
+
+    machine vert_pass(
+        ph: u32,
+        vn: u64,
+        ns: u64,
+        umin: f64,
+        span: f64,
+        vx: @[f32],
+        vy: @[f32],
+        vz: @[f32],
+        ax: u32,
+        mt: @mutable [f64],
+        hb: @mutable [u8],
+        prof: @mutable PartingProfile,
+        i: u64
+    )
+        requires ns <= 64u64 && ns >= 4u64 && ns <= mt.length && ns <= hb.length && i <= vn
+        terminates by vn - i
+        reaches none
+    {
+        match i < vn {
+            true -> {
+                let p: |core|::Vec3F = |faq|::v_pt(vx, vy, vz, i);
+                let u: f64 = match ax {
+                    0u32 -> p.y,
+                    _ -> p.x
+                };
+                match ph == 0u32 {
+                    true -> {
+                        prof.u_min = |math|::min_f64(prof.u_min, u);
+                        prof.u_max = |math|::max_f64(prof.u_max, u);
+                    },
+                    false -> {
+                        let te: f64 = match ax {
+                            2u32 -> |core|::abs_f64(p.y),
+                            _ -> |core|::abs_f64(p.z)
+                        };
+                        let h: f64 = match ax {
+                            0u32 -> p.x,
+                            1u32 -> p.y,
+                            _ -> p.z
+                        };
+                        let sat: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(((u - umin) / span) * |floats|::F64::from_u64(ns - 1u64) + 0.5);
+                        let br: i64 = sat as - |numeric_policy|::Saturating;
+                        let bi: u64 = match {
+                            br < 0 -> 0u64,
+                            (br as u64) >= ns -> ns - 1u64,
+                            _ -> br as u64
+                        };
+                        match te >= mt[bi] {
+                            true -> {
+                                mt[bi] = te;
+                                prof.z_seam[bi] = h;
+                                hb[bi] = 1u8;
+                            },
+                            false -> {}
+                        };
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition i == vn {
+            true -> {},
+            false -> vert_pass(ph, vn, ns, umin, span, vx, vy, vz, ax, mt, hb, prof, i + 1u64)
+        }
+    }
+
+    machine bin_pass(
+        ph: u32,
+        ns: u64,
+        mt: @mutable [f64],
+        hb: @mutable [u8],
+        prof: @mutable PartingProfile,
+        lv: f64,
+        hv: bool8,
+        i: u64
+    )
+        requires ns <= 64u64 && ns >= 4u64 && ns <= mt.length && ns <= hb.length && i <= ns
+        terminates by ns - i
+        reaches none
+    {
+        mutable nlv: f64 = lv;
+        mutable nhv: bool8 = hv;
+        match i < ns {
+            true ->
+                match ph {
+                    0u32 -> {
+                        mt[i] = -1.0;
+                        hb[i] = 0u8;
+                        prof.z_seam[i] = 0.0;
+                    },
+                    1u32 ->
+                        match hb[i] != 0u8 {
+                            true -> {
+                                nlv = prof.z_seam[i];
+                                nhv = true;
+                            },
+                            false ->
+                                match nhv {
+                                    true -> {
+                                        prof.z_seam[i] = nlv;
+                                    },
+                                    false -> {}
+                                }
+                        },
+                    _ -> {
+                        match i > 0u64 && i + 1u64 < ns {
+                            true -> {
+                                prof.z_seam[i] = 0.25 * prof.z_seam[i - 1u64] + 0.5 * prof.z_seam[i] + 0.25 * prof.z_seam[i + 1u64];
+                            },
+                            false -> {}
+                        };
+                        prof.min_seam_mm = |math|::min_f64(prof.min_seam_mm, prof.z_seam[i]);
+                        prof.max_seam_mm = |math|::max_f64(prof.max_seam_mm, prof.z_seam[i]);
+                    }
+                },
+            false -> {}
+        };
+        transition i == ns {
+            true -> {},
+            false -> bin_pass(ph, ns, mt, hb, prof, nlv, nhv, i + 1u64)
+        }
+    }
+}

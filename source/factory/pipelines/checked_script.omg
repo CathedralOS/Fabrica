@@ -1,0 +1,1130 @@
+// Pipeline D: Checked CAD Script Engine (`pipelines/checked_script.omg`).
+// Combines `part_dsl` commands with inline `expect` assertions (`solidcraft` Checked Code Mode)
+// and per-step geometric delta tracking (`cadena` stepwise prefix diff) with O(1) auto-rollback.
+// Pure Omega (`reaches none`), zero heap allocation, `wasm32_freestanding`-compatible.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {geometry}/core/mesh.omg as gmesh;
+use {geometry}/loft/sculpt.omg;
+use {geometry}/mold/part_dsl.omg as dsl;
+use core/contract.omg as con;
+use core/text_fmt.omg as fmt;
+
+public const MAX_STEP_DELTAS: u32 = 64u32;
+const EDGE_MAX_PROBE: u64 = 64u64;
+const HUGE_F64: f64 = 1.0e30;
+
+public data StepDelta [copy] {
+    line_no: u32;
+    is_expect: bool8;
+    ok: bool8;
+    d_vol_mm3: f64;
+    d_tris: i32;
+    d_verts: i32;
+    open_edges: u32;
+    watertight: bool8;
+}
+
+public data CheckedScriptResult [copy] {
+    ok: bool8;
+    rolled_back: bool8;
+    failed_line: u32;
+    steps_run: u32;
+    expects_passed: u32;
+    expects_failed: u32;
+    fidelity: u8;
+    degrade_reason: u8;
+    delta_vol_mm3: f64;
+    final_vol_mm3: f64;
+    final_verts: u32;
+    final_tris: u32;
+    final_open_edges: u32;
+    report_len: u64;
+    delta_count: u32;
+    deltas: [StepDelta; 64];
+}
+
+data SceneMetrics [copy] {
+    part_count: u32;
+    total_verts: u32;
+    total_tris: u32;
+    total_vol_mm3: f64;
+    all_watertight: bool8;
+    open_edges: u32;
+    bbox_valid: bool8;
+    bbox_w_mm: f64;
+    bbox_d_mm: f64;
+    bbox_h_mm: f64;
+    min_wall_mm: f64;
+}
+
+data EdgeCountSlot [copy] {
+    lo: u32;
+    hi: u32;
+    cnt: u16;
+    pad: u16;
+}
+
+data ExpectClause [copy] {
+    valid: bool8;
+    any_pred: bool8;
+    has_wt: bool8;
+    want_wt: bool8;
+    has_vol_min: bool8;
+    vol_min: f64;
+    has_vol_max: bool8;
+    vol_max: f64;
+    has_bbox_w: bool8;
+    bbox_w: f64;
+    has_bbox_d: bool8;
+    bbox_d: f64;
+    has_bbox_h: bool8;
+    bbox_h: f64;
+    has_tol: bool8;
+    tol: f64;
+    has_open_edges: bool8;
+    max_open_edges: u32;
+    has_min_wall: bool8;
+    min_wall: f64;
+    has_max_tris: bool8;
+    max_tris: u32;
+    has_parts: bool8;
+    want_parts: u32;
+}
+
+machine clamp_u64(
+    v: u64,
+    lim: u64
+) -> u64
+    ensures result <= lim
+    reaches none
+{
+    transition v <= lim {
+        true -> v,
+        false -> lim
+    }
+}
+
+machine i64_to_f64(
+    v: i64
+) -> f64
+    reaches none
+{
+    let mag: u64 = match v < 0i64 {
+        true -> (0i64 -| v) as u64,
+        false -> v as u64
+    };
+    let f: f64 = |floats|::F64::from_u64(mag);
+    transition v < 0i64 {
+        true -> 0.0 - f,
+        false -> f
+    }
+}
+
+machine u32_diff_i32(
+    a: u32,
+    b: u32
+) -> i32
+    reaches none
+{
+    let cap_a: i32 = match a <= 2147483647u32 {
+        true -> a as i32,
+        false -> 2147483647
+    };
+    let cap_b: i32 = match b <= 2147483647u32 {
+        true -> b as i32,
+        false -> 2147483647
+    };
+    cap_a -| cap_b
+}
+
+machine abs_f64(
+    x: f64
+) -> f64
+    reaches none
+{
+    transition x < 0.0 {
+        true -> 0.0 - x,
+        false -> x
+    }
+}
+
+machine is_expect_delim(
+    b: u8
+) -> bool8
+    reaches none
+{
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 44u8 || b == 40u8 || b == 41u8
+}
+
+// Count exact undirected open boundary edges (`incident == 1`) in a `TriMesh`.
+public machine count_trimesh_open_edges(
+    m: @|gmesh|::TriMesh
+) -> u32
+    reaches none
+{
+    let tc: u64 = clamp_u64(m.tcount as u64, 1024u64);
+    let vc: u32 = m.vcount;
+    transition tc == 0u64 || vc < 3u32 {
+        true -> 0u32,
+        false -> run_count(m, vc, tc)
+    }
+
+    machine run_count(
+        mesh: @|gmesh|::TriMesh,
+        vc_in: u32,
+        tc_in: u64
+    ) -> u32
+        requires tc_in <= 1024u64
+        reaches none
+    {
+        mutable tbl: [EdgeCountSlot; 4096];
+        insert_tris(mesh, vc_in, tc_in, @mutable tbl[..], 0u64);
+        tally_open(@tbl[..], 0u64, 0u32)
+    }
+
+    machine insert_edge(
+        tbl: @mutable [EdgeCountSlot],
+        a: u32,
+        b: u32
+    )
+        reaches none
+    {
+        match a == b || tbl.length == 0u64 {
+            true -> {},
+            false -> {
+                let lo: u32 = match a < b {
+                    true -> a,
+                    false -> b
+                };
+                let hi: u32 = match a < b {
+                    true -> b,
+                    false -> a
+                };
+                let slot: u64 = (((lo as u64) *% 2654435761u64) ^ ((hi as u64) *% 2246822519u64)) % tbl.length;
+                probe(tbl, lo, hi, slot, 0u64);
+            }
+        };
+
+        machine probe(
+            t: @mutable [EdgeCountSlot],
+            lo: u32,
+            hi: u32,
+            s: u64,
+            step: u64
+        )
+            requires t.length > 0u64 && s < t.length && step <= EDGE_MAX_PROBE
+            terminates by EDGE_MAX_PROBE - step
+            reaches none
+        {
+            let full: bool8 = step == EDGE_MAX_PROBE;
+            let cur: EdgeCountSlot = match full {
+                true -> EdgeCountSlot { .. },
+                false -> t[s]
+            };
+            let empty: bool8 = !full && cur.cnt == 0u16;
+            let hit: bool8 = !full && cur.cnt > 0u16 && cur.lo == lo && cur.hi == hi;
+            match empty {
+                true -> {
+                    t[s] = EdgeCountSlot { lo: lo, hi: hi, cnt: 1u16, pad: 0u16 };
+                },
+                false -> {}
+            };
+            match hit {
+                true -> {
+                    t[s] = EdgeCountSlot { lo: lo, hi: hi, cnt: cur.cnt +| 1u16, pad: 0u16 };
+                },
+                false -> {}
+            };
+            let nxt: u64 = (s + 1u64) % t.length;
+            transition {
+                empty || hit || full -> {},
+                _ -> probe(t, lo, hi, nxt, step + 1u64)
+            }
+        }
+    }
+
+    machine insert_tris(
+        mesh: @|gmesh|::TriMesh,
+        vc_in: u32,
+        tc_in: u64,
+        tbl: @mutable [EdgeCountSlot],
+        i: u64
+    )
+        requires tc_in <= 1024u64 && i <= tc_in
+        terminates by tc_in - i
+        reaches none
+    {
+        match i < tc_in {
+            true -> {
+                let tr: |gmesh|::Tri = mesh.tris[i];
+                match tr.v0 < vc_in && tr.v1 < vc_in && tr.v2 < vc_in {
+                    true -> {
+                        insert_edge(tbl, tr.v0, tr.v1);
+                        insert_edge(tbl, tr.v1, tr.v2);
+                        insert_edge(tbl, tr.v2, tr.v0);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i < tc_in {
+            true -> insert_tris(mesh, vc_in, tc_in, tbl, i + 1u64),
+            false -> {}
+        }
+    }
+
+    machine tally_open(
+        tbl: @[EdgeCountSlot],
+        i: u64,
+        acc: u32
+    ) -> u32
+        requires i <= tbl.length
+        terminates by tbl.length - i
+        reaches none
+    {
+        let inc: u32 = match i < tbl.length && tbl[i].cnt == 1u16 {
+            true -> 1u32,
+            false -> 0u32
+        };
+        transition i < tbl.length {
+            true -> tally_open(tbl, i + 1u64, acc +| inc),
+            false -> acc
+        }
+    }
+}
+
+machine measure_scene(
+    scene: @|dsl|::DslScene
+) -> SceneMetrics
+    reaches none
+{
+    let n: u32 = match scene.part_count <= 8u32 {
+        true -> scene.part_count,
+        false -> 8u32
+    };
+    mutable m: SceneMetrics = SceneMetrics {
+        part_count: n,
+        all_watertight: n > 0u32,
+        min_wall_mm: HUGE_F64,
+        ..
+    };
+    mutable bb: [f64; 6] = [
+        HUGE_F64,
+        0.0 - HUGE_F64,
+        HUGE_F64,
+        0.0 - HUGE_F64,
+        HUGE_F64,
+        0.0 - HUGE_F64
+    ];
+    walk(scene, n, 0u32, @mutable m, @mutable bb[..]);
+    match m.bbox_valid {
+        true -> {
+            m.bbox_w_mm = bb[1] - bb[0];
+            m.bbox_d_mm = bb[3] - bb[2];
+            m.bbox_h_mm = bb[5] - bb[4];
+        },
+        false -> {}
+    };
+    match m.min_wall_mm >= HUGE_F64 * 0.5 {
+        true -> {
+            m.min_wall_mm = 0.0;
+        },
+        false -> {}
+    };
+    m
+
+    machine walk(
+        sc: @|dsl|::DslScene,
+        lim: u32,
+        i: u32,
+        out: @mutable SceneMetrics,
+        bb: @mutable [f64]
+    )
+        requires lim <= 8u32 && i <= lim && bb.length >= 6u64
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                let sl: u64 = |dsl|::part_slot(sc, i) as u64;
+                let pt: @|dsl|::DslPart = @sc.pool[sl];
+                out.total_verts = out.total_verts +| pt.mesh.vcount;
+                out.total_tris = out.total_tris +| pt.mesh.tcount;
+                out.total_vol_mm3 = out.total_vol_mm3 + i64_to_f64(pt.volume_mm3_x1000) * 0.001;
+                match !pt.watertight {
+                    true -> {
+                        out.all_watertight = false;
+                    },
+                    false -> {}
+                };
+                let oe: u32 = match pt.watertight && pt.mesh.tcount > 0u32 {
+                    true -> 0u32,
+                    false -> count_trimesh_open_edges(@pt.mesh)
+                };
+                out.open_edges = out.open_edges +| oe;
+                let pbb: |sculpt|::BBoxMm = |sculpt|::mesh_bbox_mm(@pt.mesh);
+                match pbb.valid {
+                    true -> {
+                        out.bbox_valid = true;
+                        bb[0] = |math|::min_f64(bb[0], pbb.min_x);
+                        bb[1] = |math|::max_f64(bb[1], pbb.max_x);
+                        bb[2] = |math|::min_f64(bb[2], pbb.min_y);
+                        bb[3] = |math|::max_f64(bb[3], pbb.max_y);
+                        bb[4] = |math|::min_f64(bb[4], pbb.min_z);
+                        bb[5] = |math|::max_f64(bb[5], pbb.max_z);
+                        let pw: f64 = match pt.meta_wall_um > 0 {
+                            true -> |floats|::F64::from_i32(pt.meta_wall_um) * 0.001,
+                            false -> |math|::min_f64(pbb.max_x - pbb.min_x, |math|::min_f64(pbb.max_y - pbb.min_y, pbb.max_z - pbb.min_z))
+                        };
+                        match pw > 0.0 {
+                            true -> {
+                                out.min_wall_mm = |math|::min_f64(out.min_wall_mm, pw);
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> walk(sc, lim, i + 1u32, out, bb),
+            false -> {}
+        }
+    }
+}
+
+// Strip `#` comments from a single line slice.
+machine strip_comment(
+    line: @[u8]
+) -> @[u8]
+    reaches none
+{
+    let end: u64 = find_hash(line, 0u64);
+    @line[..end]
+
+    machine find_hash(
+        s: @[u8],
+        i: u64
+    ) -> u64
+        requires i <= s.length
+        ensures result <= s.length
+        terminates by s.length - i
+        reaches none
+    {
+        transition i < s.length && s[i] != 35u8 {
+            true -> find_hash(s, i + 1u64),
+            false -> i
+        }
+    }
+}
+
+machine skip_ws_pos(
+    s: @[u8],
+    p: u64
+) -> u64
+    requires p <= s.length
+    ensures result >= p && result <= s.length
+    terminates by s.length - p
+    reaches none
+{
+    let go: bool8 = p < s.length && |fmt|::is_ws(s[p]);
+    transition go {
+        true -> skip_ws_pos(s, p + 1u64),
+        false -> p
+    }
+}
+
+machine trim_right_pos(
+    s: @[u8],
+    end: u64
+) -> u64
+    requires end <= s.length
+    ensures result <= end
+    terminates by end
+    reaches none
+{
+    let go: bool8 = end > 0u64 && |fmt|::is_ws(s[end - 1u64]);
+    transition go {
+        true -> trim_right_pos(s, end - 1u64),
+        false -> end
+    }
+}
+
+machine starts_with_expect(
+    s: @[u8],
+    pos: u64
+) -> bool8
+    requires pos <= s.length
+    reaches none
+{
+    let has6: bool8 = s.length - pos >= 6u64;
+    let eq6: bool8 = has6 && |fmt|::ascii_eq(@s[pos..(pos + 6u64)], "expect");
+    let after: u64 = match has6 {
+        true -> pos + 6u64,
+        false -> s.length
+    };
+    eq6 && (after == s.length || is_expect_delim(s[after]))
+}
+
+// Find an inline `expect` suffix after `;` or `|` (returns index of `expect`, or `s.length` if none).
+machine find_inline_expect(
+    s: @[u8],
+    p: u64,
+    cmd_end_out: @mutable u64
+) -> u64
+    requires p <= s.length
+    ensures result <= s.length
+    terminates by s.length - p
+    reaches none
+{
+    let at_sep: bool8 = p < s.length && (s[p] == 59u8 || s[p] == 124u8);
+    let q: u64 = match at_sep {
+        true -> skip_ws_pos(s, p + 1u64),
+        false -> s.length
+    };
+    let hit: bool8 = at_sep && starts_with_expect(s, q);
+    match hit {
+        true -> {
+            $cmd_end_out = trim_right_pos(s, p);
+        },
+        false -> {}
+    };
+    transition {
+        hit -> q,
+        p < s.length -> find_inline_expect(s, p + 1u64, cmd_end_out),
+        _ -> s.length
+    }
+}
+
+// Parse an `expect ...` or `expect(...)` clause into `ExpectClause`.
+machine parse_expect_clause(
+    s: @[u8]
+) -> ExpectClause
+    reaches none
+{
+    let p0: u64 = skip_ws_pos(s, 0u64);
+    mutable cl: ExpectClause = ExpectClause { valid: true, tol: 0.5, .. };
+    match starts_with_expect(s, p0) {
+        true -> {
+            let p1: u64 = clamp_u64(p0 +| 6u64, s.length);
+            parse_items(s, p1, @mutable cl);
+            match !cl.any_pred {
+                true -> {
+                    cl.valid = false;
+                },
+                false -> {}
+            };
+        },
+        false -> {
+            cl.valid = false;
+        }
+    };
+    cl
+
+    machine skip_delims(
+        buf: @[u8],
+        p: u64
+    ) -> u64
+        requires p <= buf.length
+        ensures result >= p && result <= buf.length
+        terminates by buf.length - p
+        reaches none
+    {
+        let go: bool8 = p < buf.length && is_expect_delim(buf[p]);
+        transition go {
+            true -> skip_delims(buf, p + 1u64),
+            false -> p
+        }
+    }
+
+    machine scan_word(
+        buf: @[u8],
+        p: u64
+    ) -> u64
+        requires p <= buf.length
+        ensures result >= p && result <= buf.length
+        terminates by buf.length - p
+        reaches none
+    {
+        let go: bool8 = p < buf.length && !is_expect_delim(buf[p]);
+        transition go {
+            true -> scan_word(buf, p + 1u64),
+            false -> p
+        }
+    }
+
+    machine find_eq(
+        tok: @[u8],
+        i: u64
+    ) -> u64
+        requires i <= tok.length
+        ensures result <= tok.length
+        terminates by tok.length - i
+        reaches none
+    {
+        transition i < tok.length && tok[i] != 61u8 {
+            true -> find_eq(tok, i + 1u64),
+            false -> i
+        }
+    }
+
+    machine parse_items(
+        buf: @[u8],
+        p0: u64,
+        cl: @mutable ExpectClause
+    )
+        requires p0 <= buf.length
+        terminates by buf.length - p0
+        reaches none
+    {
+        let s0: u64 = skip_delims(buf, p0);
+        let e0: u64 = scan_word(buf, s0);
+        let has: bool8 = s0 < e0 && e0 <= buf.length;
+        match has {
+            true -> {
+                let tok: @[u8] = @buf[s0..e0];
+                let eq_i: u64 = find_eq(tok, 0u64);
+                match eq_i > 0u64 && eq_i < tok.length && eq_i + 1u64 < tok.length {
+                    true -> {
+                        let k: @[u8] = @tok[..eq_i];
+                        let v: @[u8] = @tok[(eq_i + 1u64)..];
+                        mutable num_ok: bool8 = false;
+                        match {
+                            |fmt|::ascii_eq(k, "wt") || |fmt|::ascii_eq(k, "watertight") -> {
+                                cl.has_wt = true;
+                                cl.any_pred = true;
+                                match {
+                                    |fmt|::ascii_eq(v, "true") || |fmt|::ascii_eq(v, "1") -> {
+                                        cl.want_wt = true;
+                                    },
+                                    |fmt|::ascii_eq(v, "false") || |fmt|::ascii_eq(v, "0") -> {
+                                        cl.want_wt = false;
+                                    },
+                                    _ -> {
+                                        cl.valid = false;
+                                    }
+                                };
+                            },
+                            |fmt|::ascii_eq(k, "vol_min") -> {
+                                cl.vol_min = |fmt|::parse_f64_token(v, @mutable num_ok);
+                                cl.has_vol_min = true;
+                                cl.any_pred = true;
+                                cl.valid = cl.valid && num_ok;
+                            },
+                            |fmt|::ascii_eq(k, "vol_max") -> {
+                                cl.vol_max = |fmt|::parse_f64_token(v, @mutable num_ok);
+                                cl.has_vol_max = true;
+                                cl.any_pred = true;
+                                cl.valid = cl.valid && num_ok;
+                            },
+                            |fmt|::ascii_eq(k, "bbox_w") -> {
+                                cl.bbox_w = |fmt|::parse_f64_token(v, @mutable num_ok);
+                                cl.has_bbox_w = true;
+                                cl.any_pred = true;
+                                cl.valid = cl.valid && num_ok;
+                            },
+                            |fmt|::ascii_eq(k, "bbox_d") -> {
+                                cl.bbox_d = |fmt|::parse_f64_token(v, @mutable num_ok);
+                                cl.has_bbox_d = true;
+                                cl.any_pred = true;
+                                cl.valid = cl.valid && num_ok;
+                            },
+                            |fmt|::ascii_eq(k, "bbox_h") -> {
+                                cl.bbox_h = |fmt|::parse_f64_token(v, @mutable num_ok);
+                                cl.has_bbox_h = true;
+                                cl.any_pred = true;
+                                cl.valid = cl.valid && num_ok;
+                            },
+                            |fmt|::ascii_eq(k, "tol") -> {
+                                cl.tol = |fmt|::parse_f64_token(v, @mutable num_ok);
+                                cl.has_tol = true;
+                                cl.valid = cl.valid && num_ok && cl.tol >= 0.0;
+                            },
+                            |fmt|::ascii_eq(k, "open_edges") -> {
+                                cl.max_open_edges = |fmt|::parse_u32_token(v, @mutable num_ok);
+                                cl.has_open_edges = true;
+                                cl.any_pred = true;
+                                cl.valid = cl.valid && num_ok;
+                            },
+                            |fmt|::ascii_eq(k, "min_wall") -> {
+                                cl.min_wall = |fmt|::parse_f64_token(v, @mutable num_ok);
+                                cl.has_min_wall = true;
+                                cl.any_pred = true;
+                                cl.valid = cl.valid && num_ok;
+                            },
+                            |fmt|::ascii_eq(k, "max_tris") -> {
+                                cl.max_tris = |fmt|::parse_u32_token(v, @mutable num_ok);
+                                cl.has_max_tris = true;
+                                cl.any_pred = true;
+                                cl.valid = cl.valid && num_ok;
+                            },
+                            |fmt|::ascii_eq(k, "parts") -> {
+                                cl.want_parts = |fmt|::parse_u32_token(v, @mutable num_ok);
+                                cl.has_parts = true;
+                                cl.any_pred = true;
+                                cl.valid = cl.valid && num_ok;
+                            },
+                            _ -> {
+                                cl.valid = false;
+                            }
+                        };
+                    },
+                    false -> {
+                        cl.valid = false;
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition has && cl.valid && e0 > p0 {
+            true -> parse_items(buf, e0, cl),
+            false -> {}
+        }
+    }
+}
+
+// Evaluate parsed `ExpectClause` against current `SceneMetrics` and emit diagnostic reason if failed.
+machine check_expect_clause(
+    cl: @ExpectClause,
+    m: @SceneMetrics,
+    w: @mutable |fmt|::BufWriter,
+    rep: @mutable [u8],
+    line_no: u32
+) -> bool8
+    reaches none
+{
+    let tol: f64 = match cl.has_tol {
+        true -> cl.tol,
+        false -> 0.5
+    };
+    let wt_bad: bool8 = cl.has_wt && m.all_watertight != cl.want_wt;
+    let vmin_bad: bool8 = cl.has_vol_min && m.total_vol_mm3 < cl.vol_min;
+    let vmax_bad: bool8 = cl.has_vol_max && m.total_vol_mm3 > cl.vol_max;
+    let bw_bad: bool8 = cl.has_bbox_w && (!m.bbox_valid || abs_f64(m.bbox_w_mm - cl.bbox_w) > tol);
+    let bd_bad: bool8 = cl.has_bbox_d && (!m.bbox_valid || abs_f64(m.bbox_d_mm - cl.bbox_d) > tol);
+    let bh_bad: bool8 = cl.has_bbox_h && (!m.bbox_valid || abs_f64(m.bbox_h_mm - cl.bbox_h) > tol);
+    let oe_bad: bool8 = cl.has_open_edges && m.open_edges > cl.max_open_edges;
+    let wall_bad: bool8 = cl.has_min_wall && m.min_wall_mm < cl.min_wall;
+    let tris_bad: bool8 = cl.has_max_tris && m.total_tris > cl.max_tris;
+    let parts_bad: bool8 = cl.has_parts && m.part_count != cl.want_parts;
+    let ok: bool8 = cl.valid && !wt_bad && !vmin_bad && !vmax_bad && !bw_bad && !bd_bad && !bh_bad && !oe_bad && !wall_bad && !tris_bad && !parts_bad;
+
+    |fmt|::bw_bytes(w, rep, "L");
+    |fmt|::bw_u32(w, rep, line_no);
+    match ok {
+        true -> {
+            |fmt|::bw_bytes(w, rep, ": EXPECT_OK vol=");
+            |fmt|::bw_f64_4(w, rep, m.total_vol_mm3);
+            |fmt|::bw_bytes(w, rep, " wt=");
+            |fmt|::bw_bool(w, rep, m.all_watertight);
+            |fmt|::bw_kv_u32(w, rep, " open_edges=", m.open_edges);
+            |fmt|::bw_byte(w, rep, 10u8);
+        },
+        false -> {
+            |fmt|::bw_bytes(w, rep, ": EXPECT_FAIL ");
+            match {
+                !cl.valid -> |fmt|::bw_bytes(w, rep, "syntax"),
+                wt_bad -> {
+                    |fmt|::bw_bytes(w, rep, "wt got=");
+                    |fmt|::bw_bool(w, rep, m.all_watertight);
+                },
+                vmin_bad -> {
+                    |fmt|::bw_kv_f64(w, rep, "vol_min got=", m.total_vol_mm3);
+                    |fmt|::bw_kv_f64(w, rep, " want>=", cl.vol_min);
+                },
+                vmax_bad -> {
+                    |fmt|::bw_kv_f64(w, rep, "vol_max got=", m.total_vol_mm3);
+                    |fmt|::bw_kv_f64(w, rep, " want<=", cl.vol_max);
+                },
+                bw_bad -> {
+                    |fmt|::bw_kv_f64(w, rep, "bbox_w got=", m.bbox_w_mm);
+                    |fmt|::bw_kv_f64(w, rep, " want=", cl.bbox_w);
+                },
+                bd_bad -> {
+                    |fmt|::bw_kv_f64(w, rep, "bbox_d got=", m.bbox_d_mm);
+                    |fmt|::bw_kv_f64(w, rep, " want=", cl.bbox_d);
+                },
+                bh_bad -> {
+                    |fmt|::bw_kv_f64(w, rep, "bbox_h got=", m.bbox_h_mm);
+                    |fmt|::bw_kv_f64(w, rep, " want=", cl.bbox_h);
+                },
+                oe_bad -> {
+                    |fmt|::bw_kv_u32(w, rep, "open_edges got=", m.open_edges);
+                    |fmt|::bw_kv_u32(w, rep, " want<=", cl.max_open_edges);
+                },
+                wall_bad -> {
+                    |fmt|::bw_kv_f64(w, rep, "min_wall got=", m.min_wall_mm);
+                    |fmt|::bw_kv_f64(w, rep, " want>=", cl.min_wall);
+                },
+                tris_bad -> {
+                    |fmt|::bw_kv_u32(w, rep, "max_tris got=", m.total_tris);
+                    |fmt|::bw_kv_u32(w, rep, " want<=", cl.max_tris);
+                },
+                _ -> {
+                    |fmt|::bw_kv_u32(w, rep, "parts got=", m.part_count);
+                    |fmt|::bw_kv_u32(w, rep, " want=", cl.want_parts);
+                }
+            };
+            |fmt|::bw_bytes(w, rep, " -> ROLLBACK\n");
+        }
+    };
+    ok
+}
+
+machine log_step_delta(
+    w: @mutable |fmt|::BufWriter,
+    rep: @mutable [u8],
+    sd: @StepDelta
+)
+    reaches none
+{
+    |fmt|::bw_bytes(w, rep, "L");
+    |fmt|::bw_u32(w, rep, sd.line_no);
+    |fmt|::bw_kv_f64(w, rep, ": STEP d_vol=", sd.d_vol_mm3);
+    |fmt|::bw_bytes(w, rep, " d_tris=");
+    |fmt|::bw_i32(w, rep, sd.d_tris);
+    |fmt|::bw_bytes(w, rep, " d_verts=");
+    |fmt|::bw_i32(w, rep, sd.d_verts);
+    |fmt|::bw_kv_u32(w, rep, " open_edges=", sd.open_edges);
+    |fmt|::bw_bytes(w, rep, " wt=");
+    |fmt|::bw_bool(w, rep, sd.watertight);
+    |fmt|::bw_byte(w, rep, 10u8);
+}
+
+machine push_step_delta(
+    res: @mutable CheckedScriptResult,
+    sd: StepDelta
+)
+    reaches none
+{
+    let idx: u32 = res.delta_count;
+    match idx < MAX_STEP_DELTAS {
+        true -> {
+            res.deltas[idx as u64] = sd;
+            res.delta_count = idx +| 1u32;
+        },
+        false -> {}
+    };
+}
+
+// Roll back any user checkpoints pushed during the script and pop our guard checkpoint in O(1).
+machine rollback_to_guard(
+    scene: @mutable |dsl|::DslScene,
+    guard_depth: u32
+)
+    reaches none
+{
+    pop_loop(scene, guard_depth, 4u32)
+
+    machine pop_loop(
+        sc: @mutable |dsl|::DslScene,
+        gd: u32,
+        fuel: u32
+    )
+        terminates by fuel
+        reaches none
+    {
+        let go: bool8 = fuel > 0u32 && sc.cp_depth >= gd && sc.cp_depth > 0u32;
+        match go {
+            true -> {
+                _ = |dsl|::eval_script(sc, "rollback\n");
+            },
+            false -> {}
+        };
+        transition go && sc.cp_depth >= gd {
+            true -> pop_loop(sc, gd, fuel - 1u32),
+            false -> {}
+        }
+    }
+}
+
+// Remove our bottom guard checkpoint frame on success while preserving any user checkpoints above it.
+machine drop_guard_checkpoint(
+    scene: @mutable |dsl|::DslScene,
+    pre_depth: u32
+)
+    reaches none
+{
+    let cur: u32 = scene.cp_depth;
+    let lim: u64 = clamp_u64(cur as u64, 4u64);
+    let i0: u64 = pre_depth as u64;
+    match cur > pre_depth && pre_depth < 4u32 && i0 <= lim {
+        true -> {
+            shift_down(scene, i0, lim);
+            scene.cp_depth = cur -| 1u32;
+        },
+        false -> {}
+    };
+
+    machine shift_down(
+        sc: @mutable |dsl|::DslScene,
+        i: u64,
+        lim: u64
+    )
+        requires lim <= 4u64 && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        let act: bool8 = i + 1u64 < lim;
+        match act {
+            true -> {
+                sc.cp_stack[i] = sc.cp_stack[i + 1u64];
+            },
+            false -> {}
+        };
+        transition act {
+            true -> shift_down(sc, i + 1u64, lim),
+            false -> {}
+        }
+    }
+}
+
+// Execute a multi-line `checked_cad_script` against `DslScene` with line-by-line
+// stepwise delta diffing, immediate `expect` checking, and O(1) auto-rollback on any error.
+public machine run_checked_script(
+    scene: @mutable |dsl|::DslScene,
+    script: @[u8],
+    report_out: @mutable [u8]
+) -> CheckedScriptResult
+    ensures result.report_len <= report_out.length
+    reaches none
+{
+    mutable res: CheckedScriptResult = CheckedScriptResult {
+        ok: true,
+        fidelity: |con|::FIDELITY_NONE,
+        degrade_reason: |con|::DEGRADE_NONE,
+        ..
+    };
+    mutable w: |fmt|::BufWriter = |fmt|::bw_init();
+    let pre_depth: u32 = scene.cp_depth;
+    let init_m: SceneMetrics = measure_scene(scene);
+    match pre_depth >= 4u32 {
+        true -> {
+            res.ok = false;
+            res.rolled_back = false;
+            res.failed_line = 0u32;
+            res.degrade_reason = |con|::DEGRADE_PIPELINE_ERROR;
+            |fmt|::bw_bytes(@mutable w, report_out, "ERR: checkpoint stack full before script\n");
+        },
+        false -> {
+            _ = |dsl|::eval_script(scene, "checkpoint\n");
+            let guard_depth: u32 = pre_depth +| 1u32;
+            mutable prev_m: SceneMetrics = init_m;
+            run_lines(scene, script, 0u64, 1u32, guard_depth, @mutable prev_m, @mutable res, @mutable w, report_out);
+            match res.ok {
+                true -> {
+                    drop_guard_checkpoint(scene, pre_depth);
+                    let fin_m: SceneMetrics = measure_scene(scene);
+                    res.delta_vol_mm3 = fin_m.total_vol_mm3 - init_m.total_vol_mm3;
+                    res.final_vol_mm3 = fin_m.total_vol_mm3;
+                    res.final_verts = fin_m.total_verts;
+                    res.final_tris = fin_m.total_tris;
+                    res.final_open_edges = fin_m.open_edges;
+                    res.fidelity = match {
+                        fin_m.part_count == 0u32 -> |con|::FIDELITY_NONE,
+                        fin_m.all_watertight && fin_m.open_edges == 0u32 && res.expects_passed > 0u32 -> |con|::FIDELITY_VERIFIED_SOLID,
+                        fin_m.all_watertight && fin_m.open_edges == 0u32 -> |con|::FIDELITY_ANALYTIC_BREP,
+                        _ -> |con|::FIDELITY_PROXY_MESH
+                    };
+                    res.degrade_reason = match fin_m.all_watertight && fin_m.open_edges == 0u32 {
+                        true -> |con|::DEGRADE_NONE,
+                        false -> |con|::DEGRADE_NON_MANIFOLD
+                    };
+                    scene.last_ok = true;
+                    scene.rolled_back = false;
+                },
+                false -> {
+                    rollback_to_guard(scene, guard_depth);
+                    scene.last_ok = false;
+                    scene.rolled_back = true;
+                    scene.last_error_line = res.failed_line;
+                    res.rolled_back = true;
+                    res.fidelity = |con|::FIDELITY_NONE;
+                    res.degrade_reason = |con|::DEGRADE_PIPELINE_ERROR;
+                    res.delta_vol_mm3 = 0.0;
+                    res.final_vol_mm3 = init_m.total_vol_mm3;
+                    res.final_verts = init_m.total_verts;
+                    res.final_tris = init_m.total_tris;
+                    res.final_open_edges = init_m.open_edges;
+                }
+            };
+        }
+    };
+    res.report_len = clamp_u64(w.pos, report_out.length);
+    res
+
+    machine find_nl(
+        s: @[u8],
+        p: u64
+    ) -> u64
+        requires p <= s.length
+        ensures result >= p && result <= s.length
+        terminates by s.length - p
+        reaches none
+    {
+        transition p < s.length && s[p] != 10u8 {
+            true -> find_nl(s, p + 1u64),
+            false -> p
+        }
+    }
+
+    machine run_lines(
+        sc: @mutable |dsl|::DslScene,
+        src: @[u8],
+        pos: u64,
+        line_no: u32,
+        gd: u32,
+        prev_m: @mutable SceneMetrics,
+        out_res: @mutable CheckedScriptResult,
+        wr: @mutable |fmt|::BufWriter,
+        rep: @mutable [u8]
+    )
+        requires pos <= src.length
+        terminates by src.length - pos
+        reaches none
+    {
+        let has: bool8 = pos < src.length && out_res.ok;
+        let nl: u64 = match has {
+            true -> find_nl(src, pos),
+            false -> src.length
+        };
+        let next_pos: u64 = match nl < src.length {
+            true -> nl + 1u64,
+            false -> src.length
+        };
+        match has && pos <= nl {
+            true -> {
+                let clean: @[u8] = strip_comment(@src[pos..nl]);
+                let p0: u64 = skip_ws_pos(clean, 0u64);
+                let p_end: u64 = trim_right_pos(clean, clean.length);
+                match p0 < p_end {
+                    true -> {
+                        let trimmed: @[u8] = @clean[p0..p_end];
+                        match starts_with_expect(trimmed, 0u64) {
+                            true -> {
+                                let cl: ExpectClause = parse_expect_clause(trimmed);
+                                let cur_m: SceneMetrics = measure_scene(sc);
+                                let pass: bool8 = check_expect_clause(@cl, @cur_m, wr, rep, line_no);
+                                out_res.steps_run = out_res.steps_run +| 1u32;
+                                push_step_delta(
+                                    out_res,
+                                    StepDelta {
+                                        line_no: line_no,
+                                        is_expect: true,
+                                        ok: pass,
+                                        d_vol_mm3: 0.0,
+                                        d_tris: 0,
+                                        d_verts: 0,
+                                        open_edges: cur_m.open_edges,
+                                        watertight: cur_m.all_watertight
+                                    }
+                                );
+                                match pass {
+                                    true -> {
+                                        out_res.expects_passed = out_res.expects_passed +| 1u32;
+                                    },
+                                    false -> {
+                                        out_res.expects_failed = out_res.expects_failed +| 1u32;
+                                        out_res.ok = false;
+                                        out_res.failed_line = line_no;
+                                    }
+                                };
+                            },
+                            false -> {
+                                mutable cmd_end: u64 = trimmed.length;
+                                let exp_pos: u64 = find_inline_expect(trimmed, 0u64, @mutable cmd_end);
+                                let has_inline: bool8 = exp_pos < trimmed.length && cmd_end <= trimmed.length;
+                                let cmd_slice: @[u8] = match has_inline {
+                                    true -> @trimmed[..cmd_end],
+                                    false -> trimmed
+                                };
+                                // Prevent user script `rollback` from popping our guard frame.
+                                let bad_rb: bool8 = |fmt|::ascii_eq(cmd_slice, "rollback") && sc.cp_depth <= gd;
+                                match bad_rb {
+                                    true -> {
+                                        out_res.ok = false;
+                                        out_res.failed_line = line_no;
+                                        |fmt|::bw_bytes(wr, rep, "L");
+                                        |fmt|::bw_u32(wr, rep, line_no);
+                                        |fmt|::bw_bytes(wr, rep, ": CMD_FAIL rollback without checkpoint -> ROLLBACK\n");
+                                    },
+                                    false -> {
+                                        let ev: |dsl|::EvalResult = |dsl|::eval_script(sc, cmd_slice);
+                                        out_res.steps_run = out_res.steps_run +| 1u32;
+                                        match ev.ok {
+                                            true -> {
+                                                let cur_m: SceneMetrics = measure_scene(sc);
+                                                let sd: StepDelta = StepDelta {
+                                                    line_no: line_no,
+                                                    is_expect: false,
+                                                    ok: true,
+                                                    d_vol_mm3: cur_m.total_vol_mm3 - prev_m.total_vol_mm3,
+                                                    d_tris: u32_diff_i32(cur_m.total_tris, prev_m.total_tris),
+                                                    d_verts: u32_diff_i32(cur_m.total_verts, prev_m.total_verts),
+                                                    open_edges: cur_m.open_edges,
+                                                    watertight: cur_m.all_watertight
+                                                };
+                                                push_step_delta(out_res, sd);
+                                                log_step_delta(wr, rep, @sd);
+                                                $prev_m = cur_m;
+                                                match has_inline {
+                                                    true -> {
+                                                        let cl: ExpectClause = parse_expect_clause(@trimmed[exp_pos..]);
+                                                        let pass: bool8 = check_expect_clause(@cl, @cur_m, wr, rep, line_no);
+                                                        match pass {
+                                                            true -> {
+                                                                out_res.expects_passed = out_res.expects_passed +| 1u32;
+                                                            },
+                                                            false -> {
+                                                                out_res.expects_failed = out_res.expects_failed +| 1u32;
+                                                                out_res.ok = false;
+                                                                out_res.failed_line = line_no;
+                                                            }
+                                                        };
+                                                    },
+                                                    false -> {}
+                                                };
+                                            },
+                                            false -> {
+                                                out_res.ok = false;
+                                                out_res.failed_line = line_no;
+                                                push_step_delta(
+                                                    out_res,
+                                                    StepDelta {
+                                                        line_no: line_no,
+                                                        is_expect: false,
+                                                        ok: false,
+                                                        d_vol_mm3: 0.0,
+                                                        d_tris: 0,
+                                                        d_verts: 0,
+                                                        open_edges: prev_m.open_edges,
+                                                        watertight: prev_m.all_watertight
+                                                    }
+                                                );
+                                                |fmt|::bw_bytes(wr, rep, "L");
+                                                |fmt|::bw_u32(wr, rep, line_no);
+                                                |fmt|::bw_bytes(wr, rep, ": CMD_FAIL ");
+                                                |fmt|::bw_bytes(wr, rep, @sc.last_error.bytes[..|dsl|::err_len(sc)]);
+                                                |fmt|::bw_bytes(wr, rep, " -> ROLLBACK\n");
+                                            }
+                                        };
+                                    }
+                                };
+                            }
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition has && out_res.ok && next_pos > pos {
+            true -> run_lines(sc, src, next_pos, line_no +| 1u32, gd, prev_m, out_res, wr, rep),
+            false -> {}
+        }
+    }
+}

@@ -1,0 +1,462 @@
+// Void-First Stepped Groove / Cavity Slice Tracker
+// (`source/design/metrology/groove_gate.omg`).
+//
+// Pure Omega (`reaches none`), zero heap allocation, `wasm32_freestanding`-compatible.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use metrology/verdict.omg as vd;
+use metrology/geom2d.omg as g2;
+
+const GROOVE_PROBES: u32 = 16u32;
+const GROOVE_SLICES: u32 = 16u32;
+
+public data GrooveTarget [copy] {
+    cx: f64;
+    cy: f64;
+    cz: f64;
+    nx: f64;
+    ny: f64;
+    nz: f64;
+    r_inner: f64;
+    r_outer: f64;
+    wx: f64;
+    wz: f64;
+    expected_min_depth_mm: f64;
+    expected_max_depth_mm: f64;
+    probe_half_span_mm: f64;
+}
+
+public data GrooveCheckResult [copy] {
+    verdict: u8;
+    measured_depth_mm: f64;
+    shoulder_height_mm: f64;
+    floor_height_mm: f64;
+    step_area_ratio: f64;
+    step_detected: bool8;
+    groove_hits: u32;
+    shoulder_hits: u32;
+}
+
+machine sort_f64_small(
+    arr: @mutable [f64],
+    n: u32
+)
+    reaches none
+{
+    outer(arr, n, 1u32)
+
+    machine outer(
+        arr: @mutable [f64],
+        n: u32,
+        i: u32
+    )
+        terminates by n -| i
+        reaches none
+    {
+        let act: bool8 = i < n && (i as u64) < arr.length;
+        match act {
+            true -> insert_down(arr, arr[i as u64], i),
+            false -> {}
+        };
+        transition act {
+            true -> outer(arr, n, i + 1u32),
+            false -> {}
+        }
+    }
+
+    machine insert_down(
+        arr: @mutable [f64],
+        key: f64,
+        j: u32
+    )
+        terminates by j
+        reaches none
+    {
+        let has_prev: bool8 = j > 0u32 && (j as u64) < arr.length;
+        let shift: bool8 = has_prev && arr[(j - 1u32) as u64] > key;
+        match shift {
+            true -> {
+                arr[j as u64] = arr[(j - 1u32) as u64];
+            },
+            false ->
+                match (j as u64) < arr.length {
+                    true -> {
+                        arr[j as u64] = key;
+                    },
+                    false -> {}
+                }
+        };
+        transition shift {
+            true -> insert_down(arr, key, j - 1u32),
+            false -> {}
+        }
+    }
+}
+
+machine probe_surface_height(
+    vx: @[f64],
+    vy: @[f64],
+    vz: @[f64],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u32,
+    tc: u32,
+    ray: @[f64],
+    half_span: f64,
+    hit_out: @mutable bool8
+) -> f64
+    requires ray.length >= 6u64
+    reaches none
+{
+    mutable best_h: f64 = 0.0 - |g2|::HUGE_F64;
+    mutable any: bool8 = false;
+    walk(vx, vy, vz, ti0, ti1, ti2, vc, tc, ray, half_span, 0u32, @mutable best_h, @mutable any);
+    $hit_out = any;
+    best_h
+
+    machine walk(
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vc: u32,
+        tc: u32,
+        ray: @[f64],
+        half_span: f64,
+        t: u32,
+        best_h: @mutable f64,
+        any: @mutable bool8
+    )
+        requires ray.length >= 6u64
+        terminates by tc -| t
+        reaches none
+    {
+        let act: bool8 = t < tc && (t as u64) < ti0.length && (t as u64) < ti1.length && (t as u64) < ti2.length;
+        match act {
+            true -> {
+                let i0: u64 = ti0[t as u64] as u64;
+                let i1: u64 = ti1[t as u64] as u64;
+                let i2: u64 = ti2[t as u64] as u64;
+                let vl: u64 = vc as u64;
+                let ok: bool8 = i0 < vl && i1 < vl && i2 < vl && i0 < vx.length && i1 < vx.length && i2 < vx.length && i0 < vy.length && i1 < vy.length
+                    && i2 < vy.length && i0 < vz.length && i1 < vz.length && i2 < vz.length;
+                match ok {
+                    true -> {
+                        let e1x: f64 = vx[i1] - vx[i0];
+                        let e1y: f64 = vy[i1] - vy[i0];
+                        let e1z: f64 = vz[i1] - vz[i0];
+                        let e2x: f64 = vx[i2] - vx[i0];
+                        let e2y: f64 = vy[i2] - vy[i0];
+                        let e2z: f64 = vz[i2] - vz[i0];
+                        let hx: f64 = ray[4] * e2z - ray[5] * e2y;
+                        let hy: f64 = ray[5] * e2x - ray[3] * e2z;
+                        let hz: f64 = ray[3] * e2y - ray[4] * e2x;
+                        let det: f64 = e1x * hx + e1y * hy + e1z * hz;
+                        match |math|::abs_f64(det) > 1.0e-12 {
+                            true -> {
+                                let inv: f64 = 1.0 / det;
+                                let sx: f64 = ray[0] - vx[i0];
+                                let sy: f64 = ray[1] - vy[i0];
+                                let sz: f64 = ray[2] - vz[i0];
+                                let bu: f64 = (sx * hx + sy * hy + sz * hz) * inv;
+                                match bu >= -1.0e-6 && bu <= 1.000001 {
+                                    true -> {
+                                        let qx: f64 = sy * e1z - sz * e1y;
+                                        let qy: f64 = sz * e1x - sx * e1z;
+                                        let qz: f64 = sx * e1y - sy * e1x;
+                                        let bv: f64 = (ray[3] * qx + ray[4] * qy + ray[5] * qz) * inv;
+                                        match bv >= -1.0e-6 && bu + bv <= 1.000001 {
+                                            true -> {
+                                                let rt: f64 = (e2x * qx + e2y * qy + e2z * qz) * inv;
+                                                let h: f64 = half_span - rt;
+                                                match rt >= 0.0 && rt <= 2.0 * half_span && h > $best_h {
+                                                    true -> {
+                                                        $best_h = h;
+                                                        $any = true;
+                                                    },
+                                                    false -> {}
+                                                };
+                                            },
+                                            false -> {}
+                                        };
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> walk(vx, vy, vz, ti0, ti1, ti2, vc, tc, ray, half_span, t + 1u32, best_h, any),
+            false -> {}
+        }
+    }
+}
+
+public machine evaluate_groove_depth(
+    vx: @[f64],
+    vy: @[f64],
+    vz: @[f64],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u32,
+    tc: u32,
+    tgt: @GrooveTarget
+) -> GrooveCheckResult
+    reaches none
+{
+    let fr: |g2|::Frame2D = |g2|::make_frame(tgt.nx, tgt.ny, tgt.nz);
+    let is_ring: bool8 = tgt.r_outer > tgt.r_inner && tgt.r_outer > 1.0e-6;
+    let is_box: bool8 = !is_ring && tgt.wx > 1.0e-6 && tgt.wz > 1.0e-6;
+    let valid: bool8 = fr.valid && (is_ring || is_box) && vc >= 3u32 && tc > 0u32;
+    transition !valid {
+        true -> GrooveCheckResult { verdict: |vd|::VERDICT_UNKNOWN, .. },
+        false -> run_groove(vx, vy, vz, ti0, ti1, ti2, vc, tc, tgt, @fr, is_ring)
+    }
+
+    machine run_groove(
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vc: u32,
+        tc: u32,
+        tgt: @GrooveTarget,
+        fr: @|g2|::Frame2D,
+        is_ring: bool8
+    ) -> GrooveCheckResult
+        reaches none
+    {
+        let hspan: f64 = match tgt.probe_half_span_mm > 0.0 {
+            true -> tgt.probe_half_span_mm,
+            false -> 5.0
+        };
+        mutable gh: [f64; 16];
+        mutable sh: [f64; 16];
+        mutable cnts: [u32; 2];
+        sample_probes(vx, vy, vz, ti0, ti1, ti2, vc, tc, tgt, fr, is_ring, hspan, @mutable gh[..], @mutable sh[..], @mutable cnts[..], 0u32);
+        sort_f64_small(@mutable gh[..], cnts[0]);
+        sort_f64_small(@mutable sh[..], cnts[1]);
+        let hits_ok: bool8 = cnts[0] >= 4u32 && cnts[0] <= 16u32 && cnts[1] >= 4u32 && cnts[1] <= 16u32;
+        let flr_h: f64 = match hits_ok {
+            true -> gh[(cnts[0] / 2u32) as u64],
+            false -> 0.0
+        };
+        let shl_h: f64 = match hits_ok {
+            true -> sh[(cnts[1] / 2u32) as u64],
+            false -> 0.0
+        };
+        let depth: f64 = shl_h - flr_h;
+        mutable max_ratio: f64 = 1.0;
+        mutable step_det: bool8 = false;
+        match hits_ok && depth > 0.0 {
+            true -> {
+                let smax: f64 = |math|::max_f64(depth * 1.3, |math|::max_f64(tgt.expected_max_depth_mm * 1.2, 0.5));
+                scan_void_slices(@gh[..], cnts[0], @sh[..], cnts[1], shl_h, smax, 0u32, @mutable max_ratio, @mutable step_det);
+            },
+            false -> {}
+        };
+        let depth_ok: bool8 = depth >= tgt.expected_min_depth_mm && (tgt.expected_max_depth_mm <= 0.0 || depth <= tgt.expected_max_depth_mm);
+        let pass: bool8 = hits_ok && depth_ok && step_det && max_ratio > 1.35;
+        GrooveCheckResult {
+            verdict: |vd|::exact_verdict(pass),
+            measured_depth_mm: depth,
+            shoulder_height_mm: shl_h,
+            floor_height_mm: flr_h,
+            step_area_ratio: max_ratio,
+            step_detected: step_det,
+            groove_hits: cnts[0],
+            shoulder_hits: cnts[1]
+        }
+    }
+
+    machine cast_uv(
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vc: u32,
+        tc: u32,
+        tgt: @GrooveTarget,
+        fr: @|g2|::Frame2D,
+        pu: f64,
+        pv: f64,
+        hspan: f64,
+        hit_out: @mutable bool8
+    ) -> f64
+        reaches none
+    {
+        let ray: [f64; 6] = [
+            tgt.cx + pu * fr.ux + pv * fr.vx + hspan * fr.nx,
+            tgt.cy + pu * fr.uy + pv * fr.vy + hspan * fr.ny,
+            tgt.cz + pu * fr.uz + pv * fr.vz + hspan * fr.nz,
+            0.0 - fr.nx,
+            0.0 - fr.ny,
+            0.0 - fr.nz
+        ];
+        probe_surface_height(vx, vy, vz, ti0, ti1, ti2, vc, tc, @ray[..], hspan, hit_out)
+    }
+
+    machine sample_probes(
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vc: u32,
+        tc: u32,
+        tgt: @GrooveTarget,
+        fr: @|g2|::Frame2D,
+        is_ring: bool8,
+        hspan: f64,
+        gh: @mutable [f64],
+        sh: @mutable [f64],
+        cnts: @mutable [u32],
+        k: u32
+    )
+        requires cnts.length >= 2u64
+        terminates by GROOVE_PROBES -| k
+        reaches none
+    {
+        let act: bool8 = k < GROOVE_PROBES;
+        match act {
+            true -> {
+                let ang: f64 = |g2|::TWO_PI * |floats|::F64::from_u32(k) / 16.0;
+                let ca: f64 = |math|::cos(ang);
+                let sa: f64 = |math|::sin(ang);
+                let r_mid: f64 = 0.5 * (tgt.r_inner + tgt.r_outer);
+                let r_shl: f64 = tgt.r_outer + |math|::max_f64(0.5, 0.35 * (tgt.r_outer - tgt.r_inner));
+                let ix: f64 = (|floats|::F64::from_u32(k % 4u32) + 0.5) / 4.0 - 0.5;
+                let iz: f64 = (|floats|::F64::from_u32(k / 4u32) + 0.5) / 4.0 - 0.5;
+                let gu: f64 = match is_ring {
+                    true -> r_mid * ca,
+                    false -> ix * 0.70 * tgt.wx
+                };
+                let gv: f64 = match is_ring {
+                    true -> r_mid * sa,
+                    false -> iz * 0.70 * tgt.wz
+                };
+                let mg: f64 = |math|::max_f64(0.5, 0.25 * |math|::min_f64(tgt.wx, tgt.wz));
+                let side: u32 = k / 4u32;
+                let su: f64 = match is_ring {
+                    true -> r_shl * ca,
+                    false ->
+                        match {
+                            side <= 1u32 -> ix * tgt.wx,
+                            side == 2u32 -> 0.5 * tgt.wx + mg,
+                            _ -> 0.0 - 0.5 * tgt.wx - mg
+                        }
+                };
+                let sv: f64 = match is_ring {
+                    true -> r_shl * sa,
+                    false ->
+                        match {
+                            side == 0u32 -> 0.5 * tgt.wz + mg,
+                            side == 1u32 -> 0.0 - 0.5 * tgt.wz - mg,
+                            _ -> ix * tgt.wz
+                        }
+                };
+                mutable hg_ok: bool8 = false;
+                let hg: f64 = cast_uv(vx, vy, vz, ti0, ti1, ti2, vc, tc, tgt, fr, gu, gv, hspan, @mutable hg_ok);
+                match hg_ok && (cnts[0] as u64) < gh.length {
+                    true -> {
+                        gh[cnts[0] as u64] = hg;
+                        cnts[0] = cnts[0] +| 1u32;
+                    },
+                    false -> {}
+                };
+                mutable hs_ok: bool8 = false;
+                let hs: f64 = cast_uv(vx, vy, vz, ti0, ti1, ti2, vc, tc, tgt, fr, su, sv, hspan, @mutable hs_ok);
+                match hs_ok && (cnts[1] as u64) < sh.length {
+                    true -> {
+                        sh[cnts[1] as u64] = hs;
+                        cnts[1] = cnts[1] +| 1u32;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> sample_probes(vx, vy, vz, ti0, ti1, ti2, vc, tc, tgt, fr, is_ring, hspan, gh, sh, cnts, k + 1u32),
+            false -> {}
+        }
+    }
+
+    machine count_below(
+        arr: @[f64],
+        n: u32,
+        z: f64,
+        i: u32,
+        acc: u32
+    ) -> u32
+        terminates by n -| i
+        reaches none
+    {
+        let act: bool8 = i < n && (i as u64) < arr.length;
+        let na: u32 = match act && arr[i as u64] < z {
+            true -> acc +| 1u32,
+            false -> acc
+        };
+        transition act {
+            true -> count_below(arr, n, z, i + 1u32, na),
+            false -> acc
+        }
+    }
+
+    machine scan_void_slices(
+        gh: @[f64],
+        g_cnt: u32,
+        sh: @[f64],
+        s_cnt: u32,
+        shl_h: f64,
+        smax: f64,
+        k: u32,
+        max_ratio: @mutable f64,
+        step_det: @mutable bool8
+    )
+        terminates by GROOVE_SLICES -| k
+        reaches none
+    {
+        let act: bool8 = k < GROOVE_SLICES;
+        match act {
+            true -> {
+                let z: f64 = shl_h - ((|floats|::F64::from_u32(k) + 0.5) / 16.0) * smax;
+                let g_void: f64 = |floats|::F64::from_u32(count_below(gh, g_cnt, z, 0u32, 0u32)) / |floats|::F64::from_u32(g_cnt);
+                let s_void: f64 = |floats|::F64::from_u32(count_below(sh, s_cnt, z, 0u32, 0u32)) / |floats|::F64::from_u32(s_cnt);
+                let ratio: f64 = (g_void + 0.05) / (s_void + 0.05);
+                match ratio > $max_ratio {
+                    true -> {
+                        $max_ratio = ratio;
+                    },
+                    false -> {}
+                };
+                match g_void >= 0.5 && s_void <= 0.25 && ratio > 1.35 {
+                    true -> {
+                        $step_det = true;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> scan_void_slices(gh, g_cnt, sh, s_cnt, shl_h, smax, k + 1u32, max_ratio, step_det),
+            false -> {}
+        }
+    }
+}

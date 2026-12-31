@@ -1,0 +1,410 @@
+// Pure-Omega Automatic 4x Zoomed Rim-Check Close-Up Contact Sheet Renderer
+// (`1024 x 512`, 4 cols x 2 rows of `256 x 256` tiles).
+//
+// Each tile zooms tightly (`window = 3.2 * target_radius_mm`) straight down the opening's
+// local normal `(nx, ny, nz)`, renders shaded mesh + magenta crease/boundary edges, overlays
+// the exact nominal target circle in crisp cyan (`0x00E5FF`), and frames the tile with a
+// green PASS or red FAIL status border + compact IoU / Hausdorff-mm header readout.
+//
+// `reaches none`, zero heap allocation, caller-supplied RGBA/Z buffers, `wasm32_freestanding`-compatible.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use diagnostics/diag_canvas.omg as dc;
+use diagnostics/diag_font.omg as df;
+use diagnostics/diag_mesh.omg as dm;
+
+public const RIMCHECK_SHEET_W: u32 = 1024u32;
+public const RIMCHECK_SHEET_H: u32 = 512u32;
+public const RIMCHECK_TILE_SIZE: u32 = 256u32;
+public const RIMCHECK_COLS: u32 = 4u32;
+public const RIMCHECK_ROWS: u32 = 2u32;
+public const RIMCHECK_MAX_TILES: u64 = 8u64;
+public const RIMCHECK_WINDOW_MULT: f64 = 3.2;
+
+public data RimTarget [copy] {
+    cx: f64;
+    cy: f64;
+    cz: f64;
+    nx: f64;
+    ny: f64;
+    nz: f64;
+    target_radius_mm: f64;
+    label_idx: u32;
+    passed: bool8;
+    iou: f64;
+    hausdorff_mm: f64;
+}
+
+machine draw_empty_tile(
+    rgba: @mutable [u8],
+    full: @|dc|::Canvas,
+    tx: i32,
+    ty: i32,
+    ts: i32
+)
+    reaches none
+{
+    |dc|::fill_rect(rgba, full, tx, ty, ts, ts, |dc|::rgb(20u8, 24u8, 32u8));
+    |dc|::draw_rect_border(rgba, full, tx, ty, ts, ts, 1, |dc|::rgb(48u8, 56u8, 70u8));
+    let sc: i32 = match ts >= 128 {
+        true -> 2,
+        false -> 1
+    };
+    _ = |df|::draw_text(rgba, full, tx +| ts / 2 -| 4 *| sc, ty +| ts / 2 -| 2 *| sc, "--", sc, |dc|::rgb(74u8, 86u8, 104u8));
+}
+
+machine draw_tile_header(
+    rgba: @mutable [u8],
+    full: @|dc|::Canvas,
+    t: @RimTarget,
+    hx: i32,
+    hy: i32,
+    hw: i32,
+    hh: i32
+)
+    reaches none
+{
+    let hdr_bg: |dc|::Rgb = match t.passed {
+        true -> |dc|::rgb(16u8, 88u8, 44u8),
+        false -> |dc|::rgb(138u8, 24u8, 32u8)
+    };
+    let tag_fg: |dc|::Rgb = match t.passed {
+        true -> |dc|::rgb(148u8, 255u8, 180u8),
+        false -> |dc|::rgb(255u8, 168u8, 168u8)
+    };
+    let fg: |dc|::Rgb = |dc|::rgb(240u8, 246u8, 252u8);
+    |dc|::fill_rect(rgba, full, hx, hy, hw, hh, hdr_bg);
+    let sc: i32 = match hw >= 180 && hh >= 20 {
+        true -> 2,
+        false -> 1
+    };
+    let ty: i32 = hy +| |dc|::max_i32((hh -| 5 *| sc) / 2, 1);
+    let x0: i32 = hx +| 4;
+    |df|::draw_char(rgba, full, x0, ty, 72u8, sc, fg);
+    let x1: i32 = |df|::draw_u32(rgba, full, x0 +| 4 *| sc, ty, t.label_idx, sc, fg);
+    let x2: i32 = match t.passed {
+        true -> |df|::draw_text(rgba, full, x1 +| 3 *| sc, ty, "PASS", sc, tag_fg),
+        false -> |df|::draw_text(rgba, full, x1 +| 3 *| sc, ty, "FAIL", sc, tag_fg)
+    };
+    match hw >= 150 {
+        true -> {
+            let sy: i32 = hy +| |dc|::max_i32((hh -| 5) / 2, 1);
+            let rx0: i32 = |dc|::max_i32(x2 +| 6, hx +| hw -| 106);
+            let rx1: i32 = |df|::draw_text(rgba, full, rx0, sy, "I:", 1, |dc|::rgb(186u8, 236u8, 255u8));
+            let rx2: i32 = |df|::draw_fixed2(rgba, full, rx1, sy, t.iou, 1, fg);
+            let rx3: i32 = |df|::draw_text(rgba, full, rx2 +| 4, sy, "H:", 1, |dc|::rgb(255u8, 214u8, 148u8));
+            _ = |df|::draw_fixed2(rgba, full, rx3, sy, t.hausdorff_mm, 1, fg);
+        },
+        false -> {}
+    };
+}
+
+machine render_one_tile(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u64,
+    tc: u64,
+    t: @RimTarget,
+    full: @|dc|::Canvas,
+    tx: i32,
+    ty: i32,
+    ts: i32,
+    ht_keys: @[u64],
+    ht_cnt: @[u16],
+    ht_cap: u64,
+    rgba: @mutable [u8],
+    zbuf: @mutable [f32]
+)
+    reaches none
+{
+    let bw: i32 = match ts >= 128 {
+        true -> 3,
+        false -> 2
+    };
+    let hh: i32 = match ts >= 128 {
+        true -> 24,
+        false -> 12
+    };
+    let vp_x: i32 = tx +| bw;
+    let vp_y: i32 = ty +| bw +| hh;
+    let vp_w: i32 = |dc|::max_i32(ts -| 2 *| bw, 4);
+    let vp_h: i32 = |dc|::max_i32(ts -| 2 *| bw -| hh, 4);
+    let vp_c: |dc|::Canvas = |dc|::Canvas {
+        sw: full.sw,
+        sh: full.sh,
+        x0: vp_x,
+        y0: vp_y,
+        x1: vp_x +| vp_w,
+        y1: vp_y +| vp_h,
+        z_ox: tx,
+        z_oy: ty,
+        z_w: ts
+    };
+    let ts_u: u64 = |dc|::i32_to_u64(ts);
+    |dc|::clear_zbuf(zbuf, ts_u *| ts_u);
+    |dc|::fill_rect(rgba, @vp_c, vp_x, vp_y, vp_w, vp_h, |dc|::rgb(18u8, 22u8, 30u8));
+
+    let safe_r: f64 = |dc|::max_f64(t.target_radius_mm, 0.1);
+    let win_mm: f64 = RIMCHECK_WINDOW_MULT * safe_r;
+    let cam: |dc|::OrthoCam = |dc|::ortho_from_normal(|dc|::v3(t.cx, t.cy, t.cz), |dc|::v3(t.nx, t.ny, t.nz), win_mm, vx, vy, vz, vc, [vp_x, vp_y, vp_w, vp_h]);
+
+    // 1. Shaded mesh pass
+    _ = |dm|::render_shaded_ortho(vx, vy, vz, ti0, ti1, ti2, vc, tc, @cam, @vp_c, [0.74, 0.78, 0.85], rgba, zbuf);
+
+    // 2. Crease & open boundary edges in bright magenta (0xFF00FF)
+    mutable naked_cnt: u32 = 0u32;
+    mutable crease_cnt: u32 = 0u32;
+    let magenta: |dc|::Rgb = |dc|::rgb(255u8, 0u8, 255u8);
+    match ht_cap > 0u64 {
+        true ->
+            |dm|::draw_edges_from_hash_table(
+                vx,
+                vy,
+                vz,
+                vc,
+                ht_keys,
+                ht_cnt,
+                ht_cap,
+                @cam,
+                @vp_c,
+                zbuf,
+                magenta,
+                magenta,
+                true,
+                true,
+                rgba,
+                @mutable naked_cnt,
+                @mutable crease_cnt
+            ),
+        false ->
+            |dm|::classify_and_draw_edges(
+                vx,
+                vy,
+                vz,
+                ti0,
+                ti1,
+                ti2,
+                vc,
+                tc,
+                @cam,
+                @vp_c,
+                zbuf,
+                magenta,
+                magenta,
+                true,
+                true,
+                rgba,
+                @mutable naked_cnt,
+                @mutable crease_cnt
+            )
+    };
+
+    // 3. Exact nominal target circle overlay in crisp cyan (0x00E5FF) + center crosshair
+    let ccx: f64 = |floats|::F64::from_i32(vp_x) + |floats|::F64::from_i32(vp_w) * 0.5;
+    let ccy: f64 = |floats|::F64::from_i32(vp_y) + |floats|::F64::from_i32(vp_h) * 0.5;
+    let rad_px: f64 = safe_r * cam.scale;
+    let ring_hw: f64 = match ts >= 128 {
+        true -> 1.15,
+        false -> 0.85
+    };
+    let cyan: |dc|::Rgb = |dc|::rgb(0u8, 229u8, 255u8);
+    |dc|::draw_circle_ring(rgba, @vp_c, ccx, ccy, rad_px, ring_hw, cyan);
+    let cxi: i32 = |dc|::round_i32(ccx);
+    let cyi: i32 = |dc|::round_i32(ccy);
+    let arm: i32 = match ts >= 128 {
+        true -> 6,
+        false -> 3
+    };
+    |dc|::fill_rect(rgba, @vp_c, cxi -| arm, cyi, 2 *| arm +| 1, 1, cyan);
+    |dc|::fill_rect(rgba, @vp_c, cxi, cyi -| arm, 1, 2 *| arm +| 1, cyan);
+
+    // 4. Status header bar & crisp PASS (green) / FAIL (red) border
+    draw_tile_header(rgba, full, t, tx +| bw, ty +| bw, vp_w, hh);
+    let bcol: |dc|::Rgb = match t.passed {
+        true -> |dc|::rgb(36u8, 214u8, 98u8),
+        false -> |dc|::rgb(242u8, 48u8, 58u8)
+    };
+    |dc|::draw_rect_border(rgba, full, tx, ty, ts, ts, bw, bcol);
+}
+
+machine render_rimcheck_sheet_core(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u64,
+    tc: u64,
+    targets: @[RimTarget],
+    tile_size: u32,
+    ht_keys: @[u64],
+    ht_cnt: @[u16],
+    ht_cap: u64,
+    rgba: @mutable [u8],
+    zbuf: @mutable [f32]
+) -> u32
+    reaches none
+{
+    let ts: i32 = |dc|::u32_to_i32(tile_size);
+    let sw: i32 = ts *| 4;
+    let sh: i32 = ts *| 2;
+    let need_rgba: u64 = |dc|::i32_to_u64(sw) *| |dc|::i32_to_u64(sh) *| 4u64;
+    let need_z: u64 = |dc|::i32_to_u64(ts) *| |dc|::i32_to_u64(ts);
+    let ok: bool8 = tile_size >= 32u32 && rgba.length >= need_rgba && zbuf.length >= need_z;
+    let rendered: u32 = match ok {
+        false -> 0u32,
+        true -> {
+            let full: |dc|::Canvas = |dc|::Canvas {
+                sw: sw,
+                sh: sh,
+                x0: 0,
+                y0: 0,
+                x1: sw,
+                y1: sh,
+                z_ox: 0,
+                z_oy: 0,
+                z_w: ts
+            };
+            loop_tiles(vx, vy, vz, ti0, ti1, ti2, vc, tc, targets, @full, ts, ht_keys, ht_cnt, ht_cap, rgba, zbuf, 0u64);
+            |math|::min_u64(targets.length, RIMCHECK_MAX_TILES) as u32
+        }
+    };
+    rendered
+
+    machine loop_tiles(
+        vx: @[f32],
+        vy: @[f32],
+        vz: @[f32],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vc: u64,
+        tc: u64,
+        targets: @[RimTarget],
+        full: @|dc|::Canvas,
+        ts: i32,
+        ht_keys: @[u64],
+        ht_cnt: @[u16],
+        ht_cap: u64,
+        rgba: @mutable [u8],
+        zbuf: @mutable [f32],
+        k: u64
+    )
+        requires k <= RIMCHECK_MAX_TILES
+        terminates by RIMCHECK_MAX_TILES - k
+        reaches none
+    {
+        match k < RIMCHECK_MAX_TILES {
+            true -> {
+                let tx: i32 = ((k % 4u64) as i32) *| ts;
+                let ty: i32 = ((k / 4u64) as i32) *| ts;
+                match k < targets.length {
+                    true -> {
+                        let t: RimTarget = targets[k];
+                        render_one_tile(vx, vy, vz, ti0, ti1, ti2, vc, tc, @t, full, tx, ty, ts, ht_keys, ht_cnt, ht_cap, rgba, zbuf);
+                    },
+                    false -> draw_empty_tile(rgba, full, tx, ty, ts)
+                };
+            },
+            false -> {}
+        };
+        transition k == RIMCHECK_MAX_TILES {
+            true -> {},
+            false -> loop_tiles(vx, vy, vz, ti0, ti1, ti2, vc, tc, targets, full, ts, ht_keys, ht_cnt, ht_cap, rgba, zbuf, k + 1u64)
+        }
+    }
+}
+
+// Parameterized 4x2 Rim-Check Close-Up Contact Sheet renderer (sheet size = 4*tile_size x 2*tile_size).
+public machine render_rimcheck_sheet_sized(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u64,
+    tc: u64,
+    targets: @[RimTarget],
+    tile_size: u32,
+    rgba: @mutable [u8],
+    zbuf: @mutable [f32]
+) -> u32
+    reaches none
+{
+    let dk: [u64; 1] = [0u64];
+    let dc0: [u16; 1] = [0u16];
+    render_rimcheck_sheet_core(vx, vy, vz, ti0, ti1, ti2, vc, tc, targets, tile_size, @dk[..], @dc0[..], 0u64, rgba, zbuf)
+}
+
+// Standard 1024x512 (4 cols x 2 rows of 256x256 tiles) 4x-Zoomed Rim-Check Contact Sheet.
+public machine render_rimcheck_sheet(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u64,
+    tc: u64,
+    targets: @[RimTarget],
+    rgba: @mutable [u8],
+    zbuf: @mutable [f32]
+) -> u32
+    reaches none
+{
+    render_rimcheck_sheet_sized(vx, vy, vz, ti0, ti1, ti2, vc, tc, targets, RIMCHECK_TILE_SIZE, rgba, zbuf)
+}
+
+// Parameterized O(T) 4x2 Rim-Check Contact Sheet renderer (builds edge hash table once for all 8 tiles!).
+public machine render_rimcheck_sheet_fast_sized(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u64,
+    tc: u64,
+    targets: @[RimTarget],
+    tile_size: u32,
+    ht_keys: @mutable [u64],
+    ht_t0: @mutable [u32],
+    ht_t1: @mutable [u32],
+    ht_cnt: @mutable [u16],
+    rgba: @mutable [u8],
+    zbuf: @mutable [f32]
+) -> u32
+    reaches none
+{
+    let ht_cap: u64 = |dm|::build_edge_hash_table(vx, vy, vz, ti0, ti1, ti2, vc, tc, ht_keys, ht_t0, ht_t1, ht_cnt);
+    render_rimcheck_sheet_core(vx, vy, vz, ti0, ti1, ti2, vc, tc, targets, tile_size, ht_keys, ht_cnt, ht_cap, rgba, zbuf)
+}
+
+// Standard 1024x512 O(T) 4x-Zoomed Rim-Check Contact Sheet using caller-supplied edge hash buffers.
+public machine render_rimcheck_sheet_fast(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u64,
+    tc: u64,
+    targets: @[RimTarget],
+    ht_keys: @mutable [u64],
+    ht_t0: @mutable [u32],
+    ht_t1: @mutable [u32],
+    ht_cnt: @mutable [u16],
+    rgba: @mutable [u8],
+    zbuf: @mutable [f32]
+) -> u32
+    reaches none
+{
+    render_rimcheck_sheet_fast_sized(vx, vy, vz, ti0, ti1, ti2, vc, tc, targets, RIMCHECK_TILE_SIZE, ht_keys, ht_t0, ht_t1, ht_cnt, rgba, zbuf)
+}

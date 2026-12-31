@@ -1,0 +1,836 @@
+// Unified 4-Pipeline Dispatch & Metrology Tournament Bridge (`pipelines/pipeline_dispatch.omg`).
+// Dispatches Pipelines A (`fa_qem`), B (`hybrid_skin`), C (`analytic_brep`), and D (`checked_script`),
+// evaluates every candidate through `contract_eval::evaluate_mesh_against_contract`, and ranks
+// candidates via "The Validator Decides" (`rank_tournament`).
+// Pure Omega (`reaches none`), zero heap allocation, `wasm32_freestanding`-compatible.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {geometry}/cad_ingest/fa_qem.omg as faq;
+use {geometry}/cad_ingest/hybrid_skin.omg as hsk;
+use {geometry}/cad_ingest/scan_denoise.omg as sd;
+use {geometry}/cad_ingest/qem_simplify.omg as qem;
+use {geometry}/core/mesh.omg as gmesh;
+use {geometry}/loft/loft_core.omg as core;
+use {geometry}/mold/part_dsl.omg as dsl;
+use {geometry}/solid_kernel/export/riemann_cdt.omg as rcdt;
+use core/contract.omg as con;
+use core/pipeline_iface.omg as pipe;
+use pipelines/checked_script.omg as cs;
+use pipelines/contract_eval.omg as ceval;
+
+public const MASK_FA_QEM: u8 = 1u8;
+public const MASK_HYBRID_SKIN: u8 = 2u8;
+public const MASK_ANALYTIC_BREP: u8 = 4u8;
+public const MASK_CHECKED_SCRIPT: u8 = 8u8;
+public const MASK_ALL: u8 = 15u8;
+
+const DISPATCH_MAX_V: u64 = 512u64;
+const DISPATCH_MAX_T: u64 = 1024u64;
+
+public data DispatchRequest [copy] {
+    pipeline_mask: u8;
+    target_tris: u32;
+    chord_tol_mm: f64;
+    require_closed_mesh: bool8;
+    probe_tol_mm: f64;
+    max_probes: u32;
+}
+
+public data DispatchResult [copy] {
+    candidate_count: u32;
+    ran_mask: u8;
+    candidates: [|pipe|::PipelineCandidateResult; 4];
+    evals: [|ceval|::ContractEvalResult; 4];
+    decision: |pipe|::TournamentDecision;
+    checked_script_res: |cs|::CheckedScriptResult;
+    fa_qem_report: |faq|::FaQemReport;
+    splice_record: |hsk|::AnalyticSpliceRecord;
+    chord_refine_report: |rcdt|::ChordRefineReport;
+}
+
+public machine default_dispatch_request(
+    pipeline_mask: u8
+) -> DispatchRequest
+    reaches none
+{
+    DispatchRequest {
+        pipeline_mask: pipeline_mask,
+        target_tris: 0u32,
+        chord_tol_mm: 0.05,
+        require_closed_mesh: true,
+        probe_tol_mm: 0.25,
+        max_probes: 100u32
+    }
+}
+
+machine contract_to_vouched_holes(
+    contract: @|con|::AcceptanceContract
+) -> |faq|::VouchedHoleList
+    reaches none
+{
+    mutable list: |faq|::VouchedHoleList = |faq|::empty_vouched_holes();
+    let lim: u32 = match contract.opening_count <= 24u32 {
+        true -> contract.opening_count,
+        false -> 24u32
+    };
+    copy(contract, lim, 0u32, @mutable list);
+    list
+
+    machine copy(
+        c: @|con|::AcceptanceContract,
+        lim: u32,
+        i: u32,
+        dst: @mutable |faq|::VouchedHoleList
+    )
+        requires lim <= 24u32 && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                let op: |con|::ContractOpening = c.openings[i as u64];
+                dst.holes[i as u64] = |faq|::VouchedHole {
+                    cx: op.cx,
+                    cy: op.cy,
+                    cz: op.cz,
+                    nx: op.nx,
+                    ny: op.ny,
+                    nz: op.nz,
+                    radius_mm: op.target_radius_mm,
+                    vouched_radius_mm: op.target_radius_mm,
+                    cohort_count: 1u32,
+                    rim_count: 32u32,
+                    residual_mm: 0.0,
+                    aspect: 1.0
+                };
+                dst.count = i +| 1u32;
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> copy(c, lim, i + 1u32, dst),
+            false -> {}
+        }
+    }
+}
+
+machine copy_f64_to_f32(
+    src: @[f64],
+    dst: @mutable [f32],
+    n: u64
+)
+    requires n <= src.length && n <= dst.length
+    reaches none
+{
+    step(src, dst, n, 0u64)
+
+    machine step(
+        s: @[f64],
+        d: @mutable [f32],
+        lim: u64,
+        i: u64
+    )
+        requires lim <= s.length && lim <= d.length && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                d[i] = |floats|::F32::from_f64(s[i]);
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> step(s, d, lim, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine copy_f32_to_f64(
+    src: @[f32],
+    dst: @mutable [f64],
+    n: u64
+)
+    requires n <= src.length && n <= dst.length
+    reaches none
+{
+    step(src, dst, n, 0u64)
+
+    machine step(
+        s: @[f32],
+        d: @mutable [f64],
+        lim: u64,
+        i: u64
+    )
+        requires lim <= s.length && lim <= d.length && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                d[i] = |floats|::F64::from_f32(s[i]);
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> step(s, d, lim, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine copy_u32_buf(
+    src: @[u32],
+    dst: @mutable [u32],
+    n: u64
+)
+    requires n <= src.length && n <= dst.length
+    reaches none
+{
+    step(src, dst, n, 0u64)
+
+    machine step(
+        s: @[u32],
+        d: @mutable [u32],
+        lim: u64,
+        i: u64
+    )
+        requires lim <= s.length && lim <= d.length && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                d[i] = s[i];
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> step(s, d, lim, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+// Pipeline A (`fa_qem`) dispatch & metrology evaluation.
+public machine run_pipeline_fa_qem(
+    vx: @[f64],
+    vy: @[f64],
+    vz: @[f64],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u32,
+    tc: u32,
+    contract: @|con|::AcceptanceContract,
+    req: @DispatchRequest,
+    rep_out: @mutable |faq|::FaQemReport
+) -> |ceval|::ContractEvalResult
+    reaches none
+{
+    let vn: u64 = |math|::min_u64(vc as u64, |math|::min_u64(DISPATCH_MAX_V, |math|::min_u64(vx.length, |math|::min_u64(vy.length, vz.length))));
+    let tn: u64 = |math|::min_u64(tc as u64, |math|::min_u64(DISPATCH_MAX_T, |math|::min_u64(ti0.length, |math|::min_u64(ti1.length, ti2.length))));
+    mutable wvx: [f32; 512];
+    mutable wvy: [f32; 512];
+    mutable wvz: [f32; 512];
+    mutable wt0: [u32; 1024];
+    mutable wt1: [u32; 1024];
+    mutable wt2: [u32; 1024];
+    copy_f64_to_f32(vx, @mutable wvx[..], vn);
+    copy_f64_to_f32(vy, @mutable wvy[..], vn);
+    copy_f64_to_f32(vz, @mutable wvz[..], vn);
+    copy_u32_buf(ti0, @mutable wt0[..], tn);
+    copy_u32_buf(ti1, @mutable wt1[..], tn);
+    copy_u32_buf(ti2, @mutable wt2[..], tn);
+
+    let holes: |faq|::VouchedHoleList = contract_to_vouched_holes(contract);
+    let tgt_tris: u32 = match {
+        req.target_tris > 0u32 -> req.target_tris,
+        contract.max_tris > 0u32 && contract.max_tris < tc -> contract.max_tris,
+        _ -> tc
+    };
+    mutable qs: [|sd|::Quadric; 512];
+    mutable ufp: [u32; 512];
+    mutable vl: [u8; 512];
+    mutable ek: [u64; 2048];
+    mutable f0: [u32; 2048];
+    mutable f1: [u32; 2048];
+    mutable vfo: [u32; 513];
+    mutable vfi: [u32; 3072];
+    mutable hp: [|qem|::EdgeItem; 2048];
+    $rep_out = |faq|::fa_qem_simplify(
+        vn as u32,
+        tn as u32,
+        tgt_tris,
+        |faq|::default_fa_qem_config(),
+        @holes,
+        @mutable wvx[..],
+        @mutable wvy[..],
+        @mutable wvz[..],
+        @mutable wt0[..],
+        @mutable wt1[..],
+        @mutable wt2[..],
+        @mutable qs[..],
+        @mutable ufp[..],
+        @mutable vl[..],
+        @mutable ek[..],
+        @mutable f0[..],
+        @mutable f1[..],
+        @mutable vfo[..],
+        @mutable vfi[..],
+        @mutable hp[..]
+    );
+    mutable ovx: [f64; 512];
+    mutable ovy: [f64; 512];
+    mutable ovz: [f64; 512];
+    copy_f32_to_f64(@wvx[..], @mutable ovx[..], vn);
+    copy_f32_to_f64(@wvy[..], @mutable ovy[..], vn);
+    copy_f32_to_f64(@wvz[..], @mutable ovz[..], vn);
+
+    mutable ecfg: |ceval|::ContractEvalConfig = |ceval|::default_eval_config(|pipe|::PIPE_FA_QEM, |con|::FIDELITY_DECIMATED_MESH, |con|::DEGRADE_NONE);
+    ecfg.require_closed_mesh = req.require_closed_mesh;
+    ecfg.probe_tol_mm = req.probe_tol_mm;
+    ecfg.max_probes = req.max_probes;
+    let empty_b: [u8; 1] = [0u8];
+    |ceval|::evaluate_mesh_against_contract(
+        @ovx[..],
+        @ovy[..],
+        @ovz[..],
+        @wt0[..],
+        @wt1[..],
+        @wt2[..],
+        vn as u32,
+        rep_out.final_tris,
+        vx,
+        vy,
+        vz,
+        ti0,
+        ti1,
+        ti2,
+        vc,
+        tc,
+        contract,
+        @ecfg,
+        @empty_b[..0u64],
+        @empty_b[..0u64]
+    )
+}
+
+// Pipeline B (`hybrid_skin`) dispatch & metrology evaluation.
+public machine run_pipeline_hybrid_skin(
+    vx: @[f64],
+    vy: @[f64],
+    vz: @[f64],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u32,
+    tc: u32,
+    contract: @|con|::AcceptanceContract,
+    req: @DispatchRequest,
+    rec_out: @mutable |hsk|::AnalyticSpliceRecord
+) -> |ceval|::ContractEvalResult
+    reaches none
+{
+    let vn: u64 = |math|::min_u64(vc as u64, |math|::min_u64(DISPATCH_MAX_V, |math|::min_u64(vx.length, |math|::min_u64(vy.length, vz.length))));
+    let tn: u64 = |math|::min_u64(tc as u64, |math|::min_u64(DISPATCH_MAX_T, |math|::min_u64(ti0.length, |math|::min_u64(ti1.length, ti2.length))));
+    mutable wvx: [f32; 512];
+    mutable wvy: [f32; 512];
+    mutable wvz: [f32; 512];
+    mutable wt0: [u32; 1024];
+    mutable wt1: [u32; 1024];
+    mutable wt2: [u32; 1024];
+    copy_f64_to_f32(vx, @mutable wvx[..], vn);
+    copy_f64_to_f32(vy, @mutable wvy[..], vn);
+    copy_f64_to_f32(vz, @mutable wvz[..], vn);
+    copy_u32_buf(ti0, @mutable wt0[..], tn);
+    copy_u32_buf(ti1, @mutable wt1[..], tn);
+    copy_u32_buf(ti2, @mutable wt2[..], tn);
+
+    mutable vfo: [u32; 513];
+    mutable vfi: [u32; 3072];
+    mutable vreg: [u8; 512];
+    _ = |hsk|::classify_protected_regions(
+        vn as u32,
+        tn as u32,
+        @wvx[..],
+        @wvy[..],
+        @wvz[..],
+        @wt0[..],
+        @wt1[..],
+        @wt2[..],
+        @mutable vfo[..],
+        @mutable vfi[..],
+        @mutable vreg[..],
+        25.0,
+        0.15
+    );
+    let holes: |faq|::VouchedHoleList = contract_to_vouched_holes(contract);
+    mutable ek: [u64; 2048];
+    mutable f0: [u32; 2048];
+    mutable f1: [u32; 2048];
+    mutable vnorm: [|core|::Vec3F; 512];
+    mutable wvc: u32 = vn as u32;
+    mutable wtc: u32 = tn as u32;
+    let sag: f64 = match req.chord_tol_mm > 0.0 {
+        true -> req.chord_tol_mm,
+        false -> 0.05
+    };
+    $rec_out = |hsk|::hybrid_skin_splice_bores(
+        @mutable wvc,
+        @mutable wtc,
+        @mutable wvx[..],
+        @mutable wvy[..],
+        @mutable wvz[..],
+        @mutable wt0[..],
+        @mutable wt1[..],
+        @mutable wt2[..],
+        @holes,
+        @vreg[..],
+        @mutable vfo[..],
+        @mutable vfi[..],
+        @mutable ek[..],
+        @mutable f0[..],
+        @mutable f1[..],
+        @mutable vnorm[..],
+        0u32,
+        0.35,
+        sag
+    );
+    let out_vn: u64 = |math|::min_u64(wvc as u64, DISPATCH_MAX_V);
+    mutable ovx: [f64; 512];
+    mutable ovy: [f64; 512];
+    mutable ovz: [f64; 512];
+    copy_f32_to_f64(@wvx[..], @mutable ovx[..], out_vn);
+    copy_f32_to_f64(@wvy[..], @mutable ovy[..], out_vn);
+    copy_f32_to_f64(@wvz[..], @mutable ovz[..], out_vn);
+
+    mutable ecfg: |ceval|::ContractEvalConfig = |ceval|::default_eval_config(|pipe|::PIPE_HYBRID_SKIN, |con|::FIDELITY_HYBRID_SKIN, |con|::DEGRADE_NONE);
+    ecfg.require_closed_mesh = req.require_closed_mesh;
+    ecfg.probe_tol_mm = req.probe_tol_mm;
+    ecfg.max_probes = req.max_probes;
+    let empty_b: [u8; 1] = [0u8];
+    |ceval|::evaluate_mesh_against_contract(
+        @ovx[..],
+        @ovy[..],
+        @ovz[..],
+        @wt0[..],
+        @wt1[..],
+        @wt2[..],
+        out_vn as u32,
+        wtc,
+        vx,
+        vy,
+        vz,
+        ti0,
+        ti1,
+        ti2,
+        vc,
+        tc,
+        contract,
+        @ecfg,
+        @empty_b[..0u64],
+        @empty_b[..0u64]
+    )
+}
+
+// Pipeline C (`analytic_brep` / `riemann_cdt`) trim-chord safeguard & metrology evaluation.
+public machine run_pipeline_analytic_brep(
+    vx: @[f64],
+    vy: @[f64],
+    vz: @[f64],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u32,
+    tc: u32,
+    contract: @|con|::AcceptanceContract,
+    req: @DispatchRequest,
+    stl_bytes: @[u8],
+    step_bytes: @[u8],
+    refine_out: @mutable |rcdt|::ChordRefineReport
+) -> |ceval|::ContractEvalResult
+    reaches none
+{
+    let tol: f64 = match req.chord_tol_mm > 0.0 {
+        true -> req.chord_tol_mm,
+        false -> 0.05
+    };
+    mutable trims: [|rcdt|::PlanarCircleTrim; 16];
+    let n_trims: u32 = match contract.opening_count <= 16u32 {
+        true -> contract.opening_count,
+        false -> 16u32
+    };
+    fill_trims(contract, tol, n_trims, 0u32, @mutable trims[..]);
+    $refine_out = |rcdt|::refine_planar_hole_chords(@mutable trims[..], n_trims, 8u32);
+
+    let deg: u8 = match refine_out.resolved {
+        true -> |con|::DEGRADE_NONE,
+        false -> |con|::DEGRADE_OPENING_DRIFT
+    };
+    mutable ecfg: |ceval|::ContractEvalConfig = |ceval|::default_eval_config(|pipe|::PIPE_ANALYTIC_BREP, |con|::FIDELITY_ANALYTIC_BREP, deg);
+    ecfg.require_closed_mesh = req.require_closed_mesh;
+    ecfg.probe_tol_mm = req.probe_tol_mm;
+    ecfg.max_probes = req.max_probes;
+    |ceval|::evaluate_mesh_against_contract(vx, vy, vz, ti0, ti1, ti2, vc, tc, vx, vy, vz, ti0, ti1, ti2, vc, tc, contract, @ecfg, stl_bytes, step_bytes)
+
+    machine fill_trims(
+        c: @|con|::AcceptanceContract,
+        lin_tol: f64,
+        lim: u32,
+        i: u32,
+        dst: @mutable [|rcdt|::PlanarCircleTrim]
+    )
+        requires lim <= 16u32 && (lim as u64) <= dst.length && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                let op: |con|::ContractOpening = c.openings[i as u64];
+                dst[i as u64] = |rcdt|::PlanarCircleTrim {
+                    cx: op.cx,
+                    cy: op.cy,
+                    radius: op.target_radius_mm,
+                    segments: |rcdt|::chordal_circle_steps(op.target_radius_mm, lin_tol, 0.0),
+                    phase_rad: 0.0,
+                    circumscribed: true
+                };
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> fill_trims(c, lin_tol, lim, i + 1u32, dst),
+            false -> {}
+        }
+    }
+}
+
+// Extract all parts in a `DslScene` into flat `f64` mm vertex and triangle arrays for metrology evaluation.
+public machine extract_dsl_scene_mesh_f64(
+    scene: @|dsl|::DslScene,
+    vx: @mutable [f64],
+    vy: @mutable [f64],
+    vz: @mutable [f64],
+    ti0: @mutable [u32],
+    ti1: @mutable [u32],
+    ti2: @mutable [u32],
+    vc_out: @mutable u32,
+    tc_out: @mutable u32
+) -> bool8
+    reaches none
+{
+    let vcap: u64 = |math|::min_u64(vx.length, |math|::min_u64(vy.length, vz.length));
+    let tcap: u64 = |math|::min_u64(ti0.length, |math|::min_u64(ti1.length, ti2.length));
+    let n: u32 = match scene.part_count <= 8u32 {
+        true -> scene.part_count,
+        false -> 8u32
+    };
+    mutable vc: u32 = 0u32;
+    mutable tc: u32 = 0u32;
+    mutable overflow: bool8 = false;
+    copy_parts(scene, n, 0u32, vx, vy, vz, ti0, ti1, ti2, vcap, tcap, @mutable vc, @mutable tc, @mutable overflow);
+    $vc_out = vc;
+    $tc_out = tc;
+    !overflow && vc >= 3u32 && tc > 0u32
+
+    machine copy_verts(
+        mesh: @|gmesh|::TriMesh,
+        lim: u64,
+        i: u64,
+        vx: @mutable [f64],
+        vy: @mutable [f64],
+        vz: @mutable [f64],
+        vcap: u64,
+        vc: @mutable u32,
+        ov: @mutable bool8
+    )
+        requires lim <= 512u64 && i <= lim && vcap <= vx.length && vcap <= vy.length && vcap <= vz.length
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                let dst: u64 = ($vc) as u64;
+                match dst < vcap {
+                    true -> {
+                        let p: |gmesh|::Vec3Um = mesh.verts[i];
+                        vx[dst] = |floats|::F64::from_i32(p.x) * 0.001;
+                        vy[dst] = |floats|::F64::from_i32(p.y) * 0.001;
+                        vz[dst] = |floats|::F64::from_i32(p.z) * 0.001;
+                        $vc = ($vc) +| 1u32;
+                    },
+                    false -> {
+                        $ov = true;
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> copy_verts(mesh, lim, i + 1u64, vx, vy, vz, vcap, vc, ov),
+            false -> {}
+        }
+    }
+
+    machine copy_tris(
+        mesh: @|gmesh|::TriMesh,
+        lim: u64,
+        i: u64,
+        vbase: u32,
+        ti0: @mutable [u32],
+        ti1: @mutable [u32],
+        ti2: @mutable [u32],
+        tcap: u64,
+        tc: @mutable u32,
+        ov: @mutable bool8
+    )
+        requires lim <= 1024u64 && i <= lim && tcap <= ti0.length && tcap <= ti1.length && tcap <= ti2.length
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                let dst: u64 = ($tc) as u64;
+                match dst < tcap {
+                    true -> {
+                        let tr: |gmesh|::Tri = mesh.tris[i];
+                        ti0[dst] = vbase +| tr.v0;
+                        ti1[dst] = vbase +| tr.v1;
+                        ti2[dst] = vbase +| tr.v2;
+                        $tc = ($tc) +| 1u32;
+                    },
+                    false -> {
+                        $ov = true;
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> copy_tris(mesh, lim, i + 1u64, vbase, ti0, ti1, ti2, tcap, tc, ov),
+            false -> {}
+        }
+    }
+
+    machine copy_parts(
+        sc: @|dsl|::DslScene,
+        lim: u32,
+        i: u32,
+        vx: @mutable [f64],
+        vy: @mutable [f64],
+        vz: @mutable [f64],
+        ti0: @mutable [u32],
+        ti1: @mutable [u32],
+        ti2: @mutable [u32],
+        vcap: u64,
+        tcap: u64,
+        vc: @mutable u32,
+        tc: @mutable u32,
+        ov: @mutable bool8
+    )
+        requires lim <= 8u32 && i <= lim
+        requires vcap <= vx.length && vcap <= vy.length && vcap <= vz.length
+        requires tcap <= ti0.length && tcap <= ti1.length && tcap <= ti2.length
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                let sl: u64 = |dsl|::part_slot(sc, i) as u64;
+                let mesh: @|gmesh|::TriMesh = @sc.pool[sl].mesh;
+                let vbase: u32 = $vc;
+                let pvc: u64 = |math|::min_u64(mesh.vcount as u64, 512u64);
+                let ptc: u64 = |math|::min_u64(mesh.tcount as u64, 1024u64);
+                copy_verts(mesh, pvc, 0u64, vx, vy, vz, vcap, vc, ov);
+                copy_tris(mesh, ptc, 0u64, vbase, ti0, ti1, ti2, tcap, tc, ov);
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> copy_parts(sc, lim, i + 1u32, vx, vy, vz, ti0, ti1, ti2, vcap, tcap, vc, tc, ov),
+            false -> {}
+        }
+    }
+}
+
+// Pipeline D (`checked_script`) execution + `DslScene` extraction + metrology evaluation.
+public machine run_pipeline_checked_script(
+    scene: @mutable |dsl|::DslScene,
+    script: @[u8],
+    contract: @|con|::AcceptanceContract,
+    req: @DispatchRequest,
+    script_report_out: @mutable [u8],
+    script_res_out: @mutable |cs|::CheckedScriptResult
+) -> |ceval|::ContractEvalResult
+    reaches none
+{
+    $script_res_out = |cs|::run_checked_script(scene, script, script_report_out);
+    mutable vx: [f64; 512];
+    mutable vy: [f64; 512];
+    mutable vz: [f64; 512];
+    mutable ti0: [u32; 1024];
+    mutable ti1: [u32; 1024];
+    mutable ti2: [u32; 1024];
+    mutable vc: u32 = 0u32;
+    mutable tc: u32 = 0u32;
+    let extracted: bool8 = script_res_out.ok && extract_dsl_scene_mesh_f64(
+        scene,
+        @mutable vx[..],
+        @mutable vy[..],
+        @mutable vz[..],
+        @mutable ti0[..],
+        @mutable ti1[..],
+        @mutable ti2[..],
+        @mutable vc,
+        @mutable tc
+    );
+    let fid: u8 = match extracted {
+        true -> script_res_out.fidelity,
+        false -> |con|::FIDELITY_NONE
+    };
+    let deg: u8 = match extracted {
+        true -> script_res_out.degrade_reason,
+        false -> |con|::DEGRADE_PIPELINE_ERROR
+    };
+    mutable ecfg: |ceval|::ContractEvalConfig = |ceval|::default_eval_config(|pipe|::PIPE_CHECKED_SCRIPT, fid, deg);
+    ecfg.require_closed_mesh = req.require_closed_mesh;
+    ecfg.probe_tol_mm = req.probe_tol_mm;
+    ecfg.max_probes = req.max_probes;
+    let empty_b: [u8; 1] = [0u8];
+    let use_vc: u32 = match extracted {
+        true -> vc,
+        false -> 0u32
+    };
+    let use_tc: u32 = match extracted {
+        true -> tc,
+        false -> 0u32
+    };
+    |ceval|::evaluate_mesh_against_contract(
+        @vx[..],
+        @vy[..],
+        @vz[..],
+        @ti0[..],
+        @ti1[..],
+        @ti2[..],
+        use_vc,
+        use_tc,
+        @vx[..0u64],
+        @vy[..0u64],
+        @vz[..0u64],
+        @ti0[..0u64],
+        @ti1[..0u64],
+        @ti2[..0u64],
+        0u32,
+        0u32,
+        contract,
+        @ecfg,
+        @empty_b[..0u64],
+        @empty_b[..0u64]
+    )
+}
+
+// Unified 4-pipeline tournament dispatcher: runs enabled pipelines, evaluates each against
+// the locked AcceptanceContract, and crowns the winner via `rank_tournament`.
+public machine run_pipeline_tournament(
+    vx: @[f64],
+    vy: @[f64],
+    vz: @[f64],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u32,
+    tc: u32,
+    stl_bytes: @[u8],
+    step_bytes: @[u8],
+    dsl_scene: @mutable |dsl|::DslScene,
+    dsl_script: @[u8],
+    script_report_out: @mutable [u8],
+    contract: @|con|::AcceptanceContract,
+    req: @DispatchRequest
+) -> DispatchResult
+    reaches none
+{
+    mutable out: DispatchResult = DispatchResult {
+        decision: |pipe|::TournamentDecision {
+            winner_idx: -1,
+            winner_pipeline_id: |pipe|::PIPE_UNKNOWN,
+            rank_order: [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+            ..
+        },
+        ..
+    };
+
+    match (req.pipeline_mask & MASK_FA_QEM) != 0u8 && vc >= 3u32 && tc > 0u32 && out.candidate_count < 4u32 {
+        true -> {
+            let idx: u64 = out.candidate_count as u64;
+            let ev: |ceval|::ContractEvalResult = run_pipeline_fa_qem(vx, vy, vz, ti0, ti1, ti2, vc, tc, contract, req, @mutable out.fa_qem_report);
+            out.evals[idx] = ev;
+            out.candidates[idx] = ev.candidate;
+            out.candidate_count = out.candidate_count +| 1u32;
+            out.ran_mask = out.ran_mask | MASK_FA_QEM;
+        },
+        false -> {}
+    };
+
+    match (req.pipeline_mask & MASK_HYBRID_SKIN) != 0u8 && vc >= 3u32 && tc > 0u32 && out.candidate_count < 4u32 {
+        true -> {
+            let idx: u64 = out.candidate_count as u64;
+            let ev: |ceval|::ContractEvalResult = run_pipeline_hybrid_skin(vx, vy, vz, ti0, ti1, ti2, vc, tc, contract, req, @mutable out.splice_record);
+            out.evals[idx] = ev;
+            out.candidates[idx] = ev.candidate;
+            out.candidate_count = out.candidate_count +| 1u32;
+            out.ran_mask = out.ran_mask | MASK_HYBRID_SKIN;
+        },
+        false -> {}
+    };
+
+    match (req.pipeline_mask & MASK_ANALYTIC_BREP) != 0u8 && vc >= 3u32 && tc > 0u32 && out.candidate_count < 4u32 {
+        true -> {
+            let idx: u64 = out.candidate_count as u64;
+            let ev: |ceval|::ContractEvalResult = run_pipeline_analytic_brep(
+                vx,
+                vy,
+                vz,
+                ti0,
+                ti1,
+                ti2,
+                vc,
+                tc,
+                contract,
+                req,
+                stl_bytes,
+                step_bytes,
+                @mutable out.chord_refine_report
+            );
+            out.evals[idx] = ev;
+            out.candidates[idx] = ev.candidate;
+            out.candidate_count = out.candidate_count +| 1u32;
+            out.ran_mask = out.ran_mask | MASK_ANALYTIC_BREP;
+        },
+        false -> {}
+    };
+
+    match (req.pipeline_mask & MASK_CHECKED_SCRIPT) != 0u8 && dsl_script.length > 0u64 && out.candidate_count < 4u32 {
+        true -> {
+            let idx: u64 = out.candidate_count as u64;
+            let ev: |ceval|::ContractEvalResult = run_pipeline_checked_script(
+                dsl_scene,
+                dsl_script,
+                contract,
+                req,
+                script_report_out,
+                @mutable out.checked_script_res
+            );
+            out.evals[idx] = ev;
+            out.candidates[idx] = ev.candidate;
+            out.candidate_count = out.candidate_count +| 1u32;
+            out.ran_mask = out.ran_mask | MASK_CHECKED_SCRIPT;
+        },
+        false -> {}
+    };
+
+    out.decision = |pipe|::rank_tournament(@out.candidates[..], out.candidate_count);
+    out
+}

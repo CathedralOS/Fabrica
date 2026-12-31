@@ -1,0 +1,1199 @@
+// Pure-Omega `brep-conformance` v1.1.0 Kernel Oracle Adapter for Fabrica's `solid_kernel`.
+// Speaks newline-delimited JSON on stdin/stdout; zero Python, fixed OS page arenas,
+// double-precision f64 mm halfedge 2-manifold geometry.
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg as err;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {geometry}/reference/ref_extract.omg as refx;
+use {geometry}/solid_kernel/core/types.omg as ty;
+use {geometry}/solid_kernel/core/solid_core.omg as core;
+use {geometry}/solid_kernel/core/solid_xform.omg as xform;
+use {geometry}/solid_kernel/core/collider.omg as bvh;
+use {geometry}/solid_kernel/ops/solid_prims.omg as prims;
+use {geometry}/solid_kernel/boolean/boolean3.omg as b3;
+use {geometry}/solid_kernel/boolean/boolean_edges.omg as be;
+use {geometry}/solid_kernel/boolean/boolean_result.omg as br;
+use mcp/json.omg;
+use mcp/mcp_json.omg as mj;
+
+const MAX_SOLIDS: u64 = 32u64;
+const SLOT_MAX_V: u64 = 4096u64;
+const SLOT_MAX_HE: u64 = 24576u64;
+const IO_BUF_BYTES: u64 = 1048576u64;
+const CYL_SIDES: u32 = 96u32;
+const SPH_LON: u32 = 48u32;
+const SPH_LAT: u32 = 24u32;
+const CLASSIFY_ON_DIST2: f64 = 1.0e-14;
+
+data SolidSlot {
+    handle: u64;
+    hdr: |ty|::SolidHeader;
+    rep: |ty|::SolidVerifyReport;
+    verts: [|ty|::Vec3; 4096];
+    hes: [|ty|::HalfEdge; 24576];
+    tris: [|ty|::TriMeta; 8192];
+    surfs: [|ty|::SurfaceSpec; 128];
+}
+
+data BoolScratch {
+    dp: [|ty|::Vec3; 4096];
+    dq: [|ty|::Vec3; 4096];
+    pn0: [|ty|::Vec3; 4096];
+    pn1: [|ty|::Vec3; 4096];
+    pn2: [|ty|::Vec3; 4096];
+    pcnt: [i8; 4096];
+    la: [|bvh|::BvhLeaf; 8192];
+    na: [|bvh|::BvhNode; 8192];
+    lb: [|bvh|::BvhLeaf; 8192];
+    nb: [|bvh|::BvhNode; 8192];
+    ix12: [|b3|::Ix12; 8192];
+    ix21: [|b3|::Ix12; 8192];
+    uf_par: [u32; 4096];
+    w03: [i32; 4096];
+    w30: [i32; 4096];
+    vp2r: [u32; 4096];
+    vq2r: [u32; 4096];
+    whole_p: [u8; 24576];
+    whole_q: [u8; 24576];
+    nev: [|be|::NewEdgeVert; 16384];
+    fhe: [|be|::FaceHalfEdge; 32768];
+    ht: [|ty|::EdgeHashSlot; 65536];
+}
+
+data AdapterArena {
+    next_h: u64;
+    slots: [SolidSlot; 32];
+    tmp: SolidSlot;
+    sc: BoolScratch;
+}
+
+data IoBufs {
+    in_b: [u8; 1048576];
+    out_b: [u8; 1048576];
+}
+
+data F64Res [copy] {
+    ok: bool8;
+    v: f64;
+}
+
+data Vec3Res [copy] {
+    ok: bool8;
+    v: |ty|::Vec3;
+}
+
+data FrameRes [copy] {
+    ok: bool8;
+    f: |ty|::Frame3;
+}
+
+// === High-Precision JSON Float & Envelope Writers ===
+
+machine put_raw(
+    out: @mutable [u8],
+    w: @mutable |json|::Writer,
+    raw: @[u8]
+)
+    reaches none
+{
+    match !w.failed && w.used <= out.length && raw.length <= out.length - w.used {
+        true -> {
+            _ = |slice|::copy_bytes_range(raw, out, 0u64, w.used, raw.length);
+            w.used = w.used + raw.length;
+        },
+        false -> {
+            w.failed = true;
+        }
+    };
+}
+
+machine scale_dec(
+    x: @mutable f64,
+    exp: @mutable i32,
+    rem: u32
+)
+    reaches none
+    terminates by rem
+{
+    let hi: bool8 = rem > 0u32 && $x >= 10.0;
+    let lo: bool8 = rem > 0u32 && !hi && $x < 1.0;
+    match {
+        hi -> {
+            $x = $x * 0.1;
+            $exp = $exp +| 1;
+        },
+        lo -> {
+            $x = $x * 10.0;
+            $exp = $exp -| 1;
+        },
+        _ -> {}
+    };
+    transition hi || lo {
+        true -> scale_dec(x, exp, rem - 1u32),
+        false -> {}
+    }
+}
+
+machine fill_dec(
+    dst: @mutable [u8],
+    val: u64,
+    rem: u32
+)
+    reaches none
+    terminates by rem
+{
+    let idx: u64 = 1u64 +| (rem as u64);
+    let act: bool8 = rem > 0u32 && idx < dst.length;
+    match act {
+        true -> {
+            dst[idx] = (48u64 + (val % 10u64)) as u8;
+        },
+        false -> {}
+    };
+    transition act {
+        true -> fill_dec(dst, val / 10u64, rem - 1u32),
+        false -> {}
+    }
+}
+
+machine json_f64(
+    out: @mutable [u8],
+    w: @mutable |json|::Writer,
+    val: f64
+)
+    reaches none
+{
+    match !|math|::is_finite(val) || val == 0.0 {
+        true -> put_raw(out, w, "0.0"),
+        false -> {
+            let neg: bool8 = val < 0.0;
+            match neg {
+                true -> put_raw(out, w, "-"),
+                false -> {}
+            };
+            mutable x: f64 = match neg {
+                true -> 0.0 - val,
+                false -> val
+            };
+            mutable exp: i32 = 0;
+            scale_dec(@mutable x, @mutable exp, 330u32);
+            let sat: u64 in |numeric_policy|::Saturating = |floats|::U64::from_f64(x * 1.0e15 + 0.5);
+            mutable d: u64 = sat as - |numeric_policy|::Saturating;
+            match d >= 10000000000000000u64 {
+                true -> {
+                    d = 1000000000000000u64;
+                    exp = exp +| 1;
+                },
+                false -> {}
+            };
+            mutable mb: [u8; 17];
+            mb[0u64] = (48u64 + ((d / 1000000000000000u64) % 10u64)) as u8;
+            mb[1u64] = 46u8;
+            fill_dec(@mutable mb[..], d, 15u32);
+            put_raw(out, w, @mb[..]);
+            match exp != 0 {
+                true -> {
+                    put_raw(out, w, "e");
+                    |json|::int_i64(out, w, exp as i64);
+                },
+                false -> {}
+            };
+        }
+    };
+}
+
+machine finish_w(
+    w: |json|::Writer,
+    cap: u64
+) -> u64
+    reaches none
+    ensures result <= cap
+{
+    let n: u64 = |ty|::min_u64(w.used, cap);
+    transition w.failed {
+        true -> 0u64,
+        false -> n
+    }
+}
+
+machine write_raw(
+    out: @mutable [u8],
+    raw: @[u8]
+) -> u64
+    reaches none
+    ensures result <= out.length
+{
+    mutable w: |json|::Writer = |json|::new_writer();
+    put_raw(out, @mutable w, raw);
+    finish_w(w, out.length)
+}
+
+machine write_err(
+    out: @mutable [u8],
+    reason: @[u8],
+    kind: @[u8]
+) -> u64
+    reaches none
+    ensures result <= out.length
+{
+    mutable w: |json|::Writer = |json|::new_writer();
+    |json|::open_object(out, @mutable w);
+    |json|::kv_str(out, @mutable w, "err", reason);
+    |json|::comma(out, @mutable w);
+    |json|::kv_str(out, @mutable w, "kind", kind);
+    |json|::close_object(out, @mutable w);
+    finish_w(w, out.length)
+}
+
+// === Scientific-Notation-Safe JSON Field & Array Parsers ===
+
+machine parse_f64_field(
+    obj: @[u8],
+    key: @[u8]
+) -> F64Res {
+    let r: |mj|::JsonRange = |mj|::find_field(obj, key);
+    mutable ok: bool8 = false;
+    let v: f64 = match r.found && r.start < r.end && r.end <= obj.length {
+        true -> |refx|::parse_f64_slice(@obj[r.start..r.end], @mutable ok),
+        false -> 0.0
+    };
+    F64Res { ok: ok && |math|::is_finite(v), v: v }
+}
+
+machine parse_vec3_raw(
+    raw: @[u8]
+) -> Vec3Res {
+    let p0: u64 = |mj|::skip_ws(raw, 0u64);
+    mutable vals: [f64; 3] = [0.0, 0.0, 0.0];
+    let ok: bool8 = match p0 < raw.length && raw[p0] == 91u8 {
+        true -> read_elem(raw, p0 + 1u64, @mutable vals[..], 0u32),
+        false -> false
+    };
+    Vec3Res { ok: ok, v: |ty|::v3(vals[0u64], vals[1u64], vals[2u64]) }
+
+    machine read_elem(
+        raw: @[u8],
+        pos: u64,
+        out: @mutable [f64],
+        k: u32
+    ) -> bool8
+        requires pos <= raw.length && out.length >= 3u64
+        terminates by 3u32 -| k
+    {
+        let s: u64 = |mj|::skip_ws(raw, pos);
+        let e: u64 = |mj|::skip_value(raw, s);
+        let after: u64 = |mj|::skip_ws(raw, e);
+        mutable ok_v: bool8 = false;
+        let v: f64 = match k < 3u32 && s < e && e <= raw.length {
+            true -> |refx|::parse_f64_slice(@raw[s..e], @mutable ok_v),
+            false -> 0.0
+        };
+        let pok: bool8 = ok_v && |math|::is_finite(v);
+        match pok && (k as u64) < out.length {
+            true -> {
+                out[k as u64] = v;
+            },
+            false -> {}
+        };
+        let need_c: bool8 = k < 2u32;
+        let ok_sep: bool8 = after < raw.length && raw[after] == match need_c {
+            true -> 44u8,
+            false -> 93u8
+        };
+        transition {
+            !pok || !ok_sep -> false,
+            !need_c -> true,
+            _ -> read_elem(raw, after + 1u64, out, k + 1u32)
+        }
+    }
+}
+
+machine parse_vec3_field(
+    obj: @[u8],
+    key: @[u8]
+) -> Vec3Res {
+    let r: |mj|::JsonRange = |mj|::find_field(obj, key);
+    let res: Vec3Res = match r.found && r.start < r.end && r.end <= obj.length {
+        true -> parse_vec3_raw(@obj[r.start..r.end]),
+        false -> Vec3Res { ok: false, v: |ty|::v3_zero() }
+    };
+    res
+}
+
+machine parse_frame_field(
+    obj: @[u8],
+    key: @[u8]
+) -> FrameRes {
+    let r: |mj|::JsonRange = |mj|::get_object_field(obj, key);
+    let res: FrameRes = match r.found && r.start < r.end && r.end <= obj.length {
+        false -> FrameRes { ok: false, f: |ty|::frame_xy(|ty|::v3_zero()) },
+        true -> {
+            let fobj: @[u8] = @obj[r.start..r.end];
+            let o: Vec3Res = parse_vec3_field(fobj, "origin");
+            let x: Vec3Res = parse_vec3_field(fobj, "x");
+            let y: Vec3Res = parse_vec3_field(fobj, "y");
+            let z: Vec3Res = parse_vec3_field(fobj, "z");
+            FrameRes {
+                ok: o.ok && x.ok && y.ok && z.ok && |ty|::v3_len2(x.v) > 1.0e-18 && |ty|::v3_len2(y.v) > 1.0e-18 && |ty|::v3_len2(z.v) > 1.0e-18,
+                f: |ty|::Frame3 {
+                    origin: o.v,
+                    x_dir: |ty|::v3_norm(x.v),
+                    y_dir: |ty|::v3_norm(y.v),
+                    normal: |ty|::v3_norm(z.v)
+                }
+            }
+        }
+    };
+    res
+}
+
+// === Solid Frame Placement & Slot Pool Helpers ===
+
+machine apply_frame_to_solid(
+    dst: @mutable SolidSlot,
+    f: @|ty|::Frame3
+)
+    reaches none
+{
+    let nmax: u32 = |ty|::max_u32(dst.hdr.vcount, dst.hdr.scount);
+    step(dst, f, nmax, 0u32);
+
+    machine step(
+        dst: @mutable SolidSlot,
+        f: @|ty|::Frame3,
+        nmax: u32,
+        i: u32
+    )
+        reaches none
+        terminates by nmax -| i
+    {
+        let act: bool8 = i < nmax;
+        let iu: u64 = i as u64;
+        match act && i < dst.hdr.vcount && iu < SLOT_MAX_V {
+            true -> {
+                let p0: |ty|::Vec3 = dst.verts[iu];
+                dst.verts[iu] = |ty|::frame_point(f, p0.x, p0.y, p0.z);
+            },
+            false -> {}
+        };
+        match act && i < dst.hdr.scount && iu < 128u64 && dst.surfs[iu].kind != |ty|::SURF_FREEFORM {
+            true -> {
+                let o0: |ty|::Vec3 = dst.surfs[iu].origin;
+                let ax: |ty|::Vec3 = dst.surfs[iu].axis;
+                let rd: |ty|::Vec3 = dst.surfs[iu].ref_dir;
+                dst.surfs[iu].origin = |ty|::frame_point(f, o0.x, o0.y, o0.z);
+                dst.surfs[iu].axis = |ty|::v3_norm(|ty|::v3(
+                    f.x_dir.x * ax.x + f.y_dir.x * ax.y + f.normal.x * ax.z,
+                    f.x_dir.y * ax.x + f.y_dir.y * ax.y + f.normal.y * ax.z,
+                    f.x_dir.z * ax.x + f.y_dir.z * ax.y + f.normal.z * ax.z
+                ));
+                dst.surfs[iu].ref_dir = |ty|::v3_norm(|ty|::v3(
+                    f.x_dir.x * rd.x + f.y_dir.x * rd.y + f.normal.x * rd.z,
+                    f.x_dir.y * rd.x + f.y_dir.y * rd.y + f.normal.y * rd.z,
+                    f.x_dir.z * rd.x + f.y_dir.z * rd.y + f.normal.z * rd.z
+                ));
+            },
+            false -> {}
+        };
+        transition act {
+            true -> step(dst, f, nmax, i + 1u32),
+            false -> {}
+        }
+    }
+}
+
+machine find_slot_raw(
+    slots: @[SolidSlot],
+    target: u64,
+    i: u64
+) -> u64
+    reaches none
+    terminates by slots.length -| i
+{
+    let act: bool8 = i < slots.length;
+    transition {
+        act && slots[i].handle == target -> i,
+        act -> find_slot_raw(slots, target, i + 1u64),
+        _ -> MAX_SOLIDS
+    }
+}
+
+machine lookup_handle(
+    obj: @[u8],
+    key: @[u8],
+    slots: @[SolidSlot]
+) -> u64 {
+    let r: |mj|::JsonRange = |mj|::find_field(obj, key);
+    let h: u64 = match r.found && r.start < r.end && r.end <= obj.length {
+        false -> 0u64,
+        true -> {
+            let tok: @[u8] = @obj[r.start..r.end];
+            let u: [u64; 2] = |mj|::parse_u64_ascii(tok);
+            match u[0] == 1u64 {
+                true -> u[1],
+                false -> {
+                    mutable ok_f: bool8 = false;
+                    let fv: f64 = |refx|::parse_f64_slice(tok, @mutable ok_f);
+                    let sat: u64 in |numeric_policy|::Saturating = |floats|::U64::from_f64(fv);
+                    let iv: u64 = sat as - |numeric_policy|::Saturating;
+                    match ok_f && fv >= 1.0 && |floats|::F64::from_u64(iv) == fv {
+                        true -> iv,
+                        false -> 0u64
+                    }
+                }
+            }
+        }
+    };
+    let res: u64 = match h == 0u64 {
+        true -> MAX_SOLIDS,
+        false -> find_slot_raw(slots, h, 0u64)
+    };
+    res
+}
+
+machine reset_pool(
+    slots: @mutable [SolidSlot],
+    i: u64
+)
+    reaches none
+    terminates by slots.length -| i
+{
+    let act: bool8 = i < slots.length;
+    match act {
+        true -> {
+            slots[i].handle = 0u64;
+        },
+        false -> {}
+    };
+    transition act {
+        true -> reset_pool(slots, i + 1u64),
+        false -> {}
+    }
+}
+
+machine copy_slot_into(
+    src: @SolidSlot,
+    dst: @mutable SolidSlot
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = |xform|::copy_solid(
+        @src.hdr,
+        @src.verts[..],
+        @src.hes[..],
+        @src.tris[..],
+        @src.surfs[..],
+        @mutable dst.hdr,
+        @mutable dst.verts[..],
+        @mutable dst.hes[..],
+        @mutable dst.tris[..],
+        @mutable dst.surfs[..]
+    );
+    dst.rep = src.rep;
+    ok
+}
+
+machine commit_tmp(
+    a: @mutable AdapterArena,
+    out: @mutable [u8]
+) -> u64
+    reaches none
+    ensures result <= out.length
+{
+    let idx: u64 = find_slot_raw(@a.slots[..], 0u64, 0u64);
+    let res: u64 = match idx < MAX_SOLIDS && copy_slot_into(@a.tmp, @mutable a.slots[idx]) {
+        false -> write_err(out, "solid pool full", "failed"),
+        true -> {
+            let h: u64 = a.next_h;
+            a.next_h = h +| 1u64;
+            a.slots[idx].handle = h;
+            mutable w: |json|::Writer = |json|::new_writer();
+            |json|::open_object(out, @mutable w);
+            |json|::kv_uint(out, @mutable w, "ok", h);
+            |json|::close_object(out, @mutable w);
+            finish_w(w, out.length)
+        }
+    };
+    res
+}
+
+// === Exact Point-in-Solid Classifier (Ericson Distance + Van Oosterom-Strackee Solid Angle) ===
+
+machine point_tri_dist2(
+    p: |ty|::Vec3,
+    a: |ty|::Vec3,
+    b: |ty|::Vec3,
+    c: |ty|::Vec3
+) -> f64
+    reaches none
+{
+    let ab: |ty|::Vec3 = |ty|::v3_sub(b, a);
+    let ac: |ty|::Vec3 = |ty|::v3_sub(c, a);
+    let ap: |ty|::Vec3 = |ty|::v3_sub(p, a);
+    let d1: f64 = |ty|::v3_dot(ab, ap);
+    let d2: f64 = |ty|::v3_dot(ac, ap);
+    let bp: |ty|::Vec3 = |ty|::v3_sub(p, b);
+    let d3: f64 = |ty|::v3_dot(ab, bp);
+    let d4: f64 = |ty|::v3_dot(ac, bp);
+    let vc: f64 = d1 * d4 - d3 * d2;
+    let cp: |ty|::Vec3 = |ty|::v3_sub(p, c);
+    let d5: f64 = |ty|::v3_dot(ab, cp);
+    let d6: f64 = |ty|::v3_dot(ac, cp);
+    let vb: f64 = d5 * d2 - d1 * d6;
+    let va: f64 = d3 * d6 - d5 * d4;
+    let q: |ty|::Vec3 = match {
+        d1 <= 0.0 && d2 <= 0.0 -> a,
+        d3 >= 0.0 && d4 <= d3 -> b,
+        vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 -> |ty|::v3_add(a, |ty|::v3_scale(ab, d1 / (d1 - d3))),
+        d6 >= 0.0 && d5 <= d6 -> c,
+        vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 -> |ty|::v3_add(a, |ty|::v3_scale(ac, d2 / (d2 - d6))),
+        va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 -> |ty|::v3_add(b, |ty|::v3_scale(|ty|::v3_sub(c, b), (d4 - d3) / ((d4 - d3) + (d5 - d6)))),
+        va + vb + vc > 1.0e-30 -> {
+            let inv: f64 = 1.0 / (va + vb + vc);
+            |ty|::v3_add(|ty|::v3_add(a, |ty|::v3_scale(ab, vb * inv)), |ty|::v3_scale(ac, vc * inv))
+        },
+        _ -> a
+    };
+    |ty|::v3_len2(|ty|::v3_sub(p, q))
+}
+
+machine classify_point_solid(
+    s: @SolidSlot,
+    p: |ty|::Vec3
+) -> u8
+    reaches none
+{
+    let padded: |ty|::Aabb3 = |ty|::aabb_expand(s.hdr.bounds, 1.0e-5);
+    let out_bb: bool8 = p.x < padded.min.x || p.x > padded.max.x || p.y < padded.min.y || p.y > padded.max.y || p.z < padded.min.z || p.z > padded.max.z;
+    let res: u8 = match s.hdr.tcount == 0u32 || out_bb {
+        true -> 0u8,
+        false -> {
+            mutable min_d2: f64 = |ty|::HUGE_F64;
+            mutable omega: f64 = 0.0;
+            scan_tris(s, p, @mutable min_d2, @mutable omega, 0u32);
+            match {
+                min_d2 <= CLASSIFY_ON_DIST2 -> 1u8,
+                omega > 2.0 * |ty|::PI -> 2u8,
+                _ -> 0u8
+            }
+        }
+    };
+    res
+
+    machine scan_tris(
+        s: @SolidSlot,
+        p: |ty|::Vec3,
+        min_d2: @mutable f64,
+        omega: @mutable f64,
+        t: u32
+    )
+        reaches none
+        terminates by s.hdr.tcount -| t
+    {
+        let h0: u64 = (t as u64) *| 3u64;
+        let h1: u64 = h0 +| 1u64;
+        let h2: u64 = h0 +| 2u64;
+        let act: bool8 = t < s.hdr.tcount && h0 < SLOT_MAX_HE && h1 < SLOT_MAX_HE && h2 < SLOT_MAX_HE;
+        match act {
+            true -> {
+                let v0: u32 = s.hes[h0].start_vert;
+                let v1: u32 = s.hes[h1].start_vert;
+                let v2: u32 = s.hes[h2].start_vert;
+                match (v0 as u64) < SLOT_MAX_V && (v1 as u64) < SLOT_MAX_V && (v2 as u64) < SLOT_MAX_V {
+                    true -> {
+                        let a: |ty|::Vec3 = s.verts[v0 as u64];
+                        let b: |ty|::Vec3 = s.verts[v1 as u64];
+                        let c: |ty|::Vec3 = s.verts[v2 as u64];
+                        $min_d2 = |math|::min_f64($min_d2, point_tri_dist2(p, a, b, c));
+                        let ra: |ty|::Vec3 = |ty|::v3_sub(a, p);
+                        let rb: |ty|::Vec3 = |ty|::v3_sub(b, p);
+                        let rc: |ty|::Vec3 = |ty|::v3_sub(c, p);
+                        let la: f64 = |ty|::v3_len(ra);
+                        let lb: f64 = |ty|::v3_len(rb);
+                        let lc: f64 = |ty|::v3_len(rc);
+                        let num: f64 = |ty|::v3_dot(ra, |ty|::v3_cross(rb, rc));
+                        let den: f64 = la * lb * lc + |ty|::v3_dot(ra, rb) * lc + |ty|::v3_dot(rb, rc) * la + |ty|::v3_dot(rc, ra) * lb;
+                        $omega = $omega + 2.0 * |ty|::atan2_f64(num, den);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> scan_tris(s, p, min_d2, omega, t + 1u32),
+            false -> {}
+        }
+    }
+}
+
+// === Protocol Command Handlers ===
+
+machine cmd_prim(
+    req: @[u8],
+    kind: u32,
+    a: @mutable AdapterArena,
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+{
+    let fr: FrameRes = parse_frame_field(req, "frame");
+    let built: bool8 = match {
+        !fr.ok -> false,
+        kind == 0u32 -> {
+            let sz: Vec3Res = parse_vec3_field(req, "size");
+            match sz.ok && sz.v.x > 0.0 && sz.v.y > 0.0 && sz.v.z > 0.0 {
+                true -> {
+                    |prims|::make_box(
+                        @mutable a.tmp.hdr,
+                        @mutable a.tmp.verts[..],
+                        @mutable a.tmp.hes[..],
+                        @mutable a.tmp.tris[..],
+                        @mutable a.tmp.surfs[..],
+                        |ty|::v3_scale(sz.v, 0.5),
+                        sz.v,
+                        1u16
+                    );
+                    apply_frame_to_solid(@mutable a.tmp, @fr.f);
+                    true
+                },
+                false -> false
+            }
+        },
+        kind == 1u32 -> {
+            let rad: F64Res = parse_f64_field(req, "radius");
+            let hgt: F64Res = parse_f64_field(req, "height");
+            match rad.ok && hgt.ok && rad.v > 0.0 && hgt.v > 0.0 {
+                true -> {
+                    |prims|::make_cylinder(
+                        @mutable a.tmp.hdr,
+                        @mutable a.tmp.verts[..],
+                        @mutable a.tmp.hes[..],
+                        @mutable a.tmp.tris[..],
+                        @mutable a.tmp.surfs[..],
+                        @fr.f,
+                        rad.v,
+                        hgt.v,
+                        CYL_SIDES,
+                        1u16
+                    );
+                    true
+                },
+                false -> false
+            }
+        },
+        kind == 2u32 -> {
+            let rad: F64Res = parse_f64_field(req, "radius");
+            match rad.ok && rad.v > 0.0 {
+                true -> {
+                    |prims|::make_sphere(
+                        @mutable a.tmp.hdr,
+                        @mutable a.tmp.verts[..],
+                        @mutable a.tmp.hes[..],
+                        @mutable a.tmp.tris[..],
+                        @mutable a.tmp.surfs[..],
+                        |ty|::v3_zero(),
+                        rad.v,
+                        SPH_LON,
+                        SPH_LAT,
+                        1u16
+                    );
+                    apply_frame_to_solid(@mutable a.tmp, @fr.f);
+                    true
+                },
+                false -> false
+            }
+        },
+        _ -> {
+            let bot: F64Res = parse_f64_field(req, "bottom");
+            let top: F64Res = parse_f64_field(req, "top");
+            let hgt: F64Res = parse_f64_field(req, "height");
+            match bot.ok && top.ok && hgt.ok && hgt.v > 0.0 && bot.v >= 0.0 && top.v >= 0.0 && (bot.v > 0.0 || top.v > 0.0) {
+                true -> {
+                    mutable cf: |ty|::Frame3 = fr.f;
+                    mutable rb: f64 = bot.v;
+                    mutable rt: f64 = top.v;
+                    match bot.v < 1.0e-5 && top.v >= 1.0e-5 {
+                        true -> {
+                            cf = |ty|::Frame3 {
+                                origin: |ty|::frame_point(@fr.f, 0.0, 0.0, hgt.v),
+                                x_dir: fr.f.x_dir,
+                                y_dir: |ty|::v3_neg(fr.f.y_dir),
+                                normal: |ty|::v3_neg(fr.f.normal)
+                            };
+                            rb = top.v;
+                            rt = 0.0;
+                        },
+                        false -> {}
+                    };
+                    |prims|::make_cone(
+                        @mutable a.tmp.hdr,
+                        @mutable a.tmp.verts[..],
+                        @mutable a.tmp.hes[..],
+                        @mutable a.tmp.tris[..],
+                        @mutable a.tmp.surfs[..],
+                        @cf,
+                        rb,
+                        rt,
+                        hgt.v,
+                        CYL_SIDES,
+                        1u16
+                    );
+                    true
+                },
+                false -> false
+            }
+        }
+    };
+    let res: u64 = match !built {
+        true -> write_err(out, "invalid primitive dimensions", "invalid"),
+        false -> {
+            a.tmp.rep = |core|::build_halfedge_pairs(
+                @mutable a.tmp.hdr,
+                @a.tmp.verts[..],
+                @mutable a.tmp.hes[..],
+                @mutable a.tmp.tris[..],
+                @mutable a.sc.ht[..]
+            );
+            match a.tmp.hdr.overflow || !a.tmp.rep.ok {
+                true -> write_err(out, "failed to construct solid", "failed"),
+                false -> commit_tmp(a, out)
+            }
+        }
+    };
+    res
+}
+
+machine cmd_boolean(
+    req: @[u8],
+    op: u32,
+    a: @mutable AdapterArena,
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+{
+    let ia: u64 = lookup_handle(req, "a", @a.slots[..]);
+    let ib: u64 = lookup_handle(req, "b", @a.slots[..]);
+    let res: u64 = match ia < MAX_SOLIDS && ib < MAX_SOLIDS {
+        false -> write_err(out, "unknown solid handle", "invalid"),
+        true ->
+            match run_b(@a.slots[..], ia, ib, op, @mutable a.tmp, @mutable a.sc) {
+                true -> commit_tmp(a, out),
+                false -> write_err(out, "boolean failed or non-manifold", "failed")
+            }
+    };
+    res
+
+    machine run_b(
+        slots: @[SolidSlot],
+        ia: u64,
+        ib: u64,
+        op: u32,
+        tmp: @mutable SolidSlot,
+        sc: @mutable BoolScratch
+    ) -> bool8
+        requires ia < slots.length && ib < slots.length
+        reaches none
+    {
+        let a_emp: bool8 = slots[ia].hdr.tcount == 0u32;
+        let b_emp: bool8 = slots[ib].hdr.tcount == 0u32;
+        let ok: bool8 = match a_emp || b_emp {
+            true ->
+                match {
+                    op == |b3|::BOOL_INTERSECT || (op == |b3|::BOOL_SUBTRACT && a_emp) || (a_emp && b_emp) -> {
+                        |core|::init_solid(@mutable tmp.hdr, @mutable tmp.surfs[..]);
+                        tmp.rep = |ty|::SolidVerifyReport { ok: true, bounds: |ty|::aabb_empty(), .. };
+                        true
+                    },
+                    op == |b3|::BOOL_SUBTRACT || b_emp -> copy_slot_into(@slots[ia], tmp),
+                    _ -> copy_slot_into(@slots[ib], tmp)
+                },
+            false -> {
+                let rep: |ty|::SolidVerifyReport = |br|::solid_boolean(
+                    @slots[ia].hdr,
+                    @slots[ia].verts[..],
+                    @slots[ia].hes[..],
+                    @slots[ia].tris[..],
+                    @slots[ia].surfs[..],
+                    @slots[ib].hdr,
+                    @slots[ib].verts[..],
+                    @slots[ib].hes[..],
+                    @slots[ib].tris[..],
+                    @slots[ib].surfs[..],
+                    op,
+                    @mutable tmp.hdr,
+                    @mutable tmp.verts[..],
+                    @mutable tmp.hes[..],
+                    @mutable tmp.tris[..],
+                    @mutable tmp.surfs[..],
+                    @mutable sc.dp[..],
+                    @mutable sc.dq[..],
+                    @mutable sc.pn0[..],
+                    @mutable sc.pn1[..],
+                    @mutable sc.pn2[..],
+                    @mutable sc.pcnt[..],
+                    @mutable sc.la[..],
+                    @mutable sc.na[..],
+                    @mutable sc.lb[..],
+                    @mutable sc.nb[..],
+                    @mutable sc.ix12[..],
+                    @mutable sc.ix21[..],
+                    @mutable sc.uf_par[..],
+                    @mutable sc.w03[..],
+                    @mutable sc.w30[..],
+                    @mutable sc.vp2r[..],
+                    @mutable sc.vq2r[..],
+                    @mutable sc.whole_p[..],
+                    @mutable sc.whole_q[..],
+                    @mutable sc.nev[..],
+                    @mutable sc.fhe[..],
+                    @mutable sc.ht[..]
+                );
+                match {
+                    tmp.hdr.overflow -> false,
+                    tmp.hdr.tcount == 0u32 -> {
+                        |core|::init_solid(@mutable tmp.hdr, @mutable tmp.surfs[..]);
+                        tmp.rep = |ty|::SolidVerifyReport { ok: true, bounds: |ty|::aabb_empty(), .. };
+                        true
+                    },
+                    _ -> {
+                        tmp.rep = rep;
+                        rep.ok
+                    }
+                }
+            }
+        };
+        ok
+    }
+}
+
+machine cmd_query(
+    req: @[u8],
+    mode: u32,
+    slots: @[SolidSlot],
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+{
+    let idx: u64 = lookup_handle(req, "s", slots);
+    let res: u64 = match idx < slots.length {
+        false -> write_err(out, "unknown solid handle", "invalid"),
+        true -> {
+            mutable w: |json|::Writer = |json|::new_writer();
+            |json|::open_object(out, @mutable w);
+            |json|::key(out, @mutable w, "ok");
+            let err_code: u32 = match {
+                mode <= 1u32 -> {
+                    let val: f64 = match {
+                        slots[idx].hdr.tcount == 0u32 -> 0.0,
+                        mode == 1u32 -> slots[idx].rep.surface_area_mm2,
+                        _ -> slots[idx].rep.signed_volume_mm3
+                    };
+                    match |math|::is_finite(val) {
+                        true -> {
+                            json_f64(out, @mutable w, val);
+                            0u32
+                        },
+                        false -> 2u32
+                    }
+                },
+                mode == 2u32 ->
+                    match slots[idx].hdr.tcount == 0u32 {
+                        true -> 1u32,
+                        false -> {
+                            |json|::open_array(out, @mutable w);
+                            write_v3(out, @mutable w, slots[idx].hdr.bounds.min);
+                            |json|::comma(out, @mutable w);
+                            write_v3(out, @mutable w, slots[idx].hdr.bounds.max);
+                            |json|::close_array(out, @mutable w);
+                            0u32
+                        }
+                    },
+                mode == 3u32 -> {
+                    |json|::open_array(out, @mutable w);
+                    mutable c: u32 = 0u32;
+                    let r: |ty|::SolidVerifyReport = slots[idx].rep;
+                    let ne: bool8 = !slots[idx].hdr.overflow && slots[idx].hdr.tcount > 0u32;
+                    opt_iss(out, @mutable w, @mutable c, slots[idx].hdr.overflow, "solid buffer overflow");
+                    opt_iss(out, @mutable w, @mutable c, ne && r.open_edges > 0u32, "open edges");
+                    opt_iss(out, @mutable w, @mutable c, ne && r.non_manifold_edges > 0u32, "non-manifold edges");
+                    opt_iss(out, @mutable w, @mutable c, ne && r.flipped_edges > 0u32, "flipped edges");
+                    opt_iss(out, @mutable w, @mutable c, ne && r.signed_volume_mm3 <= 0.0, "non-positive volume");
+                    opt_iss(out, @mutable w, @mutable c, ne && !r.ok && c == 0u32, "invalid solid");
+                    |json|::close_array(out, @mutable w);
+                    0u32
+                },
+                _ -> {
+                    let pr: |mj|::JsonRange = |mj|::find_field(req, "points");
+                    let ok_p: bool8 = pr.found && pr.start < pr.end && pr.end <= req.length && req[pr.start] == 91u8 && req[pr.end - 1u64] == 93u8;
+                    |json|::open_array(out, @mutable w);
+                    let ok_all: bool8 = match ok_p {
+                        true -> scan_pts(@slots[idx], @req[pr.start..pr.end], 1u64, out, @mutable w, 0u64),
+                        false -> false
+                    };
+                    |json|::close_array(out, @mutable w);
+                    match ok_all && !w.failed {
+                        true -> 0u32,
+                        false -> 1u32
+                    }
+                }
+            };
+            |json|::close_object(out, @mutable w);
+            match {
+                err_code == 0u32 -> finish_w(w, out.length),
+                err_code == 1u32 -> write_err(out, "invalid query", "invalid"),
+                _ -> write_err(out, "query failed", "failed")
+            }
+        }
+    };
+    res
+
+    machine write_v3(
+        out: @mutable [u8],
+        w: @mutable |json|::Writer,
+        v: |ty|::Vec3
+    )
+        reaches none
+    {
+        |json|::open_array(out, w);
+        json_f64(out, w, v.x);
+        |json|::comma(out, w);
+        json_f64(out, w, v.y);
+        |json|::comma(out, w);
+        json_f64(out, w, v.z);
+        |json|::close_array(out, w);
+    }
+
+    machine opt_iss(
+        out: @mutable [u8],
+        w: @mutable |json|::Writer,
+        c: @mutable u32,
+        cond: bool8,
+        msg: @[u8]
+    )
+        reaches none
+    {
+        match cond {
+            true -> {
+                match $c > 0u32 {
+                    true -> |json|::comma(out, w),
+                    false -> {}
+                };
+                |json|::str(out, w, msg);
+                $c = $c +| 1u32;
+            },
+            false -> {}
+        };
+    }
+
+    machine scan_pts(
+        s: @SolidSlot,
+        arr: @[u8],
+        pos: u64,
+        out: @mutable [u8],
+        w: @mutable |json|::Writer,
+        emitted: u64
+    ) -> bool8
+        requires pos <= arr.length
+        terminates by arr.length - pos
+    {
+        let p: u64 = |mj|::skip_ws(arr, pos);
+        let at_close: bool8 = p < arr.length && arr[p] == 93u8;
+        let can_step: bool8 = !at_close && p < arr.length;
+        let ve: u64 = match can_step {
+            true -> |mj|::skip_value(arr, p),
+            false -> p
+        };
+        let pt: Vec3Res = match can_step && ve > p && ve <= arr.length {
+            true -> parse_vec3_raw(@arr[p..ve]),
+            false -> Vec3Res { ok: false, v: |ty|::v3_zero() }
+        };
+        match can_step && pt.ok {
+            true -> {
+                match emitted > 0u64 {
+                    true -> |json|::comma(out, w),
+                    false -> {}
+                };
+                let cls: u8 = classify_point_solid(s, pt.v);
+                |json|::str(
+                    out,
+                    w,
+                    match {
+                        cls == 2u8 -> "in",
+                        cls == 1u8 -> "on",
+                        _ -> "out"
+                    }
+                );
+            },
+            false -> {}
+        };
+        let after: u64 = match can_step {
+            true -> |mj|::skip_ws(arr, ve),
+            false -> arr.length
+        };
+        let has_comma: bool8 = can_step && after < arr.length && arr[after] == 44u8;
+        let has_close: bool8 = can_step && after < arr.length && arr[after] == 93u8;
+        let next_p: u64 = match has_comma {
+            true -> after + 1u64,
+            false -> arr.length
+        };
+        transition {
+            at_close -> true,
+            !can_step || !pt.ok || w.failed -> false,
+            has_close -> true,
+            has_comma && next_p > pos && next_p <= arr.length -> scan_pts(s, arr, next_p, out, w, emitted +| 1u64),
+            _ -> false
+        }
+    }
+}
+
+// === Line Dispatcher & Stdio Server Loop ===
+
+machine dispatch_line(
+    line: @[u8],
+    a: @mutable AdapterArena,
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+{
+    let s: u64 = |mj|::skip_ws(line, 0u64);
+    let e: u64 = |mj|::trim_ws_end(line, line.length);
+    let res: u64 = match s >= e {
+        true -> 0u64,
+        false -> {
+            let msg: @[u8] = @line[s..e];
+            mutable cmd_buf: [u8; 64];
+            let cmd_s: |mj|::JsonString = |mj|::get_string_field(msg, "cmd", @mutable cmd_buf[..]);
+            let clen: u64 = match cmd_s.found && !cmd_s.overflow {
+                true -> |ty|::min_u64(cmd_s.len, cmd_buf.length),
+                false -> 0u64
+            };
+            let cmd: @[u8] = @cmd_buf[..clen];
+            match {
+                clen == 0u64 -> write_err(out, "missing cmd", "invalid"),
+                |slice|::bytes_equal(cmd, "hello") ->
+                    write_raw(
+                        out,
+                        "{\"ok\":{\"name\":\"fabrica-solid-kernel\",\"version\":\"0.1.0\",\"tolerance\":1e-5,\"configuration\":\"pure-omega solid_kernel f64 halfedge\",\"protocol\":\"1.1.0\",\"supports\":[\"box\",\"cylinder\",\"sphere\",\"cone\",\"union\",\"intersection\",\"difference\",\"volume\",\"area\",\"bounding_box\",\"check\",\"classify\"]}}"
+                    ),
+                |slice|::bytes_equal(cmd, "reset") -> {
+                    reset_pool(@mutable a.slots[..], 0u64);
+                    write_raw(out, "{\"ok\":null}")
+                },
+                |slice|::bytes_equal(cmd, "box") -> cmd_prim(msg, 0u32, a, out),
+                |slice|::bytes_equal(cmd, "cylinder") -> cmd_prim(msg, 1u32, a, out),
+                |slice|::bytes_equal(cmd, "sphere") -> cmd_prim(msg, 2u32, a, out),
+                |slice|::bytes_equal(cmd, "cone") -> cmd_prim(msg, 3u32, a, out),
+                |slice|::bytes_equal(cmd, "union") -> cmd_boolean(msg, |b3|::BOOL_UNION, a, out),
+                |slice|::bytes_equal(cmd, "intersection") -> cmd_boolean(msg, |b3|::BOOL_INTERSECT, a, out),
+                |slice|::bytes_equal(cmd, "difference") -> cmd_boolean(msg, |b3|::BOOL_SUBTRACT, a, out),
+                |slice|::bytes_equal(cmd, "volume") -> cmd_query(msg, 0u32, @a.slots[..], out),
+                |slice|::bytes_equal(cmd, "area") -> cmd_query(msg, 1u32, @a.slots[..], out),
+                |slice|::bytes_equal(cmd, "bounding_box") -> cmd_query(msg, 2u32, @a.slots[..], out),
+                |slice|::bytes_equal(cmd, "check") -> cmd_query(msg, 3u32, @a.slots[..], out),
+                |slice|::bytes_equal(cmd, "classify") -> cmd_query(msg, 4u32, @a.slots[..], out),
+                _ -> write_err(out, "unsupported", "unsupported")
+            }
+        }
+    };
+    res
+}
+
+machine drain_until_lf(
+) -> bool8
+    blocks?
+    terminates?
+    reaches |process|::StandardInput
+{
+    let b: |console|::ByteRead = blocks? |console|::Console::read_byte();
+    transition b {
+        |console|::ByteRead::Byte { value } if value == 10i32 -> true,
+        |console|::ByteRead::Byte { .. } -> blocks? drain_until_lf(),
+        _ -> false
+    }
+}
+
+machine serve_loop(
+    a: @mutable AdapterArena,
+    io: @mutable IoBufs
+)
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput
+{
+    let lr: |console|::LineReadResult = blocks? |console|::Console::read_line(@mutable io.in_b[..]);
+    let count: u64 = match lr {
+        |console|::LineReadResult::LineComplete { count } if count <= IO_BUF_BYTES -> count,
+        |console|::LineReadResult::EndOfInput { count } if count <= IO_BUF_BYTES -> count,
+        _ -> 0u64
+    };
+    let is_line: bool8 = (lr in |console|::LineReadResult::LineComplete) || ((lr in |console|::LineReadResult::EndOfInput) && count > 0u64);
+    match is_line && count <= IO_BUF_BYTES {
+        true -> {
+            let n: u64 = dispatch_line(@io.in_b[..count], a, @mutable io.out_b[..]);
+            match n > 0u64 && n <= IO_BUF_BYTES {
+                true -> |console|::Console::write_line(@io.out_b[..n]),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    let cont: bool8 = match lr {
+        |console|::LineReadResult::LineComplete { .. } -> true,
+        |console|::LineReadResult::Full { .. } -> {
+            let more: bool8 = blocks? drain_until_lf();
+            |console|::Console::write_line("{\"err\":\"request exceeds buffer\",\"kind\":\"unsupported\"}");
+            more
+        },
+        _ -> false
+    };
+    transition cont {
+        true -> blocks? serve_loop(a, io),
+        false -> {}
+    }
+}
+
+public machine run_brep_conformance(
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    let alloc_a: |pages|::ZeroedAllocation<AdapterArena> = |pages|::allocate_zeroed::<AdapterArena>(1u64);
+    let status: i32 = match alloc_a {
+        |pages|::ZeroedAllocation::Failed -> {
+            |err|::ErrorConsole::write_line("brep-conformance: failed to allocate adapter arena");
+            2i32
+        },
+        |pages|::ZeroedAllocation::Ready { storage as own_a } -> {
+            mutable p_a: |pages|::PageBuffer<AdapterArena> = move own_a;
+            let alloc_io: |pages|::ZeroedAllocation<IoBufs> = |pages|::allocate_zeroed::<IoBufs>(1u64);
+            let r1: i32 = match alloc_io {
+                |pages|::ZeroedAllocation::Failed -> 2i32,
+                |pages|::ZeroedAllocation::Ready { storage as own_io } -> {
+                    mutable p_io: |pages|::PageBuffer<IoBufs> = move own_io;
+                    let a_s: @mutable [AdapterArena] = |pages|::as_mut_slice::<AdapterArena>(@mutable p_a);
+                    let io_s: @mutable [IoBufs] = |pages|::as_mut_slice::<IoBufs>(@mutable p_io);
+                    match a_s.length >= 1u64 && io_s.length >= 1u64 {
+                        true -> {
+                            a_s[0u64].next_h = 1u64;
+                            blocks? serve_loop(@mutable a_s[0u64], @mutable io_s[0u64]);
+                        },
+                        false -> {}
+                    };
+                    |pages|::release_plain::<IoBufs>(move p_io);
+                    0i32
+                }
+            };
+            |pages|::release_plain::<AdapterArena>(move p_a);
+            r1
+        }
+    };
+    status
+}

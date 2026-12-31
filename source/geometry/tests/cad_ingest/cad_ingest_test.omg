@@ -1,0 +1,302 @@
+// Tests for the Fabrica CAD-Ingest & Compilation Pipeline (`cad_ingest/`):
+//   1. `FCAD` v1 binary/Base64 codec + quantized vertex welding roundtrip (< 0.01 mm error).
+//   2. `STEP` ISO 10303-21 B-Rep parser + multi-loop hole-bridged planar tessellator.
+//   3. Bilateral normal denoising + Garland-Heckbert QEM simplification + crease-split normals.
+use {omega}/language/core/float/float_operations.omg as floats;
+use loft/loft_core.omg as core;
+use cad_ingest/cad_asset.omg as ca;
+use cad_ingest/scan_denoise.omg as sd;
+use cad_ingest/bilateral_denoise.omg as bd;
+use cad_ingest/qem_simplify.omg as qem;
+use cad_ingest/step/step_import.omg as si;
+use cad_ingest/step/step_tessellate.omg as st;
+
+public trait CadIngestTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine expect(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+
+public machine test_fcad_weld_encode_decode_roundtrip()
+    satisfies CadIngestTests::run
+    crashes? Trap
+{
+    mutable lv: [|core|::LoftVertex; 64];
+    mutable li: [u32; 64];
+    mutable cur: |core|::MeshCursor = |core|::empty_cursor();
+    add_quad(@mutable lv[..], @mutable li[..], @mutable cur, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, -1.0);
+    add_quad(@mutable lv[..], @mutable li[..], @mutable cur, 0.0, 0.0, 3.0, 0.0, 2.0, 3.0, 1.0, 2.0, 3.0, 1.0, 0.0, 3.0, 0.0, 0.0, 1.0);
+    add_quad(@mutable lv[..], @mutable li[..], @mutable cur, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 1.0, 0.0, 3.0, 1.0, 0.0, 0.0, 0.0, -1.0, 0.0);
+    add_quad(@mutable lv[..], @mutable li[..], @mutable cur, 0.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 3.0, 0.0, 2.0, 3.0, 0.0, 1.0, 0.0);
+    add_quad(@mutable lv[..], @mutable li[..], @mutable cur, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 3.0, 0.0, 0.0, 3.0, -1.0, 0.0, 0.0);
+    add_quad(@mutable lv[..], @mutable li[..], @mutable cur, 1.0, 0.0, 0.0, 1.0, 0.0, 3.0, 1.0, 2.0, 3.0, 1.0, 2.0, 0.0, 1.0, 0.0, 0.0);
+
+    mutable ht_keys: [u64; 256];
+    mutable ht_vals: [u32; 256];
+    mutable wv: [|core|::LoftVertex; 64];
+    mutable wi: [u32; 64];
+    mutable raw: [u8; 2048];
+    mutable wvc: u32 = 0u32;
+    let raw_len: u64 = |ca|::weld_and_encode_fcad_from_loft(
+        @lv[..],
+        cur.vcount,
+        @li[..],
+        cur.icount,
+        10.0,
+        @mutable ht_keys[..],
+        @mutable ht_vals[..],
+        255u64,
+        @mutable wv[..],
+        @mutable wi[..],
+        @mutable raw[..],
+        @mutable wvc
+    );
+    expect(raw_len > 40u64);
+    expect(wvc == 24u32);
+
+    mutable b64: [u8; 4096];
+    let b64_len: u64 = |ca|::encode_base64(@raw[..], raw_len, @mutable b64[..]);
+    expect(b64_len > 0u64);
+
+    let hdr: |ca|::FcadHeader = |ca|::parse_fcad_b64_header(@b64[..b64_len]);
+    expect(hdr.valid);
+    expect(hdr.vcount == 24u32);
+    expect(hdr.tcount == 12u32);
+    expect(|core|::abs_f64(hdr.max_x - 10.0) < 0.01);
+    expect(|core|::abs_f64(hdr.max_y - 20.0) < 0.01);
+    expect(|core|::abs_f64(hdr.max_z - 30.0) < 0.01);
+
+    mutable dv: [|core|::LoftVertex; 64];
+    mutable di: [u32; 64];
+    mutable dcur: |core|::MeshCursor = |core|::empty_cursor();
+    let dec_ok: bool8 = |ca|::decode_fcad_b64_to_loft(@b64[..b64_len], |ca|::identity_mm_to_cm(0.0, 0.0, 0.0), @mutable dv[..], @mutable di[..], @mutable dcur);
+    expect(dec_ok);
+    expect(dcur.vcount == 24u32);
+    expect(dcur.icount == 36u32);
+}
+
+public machine test_step_brep_plane_with_hole()
+    satisfies CadIngestTests::run
+    crashes? Trap
+{
+    let step_src: @[u8] = "ISO-10303-21;\nDATA;\n#1=CARTESIAN_POINT('',(0.,0.,0.));\n#2=CARTESIAN_POINT('',(20.,0.,0.));\n#3=CARTESIAN_POINT('',(20.,20.,0.));\n#4=CARTESIAN_POINT('',(0.,20.,0.));\n#5=CARTESIAN_POINT('',(7.,7.,0.));\n#6=CARTESIAN_POINT('',(7.,13.,0.));\n#7=CARTESIAN_POINT('',(13.,13.,0.));\n#8=CARTESIAN_POINT('',(13.,7.,0.));\n#10=VERTEX_POINT('',#1);\n#11=VERTEX_POINT('',#2);\n#12=VERTEX_POINT('',#3);\n#13=VERTEX_POINT('',#4);\n#14=VERTEX_POINT('',#5);\n#15=VERTEX_POINT('',#6);\n#16=VERTEX_POINT('',#7);\n#17=VERTEX_POINT('',#8);\n#20=DIRECTION('',(0.,0.,1.));\n#21=DIRECTION('',(1.,0.,0.));\n#22=AXIS2_PLACEMENT_3D('',#1,#20,#21);\n#23=PLANE('',#22);\n#24=LINE('',#1,#21);\n#30=EDGE_CURVE('',#10,#11,#24,.T.);\n#31=EDGE_CURVE('',#11,#12,#24,.T.);\n#32=EDGE_CURVE('',#12,#13,#24,.T.);\n#33=EDGE_CURVE('',#13,#10,#24,.T.);\n#34=EDGE_CURVE('',#14,#15,#24,.T.);\n#35=EDGE_CURVE('',#15,#16,#24,.T.);\n#36=EDGE_CURVE('',#16,#17,#24,.T.);\n#37=EDGE_CURVE('',#17,#14,#24,.T.);\n#40=ORIENTED_EDGE('',*,*,#30,.T.);\n#41=ORIENTED_EDGE('',*,*,#31,.T.);\n#42=ORIENTED_EDGE('',*,*,#32,.T.);\n#43=ORIENTED_EDGE('',*,*,#33,.T.);\n#44=ORIENTED_EDGE('',*,*,#34,.T.);\n#45=ORIENTED_EDGE('',*,*,#35,.T.);\n#46=ORIENTED_EDGE('',*,*,#36,.T.);\n#47=ORIENTED_EDGE('',*,*,#37,.T.);\n#50=EDGE_LOOP('',(#40,#41,#42,#43));\n#51=EDGE_LOOP('',(#44,#45,#46,#47));\n#60=FACE_OUTER_BOUND('',#50,.T.);\n#61=FACE_BOUND('',#51,.T.);\n#70=ADVANCED_FACE('',(#60,#61),#23,.T.);\nENDSEC;\nEND-ISO-10303-21;\n";
+
+    mutable ents: [|si|::StepEntity; 128];
+    mutable refs: [u32; 256];
+    mutable fids: [u32; 32];
+    let rep: |si|::StepParseStats = |si|::parse_step_brep(step_src, @mutable ents[..], @mutable refs[..], @mutable fids[..]);
+    expect(rep.entity_count > 30u32);
+    expect(rep.face_count == 1u32);
+
+    mutable lv: [|core|::LoftVertex; 128];
+    mutable li: [u32; 128];
+    mutable cur: |core|::MeshCursor = |core|::empty_cursor();
+    let trep: |st|::StepTessReport = |st|::tessellate_step_brep(
+        @ents[..],
+        @refs[..],
+        @fids[..],
+        rep.face_count,
+        0.05,
+        @mutable lv[..],
+        @mutable li[..],
+        @mutable cur
+    );
+    expect(trep.faces_ok == 1u32);
+    expect(trep.tris_out == 8u32);
+}
+
+public machine test_bilateral_denoise_and_qem_simplify()
+    satisfies CadIngestTests::run
+    crashes? Trap
+{
+    mutable vx: [f32; 32];
+    mutable vy: [f32; 32];
+    mutable vz: [f32; 32];
+    mutable t0: [u32; 64];
+    mutable t1: [u32; 64];
+    mutable t2: [u32; 64];
+    build_grid_5x5(@mutable vx[..], @mutable vy[..], @mutable vz[..], @mutable t0[..], @mutable t1[..], @mutable t2[..]);
+
+    mutable vf_off: [u32; 32];
+    mutable vf_idx: [u32; 128];
+    mutable fnx: [f32; 64];
+    mutable fny: [f32; 64];
+    mutable fnz: [f32; 64];
+    mutable farea: [f32; 64];
+    mutable nx2: [f32; 64];
+    mutable ny2: [f32; 64];
+    mutable nz2: [f32; 64];
+    |bd|::bilateral_normal_denoise(
+        25u32,
+        32u32,
+        @mutable vx[..],
+        @mutable vy[..],
+        @mutable vz[..],
+        @t0[..],
+        @t1[..],
+        @t2[..],
+        @mutable vf_off[..],
+        @mutable vf_idx[..],
+        @mutable fnx[..],
+        @mutable fny[..],
+        @mutable fnz[..],
+        @mutable farea[..],
+        @mutable nx2[..],
+        @mutable ny2[..],
+        @mutable nz2[..],
+        3u32,
+        25.0
+    );
+
+    mutable qs: [|sd|::Quadric; 32];
+    mutable parent: [u32; 32];
+    mutable vlocked: [u8; 32];
+    mutable e_keys: [u64; 512];
+    mutable e_f0: [u32; 512];
+    mutable e_f1: [u32; 512];
+    mutable heap: [|qem|::EdgeItem; 512];
+    let qrep: |qem|::QemReport = |qem|::qem_simplify_mesh(
+        25u32,
+        32u32,
+        8u32,
+        25.0,
+        @mutable vx[..],
+        @mutable vy[..],
+        @mutable vz[..],
+        @mutable t0[..],
+        @mutable t1[..],
+        @mutable t2[..],
+        @mutable qs[..],
+        @mutable parent[..],
+        @mutable vlocked[..],
+        @mutable e_keys[..],
+        @mutable e_f0[..],
+        @mutable e_f1[..],
+        @mutable vf_off[..],
+        @mutable vf_idx[..],
+        @mutable heap[..]
+    );
+    expect(qrep.final_tris <= 12u32);
+    expect(qrep.final_tris >= 2u32);
+    expect(qrep.boundaries_locked >= 16u32);
+}
+
+machine add_quad(
+    lv: @mutable [|core|::LoftVertex],
+    li: @mutable [u32],
+    cur: @mutable |core|::MeshCursor,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    x2: f64,
+    y2: f64,
+    z2: f64,
+    x3: f64,
+    y3: f64,
+    z3: f64,
+    nx: f64,
+    ny: f64,
+    nz: f64
+)
+    reaches none
+{
+    let a: u32 = |core|::push_loft_vertex(lv, cur, x0, y0, z0, nx, ny, nz, 0.0, 0.0);
+    let b: u32 = |core|::push_loft_vertex(lv, cur, x1, y1, z1, nx, ny, nz, 1.0, 0.0);
+    let c: u32 = |core|::push_loft_vertex(lv, cur, x2, y2, z2, nx, ny, nz, 1.0, 1.0);
+    let d: u32 = |core|::push_loft_vertex(lv, cur, x3, y3, z3, nx, ny, nz, 0.0, 1.0);
+    _ = |core|::push_loft_tri(li, cur, a, b, c);
+    _ = |core|::push_loft_tri(li, cur, a, c, d);
+}
+
+machine build_grid_5x5(
+    vx: @mutable [f32],
+    vy: @mutable [f32],
+    vz: @mutable [f32],
+    t0: @mutable [u32],
+    t1: @mutable [u32],
+    t2: @mutable [u32]
+)
+    reaches none
+{
+    fill_v(vx, vy, vz, 0u64);
+    fill_t(t0, t1, t2, 0u64);
+
+    machine fill_v(
+        vx: @mutable [f32],
+        vy: @mutable [f32],
+        vz: @mutable [f32],
+        k: u64
+    )
+        requires k <= 25u64
+        terminates by 25u64 - k
+        reaches none
+    {
+        match k < 25u64 && k < vx.length && k < vy.length && k < vz.length {
+            true -> {
+                let r: u64 = k / 5u64;
+                let c: u64 = k % 5u64;
+                vx[k] = |core|::f32_of(|floats|::F64::from_u32((c as u32) *| 5u32));
+                vz[k] = |core|::f32_of(|floats|::F64::from_u32((r as u32) *| 5u32));
+                vy[k] = match r == 2u64 && c == 2u64 {
+                    true -> |core|::f32_of(0.15),
+                    false -> |core|::f32_of(0.0)
+                };
+            },
+            false -> {}
+        };
+        transition k == 25u64 {
+            true -> {},
+            false -> fill_v(vx, vy, vz, k + 1u64)
+        }
+    }
+
+    machine fill_t(
+        t0: @mutable [u32],
+        t1: @mutable [u32],
+        t2: @mutable [u32],
+        q: u64
+    )
+        requires q <= 16u64
+        terminates by 16u64 - q
+        reaches none
+    {
+        let ti: u64 = q *| 2u64;
+        let ti1: u64 = ti +| 1u64;
+        match q < 16u64 && ti < t0.length && ti1 < t0.length && ti < t1.length && ti1 < t1.length && ti < t2.length && ti1 < t2.length {
+            true -> {
+                let r: u32 = (q / 4u64) as u32;
+                let c: u32 = (q % 4u64) as u32;
+                let a: u32 = r *| 5u32 +| c;
+                let b: u32 = a +| 1u32;
+                let d: u32 = a +| 5u32;
+                let e: u32 = d +| 1u32;
+                t0[ti] = a;
+                t1[ti] = d;
+                t2[ti] = b;
+                t0[ti1] = b;
+                t1[ti1] = d;
+                t2[ti1] = e;
+            },
+            false -> {}
+        };
+        transition q == 16u64 {
+            true -> {},
+            false -> fill_t(t0, t1, t2, q + 1u64)
+        }
+    }
+}

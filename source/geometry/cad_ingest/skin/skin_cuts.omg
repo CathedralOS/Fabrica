@@ -1,0 +1,402 @@
+// Scan-to-Class-A Analytic Skin Field Builder (`cad_ingest/scan_skin_field.omg`).
+//
+// Stages 1-3 of the Class-A injection-molded shell reconstructor:
+//   1. Stream ALL triangles of a raw binary `.stl` scan onto a 2D mold-pull `(X, Z)` heightfield
+//      (`y_max`, `y_min`, `occ`), ignoring internal scan mold ribs & broken-glass shards.
+//   2. Optional X-mirror symmetrization, border outside flood-fill, Chamfer+Gaussian smooth 2D
+//      outer silhouette SDF, cutout/trademark SOR harmonic inpainting, and parting-seam smoothing.
+//   3. Second-order (tangent-plane) bilateral fairing -> glass-smooth Class-A outer skin with
+//      sharp architectural steps preserved.
+//
+// Pure Omega (`reaches none`), zero heap allocation.
+use {omega}/language/core/float/float.omg as fbits;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use loft/loft_core.omg as core;
+
+public const CUT_NONE: u32 = 0u32;
+public const CUT_CIRCLE: u32 = 1u32;
+public const CUT_RRECT: u32 = 2u32;
+public const CUT_VENTS: u32 = 3u32;
+public const CUT_ERASE: u32 = 4u32;
+public const CUT_POCKET: u32 = 5u32;
+public const CUT_CRESCENT_VENTS: u32 = 6u32;
+public const CUT_SEAM_ARCH: u32 = 7u32;
+
+public data SkinCut [copy] {
+    kind: u32;
+    cx: f64;
+    cz: f64;
+    hx: f64;
+    hz: f64;
+    rad: f64;
+    p0: f64;
+    p1: f64;
+    nx: u32;
+    nz: u32;
+    inpaint_pad: f64;
+}
+
+public data SkinConfig [copy] {
+    pull_dir: f64;
+    step_mm: f64;
+    wall_mm: f64;
+    fixed_seam_y: f64;
+    use_fixed_seam: bool8;
+    sym_x: bool8;
+    fair_iters: u32;
+    sigma_h: f64;
+    inpaint_iters: u32;
+    clip_y_min: f64;
+    clip_y_max: f64;
+    axis_mode: u32;
+    tx_mm: f64;
+    ty_mm: f64;
+    tz_mm: f64;
+    scale: f64;
+}
+
+public data GridSpec [copy] {
+    nx: u64;
+    nz: u64;
+    x0: f64;
+    z0: f64;
+    step_mm: f64;
+    raw_tris: u64;
+    valid: bool8;
+}
+
+public machine u32_sat(
+    v: f64
+) -> u32
+    reaches none
+{
+    let s: u32 in |numeric_policy|::Saturating = |floats|::U32::from_f64(v);
+    s as - |numeric_policy|::Saturating
+}
+
+public machine i32_floor(
+    v: f64
+) -> i32
+    reaches none
+{
+    let c: f64 = |core|::clamp_range(v, -1.0e6, 1.0e6);
+    let t: i32 in |numeric_policy|::Saturating = |floats|::I32::from_f64(c);
+    let iv: i32 = t as - |numeric_policy|::Saturating;
+    let fv: f64 = |floats|::F64::from_i32(iv);
+    transition c < fv {
+        true -> iv -% 1,
+        false -> iv
+    }
+}
+
+public machine read_u32_le(
+    b: @[u8],
+    o: u64
+) -> u32
+    reaches none
+{
+    let o1: u64 = o +| 1u64;
+    let o2: u64 = o +| 2u64;
+    let o3: u64 = o +| 3u64;
+    transition o < b.length && o1 < b.length && o2 < b.length && o3 < b.length {
+        true -> (b[o] as u32) | ((b[o1] as u32) << 8u32) | ((b[o2] as u32) << 16u32) | ((b[o3] as u32) << 24u32),
+        false -> 0u32
+    }
+}
+
+public machine read_f32_le(
+    b: @[u8],
+    o: u64
+) -> f64
+    reaches none
+{
+    |core|::f64_of(|fbits|::from_bits(read_u32_le(b, o)))
+}
+
+machine sd_rrect_2d(
+    dx: f64,
+    dz: f64,
+    hx: f64,
+    hz: f64,
+    r0: f64
+) -> f64
+    reaches none
+{
+    let r: f64 = |math|::min_f64(r0, |math|::min_f64(hx, hz));
+    let qx: f64 = |core|::abs_f64(dx) - (hx - r);
+    let qz: f64 = |core|::abs_f64(dz) - (hz - r);
+    let mx: f64 = |math|::max_f64(qx, 0.0);
+    let mz: f64 = |math|::max_f64(qz, 0.0);
+    |math|::sqrt_f64(mx * mx + mz * mz) + |math|::min_f64(|math|::max_f64(qx, qz), 0.0) - r
+}
+
+// Positive inside cutout, negative outside.
+public machine eval_cut_phi(
+    cut: SkinCut,
+    x: f64,
+    z: f64
+) -> f64
+    reaches none
+{
+    let dx: f64 = x - cut.cx;
+    let dz: f64 = z - cut.cz;
+    let out: f64 = match {
+        cut.kind == CUT_CIRCLE -> cut.rad - |math|::sqrt_f64(dx * dx + dz * dz),
+        cut.kind == CUT_RRECT || cut.kind == CUT_POCKET || cut.kind == CUT_ERASE -> 0.0 - sd_rrect_2d(dx, dz, cut.hx, cut.hz, cut.rad),
+        cut.kind == CUT_VENTS -> {
+            let nxf: f64 = |math|::max_f64(|floats|::F64::from_u32(cut.nx), 1.0);
+            let nzf: f64 = |math|::max_f64(|floats|::F64::from_u32(cut.nz), 1.0);
+            let px: f64 = |math|::max_f64(cut.p0, 0.5);
+            let pz: f64 = |math|::max_f64(cut.p1, 0.5);
+            let half_x: f64 = 0.5 * (nxf - 1.0);
+            let half_z: f64 = 0.5 * (nzf - 1.0);
+            let ix_f: f64 = |core|::clamp_range(|floats|::F64::from_i32(i32_floor(dx / px + half_x + 0.5)), 0.0, nxf - 1.0);
+            let iz_f: f64 = |core|::clamp_range(|floats|::F64::from_i32(i32_floor(dz / pz + half_z + 0.5)), 0.0, nzf - 1.0);
+            let lx: f64 = dx - (ix_f - half_x) * px;
+            let lz: f64 = dz - (iz_f - half_z) * pz;
+            0.0 - sd_rrect_2d(lx, lz, cut.hx, cut.hz, cut.rad)
+        },
+        cut.kind == CUT_CRESCENT_VENTS -> {
+            // Parallel vertical louver slots (`nx` slots at `p0` pitch, half-width `hx`) clipped by
+            // a smooth crescent arch: rear chord `z >= cz - hz`, front elliptical arc `(dx / rx)^2 + ((z - (cz - hz)) / (2*hz))^2 <= 1`!
+            let nxf: f64 = |math|::max_f64(|floats|::F64::from_u32(cut.nx), 1.0);
+            let px: f64 = |math|::max_f64(cut.p0, 0.5);
+            let half_x: f64 = 0.5 * (nxf - 1.0);
+            let ix_f: f64 = |core|::clamp_range(|floats|::F64::from_i32(i32_floor(dx / px + half_x + 0.5)), 0.0, nxf - 1.0);
+            let sx: f64 = (ix_f - half_x) * px;
+            let lx: f64 = dx - sx;
+            // Arch half-length tapers smoothly with `sx` across the crescent radius `p1` (half-width of crescent)
+            let rx: f64 = |math|::max_f64(cut.p1, 10.0);
+            let u: f64 = |core|::clamp_range(|core|::abs_f64(sx) / rx, 0.0, 0.99);
+            let local_hz: f64 = cut.hz * |math|::sqrt_f64(|math|::max_f64(0.04, 1.0 - u * u));
+            let local_cz: f64 = (cut.cz - cut.hz) + local_hz;
+            0.0 - sd_rrect_2d(lx, z - local_cz, cut.hx, local_hz, cut.rad)
+        },
+        _ -> -1.0e6
+    };
+    out
+}
+
+public machine eval_all_through_cuts(
+    cuts: @[SkinCut],
+    cut_cnt: u64,
+    x: f64,
+    z: f64
+) -> f64
+    requires cut_cnt <= cuts.length
+    reaches none
+{
+    step(cuts, cut_cnt, x, z, -1.0e6, 0u64)
+
+    machine step(
+        cuts: @[SkinCut],
+        n: u64,
+        x: f64,
+        z: f64,
+        best: f64,
+        i: u64
+    ) -> f64
+        requires n <= cuts.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        let nb: f64 = match i < n {
+            true -> {
+                let k: u32 = cuts[i].kind;
+                match k == CUT_CIRCLE || k == CUT_RRECT || k == CUT_VENTS || k == CUT_CRESCENT_VENTS {
+                    true -> |math|::max_f64(best, eval_cut_phi(cuts[i], x, z)),
+                    false -> best
+                }
+            },
+            false -> best
+        };
+        transition i == n {
+            true -> nb,
+            false -> step(cuts, n, x, z, nb, i + 1u64)
+        }
+    }
+}
+
+public machine apply_pockets(
+    cuts: @[SkinCut],
+    cut_cnt: u64,
+    x: f64,
+    z: f64,
+    y_in: f64,
+    pull_dir: f64
+) -> f64
+    requires cut_cnt <= cuts.length
+    reaches none
+{
+    step(cuts, cut_cnt, x, z, y_in, pull_dir, 0u64)
+
+    machine step(
+        cuts: @[SkinCut],
+        n: u64,
+        x: f64,
+        z: f64,
+        cur_y: f64,
+        pdir: f64,
+        i: u64
+    ) -> f64
+        requires n <= cuts.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        let ny: f64 = match i < n && cuts[i].kind == CUT_POCKET && eval_cut_phi(cuts[i], x, z) > 0.0 {
+            true ->
+                match pdir > 0.0 {
+                    true -> |math|::min_f64(cur_y, cuts[i].p0),
+                    false -> |math|::max_f64(cur_y, cuts[i].p0)
+                },
+            false -> cur_y
+        };
+        transition i == n {
+            true -> ny,
+            false -> step(cuts, n, x, z, ny, pdir, i + 1u64)
+        }
+    }
+}
+
+public machine in_any_inpaint(
+    cuts: @[SkinCut],
+    n: u64,
+    x: f64,
+    z: f64,
+    i: u64
+) -> bool8
+    requires n <= cuts.length && i <= n
+    terminates by n - i
+    reaches none
+{
+    let hit: bool8 = i < n && cuts[i].kind != CUT_NONE && cuts[i].kind != CUT_SEAM_ARCH && (eval_cut_phi(cuts[i], x, z) + cuts[i].inpaint_pad) > 0.0;
+    transition i == n || hit {
+        true -> hit,
+        false -> in_any_inpaint(cuts, n, x, z, i + 1u64)
+    }
+}
+
+public machine copy_f32(
+    src: @[f32],
+    dst: @mutable [f32],
+    n: u64,
+    i: u64
+)
+    requires n <= src.length && n <= dst.length && i <= n
+    terminates by n - i
+    reaches none
+{
+    match i < n {
+        true -> {
+            dst[i] = src[i];
+        },
+        false -> {}
+    };
+    transition i == n {
+        true -> {},
+        false -> copy_f32(src, dst, n, i + 1u64)
+    }
+}
+
+// Generic 4-connected BFS dilation of scalar `ys` from `valid != 0` seed cells across `valid == 0`.
+public machine dilate_from_seeds(
+    nx: u64,
+    nz: u64,
+    nc: u64,
+    ys: @mutable [f32],
+    tmp: @mutable [f32],
+    v: @mutable [u8],
+    it: u32,
+    max_it: u32
+)
+    requires nx >= 2u64 && nz >= 2u64 && nc == nx *| nz && nc <= ys.length && nc <= tmp.length && it <= max_it
+    terminates by max_it - it
+    reaches none
+{
+    match it < max_it {
+        true -> {
+            copy_f32(ys, tmp, nc, 0u64);
+            d_step(nx, nz, nc, tmp, ys, v, 0u64);
+        },
+        false -> {}
+    };
+    transition it == max_it {
+        true -> {},
+        false -> dilate_from_seeds(nx, nz, nc, ys, tmp, v, it + 1u32, max_it)
+    }
+
+    machine d_step(
+        nx: u64,
+        nz: u64,
+        nc: u64,
+        src: @[f32],
+        dst: @mutable [f32],
+        v: @mutable [u8],
+        k: u64
+    )
+        requires nx >= 2u64 && nz >= 2u64 && nc == nx *| nz && nc <= src.length && nc <= dst.length && k <= nc
+        terminates by nc - k
+        reaches none
+    {
+        match k < nc && k < v.length && v[k] == 0u8 {
+            true -> {
+                let iz: u64 = k / nx;
+                let ix: u64 = k % nx;
+                let km1: u64 = k -| 1u64;
+                let kp1: u64 = k +| 1u64;
+                let knm: u64 = k -| nx;
+                let knp: u64 = k +| nx;
+                match ix > 0u64 && ix +| 1u64 < nx && iz > 0u64 && iz +| 1u64 < nz && km1 < v.length && kp1 < v.length && knm < v.length && knp < v.length
+                        && km1 < src.length && kp1 < src.length && knm < src.length && knp < src.length {
+                    true -> {
+                        mutable s: f64 = 0.0;
+                        mutable c: f64 = 0.0;
+                        match v[km1] != 0u8 {
+                            true -> {
+                                s = s + |core|::f64_of(src[km1]);
+                                c = c + 1.0;
+                            },
+                            false -> {}
+                        };
+                        match v[kp1] != 0u8 {
+                            true -> {
+                                s = s + |core|::f64_of(src[kp1]);
+                                c = c + 1.0;
+                            },
+                            false -> {}
+                        };
+                        match v[knm] != 0u8 {
+                            true -> {
+                                s = s + |core|::f64_of(src[knm]);
+                                c = c + 1.0;
+                            },
+                            false -> {}
+                        };
+                        match v[knp] != 0u8 {
+                            true -> {
+                                s = s + |core|::f64_of(src[knp]);
+                                c = c + 1.0;
+                            },
+                            false -> {}
+                        };
+                        match c > 0.5 {
+                            true -> {
+                                dst[k] = |core|::f32_of(s / c);
+                                v[k] = 2u8;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition k == nc {
+            true -> {},
+            false -> d_step(nx, nz, nc, src, dst, v, k + 1u64)
+        }
+    }
+}

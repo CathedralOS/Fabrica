@@ -1,0 +1,1018 @@
+// Pure-Omega Zero-GPU Diagnostic Triangle Rasterizer, Edge Classifier (Naked + Crease >30 deg),
+// Smooth Crease-Split (>35 deg) Zebra Reflection Shader & X-Ray Cross-Section Contour Extractor.
+// `reaches none`, zero heap allocation, caller-supplied RGBA/Z buffers, `wasm32_freestanding`-compatible.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use diagnostics/diag_accel.omg as da;
+use diagnostics/diag_canvas.omg as dc;
+
+public const MODE_STUDIO: u8 = 0u8;
+public const MODE_DIAG_BF: u8 = 1u8;
+public const MODE_ZEBRA: u8 = 2u8;
+public const MODE_XRAY: u8 = 3u8;
+
+const COS_30: f64 = 0.86602540378443865;
+const COS_35: f64 = 0.81915204428899178;
+const STRIPE_FREQ: f64 = 6.0;
+const POS_EPS: f64 = 0.001;
+
+public data ShadeCfg [copy] {
+    mode: u8;
+    base_r: f64;
+    base_g: f64;
+    base_b: f64;
+    sec_y: f64;
+    sec_band: f64;
+}
+
+data EdgeStyle [copy] {
+    crease_cos: f64;
+    depth_test_crease: bool8;
+    c_crease: |dc|::Rgb;
+    c_naked: |dc|::Rgb;
+}
+
+data TriProj [copy] {
+    s0: |dc|::Vec3;
+    s1: |dc|::Vec3;
+    s2: |dc|::Vec3;
+    w0: |dc|::Vec3;
+    w1: |dc|::Vec3;
+    w2: |dc|::Vec3;
+    n0: |dc|::Vec3;
+    n1: |dc|::Vec3;
+    n2: |dc|::Vec3;
+    backface: bool8;
+}
+
+public machine tri_face_normal(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    a: u64,
+    b: u64,
+    c: u64
+) -> |dc|::Vec3
+    reaches none
+{
+    let p0: |dc|::Vec3 = |dc|::vert_pt(vx, vy, vz, a);
+    let p1: |dc|::Vec3 = |dc|::vert_pt(vx, vy, vz, b);
+    let p2: |dc|::Vec3 = |dc|::vert_pt(vx, vy, vz, c);
+    |dc|::v3_norm(|dc|::v3_cross(|dc|::v3_sub(p1, p0), |dc|::v3_sub(p2, p0)))
+}
+
+machine pt_near(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    a: u64,
+    b: u64
+) -> bool8
+    reaches none
+{
+    let res: bool8 = match a == b {
+        true -> true,
+        false -> {
+            let ok: bool8 = a < vx.length && b < vx.length && a < vy.length && b < vy.length && a < vz.length && b < vz.length;
+            match ok {
+                false -> false,
+                true ->
+                    |dc|::abs_f64(|dc|::f64_of(vx[a]) - |dc|::f64_of(vx[b])) < POS_EPS && |dc|::abs_f64(|dc|::f64_of(vy[a]) - |dc|::f64_of(vy[b])) < POS_EPS
+                        && |dc|::abs_f64(|dc|::f64_of(vz[a]) - |dc|::f64_of(vz[b])) < POS_EPS
+            }
+        }
+    };
+    res
+}
+
+machine tri_has_edge(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ea: u64,
+    eb: u64,
+    j0: u64,
+    j1: u64,
+    j2: u64
+) -> bool8
+    reaches none
+{
+    let ha: bool8 = pt_near(vx, vy, vz, ea, j0) || pt_near(vx, vy, vz, ea, j1) || pt_near(vx, vy, vz, ea, j2);
+    let res: bool8 = match ha {
+        false -> false,
+        true -> pt_near(vx, vy, vz, eb, j0) || pt_near(vx, vy, vz, eb, j1) || pt_near(vx, vy, vz, eb, j2)
+    };
+    res
+}
+
+machine smooth_corner_normal(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u64,
+    tn: u64,
+    vert_i: u64,
+    fn_ref: |dc|::Vec3
+) -> |dc|::Vec3
+    requires tn <= ti0.length && tn <= ti1.length && tn <= ti2.length
+    reaches none
+{
+    let res: |dc|::Vec3 = match tn > 2048u64 {
+        true -> fn_ref,
+        false -> |dc|::v3_norm(scan(vx, vy, vz, ti0, ti1, ti2, vc, tn, vert_i, fn_ref, 0u64, fn_ref))
+    };
+    res
+
+    machine scan(
+        vx: @[f32],
+        vy: @[f32],
+        vz: @[f32],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vc: u64,
+        tn: u64,
+        vi: u64,
+        fn_ref: |dc|::Vec3,
+        j: u64,
+        acc: |dc|::Vec3
+    ) -> |dc|::Vec3
+        requires j <= tn && tn <= ti0.length && tn <= ti1.length && tn <= ti2.length
+        terminates by tn - j
+        reaches none
+    {
+        let next: |dc|::Vec3 = match j < tn && ti0[j] != |dc|::DEAD_TRI {
+            false -> acc,
+            true -> {
+                let a: u64 = ti0[j] as u64;
+                let b: u64 = ti1[j] as u64;
+                let c: u64 = ti2[j] as u64;
+                match a < vc && b < vc && c < vc && (pt_near(vx, vy, vz, vi, a) || pt_near(vx, vy, vz, vi, b) || pt_near(vx, vy, vz, vi, c)) {
+                    false -> acc,
+                    true -> {
+                        let fn_j: |dc|::Vec3 = tri_face_normal(vx, vy, vz, a, b, c);
+                        match |dc|::v3_dot(fn_ref, fn_j) >= COS_35 {
+                            true -> |dc|::v3_add(acc, fn_j),
+                            false -> acc
+                        }
+                    }
+                }
+            }
+        };
+        transition j == tn {
+            true -> acc,
+            false -> scan(vx, vy, vz, ti0, ti1, ti2, vc, tn, vi, fn_ref, j + 1u64, next)
+        }
+    }
+}
+
+machine edge_fn(
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    px: f64,
+    py: f64
+) -> f64
+    reaches none
+{
+    (px - ax) * (by -ay) - (py - ay) * (bx - ax)
+}
+
+machine shade_studio(
+    n_in: |dc|::Vec3,
+    view: |dc|::Vec3,
+    base_r: f64,
+    base_g: f64,
+    base_b: f64
+) -> |dc|::Rgb
+    reaches none
+{
+    let n0: |dc|::Vec3 = |dc|::v3_norm(n_in);
+    let n: |dc|::Vec3 = match |dc|::v3_dot(n0, view) < 0.0 {
+        true -> |dc|::v3_scale(n0, -1.0),
+        false -> n0
+    };
+    let key_l: |dc|::Vec3 = |dc|::v3_norm(|dc|::v3(0.55, 0.70, 0.45));
+    let fill_l: |dc|::Vec3 = |dc|::v3_norm(|dc|::v3(-0.65, 0.35, 0.55));
+    let rim_l: |dc|::Vec3 = |dc|::v3_norm(|dc|::v3(0.0, 0.45, -0.89));
+    let nd_k: f64 = |dc|::max_f64(0.0, |dc|::v3_dot(n, key_l));
+    let nd_f: f64 = |dc|::max_f64(0.0, |dc|::v3_dot(n, fill_l));
+    let nd_r: f64 = |dc|::max_f64(0.0, |dc|::v3_dot(n, rim_l));
+    let h_k: |dc|::Vec3 = |dc|::v3_norm(|dc|::v3_add(key_l, view));
+    let sp0: f64 = |dc|::max_f64(0.0, |dc|::v3_dot(n, h_k));
+    let sp2: f64 = sp0 * sp0;
+    let sp8: f64 = (sp2 * sp2) * (sp2 * sp2);
+    let spec: f64 = sp8 * sp8 * 0.28;
+    let amb: f64 = 0.24 + 0.08 * (0.5 + 0.5 * n.y);
+    |dc|::rgb(
+        |dc|::clamp_u8(base_r * (amb + 0.66 * nd_k + 0.16 * nd_f) + 0.10 * nd_r + spec),
+        |dc|::clamp_u8(base_g * (amb + 0.65 * nd_k + 0.18 * nd_f) + 0.12 * nd_r + spec),
+        |dc|::clamp_u8(base_b * (amb + 0.62 * nd_k + 0.22 * nd_f) + 0.15 * nd_r + spec)
+    )
+}
+
+machine shade_zebra(
+    n_in: |dc|::Vec3,
+    view: |dc|::Vec3,
+    up_axis: |dc|::Vec3
+) -> |dc|::Rgb
+    reaches none
+{
+    let n0: |dc|::Vec3 = |dc|::v3_norm(n_in);
+    let n: |dc|::Vec3 = match |dc|::v3_dot(n0, view) < 0.0 {
+        true -> |dc|::v3_scale(n0, -1.0),
+        false -> n0
+    };
+    let r_vec: |dc|::Vec3 = |dc|::v3_reflect_from_view(view, n);
+    let r_y: f64 = |dc|::v3_dot(r_vec, up_axis);
+    let s: f64 = |math|::sin(|dc|::TWO_PI * STRIPE_FREQ * r_y);
+    let t: f64 = |dc|::clamp01((s + 0.08) / 0.16);
+    let sm: f64 = t * t * (3.0 - 2.0 * t);
+    |dc|::rgb(|dc|::clamp_u8(0.07 + sm * 0.89), |dc|::clamp_u8(0.085 + sm * 0.885), |dc|::clamp_u8(0.11 + sm * 0.88))
+}
+
+machine raster_tri(
+    rgba: @mutable [u8],
+    zbuf: @mutable [f32],
+    c: @|dc|::Canvas,
+    cam: @|dc|::OrthoCam,
+    tp: @TriProj,
+    sc: @ShadeCfg,
+    out_bf: @mutable u32,
+    out_px: @mutable u32
+)
+    reaches none
+{
+    let area: f64 = edge_fn(tp.s0.x, tp.s0.y, tp.s1.x, tp.s1.y, tp.s2.x, tp.s2.y);
+    match |dc|::abs_f64(area) > 0.0001 {
+        false -> {},
+        true -> {
+            let inv_a: f64 = 1.0 / area;
+            let bx0: i32 = |dc|::max_i32(|dc|::floor_i32(|dc|::min_f64(tp.s0.x, |dc|::min_f64(tp.s1.x, tp.s2.x))), |dc|::max_i32(c.x0, 0));
+            let bx1: i32 = |dc|::min_i32(|dc|::floor_i32(|dc|::max_f64(tp.s0.x, |dc|::max_f64(tp.s1.x, tp.s2.x))) +| 1, |dc|::min_i32(c.x1, c.sw));
+            let by0: i32 = |dc|::max_i32(|dc|::floor_i32(|dc|::min_f64(tp.s0.y, |dc|::min_f64(tp.s1.y, tp.s2.y))), |dc|::max_i32(c.y0, 0));
+            let by1: i32 = |dc|::min_i32(|dc|::floor_i32(|dc|::max_f64(tp.s0.y, |dc|::max_f64(tp.s1.y, tp.s2.y))) +| 1, |dc|::min_i32(c.y1, c.sh));
+            let ux0: u64 = |dc|::i32_to_u64(bx0);
+            let ux1: u64 = |dc|::i32_to_u64(bx1);
+            let uy0: u64 = |dc|::i32_to_u64(by0);
+            let uy1: u64 = |dc|::i32_to_u64(by1);
+            match ux0 < ux1 && uy0 < uy1 {
+                true -> scan_y(rgba, zbuf, c, cam, tp, sc, inv_a, ux0, ux1, uy0, uy1, out_bf, out_px),
+                false -> {}
+            };
+        }
+    };
+
+    machine scan_y(
+        rgba: @mutable [u8],
+        zbuf: @mutable [f32],
+        c: @|dc|::Canvas,
+        cam: @|dc|::OrthoCam,
+        tp: @TriProj,
+        sc: @ShadeCfg,
+        inv_a: f64,
+        x0: u64,
+        x1: u64,
+        y: u64,
+        y1: u64,
+        out_bf: @mutable u32,
+        out_px: @mutable u32
+    )
+        requires x0 <= x1 && y <= y1
+        terminates by y1 - y
+        reaches none
+    {
+        match y < y1 {
+            true -> scan_x(rgba, zbuf, c, cam, tp, sc, inv_a, x0, x1, y, out_bf, out_px),
+            false -> {}
+        };
+        transition y == y1 {
+            true -> {},
+            false -> scan_y(rgba, zbuf, c, cam, tp, sc, inv_a, x0, x1, y + 1u64, y1, out_bf, out_px)
+        }
+    }
+
+    machine scan_x(
+        rgba: @mutable [u8],
+        zbuf: @mutable [f32],
+        c: @|dc|::Canvas,
+        cam: @|dc|::OrthoCam,
+        tp: @TriProj,
+        sc: @ShadeCfg,
+        inv_a: f64,
+        x: u64,
+        x1: u64,
+        y: u64,
+        out_bf: @mutable u32,
+        out_px: @mutable u32
+    )
+        requires x <= x1
+        terminates by x1 - x
+        reaches none
+    {
+        match x < x1 {
+            true -> {
+                let xi: i32 = |dc|::u64_to_i32(x);
+                let yi: i32 = |dc|::u64_to_i32(y);
+                let px: f64 = |floats|::F64::from_u64(x) + 0.5;
+                let py: f64 = |floats|::F64::from_u64(y) + 0.5;
+                let l0: f64 = edge_fn(tp.s1.x, tp.s1.y, tp.s2.x, tp.s2.y, px, py) * inv_a;
+                let l1: f64 = edge_fn(tp.s2.x, tp.s2.y, tp.s0.x, tp.s0.y, px, py) * inv_a;
+                let l2: f64 = edge_fn(tp.s0.x, tp.s0.y, tp.s1.x, tp.s1.y, px, py) * inv_a;
+                match l0 >= -0.0001 && l1 >= -0.0001 && l2 >= -0.0001 {
+                    false -> {},
+                    true -> {
+                        let depth: f64 = l0 * tp.s0.z + l1 * tp.s1.z + l2 * tp.s2.z;
+                        let lx: i32 = xi -| c.z_ox;
+                        let ly: i32 = yi -| c.z_oy;
+                        let zi: u64 = match lx >= 0 && ly >= 0 && c.z_w > 0 {
+                            true -> (ly as u64) *| (c.z_w as u64) +| (lx as u64),
+                            false -> zbuf.length
+                        };
+                        match sc.mode == MODE_XRAY {
+                            true -> {
+                                let wy: f64 = l0 * tp.w0.y + l1 * tp.w1.y + l2 * tp.w2.y;
+                                match wy <= sc.sec_y {
+                                    true -> {
+                                        let n: |dc|::Vec3 = |dc|::v3_norm(|dc|::v3_add(
+                                            |dc|::v3_scale(tp.n0, l0),
+                                            |dc|::v3_add(|dc|::v3_scale(tp.n1, l1), |dc|::v3_scale(tp.n2, l2))
+                                        ));
+                                        let om: f64 = 1.0 - |dc|::abs_f64(|dc|::v3_dot(n, cam.view));
+                                        let fres: f64 = om * om;
+                                        match (sc.sec_y - wy) <= sc.sec_band {
+                                            true -> |dc|::blend_px(rgba, c, xi, yi, |dc|::rgb(255u8, 168u8, 36u8), 0.72),
+                                            false -> {
+                                                let col: |dc|::Rgb = |dc|::rgb(
+                                                    |dc|::clamp_u8(0.36 + 0.52 * fres),
+                                                    |dc|::clamp_u8(0.74 + 0.24 * fres),
+                                                    |dc|::clamp_u8(0.98 + 0.02 * fres)
+                                                );
+                                                |dc|::blend_px(rgba, c, xi, yi, col, 0.16 + 0.44 * fres);
+                                            }
+                                        };
+                                        $out_px = $out_px +| 1u32;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false ->
+                                match zi < zbuf.length && depth < |dc|::f64_of(zbuf[zi]) {
+                                    false -> {},
+                                    true -> {
+                                        zbuf[zi] = |dc|::f32_of(depth);
+                                        $out_px = $out_px +| 1u32;
+                                        let n: |dc|::Vec3 = |dc|::v3_norm(|dc|::v3_add(
+                                            |dc|::v3_scale(tp.n0, l0),
+                                            |dc|::v3_add(|dc|::v3_scale(tp.n1, l1), |dc|::v3_scale(tp.n2, l2))
+                                        ));
+                                        match {
+                                            sc.mode == MODE_ZEBRA -> |dc|::put_px(rgba, c, xi, yi, shade_zebra(n, cam.view, cam.up)),
+                                            sc.mode == MODE_DIAG_BF && tp.backface -> {
+                                                $out_bf = $out_bf +| 1u32;
+                                                let hc: |dc|::Rgb = match ((xi +| yi) / 4) % 2 == 0 {
+                                                    true -> |dc|::rgb(235u8, 32u8, 32u8),
+                                                    false -> |dc|::rgb(20u8, 16u8, 20u8)
+                                                };
+                                                |dc|::put_px(rgba, c, xi, yi, hc);
+                                            },
+                                            _ -> |dc|::put_px(rgba, c, xi, yi, shade_studio(n, cam.view, sc.base_r, sc.base_g, sc.base_b))
+                                        };
+                                    }
+                                }
+                        };
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition x == x1 {
+            true -> {},
+            false -> scan_x(rgba, zbuf, c, cam, tp, sc, inv_a, x + 1u64, x1, y, out_bf, out_px)
+        }
+    }
+}
+
+public machine render_mesh_pass(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vnx: @[f32],
+    vny: @[f32],
+    vnz: @[f32],
+    vc: u64,
+    tc: u64,
+    cam: @|dc|::OrthoCam,
+    c: @|dc|::Canvas,
+    sc: @ShadeCfg,
+    rgba: @mutable [u8],
+    zbuf: @mutable [f32],
+    out_bf: @mutable u32
+) -> u32
+    reaches none
+{
+    let tn: u64 = |math|::min_u64(tc, |math|::min_u64(ti0.length, |math|::min_u64(ti1.length, ti2.length)));
+    let has_vn: bool8 = vnx.length >= vc && vny.length >= vc && vnz.length >= vc && vc > 0u64;
+    mutable px_cnt: u32 = 0u32;
+    loop_t(vx, vy, vz, ti0, ti1, ti2, vnx, vny, vnz, vc, tn, has_vn, cam, c, sc, rgba, zbuf, out_bf, @mutable px_cnt, 0u64);
+    px_cnt
+
+    machine loop_t(
+        vx: @[f32],
+        vy: @[f32],
+        vz: @[f32],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vnx: @[f32],
+        vny: @[f32],
+        vnz: @[f32],
+        vc: u64,
+        tn: u64,
+        has_vn: bool8,
+        cam: @|dc|::OrthoCam,
+        c: @|dc|::Canvas,
+        sc: @ShadeCfg,
+        rgba: @mutable [u8],
+        zbuf: @mutable [f32],
+        out_bf: @mutable u32,
+        out_px: @mutable u32,
+        t: u64
+    )
+        requires t <= tn && tn <= ti0.length && tn <= ti1.length && tn <= ti2.length
+        terminates by tn - t
+        reaches none
+    {
+        match t < tn && ti0[t] != |dc|::DEAD_TRI {
+            true -> {
+                let a: u64 = ti0[t] as u64;
+                let b: u64 = ti1[t] as u64;
+                let d: u64 = ti2[t] as u64;
+                match a < vc && b < vc && d < vc {
+                    true -> {
+                        let w0: |dc|::Vec3 = |dc|::vert_pt(vx, vy, vz, a);
+                        let w1: |dc|::Vec3 = |dc|::vert_pt(vx, vy, vz, b);
+                        let w2: |dc|::Vec3 = |dc|::vert_pt(vx, vy, vz, d);
+                        let s0: |dc|::Vec3 = |dc|::project_pt(cam, w0);
+                        let s1: |dc|::Vec3 = |dc|::project_pt(cam, w1);
+                        let s2: |dc|::Vec3 = |dc|::project_pt(cam, w2);
+                        let in_vp: bool8 = |dc|::max_f64(s0.x, |dc|::max_f64(s1.x, s2.x)) >= |floats|::F64::from_i32(c.x0) && |dc|::min_f64(
+                            s0.x,
+                            |dc|::min_f64(s1.x, s2.x)
+                        ) <= |floats|::F64::from_i32(c.x1) && |dc|::max_f64(s0.y, |dc|::max_f64(s1.y, s2.y)) >= |floats|::F64::from_i32(c.y0)
+                            && |dc|::min_f64(s0.y, |dc|::min_f64(s1.y, s2.y)) <= |floats|::F64::from_i32(c.y1);
+                        match in_vp {
+                            false -> {},
+                            true -> {
+                                let fn_n: |dc|::Vec3 = |dc|::v3_norm(|dc|::v3_cross(|dc|::v3_sub(w1, w0), |dc|::v3_sub(w2, w0)));
+                                let use_sm: bool8 = sc.mode == MODE_ZEBRA || sc.mode == MODE_STUDIO;
+                                let n0: |dc|::Vec3 = match {
+                                    has_vn && use_sm -> {
+                                        let vn0: |dc|::Vec3 = |dc|::v3_norm(|dc|::vert_pt(vnx, vny, vnz, a));
+                                        match |dc|::v3_dot(vn0, fn_n) >= COS_35 {
+                                            true -> vn0,
+                                            false -> fn_n
+                                        }
+                                    },
+                                    sc.mode == MODE_ZEBRA -> smooth_corner_normal(vx, vy, vz, ti0, ti1, ti2, vc, tn, a, fn_n),
+                                    _ -> fn_n
+                                };
+                                let n1: |dc|::Vec3 = match {
+                                    has_vn && use_sm -> {
+                                        let vn1: |dc|::Vec3 = |dc|::v3_norm(|dc|::vert_pt(vnx, vny, vnz, b));
+                                        match |dc|::v3_dot(vn1, fn_n) >= COS_35 {
+                                            true -> vn1,
+                                            false -> fn_n
+                                        }
+                                    },
+                                    sc.mode == MODE_ZEBRA -> smooth_corner_normal(vx, vy, vz, ti0, ti1, ti2, vc, tn, b, fn_n),
+                                    _ -> fn_n
+                                };
+                                let n2: |dc|::Vec3 = match {
+                                    has_vn && use_sm -> {
+                                        let vn2: |dc|::Vec3 = |dc|::v3_norm(|dc|::vert_pt(vnx, vny, vnz, d));
+                                        match |dc|::v3_dot(vn2, fn_n) >= COS_35 {
+                                            true -> vn2,
+                                            false -> fn_n
+                                        }
+                                    },
+                                    sc.mode == MODE_ZEBRA -> smooth_corner_normal(vx, vy, vz, ti0, ti1, ti2, vc, tn, d, fn_n),
+                                    _ -> fn_n
+                                };
+                                let tp: TriProj = TriProj {
+                                    s0: s0,
+                                    s1: s1,
+                                    s2: s2,
+                                    w0: w0,
+                                    w1: w1,
+                                    w2: w2,
+                                    n0: n0,
+                                    n1: n1,
+                                    n2: n2,
+                                    backface: |dc|::v3_dot(fn_n, cam.view) < 0.0
+                                };
+                                raster_tri(rgba, zbuf, c, cam, @tp, sc, out_bf, out_px);
+                            }
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition t == tn {
+            true -> {},
+            false -> loop_t(vx, vy, vz, ti0, ti1, ti2, vnx, vny, vnz, vc, tn, has_vn, cam, c, sc, rgba, zbuf, out_bf, out_px, t + 1u64)
+        }
+    }
+}
+
+public machine render_shaded_ortho(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u64,
+    tc: u64,
+    cam: @|dc|::OrthoCam,
+    c: @|dc|::Canvas,
+    base_rgb: [f64; 3],
+    rgba: @mutable [u8],
+    zbuf: @mutable [f32]
+) -> u32
+    reaches none
+{
+    let empty_n: [f32; 1] = [|dc|::f32_of(0.0)];
+    let sc: ShadeCfg = ShadeCfg {
+        mode: MODE_STUDIO,
+        base_r: base_rgb[0],
+        base_g: base_rgb[1],
+        base_b: base_rgb[2],
+        sec_y: 0.0,
+        sec_band: 0.0
+    };
+    mutable bf: u32 = 0u32;
+    render_mesh_pass(vx, vy, vz, ti0, ti1, ti2, @empty_n[..0u64], @empty_n[..0u64], @empty_n[..0u64], vc, tc, cam, c, @sc, rgba, zbuf, @mutable bf)
+}
+
+public machine classify_and_draw_edges(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u64,
+    tc: u64,
+    cam: @|dc|::OrthoCam,
+    c: @|dc|::Canvas,
+    zbuf: @[f32],
+    c_crease: |dc|::Rgb,
+    c_naked: |dc|::Rgb,
+    depth_test_crease: bool8,
+    cull_to_vp: bool8,
+    rgba: @mutable [u8],
+    out_naked: @mutable u32,
+    out_crease: @mutable u32
+)
+    reaches none
+{
+    let tn: u64 = |math|::min_u64(tc, |math|::min_u64(ti0.length, |math|::min_u64(ti1.length, ti2.length)));
+    let st: EdgeStyle = EdgeStyle {
+        crease_cos: COS_30,
+        depth_test_crease: depth_test_crease,
+        c_crease: c_crease,
+        c_naked: c_naked
+    };
+    match tn <= 2048u64 {
+        true -> loop_tri(vx, vy, vz, ti0, ti1, ti2, vc, tn, cam, c, zbuf, @st, cull_to_vp, rgba, out_naked, out_crease, 0u64),
+        false -> {}
+    };
+
+    machine check_edge(
+        vx: @[f32],
+        vy: @[f32],
+        vz: @[f32],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vc: u64,
+        tn: u64,
+        t: u64,
+        ea: u64,
+        eb: u64,
+        fn_t: |dc|::Vec3,
+        cam: @|dc|::OrthoCam,
+        c: @|dc|::Canvas,
+        zbuf: @[f32],
+        st: @EdgeStyle,
+        cull_to_vp: bool8,
+        rgba: @mutable [u8],
+        out_naked: @mutable u32,
+        out_crease: @mutable u32
+    )
+        requires tn <= ti0.length && tn <= ti1.length && tn <= ti2.length
+        reaches none
+    {
+        let p0: |dc|::Vec3 = |dc|::project_pt(cam, |dc|::vert_pt(vx, vy, vz, ea));
+        let p1: |dc|::Vec3 = |dc|::project_pt(cam, |dc|::vert_pt(vx, vy, vz, eb));
+        let in_vp: bool8 = !cull_to_vp || (|dc|::max_f64(p0.x, p1.x) >= |floats|::F64::from_i32(c.x0) - 4.0 && |dc|::min_f64(p0.x, p1.x) <= |floats|::F64::from_i32(c.x1) + 4.0
+            && |dc|::max_f64(p0.y, p1.y) >= |floats|::F64::from_i32(c.y0) - 4.0 && |dc|::min_f64(p0.y, p1.y) <= |floats|::F64::from_i32(c.y1) + 4.0);
+        match in_vp {
+            false -> {},
+            true -> {
+                mutable shared: u32 = 0u32;
+                mutable min_other: u64 = tn;
+                mutable min_dot: f64 = 1.0;
+                scan_nbr(vx, vy, vz, ti0, ti1, ti2, vc, tn, t, ea, eb, fn_t, 0u64, @mutable shared, @mutable min_other, @mutable min_dot);
+                match {
+                    shared == 0u32 -> {
+                        $out_naked = $out_naked +| 1u32;
+                        |dc|::draw_line_z(rgba, c, zbuf, p0, p1, st.c_naked, 2, false, 0.01);
+                    },
+                    t < min_other && min_dot < st.crease_cos -> {
+                        $out_crease = $out_crease +| 1u32;
+                        |dc|::draw_line_z(rgba, c, zbuf, p0, p1, st.c_crease, 1, st.depth_test_crease, 0.008);
+                    },
+                    _ -> {}
+                };
+            }
+        };
+    }
+
+    machine scan_nbr(
+        vx: @[f32],
+        vy: @[f32],
+        vz: @[f32],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vc: u64,
+        tn: u64,
+        t: u64,
+        ea: u64,
+        eb: u64,
+        fn_t: |dc|::Vec3,
+        j: u64,
+        shared: @mutable u32,
+        min_other: @mutable u64,
+        min_dot: @mutable f64
+    )
+        requires j <= tn && tn <= ti0.length && tn <= ti1.length && tn <= ti2.length
+        terminates by tn - j
+        reaches none
+    {
+        match j < tn && j != t && ti0[j] != |dc|::DEAD_TRI {
+            true -> {
+                let j0: u64 = ti0[j] as u64;
+                let j1: u64 = ti1[j] as u64;
+                let j2: u64 = ti2[j] as u64;
+                match j0 < vc && j1 < vc && j2 < vc && tri_has_edge(vx, vy, vz, ea, eb, j0, j1, j2) {
+                    true -> {
+                        $shared = $shared +| 1u32;
+                        match j < $min_other {
+                            true -> {
+                                $min_other = j;
+                            },
+                            false -> {}
+                        };
+                        let d: f64 = |dc|::v3_dot(fn_t, tri_face_normal(vx, vy, vz, j0, j1, j2));
+                        match d < $min_dot {
+                            true -> {
+                                $min_dot = d;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition j == tn {
+            true -> {},
+            false -> scan_nbr(vx, vy, vz, ti0, ti1, ti2, vc, tn, t, ea, eb, fn_t, j + 1u64, shared, min_other, min_dot)
+        }
+    }
+
+    machine loop_tri(
+        vx: @[f32],
+        vy: @[f32],
+        vz: @[f32],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vc: u64,
+        tn: u64,
+        cam: @|dc|::OrthoCam,
+        c: @|dc|::Canvas,
+        zbuf: @[f32],
+        st: @EdgeStyle,
+        cull_to_vp: bool8,
+        rgba: @mutable [u8],
+        out_naked: @mutable u32,
+        out_crease: @mutable u32,
+        t: u64
+    )
+        requires t <= tn && tn <= ti0.length && tn <= ti1.length && tn <= ti2.length
+        terminates by tn - t
+        reaches none
+    {
+        match t < tn && ti0[t] != |dc|::DEAD_TRI {
+            true -> {
+                let a: u64 = ti0[t] as u64;
+                let b: u64 = ti1[t] as u64;
+                let d: u64 = ti2[t] as u64;
+                match a < vc && b < vc && d < vc {
+                    true -> {
+                        let fn_t: |dc|::Vec3 = tri_face_normal(vx, vy, vz, a, b, d);
+                        check_edge(vx, vy, vz, ti0, ti1, ti2, vc, tn, t, a, b, fn_t, cam, c, zbuf, st, cull_to_vp, rgba, out_naked, out_crease);
+                        check_edge(vx, vy, vz, ti0, ti1, ti2, vc, tn, t, b, d, fn_t, cam, c, zbuf, st, cull_to_vp, rgba, out_naked, out_crease);
+                        check_edge(vx, vy, vz, ti0, ti1, ti2, vc, tn, t, d, a, fn_t, cam, c, zbuf, st, cull_to_vp, rgba, out_naked, out_crease);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition t == tn {
+            true -> {},
+            false -> loop_tri(vx, vy, vz, ti0, ti1, ti2, vc, tn, cam, c, zbuf, st, cull_to_vp, rgba, out_naked, out_crease, t + 1u64)
+        }
+    }
+}
+
+public machine draw_section_contour(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u64,
+    tc: u64,
+    sec_y: f64,
+    cam: @|dc|::OrthoCam,
+    c: @|dc|::Canvas,
+    zbuf: @[f32],
+    rgba: @mutable [u8]
+)
+    reaches none
+{
+    let tn: u64 = |math|::min_u64(tc, |math|::min_u64(ti0.length, |math|::min_u64(ti1.length, ti2.length)));
+    loop_t(vx, vy, vz, ti0, ti1, ti2, vc, tn, sec_y, cam, c, zbuf, rgba, 0u64);
+
+    machine cut_edge(
+        p0: |dc|::Vec3,
+        p1: |dc|::Vec3,
+        sy: f64,
+        out_p: @mutable |dc|::Vec3
+    ) -> bool8
+        reaches none
+    {
+        let d0: f64 = p0.y - sy;
+        let d1: f64 = p1.y - sy;
+        let cross: bool8 = (d0 <= 0.0 && d1 > 0.0) || (d1 <= 0.0 && d0 > 0.0);
+        match cross {
+            true -> {
+                let denom: f64 = p1.y - p0.y;
+                let t: f64 = match |dc|::abs_f64(denom) > 1.0e-12 {
+                    true -> (sy - p0.y) / denom,
+                    false -> 0.5
+                };
+                $out_p = |dc|::v3_add(p0, |dc|::v3_scale(|dc|::v3_sub(p1, p0), t));
+            },
+            false -> {}
+        };
+        cross
+    }
+
+    machine loop_t(
+        vx: @[f32],
+        vy: @[f32],
+        vz: @[f32],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vc: u64,
+        tn: u64,
+        sy: f64,
+        cam: @|dc|::OrthoCam,
+        c: @|dc|::Canvas,
+        zbuf: @[f32],
+        rgba: @mutable [u8],
+        t: u64
+    )
+        requires t <= tn && tn <= ti0.length && tn <= ti1.length && tn <= ti2.length
+        terminates by tn - t
+        reaches none
+    {
+        match t < tn && ti0[t] != |dc|::DEAD_TRI {
+            true -> {
+                let a: u64 = ti0[t] as u64;
+                let b: u64 = ti1[t] as u64;
+                let d: u64 = ti2[t] as u64;
+                match a < vc && b < vc && d < vc {
+                    true -> {
+                        let w0: |dc|::Vec3 = |dc|::vert_pt(vx, vy, vz, a);
+                        let w1: |dc|::Vec3 = |dc|::vert_pt(vx, vy, vz, b);
+                        let w2: |dc|::Vec3 = |dc|::vert_pt(vx, vy, vz, d);
+                        mutable q0: |dc|::Vec3 = |dc|::v3(0.0, 0.0, 0.0);
+                        mutable q1: |dc|::Vec3 = |dc|::v3(0.0, 0.0, 0.0);
+                        mutable q2: |dc|::Vec3 = |dc|::v3(0.0, 0.0, 0.0);
+                        let c0: bool8 = cut_edge(w0, w1, sy, @mutable q0);
+                        let c1: bool8 = cut_edge(w1, w2, sy, @mutable q1);
+                        let c2: bool8 = cut_edge(w2, w0, sy, @mutable q2);
+                        let pa: |dc|::Vec3 = match c0 {
+                            true -> q0,
+                            false -> q1
+                        };
+                        let pb: |dc|::Vec3 = match c2 {
+                            true -> q2,
+                            false -> q1
+                        };
+                        let cnt: u32 = (
+                            match c0 {
+                                true -> 1u32,
+                                false -> 0u32
+                            }
+                        ) +| (
+                            match c1 {
+                                true -> 1u32,
+                                false -> 0u32
+                            }
+                        ) +| (
+                            match c2 {
+                                true -> 1u32,
+                                false -> 0u32
+                            }
+                        );
+                        match cnt >= 2u32 {
+                            true -> {
+                                let sa: |dc|::Vec3 = |dc|::project_pt(cam, pa);
+                                let sb: |dc|::Vec3 = |dc|::project_pt(cam, pb);
+                                |dc|::draw_line_z(rgba, c, zbuf, sa, sb, |dc|::rgb(255u8, 148u8, 18u8), 3, false, 0.0);
+                                |dc|::draw_line_z(rgba, c, zbuf, sa, sb, |dc|::rgb(255u8, 224u8, 96u8), 1, false, 0.0);
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition t == tn {
+            true -> {},
+            false -> loop_t(vx, vy, vz, ti0, ti1, ti2, vc, tn, sy, cam, c, zbuf, rgba, t + 1u64)
+        }
+    }
+}
+
+public machine edge_hash_cap_for_tris(
+    tc: u64
+) -> u64
+    reaches none
+{
+    |da|::edge_hash_cap_for_tris(tc)
+}
+
+public machine compute_vertex_normals_ot(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u64,
+    tc: u64,
+    vnx: @mutable [f32],
+    vny: @mutable [f32],
+    vnz: @mutable [f32]
+)
+    reaches none
+{
+    |da|::compute_vertex_normals_ot(vx, vy, vz, ti0, ti1, ti2, vc, tc, vnx, vny, vnz);
+}
+
+public machine build_edge_hash_table(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u64,
+    tc: u64,
+    ht_keys: @mutable [u64],
+    ht_t0: @mutable [u32],
+    ht_t1: @mutable [u32],
+    ht_cnt: @mutable [u16]
+) -> u64
+    reaches none
+{
+    |da|::build_edge_hash_table(vx, vy, vz, ti0, ti1, ti2, vc, tc, COS_30, ht_keys, ht_t0, ht_t1, ht_cnt)
+}
+
+public machine draw_edges_from_hash_table(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    vc: u64,
+    ht_keys: @[u64],
+    ht_cnt: @[u16],
+    cap: u64,
+    cam: @|dc|::OrthoCam,
+    c: @|dc|::Canvas,
+    zbuf: @[f32],
+    c_crease: |dc|::Rgb,
+    c_naked: |dc|::Rgb,
+    depth_test_crease: bool8,
+    cull_to_vp: bool8,
+    rgba: @mutable [u8],
+    out_naked: @mutable u32,
+    out_crease: @mutable u32
+)
+    reaches none
+{
+    |da|::draw_edges_from_hash_table(
+        vx,
+        vy,
+        vz,
+        vc,
+        ht_keys,
+        ht_cnt,
+        cap,
+        cam,
+        c,
+        zbuf,
+        c_crease,
+        c_naked,
+        depth_test_crease,
+        cull_to_vp,
+        rgba,
+        out_naked,
+        out_crease
+    );
+}
+
+public machine classify_and_draw_edges_hashed(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u64,
+    tc: u64,
+    cam: @|dc|::OrthoCam,
+    c: @|dc|::Canvas,
+    zbuf: @[f32],
+    c_crease: |dc|::Rgb,
+    c_naked: |dc|::Rgb,
+    depth_test_crease: bool8,
+    cull_to_vp: bool8,
+    ht_keys: @mutable [u64],
+    ht_t0: @mutable [u32],
+    ht_t1: @mutable [u32],
+    ht_cnt: @mutable [u16],
+    rgba: @mutable [u8],
+    out_naked: @mutable u32,
+    out_crease: @mutable u32
+)
+    reaches none
+{
+    |da|::classify_and_draw_edges_hashed(
+        vx,
+        vy,
+        vz,
+        ti0,
+        ti1,
+        ti2,
+        vc,
+        tc,
+        cam,
+        c,
+        zbuf,
+        c_crease,
+        c_naked,
+        depth_test_crease,
+        cull_to_vp,
+        ht_keys,
+        ht_t0,
+        ht_t1,
+        ht_cnt,
+        rgba,
+        out_naked,
+        out_crease
+    );
+}

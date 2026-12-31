@@ -1,0 +1,1197 @@
+// Pipeline A: Guided Normal Filtering, Hole Detection & Vouching, and FA-QEM (`cad_ingest/fa_qem.omg`).
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use loft/loft_core.omg as core;
+use cad_ingest/scan_denoise.omg as sd;
+use cad_ingest/crease_emit.omg as ce;
+use cad_ingest/qem_simplify.omg as qem;
+
+public const MAX_VOUCHED_HOLES: u64 = 32u64;
+public const PRIOR_RANGE: f64 = 0.05;
+const DEG_TO_RAD: f64 = 0.017453292519943295;
+public data VouchedHole [copy] {
+    cx: f64;
+    cy: f64;
+    cz: f64;
+    nx: f64;
+    ny: f64;
+    nz: f64;
+    radius_mm: f64;
+    vouched_radius_mm: f64;
+    cohort_count: u32;
+    rim_count: u32;
+    residual_mm: f64;
+    aspect: f64;
+}
+public data VouchedHoleList [copy] {
+    count: u32;
+    holes: [VouchedHole; 32];
+}
+public data FaQemConfig [copy] {
+    w_border: f64;
+    w_crease: f64;
+    groove_deg: f64;
+    w_norm: f64;
+    w_area: f64;
+    max_normal_turn_deg: f64;
+    hole_lock_tol_mm: f64;
+}
+public data FaQemReport [copy] {
+    final_tris: u32;
+    collapses: u32;
+    creases_locked: u32;
+    boundaries_locked: u32;
+    hole_verts_locked: u32;
+}
+data Span [copy] {
+    a: u64;
+    b: u64;
+}
+data FitCtx [copy] {
+    len: u64;
+    cx: f64;
+    cy: f64;
+    rm: f64;
+    c: |core|::Vec3F;
+    u: |core|::Vec3F;
+    v: |core|::Vec3F;
+    n: |core|::Vec3F;
+}
+data GCtx [copy] {
+    vn: u64;
+    tn: u64;
+    ccr: f64;
+    inv2: f64;
+    max_it: u32;
+    st: u32;
+    it: u32;
+    i: u64;
+    cnt: u32;
+}
+data HSt [copy] {
+    st: u32;
+    i: u64;
+    j: u64;
+    s0: u32;
+    cur: u32;
+    len: u64;
+    cnt: u64;
+    ac: u32;
+}
+data FaCtx [copy] {
+    vn: u64;
+    tn: u64;
+    tgt: u32;
+    mxp: u64;
+    cgr: f64;
+    ctn: f64;
+    cfg: FaQemConfig;
+    st: u32;
+    rnd: u32;
+    i: u64;
+    hsz: u64;
+    did: bool8;
+}
+
+public machine default_fa_qem_config(
+) -> FaQemConfig
+    reaches none
+{
+    FaQemConfig {
+        w_border: 500.0,
+        w_crease: 120.0,
+        groove_deg: 18.0,
+        w_norm: 10.0,
+        w_area: 1.0,
+        max_normal_turn_deg: 45.0,
+        hole_lock_tol_mm: 0.75
+    }
+}
+
+public machine empty_vouched_holes(
+) -> VouchedHoleList
+    reaches none
+{
+    VouchedHoleList { .. }
+}
+
+machine su32(
+    c: bool8,
+    a: u32,
+    b: u32
+) -> u32
+    reaches none
+{
+    transition c {
+        true -> a,
+        false -> b
+    }
+}
+
+machine su64(
+    c: bool8,
+    a: u64,
+    b: u64
+) -> u64
+    reaches none
+{
+    transition c {
+        true -> a,
+        false -> b
+    }
+}
+
+machine sf64(
+    c: bool8,
+    a: f64,
+    b: f64
+) -> f64
+    reaches none
+{
+    transition c {
+        true -> a,
+        false -> b
+    }
+}
+
+machine sv3(
+    c: bool8,
+    a: |core|::Vec3F,
+    b: |core|::Vec3F
+) -> |core|::Vec3F
+    reaches none
+{
+    transition c {
+        true -> a,
+        false -> b
+    }
+}
+
+public machine edge_key(
+    u: u32,
+    v: u32
+) -> u64
+    reaches none
+{
+    (|math|::min_u64(u as u64, v as u64) << 32u64) | ((|math|::max_u64(u as u64, v as u64) & 0x7fffffffu64) << 1u64) | 1u64
+}
+
+public machine v_pt(
+    x: @[f32],
+    y: @[f32],
+    z: @[f32],
+    i: u64
+) -> |core|::Vec3F
+    reaches none
+{
+    let o: |core|::Vec3F = match i < x.length && i < y.length && i < z.length {
+        true -> |core|::v3(|core|::f64_of(x[i]), |core|::f64_of(y[i]), |core|::f64_of(z[i])),
+        false -> |core|::v3(0.0, 0.0, 0.0)
+    };
+    o
+}
+
+machine v_span(
+    vfo: @[u32],
+    v: u64,
+    vn: u64,
+    lim: u64
+) -> Span
+    reaches none
+{
+    let o: Span = match v < vn && v < vfo.length && v + 1u64 < vfo.length {
+        true -> {
+            let b: u64 = |math|::min_u64(vfo[v + 1u64] as u64, lim);
+            Span { a: |math|::min_u64(vfo[v] as u64, b), b: b }
+        },
+        false -> Span { a: 0u64, b: 0u64 }
+    };
+    o
+}
+
+// Clears edge hash table and indexes all live mesh edges, counting non-manifold edges (>2 faces).
+public machine build_edge_table(
+    tn: u64,
+    t0: @[u32],
+    t1: @[u32],
+    t2: @[u32],
+    ek: @mutable [u64],
+    f0: @mutable [u32],
+    f1: @mutable [u32],
+    nm: @mutable u32
+)
+    reaches none
+{
+    let n: u64 = |math|::min_u64(ek.length, |math|::min_u64(f0.length, f1.length));
+    let tl: u64 = |math|::min_u64(tn, |math|::min_u64(t0.length, |math|::min_u64(t1.length, t2.length)));
+    match n >= 64u64 {
+        true -> lp(0u32, tl, n, t0, t1, t2, ek, f0, f1, nm, 0u64, 0u32, 0u32, n +| tl *| 300u64 +| 8u64),
+        false -> {}
+    };
+
+    machine lp(
+        ph: u32,
+        tn: u64,
+        n: u64,
+        t0: @[u32],
+        t1: @[u32],
+        t2: @[u32],
+        ek: @mutable [u64],
+        f0: @mutable [u32],
+        f1: @mutable [u32],
+        nm: @mutable u32,
+        i: u64,
+        e: u32,
+        st: u32,
+        bud: u64
+    )
+        requires n <= ek.length && n <= f0.length && n <= f1.length && tn <= t0.length && tn <= t1.length && tn <= t2.length
+        terminates by bud
+        reaches none
+    {
+        let done: bool8 = bud == 0u64 || (ph == 1u32 && i >= tn);
+        let skip_t: bool8 = !done && ph == 1u32 && i < tn && t0[i] == |ce|::DEAD_TRI;
+        let adv_e: bool8 = match {
+            done || skip_t -> false,
+            ph == 0u32 && i < n -> {
+                ek[i] = 0u64;
+                f0[i] = |ce|::DEAD_TRI;
+                f1[i] = |ce|::DEAD_TRI;
+                false
+            },
+            ph == 1u32 && i < tn -> {
+                let k: u64 = edge_key(su32(e == 0u32, t0[i], su32(e == 1u32, t1[i], t2[i])), su32(e == 0u32, t1[i], su32(e == 1u32, t2[i], t0[i])));
+                let s: u64 = (((k ^ (k >> 33u64)) *% 0xff51afd7ed558ccdu64) +% (st as u64)) & (n -| 1u64);
+                let id: u32 = |cv|::narrow_u64_to_u32_saturating(i);
+                match {
+                    s >= n || st >= 96u32 -> true,
+                    ek[s] == 0u64 -> {
+                        ek[s] = k;
+                        f0[s] = id;
+                        f1[s] = |ce|::DEAD_TRI;
+                        true
+                    },
+                    ek[s] == k -> {
+                        let em: bool8 = f1[s] == |ce|::DEAD_TRI;
+                        f1[s] = su32(em, id, f1[s]);
+                        $nm = su32(em, $nm, ($nm) +| 1u32);
+                        true
+                    },
+                    _ -> false
+                }
+            },
+            _ -> false
+        };
+        let sw: bool8 = ph == 0u32 && i >= n;
+        let nt: bool8 = ph == 1u32 && (skip_t || (adv_e && e >= 2u32));
+        let nph: u32 = su32(sw, 1u32, ph);
+        let ni: u64 = su64(sw, 0u64, su64(ph == 0u32 || nt, i +| 1u64, i));
+        let ne: u32 = su32(ph == 0u32 || nt, 0u32, su32(adv_e, e +| 1u32, e));
+        let nst: u32 = su32(ph == 0u32 || nt || adv_e, 0u32, st +| 1u32);
+        transition bud == 0u64 || done {
+            true -> {},
+            false -> lp(nph, tn, n, t0, t1, t2, ek, f0, f1, nm, ni, ne, nst, bud - 1u64)
+        }
+    }
+}
+
+// 1. Guided Mesh Normal Filtering (`guided_normal_denoise`)
+public machine guided_normal_denoise(
+    vc: u32,
+    tc: u32,
+    vx: @mutable [f32],
+    vy: @mutable [f32],
+    vz: @mutable [f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vf_off: @mutable [u32],
+    vf_idx: @mutable [u32],
+    e_keys: @mutable [u64],
+    e_f0: @mutable [u32],
+    e_f1: @mutable [u32],
+    v_pin: @mutable [u8],
+    fn_buf: @mutable [|core|::Vec3F],
+    gn_buf: @mutable [|core|::Vec3F],
+    farea: @mutable [f32],
+    iters: u32,
+    crease_deg: f64,
+    sigma_r_deg: f64
+) -> u32
+    reaches none
+{
+    let vn: u64 = |math|::min_u64(vc as u64, |math|::min_u64(vx.length, |math|::min_u64(vy.length, |math|::min_u64(vz.length, v_pin.length))));
+    let tn: u64 = |math|::min_u64(tc as u64, |math|::min_u64(ti0.length, |math|::min_u64(ti1.length, ti2.length)));
+    mutable gc: GCtx = GCtx { .. };
+    match iters > 0u32 && vn > 0u64 && tn > 0u64 && vn < vf_off.length && tn *| 3u64 <= vf_idx.length && tn <= fn_buf.length && tn <= gn_buf.length
+            && tn <= farea.length && e_keys.length >= 64u64 && e_keys.length == e_f0.length && e_keys.length == e_f1.length {
+        true -> {
+            let sr: f64 = 2.0 * |math|::sin(|core|::clamp_range(sigma_r_deg, 1.0, 90.0) * 0.5 * DEG_TO_RAD);
+            gc.vn = vn;
+            gc.tn = tn;
+            gc.ccr = |math|::cos(|core|::clamp_range(crease_deg, 1.0, 175.0) * DEG_TO_RAD);
+            gc.inv2 = 0.5 / |math|::max_f64(sr * sr, 1.0e-5);
+            gc.max_it = iters;
+            |ce|::build_live_vf_csr(vn, tn, ti0, ti1, ti2, vf_off, vf_idx);
+            mutable nm: u32 = 0u32;
+            build_edge_table(tn, ti0, ti1, ti2, e_keys, e_f0, e_f1, @mutable nm);
+            let bud: u64 = tn +| vn *| 2u64 +| e_keys.length +| (iters as u64) *| (2u64 *| tn +| 4u64) +| 4u64 *| (vn +| 2u64) +| 32u64;
+            g_stage(@mutable gc, vx, vy, vz, ti0, ti1, ti2, vf_off, vf_idx, e_keys, e_f0, e_f1, v_pin, fn_buf, gn_buf, farea, bud);
+        },
+        false -> {}
+    };
+    gc.cnt
+
+    // Stages: 0=normals, 1=zero pins, 2=boundary/crease pins, 3=finalize pins, 4=guided filter, 5=copy gn->fn, 6=vertex update
+    machine g_stage(
+        gc: @mutable GCtx,
+        x: @mutable [f32],
+        y: @mutable [f32],
+        z: @mutable [f32],
+        t0: @[u32],
+        t1: @[u32],
+        t2: @[u32],
+        vfo: @[u32],
+        vfi: @[u32],
+        ek: @[u64],
+        f0: @[u32],
+        f1: @[u32],
+        vp: @mutable [u8],
+        fn_b: @mutable [|core|::Vec3F],
+        gn_b: @mutable [|core|::Vec3F],
+        fa: @mutable [f32],
+        bud: u64
+    )
+        requires gc.vn <= x.length && gc.vn <= y.length && gc.vn <= z.length && gc.vn <= vp.length
+        requires gc.tn <= t0.length && gc.tn <= t1.length && gc.tn <= t2.length && gc.tn <= fn_b.length
+        requires gc.tn <= gn_b.length && gc.tn <= fa.length && ek.length == f0.length && ek.length == f1.length
+        terminates by bud
+        reaches none
+    {
+        let st: u32 = gc.st;
+        let i: u64 = gc.i;
+        let lim: u64 = match st {
+            0u32 -> gc.tn,
+            2u32 -> ek.length,
+            4u32 -> gc.tn,
+            5u32 -> gc.tn,
+            _ -> gc.vn
+        };
+        let done: bool8 = bud == 0u64 || (st == 6u32 && gc.it >= 4u32);
+        match {
+            done || i >= lim -> {},
+            st == 0u32 -> {
+                mutable ar: f64 = 0.0;
+                fn_b[i] = |ce|::tri_normal_area(x, y, z, t0[i] as u64, t1[i] as u64, t2[i] as u64, @mutable ar);
+                gn_b[i] = fn_b[i];
+                fa[i] = |core|::f32_of(ar);
+            },
+            st == 1u32 -> {
+                vp[i] = 0u8;
+            },
+            st == 2u32 && ek[i] != 0u64 && (f0[i] as u64) < gc.tn && ((ek[i] >> 32u64) & 0x7fffffffu64) < gc.vn && ((ek[i] >> 1u64) & 0x7fffffffu64) < gc.vn -> {
+                let u: u64 = (ek[i] >> 32u64) & 0x7fffffffu64;
+                let v: u64 = (ek[i] >> 1u64) & 0x7fffffffu64;
+                let a: u64 = f0[i] as u64;
+                let b: u64 = f1[i] as u64;
+                let add: u8 = match b == (|ce|::DEAD_TRI as u64) || b >= gc.tn {
+                    true -> 255u8,
+                    false -> |cv|::narrow_u32_to_u8_saturating(su32(|core|::v3_dot(fn_b[a], fn_b[b]) < gc.ccr, 1u32, 0u32))
+                };
+                vp[u] = vp[u] +| add;
+                vp[v] = vp[v] +| add;
+            },
+            st == 3u32 -> {
+                gc.cnt = su32(vp[i] >= 3u8, gc.cnt +| 1u32, gc.cnt);
+                vp[i] = |cv|::narrow_u32_to_u8_saturating(su32(vp[i] >= 3u8, 1u32, 0u32));
+            },
+            st == 4u32 && t0[i] != |ce|::DEAD_TRI -> {
+                let rn: |core|::Vec3F = fn_b[i];
+                let gcv: GCtx = $gc;
+                let s0: Span = v_span(vfo, t0[i] as u64, gcv.vn, vfi.length);
+                let s1: Span = v_span(vfo, t1[i] as u64, gcv.vn, vfi.length);
+                let s2: Span = v_span(vfo, t2[i] as u64, gcv.vn, vfi.length);
+                mutable a0: |core|::Vec3F = |core|::v3(rn.x * 1.0e-5, rn.y * 1.0e-5, rn.z * 1.0e-5);
+                mutable a1: |core|::Vec3F = a0;
+                mutable a2: |core|::Vec3F = a0;
+                mutable d0: f64 = 0.0;
+                mutable d1: f64 = 0.0;
+                mutable d2: f64 = 0.0;
+                rlp(0u32, s0.a, s0.b, gcv, x, y, z, t0, t1, t2, vfi, fn_b, fa, rn, @mutable a0, @mutable d0);
+                rlp(0u32, s1.a, s1.b, gcv, x, y, z, t0, t1, t2, vfi, fn_b, fa, rn, @mutable a1, @mutable d1);
+                rlp(0u32, s2.a, s2.b, gcv, x, y, z, t0, t1, t2, vfi, fn_b, fa, rn, @mutable a2, @mutable d2);
+                let gb: |core|::Vec3F = |core|::v3_norm(sv3(d0 <= d1 && d0 <= d2, a0, sv3(d1 <= d2, a1, a2)));
+                let wa: f64 = |math|::max_f64(|core|::f64_of(fa[i]), 1.0e-5);
+                mutable acc: |core|::Vec3F = |core|::v3(rn.x * wa, rn.y * wa, rn.z * wa);
+                mutable dm: f64 = 0.0;
+                rlp(1u32, s0.a, s0.b, gcv, x, y, z, t0, t1, t2, vfi, fn_b, fa, gb, @mutable acc, @mutable dm);
+                rlp(1u32, s1.a, s1.b, gcv, x, y, z, t0, t1, t2, vfi, fn_b, fa, gb, @mutable acc, @mutable dm);
+                rlp(1u32, s2.a, s2.b, gcv, x, y, z, t0, t1, t2, vfi, fn_b, fa, gb, @mutable acc, @mutable dm);
+                gn_b[i] = |core|::v3_norm(acc);
+            },
+            st == 5u32 -> {
+                fn_b[i] = gn_b[i];
+            },
+            st == 6u32 && vp[i] == 0u8 -> {
+                let pv: |core|::Vec3F = v_pt(x, y, z, i);
+                let sp: Span = v_span(vfo, i, gc.vn, vfi.length);
+                mutable dp: |core|::Vec3F = |core|::v3(0.0, 0.0, 0.0);
+                mutable wa: f64 = 0.0;
+                rlp(2u32, sp.a, sp.b, $gc, x, y, z, t0, t1, t2, vfi, fn_b, fa, pv, @mutable dp, @mutable wa);
+                let inv: f64 = sf64(wa > 1.0e-10, 1.0 / |math|::max_f64(wa, 1.0e-12), 0.0);
+                x[i] = |core|::f32_of(pv.x + |core|::clamp_range(dp.x * inv, -0.25, 0.25));
+                y[i] = |core|::f32_of(pv.y + |core|::clamp_range(dp.y * inv, -0.25, 0.25));
+                z[i] = |core|::f32_of(pv.z + |core|::clamp_range(dp.z * inv, -0.25, 0.25));
+            },
+            _ -> {}
+        };
+        let ep: bool8 = i >= lim;
+        let lp5: bool8 = st == 5u32 && gc.it +| 1u32 < gc.max_it;
+        gc.st = su32(!ep, st, su32(lp5, 4u32, su32(st == 6u32, 6u32, st +| 1u32)));
+        gc.it = su32(!ep, gc.it, su32(lp5 || st == 6u32, gc.it +| 1u32, su32(st == 5u32, 0u32, gc.it)));
+        gc.i = su64(ep, 0u64, i +| 1u64);
+        transition bud == 0u64 || done {
+            true -> {},
+            false -> g_stage(gc, x, y, z, t0, t1, t2, vfo, vfi, ek, f0, f1, vp, fn_b, gn_b, fa, bud - 1u64)
+        }
+
+        machine rlp(
+            mode: u32,
+            k: u64,
+            s1: u64,
+            gc: GCtx,
+            x: @[f32],
+            y: @[f32],
+            z: @[f32],
+            t0: @[u32],
+            t1: @[u32],
+            t2: @[u32],
+            vfi: @[u32],
+            fn_b: @[|core|::Vec3F],
+            fa: @[f32],
+            rv: |core|::Vec3F,
+            acc: @mutable |core|::Vec3F,
+            aux: @mutable f64
+        )
+            requires gc.tn <= t0.length && gc.tn <= t1.length && gc.tn <= t2.length && gc.tn <= fn_b.length && gc.tn <= fa.length
+            terminates by s1 -| k
+            reaches none
+        {
+            match k < s1 && k < vfi.length && (vfi[k] as u64) < gc.tn {
+                true -> {
+                    let nb: u64 = vfi[k] as u64;
+                    let bn: |core|::Vec3F = fn_b[nb];
+                    let aw: f64 = |math|::max_f64(|core|::f64_of(fa[nb]), 1.0e-5);
+                    let sc: f64 = match {
+                        mode < 2u32 -> {
+                            let dp: f64 = |core|::v3_dot(bn, rv);
+                            let a: f64 = |math|::max_f64(0.0, 2.0 * (1.0 - dp)) * gc.inv2;
+                            $aux = sf64(dp >= gc.ccr, |math|::max_f64($aux, 1.0 - dp), $aux);
+                            sf64(dp < gc.ccr, 0.0, sf64(mode == 0u32, aw, sf64(a < 6.0, aw / (1.0 + a + 0.5 * a * a + 0.1667 * a * a * a), 0.0)))
+                        },
+                        t0[nb] != |ce|::DEAD_TRI -> {
+                            let pa: |core|::Vec3F = v_pt(x, y, z, t0[nb] as u64);
+                            let pb: |core|::Vec3F = v_pt(x, y, z, t1[nb] as u64);
+                            let pc: |core|::Vec3F = v_pt(x, y, z, t2[nb] as u64);
+                            $aux = ($aux) + aw;
+                            (bn.x * ((pa.x + pb.x + pc.x) / 3.0 - rv.x) + bn.y * ((pa.y + pb.y + pc.y) / 3.0 - rv.y) + bn.z * ((pa.z + pb.z + pc.z) / 3.0 - rv.z)) * aw
+                        },
+                        _ -> 0.0
+                    };
+                    acc.x = acc.x + bn.x * sc;
+                    acc.y = acc.y + bn.y * sc;
+                    acc.z = acc.z + bn.z * sc;
+                },
+                false -> {}
+            };
+            transition k >= s1 {
+                true -> {},
+                false -> rlp(mode, k + 1u64, s1, gc, x, y, z, t0, t1, t2, vfi, fn_b, fa, rv, acc, aux)
+            }
+        }
+    }
+}
+
+// 2. Multi-Tolerance Hole Loop Detector + Duvdivan Cross-Part Radius Vouching
+public machine detect_and_vouch_holes(
+    vc: u32,
+    tc: u32,
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    e_keys: @mutable [u64],
+    e_f0: @mutable [u32],
+    e_f1: @mutable [u32],
+    bd_next: @mutable [u32],
+    bd_vis: @mutable [u8],
+    loop_verts: @mutable [u32]
+) -> VouchedHoleList
+    reaches none
+{
+    let vn: u64 = |math|::min_u64(
+        vc as u64,
+        |math|::min_u64(vx.length, |math|::min_u64(vy.length, |math|::min_u64(vz.length, |math|::min_u64(bd_next.length, bd_vis.length))))
+    );
+    let tn: u64 = |math|::min_u64(tc as u64, |math|::min_u64(ti0.length, |math|::min_u64(ti1.length, ti2.length)));
+    mutable res: VouchedHoleList = empty_vouched_holes();
+    match vn >= 6u64 && tn > 0u64 && loop_verts.length >= 6u64 && e_keys.length >= 64u64 && e_keys.length == e_f0.length && e_keys.length == e_f1.length {
+        true -> {
+            mutable nm: u32 = 0u32;
+            build_edge_table(tn, ti0, ti1, ti2, e_keys, e_f0, e_f1, @mutable nm);
+            mutable vr: [f64; 32];
+            mutable hs: HSt = HSt { .. };
+            let bud: u64 = vn *| 4u64 +| e_keys.length +| 40000u64;
+            h_st(@mutable hs, vn, tn, vx, vy, vz, ti0, ti1, ti2, e_keys, e_f0, e_f1, bd_next, bd_vis, loop_verts, @mutable vr[..], @mutable res, bud);
+        },
+        false -> {}
+    };
+    res
+
+    // Stages: 0=init bd, 1=link bd, 2=scan loops, 4=walk+Kasa/Pratt fit, 3=vouch conf, 5=vouch all, 6=sort+median
+    machine h_st(
+        hs: @mutable HSt,
+        vn: u64,
+        tn: u64,
+        x: @[f32],
+        y: @[f32],
+        z: @[f32],
+        t0: @[u32],
+        t1: @[u32],
+        t2: @[u32],
+        ek: @[u64],
+        f0: @[u32],
+        f1: @[u32],
+        nxt: @mutable [u32],
+        vis: @mutable [u8],
+        lv: @mutable [u32],
+        vr: @mutable [f64],
+        res: @mutable VouchedHoleList,
+        bud: u64
+    )
+        requires vn > 0u64 && vn <= nxt.length && vn <= vis.length && tn <= t0.length && tn <= t1.length && tn <= t2.length
+        requires ek.length == f0.length && ek.length == f1.length && MAX_VOUCHED_HOLES <= vr.length
+        terminates by bud
+        reaches none
+    {
+        let st: u32 = hs.st;
+        let i: u64 = hs.i;
+        let j: u64 = hs.j;
+        let nh: u64 = |math|::min_u64(res.count as u64, MAX_VOUCHED_HOLES);
+        let done: bool8 = bud == 0u64 || (st == 3u32 && i >= nh);
+        match {
+            done -> {},
+            st == 0u32 && i < vn -> {
+                nxt[i] = |ce|::DEAD_TRI;
+                vis[i] = 0u8;
+                hs.i = i +| 1u64;
+            },
+            st == 1u32 && i < ek.length && ek[i] != 0u64 && f1[i] == |ce|::DEAD_TRI && (f0[i] as u64) < tn && t0[f0[i] as u64] != |ce|::DEAD_TRI -> {
+                let ti: u64 = f0[i] as u64;
+                let a: u32 = t0[ti];
+                let b: u32 = t1[ti];
+                let c: u32 = t2[ti];
+                let ab: bool8 = edge_key(a, b) == ek[i];
+                let bc: bool8 = edge_key(b, c) == ek[i];
+                let u: u64 = su32(ab, a, su32(bc, b, c)) as u64;
+                let v: u32 = su32(ab, b, su32(bc, c, a));
+                match u < vn && (v as u64) < vn && nxt[u] == |ce|::DEAD_TRI {
+                    true -> {
+                        nxt[u] = v;
+                    },
+                    false -> {}
+                };
+                hs.i = i +| 1u64;
+            },
+            (st == 1u32 && i < ek.length) || (st == 2u32 && i < vn && !(nxt[i] != |ce|::DEAD_TRI && vis[i] == 0u8 && (res.count as u64) < MAX_VOUCHED_HOLES)) -> {
+                hs.i = i +| 1u64;
+            },
+            st <= 1u32 -> {
+                hs.st = st +| 1u32;
+                hs.i = 0u64;
+            },
+            st == 2u32 && i < vn && nxt[i] != |ce|::DEAD_TRI && vis[i] == 0u8 && (res.count as u64) < MAX_VOUCHED_HOLES -> {
+                hs.s0 = |cv|::narrow_u64_to_u32_saturating(i);
+                hs.cur = hs.s0;
+                hs.len = 0u64;
+                hs.st = 4u32;
+            },
+            st == 2u32 -> {
+                hs.st = 3u32;
+                hs.i = 0u64;
+                hs.j = 0u64;
+                hs.cnt = 0u64;
+                hs.ac = 0u32;
+            },
+            st == 4u32 && !(hs.len > 0u64 && hs.cur == hs.s0) && hs.len < lv.length && hs.len < vn && (hs.cur as u64) < vn && vis[hs.cur as u64] == 0u8 && nxt[hs.cur as u64] != |ce|::DEAD_TRI -> {
+                let cu: u64 = hs.cur as u64;
+                lv[hs.len] = hs.cur;
+                vis[cu] = 1u8;
+                hs.len = hs.len +| 1u64;
+                hs.cur = nxt[cu];
+            },
+            st == 4u32 && hs.cur == hs.s0 && hs.len >= 6u64 && hs.len <= lv.length && (res.count as u64) < MAX_VOUCHED_HOLES -> {
+                mutable b: [f64; 16];
+                b[10u64] = 1.0e9;
+                let ln: u64 = hs.len;
+                let nf: f64 = |floats|::F64::from_u64(ln);
+                mutable fc: FitCtx = FitCtx { len: ln, c: v_pt(x, y, z, lv[0u64] as u64), .. };
+                l_op(0u32, fc, x, y, z, lv, @mutable b[..], 0u64);
+                fc.c = |core|::v3(b[11u64] / nf, b[12u64] / nf, b[13u64] / nf);
+                let nu: |core|::Vec3F = |core|::v3_norm(|core|::v3(b[14u64], b[15u64], b[6u64]));
+                let r1: |core|::Vec3F = sv3(|core|::abs_f64(nu.y) <= |core|::abs_f64(nu.z), |core|::v3(0.0, 1.0, 0.0), |core|::v3(0.0, 0.0, 1.0));
+                fc.n = nu;
+                fc.u = |core|::v3_norm(|core|::v3_cross(
+                    nu,
+                    sv3(|core|::abs_f64(nu.x) <= |core|::abs_f64(nu.y) && |core|::abs_f64(nu.x) <= |core|::abs_f64(nu.z), |core|::v3(1.0, 0.0, 0.0), r1)
+                ));
+                fc.v = |core|::v3_norm(|core|::v3_cross(nu, fc.u));
+                l_op(1u32, fc, x, y, z, lv, @mutable b[..], 0u64);
+                let det: f64 = b[0u64] * b[2u64] - b[1u64] * b[1u64];
+                let id: f64 = sf64(|core|::abs_f64(det) > 1.0e-12, 0.5 / sf64(|core|::abs_f64(det) > 1.0e-12, det, 1.0), 0.0);
+                fc.cx = (b[2u64] * b[3u64] - b[1u64] * b[4u64]) * id;
+                fc.cy = (b[0u64] * b[4u64] - b[1u64] * b[3u64]) * id;
+                fc.rm = |math|::sqrt_f64(|math|::max_f64(fc.cx * fc.cx + fc.cy * fc.cy + (b[0u64] + b[2u64]) / nf, 1.0e-12));
+                l_op(2u32, fc, x, y, z, lv, @mutable b[..], 0u64);
+                fc.cx = b[7u64] / nf;
+                fc.cy = b[8u64] / nf;
+                b[6u64] = 0.0;
+                b[8u64] = 0.0;
+                l_op(3u32, fc, x, y, z, lv, @mutable b[..], 0u64);
+                fc.rm = b[6u64] / nf;
+                let rms: f64 = |math|::sqrt_f64(|math|::max_f64(0.0, b[8u64] / nf - fc.rm * fc.rm));
+                let emx: f64 = |math|::max_f64(b[9u64] - fc.rm, fc.rm - b[10u64]);
+                let dc: f64 = |math|::sqrt_f64(|math|::max_f64(0.0, (b[0u64] - b[2u64]) * (b[0u64] - b[2u64]) + 4.0 * b[1u64] * b[1u64]));
+                let asp: f64 = |math|::sqrt_f64((0.5 * (b[0u64] + b[2u64] + dc)) / |math|::max_f64(0.5 * (b[0u64] + b[2u64] - dc), 1.0e-12));
+                let ok_c: bool8 = ((rms <= 0.15 && emx <= 0.30) || (rms <= 0.35 && emx <= 0.70) || (rms <= 0.70 && emx <= 1.25)) && fc.rm >= 0.5
+                    && asp <= 1.25 && |math|::sqrt_f64(b[5u64] / nf) <= 0.70 && rms <= fc.rm * 0.085;
+                res.holes[res.count as u64] = VouchedHole {
+                    cx: fc.c.x + fc.cx * fc.u.x + fc.cy * fc.v.x,
+                    cy: fc.c.y + fc.cx * fc.u.y + fc.cy * fc.v.y,
+                    cz: fc.c.z + fc.cx * fc.u.z + fc.cy * fc.v.z,
+                    nx: nu.x,
+                    ny: nu.y,
+                    nz: nu.z,
+                    radius_mm: fc.rm,
+                    vouched_radius_mm: fc.rm,
+                    cohort_count: 1u32,
+                    rim_count: |cv|::narrow_u64_to_u32_saturating(ln),
+                    residual_mm: rms,
+                    aspect: asp
+                };
+                res.count = su32(ok_c, res.count +| 1u32, res.count);
+                hs.st = 2u32;
+                hs.i = i +| 1u64;
+            },
+            st == 4u32 -> {
+                hs.st = 2u32;
+                hs.i = i +| 1u64;
+            },
+            (st == 3u32 || st == 5u32) && i < MAX_VOUCHED_HOLES && j < nh && j < MAX_VOUCHED_HOLES -> {
+                let ri: f64 = res.holes[i].radius_mm;
+                let rj: f64 = res.holes[j].radius_mm;
+                let inc: bool8 = |core|::abs_f64(rj - ri) <= |math|::max_f64(|math|::max_f64(ri, rj), 1.0e-6) * PRIOR_RANGE;
+                hs.ac = su32(st == 3u32 && inc, hs.ac +| 1u32, hs.ac);
+                let add: bool8 = inc && (st == 5u32 || res.holes[j].residual_mm <= 0.15) && hs.cnt < MAX_VOUCHED_HOLES;
+                let ci: u64 = |math|::min_u64(hs.cnt, MAX_VOUCHED_HOLES - 1u64);
+                vr[ci] = sf64(add, rj, vr[ci]);
+                hs.cnt = su64(add, hs.cnt +| 1u64, hs.cnt);
+                hs.j = j +| 1u64;
+            },
+            st == 3u32 && i < MAX_VOUCHED_HOLES -> {
+                res.holes[i].cohort_count = hs.ac;
+                let need5: bool8 = hs.cnt < 2u64 && hs.ac >= 2u32;
+                let go6: bool8 = !need5 && hs.cnt >= 2u64;
+                hs.cnt = su64(need5, 0u64, su64(go6, hs.cnt, 0u64));
+                hs.ac = su32(need5 || go6, hs.ac, 0u32);
+                hs.st = su32(need5, 5u32, su32(go6, 6u32, 3u32));
+                hs.i = su64(need5 || go6, i, i +| 1u64);
+                hs.j = 0u64;
+                hs.len = 1u64;
+            },
+            st == 5u32 -> {
+                hs.st = 6u32;
+                hs.j = 0u64;
+                hs.len = 1u64;
+            },
+            st == 6u32 && hs.cnt >= 2u64 && j < hs.cnt && j < MAX_VOUCHED_HOLES && hs.len < hs.cnt && hs.len < MAX_VOUCHED_HOLES -> {
+                let a0: f64 = vr[j];
+                let b0: f64 = vr[hs.len];
+                vr[j] = |math|::min_f64(a0, b0);
+                vr[hs.len] = |math|::max_f64(a0, b0);
+                hs.len = hs.len +| 1u64;
+            },
+            st == 6u32 && hs.cnt >= 2u64 && j < hs.cnt && j < MAX_VOUCHED_HOLES && hs.len <= hs.cnt -> {
+                hs.j = j +| 1u64;
+                hs.len = j +| 2u64;
+            },
+            st == 6u32 -> {
+                let ci: u64 = |math|::min_u64(i, MAX_VOUCHED_HOLES - 1u64);
+                let m: u64 = |math|::min_u64(hs.cnt / 2u64, MAX_VOUCHED_HOLES - 1u64);
+                let med: f64 = sf64((hs.cnt % 2u64) == 1u64, vr[m], 0.5 * (vr[m -| 1u64] + vr[m]));
+                let ok: bool8 = i < MAX_VOUCHED_HOLES && hs.cnt >= 2u64 && hs.cnt <= MAX_VOUCHED_HOLES;
+                res.holes[ci].vouched_radius_mm = sf64(ok, med, res.holes[ci].vouched_radius_mm);
+                hs.st = 3u32;
+                hs.i = i +| 1u64;
+                hs.j = 0u64;
+                hs.cnt = 0u64;
+                hs.ac = 0u32;
+            },
+            _ -> {}
+        };
+        transition bud == 0u64 || done {
+            true -> {},
+            false -> h_st(hs, vn, tn, x, y, z, t0, t1, t2, ek, f0, f1, nxt, vis, lv, vr, res, bud - 1u64)
+        }
+
+        // ph=0: centroid + Newell normal; 1: Kasa cov/rhs; 2: geom center step; 3: rm, rms, emx
+        machine l_op(
+            ph: u32,
+            fc: FitCtx,
+            x: @[f32],
+            y: @[f32],
+            z: @[f32],
+            lv: @[u32],
+            b: @mutable [f64],
+            i: u64
+        )
+            requires fc.len <= lv.length && fc.len > 0u64 && 16u64 <= b.length && i <= fc.len
+            terminates by fc.len - i
+            reaches none
+        {
+            match {
+                i >= fc.len -> {},
+                ph == 0u32 -> {
+                    let p: |core|::Vec3F = v_pt(x, y, z, lv[i] as u64);
+                    let cr: |core|::Vec3F = |core|::v3_cross(|core|::v3_sub(p, fc.c), |core|::v3_sub(v_pt(x, y, z, lv[(i +| 1u64) % fc.len] as u64), fc.c));
+                    b[11u64] = b[11u64] + p.x;
+                    b[12u64] = b[12u64] + p.y;
+                    b[13u64] = b[13u64] + p.z;
+                    b[14u64] = b[14u64] + cr.x;
+                    b[15u64] = b[15u64] + cr.y;
+                    b[6u64] = b[6u64] + cr.z;
+                },
+                _ -> {
+                    let d: |core|::Vec3F = |core|::v3_sub(v_pt(x, y, z, lv[i] as u64), fc.c);
+                    let u: f64 = |core|::v3_dot(d, fc.u);
+                    let v: f64 = |core|::v3_dot(d, fc.v);
+                    let dist: f64 = |math|::sqrt_f64((u - fc.cx) * (u - fc.cx) + (v - fc.cy) * (v - fc.cy));
+                    match ph {
+                        1u32 -> {
+                            let w: f64 = |core|::v3_dot(d, fc.n);
+                            let r2: f64 = u * u + v * v;
+                            b[0u64] = b[0u64] + u * u;
+                            b[1u64] = b[1u64] + u * v;
+                            b[2u64] = b[2u64] + v * v;
+                            b[3u64] = b[3u64] + u * r2;
+                            b[4u64] = b[4u64] + v * r2;
+                            b[5u64] = b[5u64] + w * w;
+                        },
+                        2u32 -> {
+                            let sc: f64 = sf64(dist > 1.0e-9, fc.rm / |math|::max_f64(dist, 1.0e-9), 1.0);
+                            b[7u64] = b[7u64] + u + (fc.cx - u) * sc;
+                            b[8u64] = b[8u64] + v + (fc.cy - v) * sc;
+                        },
+                        _ -> {
+                            b[6u64] = b[6u64] + dist;
+                            b[8u64] = b[8u64] + dist * dist;
+                            b[9u64] = |math|::max_f64(b[9u64], dist);
+                            b[10u64] = |math|::min_f64(b[10u64], dist);
+                        }
+                    };
+                }
+            };
+            transition i == fc.len {
+                true -> {},
+                false -> l_op(ph, fc, x, y, z, lv, b, i + 1u64)
+            }
+        }
+    }
+}
+
+// 3. FA-QEM Feature-Aware Composite Quadric Simplifier (`fa_qem_simplify`)
+public machine fa_qem_simplify(
+    vc: u32,
+    tc: u32,
+    tgt: u32,
+    cfg: FaQemConfig,
+    holes: @VouchedHoleList,
+    vx: @mutable [f32],
+    vy: @mutable [f32],
+    vz: @mutable [f32],
+    t0: @mutable [u32],
+    t1: @mutable [u32],
+    t2: @mutable [u32],
+    qs: @mutable [|sd|::Quadric],
+    ufp: @mutable [u32],
+    vl: @mutable [u8],
+    ek: @mutable [u64],
+    f0: @mutable [u32],
+    f1: @mutable [u32],
+    vfo: @mutable [u32],
+    vfi: @mutable [u32],
+    hp: @mutable [|qem|::EdgeItem]
+) -> FaQemReport
+    reaches none
+{
+    let vn: u64 = |math|::min_u64(
+        vc as u64,
+        |math|::min_u64(vx.length, |math|::min_u64(vy.length, |math|::min_u64(vz.length, |math|::min_u64(qs.length, |math|::min_u64(ufp.length, vl.length)))))
+    );
+    let tn: u64 = |math|::min_u64(tc as u64, |math|::min_u64(t0.length, |math|::min_u64(t1.length, t2.length)));
+    mutable rep: FaQemReport = FaQemReport { final_tris: |cv|::narrow_u64_to_u32_saturating(tn), .. };
+    match vn > 0u64 && vn < vfo.length && tn >(tgt as u64) && ek.length >= 64u64 && ek.length == f0.length && ek.length == f1.length {
+        true -> {
+            let mxp: u64 = |math|::max_u64((tn -| (tgt as u64)) *| 3u64, 512u64);
+            mutable ctx: FaCtx = FaCtx { .. };
+            ctx.vn = vn;
+            ctx.tn = tn;
+            ctx.tgt = tgt;
+            ctx.mxp = mxp;
+            ctx.cfg = cfg;
+            ctx.cgr = |math|::cos(|core|::clamp_range(cfg.groove_deg, 1.0, 175.0) * DEG_TO_RAD);
+            ctx.ctn = |math|::cos(|core|::clamp_range(cfg.max_normal_turn_deg, 1.0, 89.0) * DEG_TO_RAD);
+            mutable nm: u32 = 0u32;
+            build_edge_table(tn, t0, t1, t2, ek, f0, f1, @mutable nm);
+            let bud: u64 = (vn +| tn +| ek.length) *| 22u64 +| mxp *| 20u64 +| 256u64;
+            fa_run(@mutable ctx, holes, vx, vy, vz, t0, t1, t2, qs, ufp, vl, ek, f0, f1, vfo, vfi, hp, @mutable rep, bud);
+        },
+        false -> {}
+    };
+    rep
+
+    machine find_root(
+        ufp: @[u32],
+        v: u32,
+        d: u32
+    ) -> u32
+        requires d <= 64u32
+        terminates by 64u32 - d
+        reaches none
+    {
+        let p: u32 = match (v as u64) < ufp.length {
+            true -> ufp[v as u64],
+            false -> v
+        };
+        transition p == v || d == 64u32 {
+            true -> p,
+            false -> find_root(ufp, p, d + 1u32)
+        }
+    }
+
+    machine sift(
+        h: @mutable [|qem|::EdgeItem],
+        i: u64,
+        n: u64,
+        up: bool8,
+        bud: u64
+    )
+        requires n <= h.length
+        terminates by bud
+        reaches none
+    {
+        let p: u64 = su64(i > 0u64, (i -| 1u64) / 2u64, 0u64);
+        let l: u64 = i *| 2u64 +| 1u64;
+        let r: u64 = l +| 1u64;
+        let s1: u64 = su64(i < n && l > i && l < n && h[l].cost < h[i].cost, l, i);
+        let sm: u64 = su64(r > i && r < n && s1 < n && h[r].cost < h[s1].cost, r, s1);
+        let nxt: u64 = su64(up, p, sm);
+        let sw: bool8 = bud > 0u64 && i < n && nxt < n && ((up && i > 0u64 && p < i && h[i].cost < h[p].cost) || (!up && sm > i && sm < n));
+        match sw {
+            true -> {
+                let t: |qem|::EdgeItem = h[nxt];
+                h[nxt] = h[i];
+                h[i] = t;
+            },
+            false -> {}
+        };
+        transition bud == 0u64 || !sw {
+            true -> {},
+            false -> sift(h, nxt, n, up, bud - 1u64)
+        }
+    }
+
+    machine star_lp(
+        k: u64,
+        s1: u64,
+        vc_id: u32,
+        vo_id: u32,
+        p: |core|::Vec3F,
+        ctx: FaCtx,
+        x: @[f32],
+        y: @[f32],
+        z: @[f32],
+        t0: @[u32],
+        t1: @[u32],
+        t2: @[u32],
+        vfi: @[u32],
+        pen: @mutable f64
+    ) -> bool8
+        requires ctx.tn <= t0.length && ctx.tn <= t1.length && ctx.tn <= t2.length
+        terminates by s1 -| k
+        reaches none
+    {
+        let bad: bool8 = match k >= s1 || k >= vfi.length || (vfi[k] as u64) >= ctx.tn || t0[vfi[k] as u64] == |ce|::DEAD_TRI || t0[vfi[k] as u64] == vo_id
+                || t1[vfi[k] as u64] == vo_id || t2[vfi[k] as u64] == vo_id {
+            true -> false,
+            false -> {
+                let t: u64 = vfi[k] as u64;
+                let ia: u32 = t0[t];
+                let ib: u32 = t1[t];
+                let ic: u32 = t2[t];
+                mutable ao: f64 = 0.0;
+                let no: |core|::Vec3F = |ce|::tri_normal_area(x, y, z, ia as u64, ib as u64, ic as u64, @mutable ao);
+                let pa: |core|::Vec3F = sv3(ia == vc_id, p, v_pt(x, y, z, ia as u64));
+                let pb: |core|::Vec3F = sv3(ib == vc_id, p, v_pt(x, y, z, ib as u64));
+                let pc: |core|::Vec3F = sv3(ic == vc_id, p, v_pt(x, y, z, ic as u64));
+                let cr: |core|::Vec3F = |core|::v3_cross(|core|::v3_sub(pb, pa), |core|::v3_sub(pc, pa));
+                let nl: f64 = |math|::sqrt_f64(|core|::v3_dot(cr, cr));
+                let dp: f64 = sf64(nl > 1.0e-10, |core|::v3_dot(cr, no) / |math|::max_f64(nl, 1.0e-12), -1.0);
+                let fail: bool8 = ao > 1.0e-10 && (nl <= 1.0e-10 || dp < ctx.ctn);
+                $pen = sf64(
+                    ao > 1.0e-10 && !fail,
+                    ($pen) + ctx.cfg.w_norm * (1.0 - dp) * (1.0 - dp) + ctx.cfg.w_area * 0.01 * |core|::abs_f64(nl * 0.5 - ao) / (ao + 1.0e-4),
+                    $pen
+                );
+                fail
+            }
+        };
+        transition bad || k >= s1 {
+            true -> bad,
+            false -> star_lp(k + 1u64, s1, vc_id, vo_id, p, ctx, x, y, z, t0, t1, t2, vfi, pen)
+        }
+    }
+
+    // Unified FA-QEM machine: 0=init, 1=face Qs, 2=boundary/crease/hole locks, 3=round prep, 4=score edges, 5=collapse, 6=remap
+    machine fa_run(
+        ctx: @mutable FaCtx,
+        holes: @VouchedHoleList,
+        x: @mutable [f32],
+        y: @mutable [f32],
+        z: @mutable [f32],
+        t0: @mutable [u32],
+        t1: @mutable [u32],
+        t2: @mutable [u32],
+        qs: @mutable [|sd|::Quadric],
+        ufp: @mutable [u32],
+        vl: @mutable [u8],
+        ek: @mutable [u64],
+        f0: @mutable [u32],
+        f1: @mutable [u32],
+        vfo: @mutable [u32],
+        vfi: @mutable [u32],
+        hp: @mutable [|qem|::EdgeItem],
+        rep: @mutable FaQemReport,
+        bud: u64
+    )
+        requires ctx.vn <= x.length && ctx.vn <= y.length && ctx.vn <= z.length && ctx.vn <= qs.length
+        requires ctx.vn <= ufp.length && ctx.vn <= vl.length && ctx.vn < vfo.length && ek.length == f0.length
+        requires ctx.tn <= t0.length && ctx.tn <= t1.length && ctx.tn <= t2.length && ek.length == f1.length
+        terminates by bud
+        reaches none
+    {
+        let st: u32 = ctx.st;
+        let i: u64 = ctx.i;
+        let lim: u64 = match st {
+            0u32 -> ctx.vn,
+            2u32 -> ek.length,
+            3u32 -> ctx.vn,
+            4u32 -> ek.length,
+            5u32 -> ctx.mxp,
+            _ -> ctx.tn
+        };
+        let ep: bool8 = i >= lim || (st == 5u32 && (ctx.hsz == 0u64 || rep.final_tris <= ctx.tgt));
+        match {
+            bud == 0u64 -> {},
+            ep && st == 3u32 -> {
+                |ce|::build_live_vf_csr(ctx.vn, ctx.tn, t0, t1, t2, vfo, vfi);
+                mutable nm: u32 = 0u32;
+                build_edge_table(ctx.tn, t0, t1, t2, ek, f0, f1, @mutable nm);
+                ctx.hsz = 0u64;
+                ctx.did = false;
+            },
+            ep && st == 5u32 -> {
+                rep.final_tris = 0u32;
+            },
+            ep || i >= lim -> {},
+            st == 0u32 -> {
+                qs[i] = |sd|::zero_quadric();
+                ufp[i] = |cv|::narrow_u64_to_u32_saturating(i);
+                vl[i] = 0u8;
+            },
+            st == 1u32 && t0[i] != |ce|::DEAD_TRI && (t0[i] as u64) < ctx.vn && (t1[i] as u64) < ctx.vn && (t2[i] as u64) < ctx.vn -> {
+                let a: u64 = t0[i] as u64;
+                let b: u64 = t1[i] as u64;
+                let c: u64 = t2[i] as u64;
+                mutable ar: f64 = 0.0;
+                let n: |core|::Vec3F = |ce|::tri_normal_area(x, y, z, a, b, c, @mutable ar);
+                let w: f64 = sf64(ar > 1.0e-10, |math|::sqrt_f64(ar) + 0.05, 0.0);
+                let d: f64 = 0.0 - |core|::v3_dot(n, v_pt(x, y, z, a));
+                qs[a] = |sd|::add_plane_quadric(qs[a], n.x, n.y, n.z, d, w);
+                qs[b] = |sd|::add_plane_quadric(qs[b], n.x, n.y, n.z, d, w);
+                qs[c] = |sd|::add_plane_quadric(qs[c], n.x, n.y, n.z, d, w);
+            },
+            st == 2u32 && ek[i] != 0u64 && (f0[i] as u64) < ctx.tn && ((ek[i] >> 32u64) & 0x7fffffffu64) < ctx.vn && ((ek[i] >> 1u64) & 0x7fffffffu64) < ctx.vn -> {
+                let u: u64 = (ek[i] >> 32u64) & 0x7fffffffu64;
+                let v: u64 = (ek[i] >> 1u64) & 0x7fffffffu64;
+                let fa: u64 = f0[i] as u64;
+                let fb: u64 = f1[i] as u64;
+                mutable ar: f64 = 0.0;
+                let n0: |core|::Vec3F = |ce|::tri_normal_area(x, y, z, t0[fa] as u64, t1[fa] as u64, t2[fa] as u64, @mutable ar);
+                let pu: |core|::Vec3F = v_pt(x, y, z, u);
+                let pv: |core|::Vec3F = v_pt(x, y, z, v);
+                match fb == (|ce|::DEAD_TRI as u64) || fb >= ctx.tn {
+                    true -> {
+                        let pn: |core|::Vec3F = |core|::v3_norm(|core|::v3_cross(|core|::v3_sub(pv, pu), n0));
+                        let pd: f64 = 0.0 - |core|::v3_dot(pn, pu);
+                        qs[u] = |sd|::add_plane_quadric(qs[u], pn.x, pn.y, pn.z, pd, ctx.cfg.w_border);
+                        qs[v] = |sd|::add_plane_quadric(qs[v], pn.x, pn.y, pn.z, pd, ctx.cfg.w_border);
+                        rep.boundaries_locked = rep.boundaries_locked +| 1u32;
+                        let nh: u64 = |math|::min_u64(holes.count as u64, MAX_VOUCHED_HOLES);
+                        let lu: bool8 = (vl[u] & 2u8) == 0u8 && on_h(pu, holes, ctx.cfg.hole_lock_tol_mm, nh, 0u64);
+                        let lv: bool8 = (vl[v] & 2u8) == 0u8 && on_h(pv, holes, ctx.cfg.hole_lock_tol_mm, nh, 0u64);
+                        vl[u] = vl[u] | |cv|::narrow_u32_to_u8_saturating(su32(lu, 2u32, 0u32));
+                        vl[v] = vl[v] | |cv|::narrow_u32_to_u8_saturating(su32(lv, 2u32, 0u32));
+                        rep.hole_verts_locked = rep.hole_verts_locked +| su32(lu, 1u32, 0u32) +| su32(lv, 1u32, 0u32);
+                    },
+                    false -> {
+                        let n1: |core|::Vec3F = |ce|::tri_normal_area(x, y, z, t0[fb] as u64, t1[fb] as u64, t2[fb] as u64, @mutable ar);
+                        let cr: bool8 = |core|::v3_dot(n0, n1) < ctx.cgr;
+                        let wc: f64 = sf64(cr, ctx.cfg.w_crease, 0.0);
+                        let d0: f64 = 0.0 - |core|::v3_dot(n0, pu);
+                        let d1: f64 = 0.0 - |core|::v3_dot(n1, pu);
+                        qs[u] = |sd|::add_plane_quadric(|sd|::add_plane_quadric(qs[u], n0.x, n0.y, n0.z, d0, wc), n1.x, n1.y, n1.z, d1, wc);
+                        qs[v] = |sd|::add_plane_quadric(|sd|::add_plane_quadric(qs[v], n0.x, n0.y, n0.z, d0, wc), n1.x, n1.y, n1.z, d1, wc);
+                        rep.creases_locked = rep.creases_locked +| su32(cr, 1u32, 0u32);
+                        vl[u] = vl[u] | |cv|::narrow_u32_to_u8_saturating(su32(cr, 4u32, 0u32));
+                        vl[v] = vl[v] | |cv|::narrow_u32_to_u8_saturating(su32(cr, 4u32, 0u32));
+                    }
+                };
+            },
+            st == 3u32 -> {
+                vl[i] = vl[i] & 0xfeu8;
+            },
+            st == 4u32 && ek[i] != 0u64 && ((ek[i] >> 32u64) & 0x7fffffffu64) < ctx.vn && ((ek[i] >> 1u64) & 0x7fffffffu64) < ctx.vn && (vl[(ek[i] >> 32u64) & 0x7fffffffu64] & 2u8) == 0u8 && (vl[(ek[i] >> 1u64) & 0x7fffffffu64] & 2u8) == 0u8 -> {
+                let uu: u64 = (ek[i] >> 32u64) & 0x7fffffffu64;
+                let vu: u64 = (ek[i] >> 1u64) & 0x7fffffffu64;
+                let u: u32 = |cv|::narrow_u64_to_u32_saturating(uu);
+                let v: u32 = |cv|::narrow_u64_to_u32_saturating(vu);
+                let pu: |core|::Vec3F = v_pt(x, y, z, uu);
+                let pv: |core|::Vec3F = v_pt(x, y, z, vu);
+                let pm: |core|::Vec3F = |core|::v3(0.5 * (pu.x + pv.x), 0.5 * (pu.y + pv.y), 0.5 * (pu.z + pv.z));
+                let q: |sd|::Quadric = |sd|::sum_quadrics(qs[uu], qs[vu]);
+                let lo: |core|::Vec3F = |core|::v3(|math|::min_f64(pu.x, pv.x), |math|::min_f64(pu.y, pv.y), |math|::min_f64(pu.z, pv.z));
+                let hb: |core|::Vec3F = |core|::v3(|math|::max_f64(pu.x, pv.x), |math|::max_f64(pu.y, pv.y), |math|::max_f64(pu.z, pv.z));
+                let opt: |core|::Vec3F = |sd|::solve_quadric_clamped(q, pm.x, pm.y, pm.z, lo.x, lo.y, lo.z, hb.x, hb.y, hb.z, 1.0e-4);
+                let cu: f64 = |sd|::eval_quadric(q, pu.x, pu.y, pu.z);
+                let cvc: f64 = |sd|::eval_quadric(q, pv.x, pv.y, pv.z);
+                let cmc: f64 = |sd|::eval_quadric(q, pm.x, pm.y, pm.z);
+                let co: f64 = |sd|::eval_quadric(q, opt.x, opt.y, opt.z);
+                let bp: |core|::Vec3F = sv3(|math|::min_f64(cu, cvc) <= |math|::min_f64(cmc, co), sv3(cu <= cvc, pu, pv), sv3(cmc <= co, pm, opt));
+                mutable pen: f64 = 0.0;
+                let cv: FaCtx = $ctx;
+                let su: Span = v_span(vfo, uu, cv.vn, vfi.length);
+                let sv: Span = v_span(vfo, vu, cv.vn, vfi.length);
+                let hi: u64 = ctx.hsz;
+                let bu: bool8 = star_lp(su.a, su.b, u, v, bp, cv, x, y, z, t0, t1, t2, vfi, @mutable pen);
+                let bv: bool8 = star_lp(sv.a, sv.b, v, u, bp, cv, x, y, z, t0, t1, t2, vfi, @mutable pen);
+                match !bu && !bv && hi < hp.length {
+                    true -> {
+                        let ct: f32 = |core|::f32_of(|math|::min_f64(|math|::min_f64(cu, cvc), |math|::min_f64(cmc, co)) + pen);
+                        let px: f32 = |core|::f32_of(bp.x);
+                        let py: f32 = |core|::f32_of(bp.y);
+                        let pz: f32 = |core|::f32_of(bp.z);
+                        hp[hi] = |qem|::EdgeItem { u: u, v: v, cost: ct, px: px, py: py, pz: pz };
+                        ctx.hsz = hi + 1u64;
+                        sift(hp, hi, hi + 1u64, true, 64u64);
+                    },
+                    false -> {}
+                };
+            },
+            st == 5u32 && ctx.hsz > 0u64 && ctx.hsz <= hp.length -> {
+                let it: |qem|::EdgeItem = hp[0u64];
+                let last: u64 = ctx.hsz - 1u64;
+                ctx.hsz = last;
+                hp[0u64] = hp[last];
+                sift(hp, 0u64, last, false, 64u64);
+                let ru: u32 = find_root(ufp, it.u, 0u32);
+                let rv: u32 = find_root(ufp, it.v, 0u32);
+                let uu: u64 = ru as u64;
+                let vu: u64 = rv as u64;
+                let bp: |core|::Vec3F = |core|::v3(|core|::f64_of(it.px), |core|::f64_of(it.py), |core|::f64_of(it.pz));
+                mutable pen: f64 = 0.0;
+                let cv: FaCtx = $ctx;
+                let su: Span = v_span(vfo, uu, cv.vn, vfi.length);
+                let sv: Span = v_span(vfo, vu, cv.vn, vfi.length);
+                let bu: bool8 = star_lp(su.a, su.b, ru, rv, bp, cv, x, y, z, t0, t1, t2, vfi, @mutable pen);
+                let bv: bool8 = star_lp(sv.a, sv.b, rv, ru, bp, cv, x, y, z, t0, t1, t2, vfi, @mutable pen);
+                match ru != rv && uu < ctx.vn && vu < ctx.vn && (vl[uu] & 3u8) == 0u8 && (vl[vu] & 3u8) == 0u8 && !bu && !bv {
+                    true -> {
+                        ufp[vu] = ru;
+                        x[uu] = it.px;
+                        y[uu] = it.py;
+                        z[uu] = it.pz;
+                        qs[uu] = |sd|::sum_quadrics(qs[uu], qs[vu]);
+                        vl[uu] = vl[uu] | (vl[vu] & 6u8) | 1u8;
+                        vl[vu] = vl[vu] | 1u8;
+                        rep.collapses = rep.collapses +| 1u32;
+                        ctx.did = true;
+                        rep.final_tris = su32(rep.final_tris > 2u32, rep.final_tris -| 2u32, rep.final_tris);
+                    },
+                    false -> {}
+                };
+            },
+            st == 6u32 && t0[i] != |ce|::DEAD_TRI -> {
+                let a: u32 = find_root(ufp, t0[i], 0u32);
+                let b: u32 = find_root(ufp, t1[i], 0u32);
+                let c: u32 = find_root(ufp, t2[i], 0u32);
+                let dg: bool8 = a == b || b == c || c == a;
+                t0[i] = su32(dg, |ce|::DEAD_TRI, a);
+                t1[i] = su32(dg, |ce|::DEAD_TRI, b);
+                t2[i] = su32(dg, |ce|::DEAD_TRI, c);
+                rep.final_tris = su32(dg, rep.final_tris, rep.final_tris +| 1u32);
+            },
+            _ -> {}
+        };
+        let more: bool8 = ctx.did && ctx.rnd +| 1u32 < 20u32 && rep.final_tris > ctx.tgt;
+        let stop: bool8 = (ep && st == 6u32 && !more) || (ep && st == 2u32 && rep.final_tris <= ctx.tgt);
+        ctx.st = su32(!ep, st, su32(st == 6u32, 3u32, st +| 1u32));
+        ctx.rnd = su32(ep && st == 6u32, ctx.rnd +| 1u32, ctx.rnd);
+        ctx.i = su64(ep, 0u64, i +| 1u64);
+        transition bud == 0u64 || stop {
+            true -> {},
+            false -> fa_run(ctx, holes, x, y, z, t0, t1, t2, qs, ufp, vl, ek, f0, f1, vfo, vfi, hp, rep, bud - 1u64)
+        }
+
+        machine on_h(
+            p: |core|::Vec3F,
+            holes: @VouchedHoleList,
+            tol: f64,
+            n: u64,
+            i: u64
+        ) -> bool8
+            requires n <= MAX_VOUCHED_HOLES && i <= n
+            terminates by n - i
+            reaches none
+        {
+            let hit: bool8 = match i < n && i < MAX_VOUCHED_HOLES {
+                false -> false,
+                true -> {
+                    let h: VouchedHole = holes.holes[i];
+                    let d: |core|::Vec3F = |core|::v3(p.x - h.cx, p.y - h.cy, p.z - h.cz);
+                    let ax: f64 = d.x * h.nx + d.y * h.ny + d.z * h.nz;
+                    let r: f64 = |math|::sqrt_f64((d.x - ax * h.nx) * (d.x - ax * h.nx) + (d.y - ax * h.ny) * (d.y - ax * h.ny) + (d.z - ax * h.nz) * (d.z - ax * h.nz));
+                    let dr: f64 = |math|::min_f64(|core|::abs_f64(r - h.radius_mm), |core|::abs_f64(r - h.vouched_radius_mm));
+                    (dr <= tol && |core|::abs_f64(ax) <= tol * 2.0) || (dr <= 0.25 && ax >= -3.5 && ax <= 0.5)
+                }
+            };
+            transition hit || i == n {
+                true -> hit,
+                false -> on_h(p, holes, tol, n, i + 1u64)
+            }
+        }
+    }
+}

@@ -1,0 +1,583 @@
+// Scale-Free Per-Opening Slice Gate & Void-First Groove Tracker Entry Point
+// (`source/design/metrology/opening_gate.omg`).
+//
+// Pure Omega (`reaches none`), zero heap allocation, `wasm32_freestanding`-compatible.
+// Modeled on `nickpagz/stl2step` (`featurecheck` + `voids`) and `alphadl` (`bores`):
+//   1. `evaluate_opening_slice`:
+//      - Multi-slice plane-triangle intersection perpendicular to `(nx, ny, nz)`.
+//      - Local 2D segment chaining into closed opening boundary loops.
+//      - Conditioned Kasa + damped Gauss-Newton circle fit, deterministic 64x64
+//        2D polygon IoU, exact bidirectional boundary Hausdorff distance, and
+//        chord-limited polygonal pin clearance (`_pin_clearance`).
+//   2. `evaluate_groove_depth` (forwarded from `groove_gate.omg`):
+//      - Void-first stepped groove / cavity slice tracker (`envelope - material`).
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use metrology/verdict.omg as vd;
+use metrology/geom2d.omg as g2;
+use metrology/groove_gate.omg as gg;
+
+const MAX_LOOP_PTS: u64 = 256u64;
+
+public data GrooveTarget = |gg|::GrooveTarget;
+public data GrooveCheckResult = |gg|::GrooveCheckResult;
+
+public data OpeningTarget [copy] {
+    cx: f64;
+    cy: f64;
+    cz: f64;
+    nx: f64;
+    ny: f64;
+    nz: f64;
+    target_radius_mm: f64;
+    pin_diameter_mm: f64;
+    min_iou: f64;
+    max_hausdorff_mm: f64;
+    min_pin_clearance_mm: f64;
+    slice_offset_mm: f64;
+    scan_half_span_mm: f64;
+    scan_slices: u32;
+    is_slot: bool8;
+    slot_len_mm: f64;
+}
+
+public data OpeningCheckResult [copy] {
+    verdict: u8;
+    iou: f64;
+    hausdorff_mm: f64;
+    fit_radius_mm: f64;
+    fit_cx_mm: f64;
+    fit_cy_mm: f64;
+    center_err_mm: f64;
+    pin_clearance_mm: f64;
+    rim_edges: u32;
+    max_radial_res_mm: f64;
+    best_slice_offset_mm: f64;
+    loop_found: bool8;
+}
+
+data Seg2D [copy] {
+    u0: f64;
+    v0: f64;
+    u1: f64;
+    v1: f64;
+}
+
+public machine evaluate_groove_depth(
+    vx: @[f64],
+    vy: @[f64],
+    vz: @[f64],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u32,
+    tc: u32,
+    tgt: @GrooveTarget
+) -> GrooveCheckResult
+    reaches none
+{
+    |gg|::evaluate_groove_depth(vx, vy, vz, ti0, ti1, ti2, vc, tc, tgt)
+}
+
+machine slice_mesh_local(
+    vx: @[f64],
+    vy: @[f64],
+    vz: @[f64],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u32,
+    tc: u32,
+    tgt: @OpeningTarget,
+    fr: @|g2|::Frame2D,
+    offset_mm: f64,
+    search_r2: f64,
+    segs: @mutable [Seg2D]
+) -> u32
+    reaches none
+{
+    walk(vx, vy, vz, ti0, ti1, ti2, vc, tc, tgt, fr, offset_mm, search_r2, segs, 0u32, 0u32)
+
+    machine walk(
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vc: u32,
+        tc: u32,
+        tgt: @OpeningTarget,
+        fr: @|g2|::Frame2D,
+        offset_mm: f64,
+        search_r2: f64,
+        segs: @mutable [Seg2D],
+        t: u32,
+        cnt: u32
+    ) -> u32
+        terminates by tc -| t
+        reaches none
+    {
+        let act: bool8 = t < tc && (t as u64) < ti0.length && (t as u64) < ti1.length && (t as u64) < ti2.length && (cnt as u64) < segs.length;
+        let nc: u32 = match act {
+            true -> {
+                let i0: u64 = ti0[t as u64] as u64;
+                let i1: u64 = ti1[t as u64] as u64;
+                let i2: u64 = ti2[t as u64] as u64;
+                let vl: u64 = vc as u64;
+                let ok: bool8 = i0 < vl && i1 < vl && i2 < vl && i0 < vx.length && i1 < vx.length && i2 < vx.length && i0 < vy.length && i1 < vy.length
+                    && i2 < vy.length && i0 < vz.length && i1 < vz.length && i2 < vz.length;
+                match ok {
+                    true -> {
+                        let px: [f64; 3] = [vx[i0] - tgt.cx, vx[i1] - tgt.cx, vx[i2] - tgt.cx];
+                        let py: [f64; 3] = [vy[i0] - tgt.cy, vy[i1] - tgt.cy, vy[i2] - tgt.cy];
+                        let pz: [f64; 3] = [vz[i0] - tgt.cz, vz[i1] - tgt.cz, vz[i2] - tgt.cz];
+                        let d: [f64; 3] = [
+                            px[0] * fr.nx + py[0] * fr.ny + pz[0] * fr.nz - offset_mm,
+                            px[1] * fr.nx + py[1] * fr.ny + pz[1] * fr.nz - offset_mm,
+                            px[2] * fr.nx + py[2] * fr.ny + pz[2] * fr.nz - offset_mm
+                        ];
+                        let s0: bool8 = d[0] >= 0.0;
+                        let s1: bool8 = d[1] >= 0.0;
+                        let s2: bool8 = d[2] >= 0.0;
+                        match (s0 != s1) || (s1 != s2) || (s2 != s0) {
+                            true -> {
+                                let a: u64 = match {
+                                    s0 != s1 && s0 != s2 -> 0u64,
+                                    s1 != s0 && s1 != s2 -> 1u64,
+                                    _ -> 2u64
+                                };
+                                let b: u64 = (a + 1u64) % 3u64;
+                                let c: u64 = (a + 2u64) % 3u64;
+                                let den1: f64 = d[a] - d[b];
+                                let den2: f64 = d[a] - d[c];
+                                let t1: f64 = match |math|::abs_f64(den1) > 1.0e-15 {
+                                    true -> |g2|::clamp_f64(d[a] / den1, 0.0, 1.0),
+                                    false -> 0.5
+                                };
+                                let t2: f64 = match |math|::abs_f64(den2) > 1.0e-15 {
+                                    true -> |g2|::clamp_f64(d[a] / den2, 0.0, 1.0),
+                                    false -> 0.5
+                                };
+                                let q0x: f64 = px[a] + t1 * (px[b] - px[a]);
+                                let q0y: f64 = py[a] + t1 * (py[b] - py[a]);
+                                let q0z: f64 = pz[a] + t1 * (pz[b] - pz[a]);
+                                let q1x: f64 = px[a] + t2 * (px[c] - px[a]);
+                                let q1y: f64 = py[a] + t2 * (py[c] - py[a]);
+                                let q1z: f64 = pz[a] + t2 * (pz[c] - pz[a]);
+                                let u0: f64 = q0x * fr.ux + q0y * fr.uy + q0z * fr.uz;
+                                let v0: f64 = q0x * fr.vx + q0y * fr.vy + q0z * fr.vz;
+                                let u1: f64 = q1x * fr.ux + q1y * fr.uy + q1z * fr.uz;
+                                let v1: f64 = q1x * fr.vx + q1y * fr.vy + q1z * fr.vz;
+                                let sl2: f64 = (u1 - u0) * (u1 - u0) + (v1 - v0) * (v1 - v0);
+                                let d2o: f64 = |g2|::pt_seg_dist2(0.0, 0.0, u0, v0, u1, v1);
+                                match sl2 > 1.0e-12 && d2o <= search_r2 {
+                                    true -> {
+                                        segs[cnt as u64] = Seg2D { u0: u0, v0: v0, u1: u1, v1: v1 };
+                                        cnt +| 1u32
+                                    },
+                                    false -> cnt
+                                }
+                            },
+                            false -> cnt
+                        }
+                    },
+                    false -> cnt
+                }
+            },
+            false -> cnt
+        };
+        transition act {
+            true -> walk(vx, vy, vz, ti0, ti1, ti2, vc, tc, tgt, fr, offset_mm, search_r2, segs, t + 1u32, nc),
+            false -> cnt
+        }
+    }
+}
+
+machine evaluate_single_slice(
+    vx: @[f64],
+    vy: @[f64],
+    vz: @[f64],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u32,
+    tc: u32,
+    tgt: @OpeningTarget,
+    fr: @|g2|::Frame2D,
+    offset_mm: f64
+) -> OpeningCheckResult
+    reaches none
+{
+    let hl: f64 = match tgt.is_slot && tgt.slot_len_mm > 0.0 {
+        true -> 0.5 * tgt.slot_len_mm,
+        false -> 0.0
+    };
+    let search_r: f64 = 2.5 * tgt.target_radius_mm + hl;
+    let wt: f64 = |g2|::clamp_f64(0.02 * tgt.target_radius_mm, 0.01, 0.20);
+    mutable segs: [Seg2D; 512];
+    let seg_cnt: u32 = slice_mesh_local(vx, vy, vz, ti0, ti1, ti2, vc, tc, tgt, fr, offset_mm, search_r * search_r, @mutable segs[..]);
+    mutable used: [u8; 512];
+    mutable lu: [f64; 256];
+    mutable lv: [f64; 256];
+    mutable best: OpeningCheckResult = OpeningCheckResult {
+        verdict: |vd|::VERDICT_FAIL,
+        hausdorff_mm: |g2|::HUGE_F64,
+        center_err_mm: |g2|::HUGE_F64,
+        pin_clearance_mm: 0.0 - |g2|::HUGE_F64,
+        best_slice_offset_mm: offset_mm,
+        ..
+    };
+    find_loops(@segs[..], seg_cnt, wt * wt, tgt, offset_mm, @mutable used[..], @mutable lu[..], @mutable lv[..], @mutable best, 0u32);
+    best
+
+    machine find_nearest_unused(
+        segs: @[Seg2D],
+        seg_cnt: u32,
+        used: @[u8],
+        tu: f64,
+        tv: f64,
+        wt2: f64,
+        i: u32,
+        best_idx: u32,
+        best_end: u32,
+        best_d2: f64,
+        out_end: @mutable u32
+    ) -> u32
+        terminates by seg_cnt -| i
+        reaches none
+    {
+        let act: bool8 = i < seg_cnt && (i as u64) < segs.length && (i as u64) < used.length;
+        mutable ni: u32 = best_idx;
+        mutable ne: u32 = best_end;
+        mutable nd: f64 = best_d2;
+        match act && used[i as u64] == 0u8 {
+            true -> {
+                let s: Seg2D = segs[i as u64];
+                let d0: f64 = (s.u0 - tu) * (s.u0 - tu) + (s.v0 - tv) * (s.v0 - tv);
+                let d1: f64 = (s.u1 - tu) * (s.u1 - tu) + (s.v1 - tv) * (s.v1 - tv);
+                match d0 <= wt2 && d0 < nd {
+                    true -> {
+                        ni = i;
+                        ne = 0u32;
+                        nd = d0;
+                    },
+                    false -> {}
+                };
+                match d1 <= wt2 && d1 < nd {
+                    true -> {
+                        ni = i;
+                        ne = 1u32;
+                        nd = d1;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        match !act {
+            true -> {
+                $out_end = best_end;
+            },
+            false -> {}
+        };
+        transition act {
+            true -> find_nearest_unused(segs, seg_cnt, used, tu, tv, wt2, i + 1u32, ni, ne, nd, out_end),
+            false -> best_idx
+        }
+    }
+
+    machine chain_loop(
+        segs: @[Seg2D],
+        seg_cnt: u32,
+        used: @mutable [u8],
+        lu: @mutable [f64],
+        lv: @mutable [f64],
+        wt2: f64,
+        n_pts: u32,
+        closed_out: @mutable bool8,
+        budget: u32
+    ) -> u32
+        terminates by budget
+        reaches none
+    {
+        let act: bool8 = budget > 0u32 && n_pts >= 2u32 && (n_pts as u64) < lu.length && (n_pts as u64) < lv.length;
+        let ti: u64 = (n_pts -| 1u32) as u64;
+        let tu: f64 = match act && ti < lu.length {
+            true -> lu[ti],
+            false -> 0.0
+        };
+        let tv: f64 = match act && ti < lv.length {
+            true -> lv[ti],
+            false -> 0.0
+        };
+        mutable hit_end: u32 = 0u32;
+        let hit: u32 = match act {
+            true -> find_nearest_unused(segs, seg_cnt, @used[..], tu, tv, wt2, 0u32, seg_cnt, 0u32, |g2|::HUGE_F64, @mutable hit_end),
+            false -> seg_cnt
+        };
+        let found: bool8 = act && hit < seg_cnt && (hit as u64) < segs.length && (hit as u64) < used.length;
+        let nu: f64 = match found {
+            true ->
+                match hit_end == 0u32 {
+                    true -> segs[hit as u64].u1,
+                    false -> segs[hit as u64].u0
+                },
+            false -> 0.0
+        };
+        let nv: f64 = match found {
+            true ->
+                match hit_end == 0u32 {
+                    true -> segs[hit as u64].v1,
+                    false -> segs[hit as u64].v0
+                },
+            false -> 0.0
+        };
+        match found {
+            true -> {
+                used[hit as u64] = 1u8;
+            },
+            false -> {}
+        };
+        let cl_d2: f64 = match found && lu.length > 0u64 && lv.length > 0u64 {
+            true -> (nu - lu[0]) * (nu - lu[0]) + (nv - lv[0]) * (nv - lv[0]),
+            false -> |g2|::HUGE_F64
+        };
+        let closes_now: bool8 = found && n_pts >= 3u32 && cl_d2 <= wt2;
+        match found && !closes_now && (n_pts as u64) < lu.length && (n_pts as u64) < lv.length {
+            true -> {
+                lu[n_pts as u64] = nu;
+                lv[n_pts as u64] = nv;
+            },
+            false -> {}
+        };
+        let next_n: u32 = n_pts +| 1u32;
+        let next_b: u32 = budget -| 1u32;
+        let tail_cl: bool8 = !found && n_pts >= 4u32 && ti < lu.length && ti < lv.length && ((lu[ti] - lu[0]) * (lu[ti] - lu[0]) + (lv[ti] - lv[0]) * (lv[ti] - lv[0])) <= wt2;
+        match {
+            closes_now -> {
+                $closed_out = true;
+            },
+            !found -> {
+                $closed_out = tail_cl;
+            },
+            _ -> {}
+        };
+        let done_n: u32 = match tail_cl {
+            true -> n_pts -| 1u32,
+            false -> n_pts
+        };
+        transition {
+            closes_now -> n_pts,
+            found -> chain_loop(segs, seg_cnt, used, lu, lv, wt2, next_n, closed_out, next_b),
+            _ -> done_n
+        }
+    }
+
+    machine score_candidate(
+        lu: @[f64],
+        lv: @[f64],
+        n_pts: u32,
+        tgt: @OpeningTarget,
+        offset_mm: f64
+    ) -> OpeningCheckResult
+        reaches none
+    {
+        let cf: |g2|::CircleFit = |g2|::fit_circle_2d(lu, lv, n_pts);
+        let iou: f64 = |g2|::compute_loop_iou_64(lu, lv, n_pts, tgt.target_radius_mm, tgt.is_slot, tgt.slot_len_mm);
+        let haus: f64 = |g2|::compute_hausdorff_2d(lu, lv, n_pts, tgt.target_radius_mm, tgt.is_slot, tgt.slot_len_mm);
+        let cerr: f64 = |math|::sqrt_f64(cf.cx * cf.cx + cf.cy * cf.cy);
+        let orig_in: bool8 = |g2|::pt_in_poly(0.0, 0.0, lu, lv, n_pts);
+        let d_orig: f64 = |g2|::min_pt_to_loop_dist(0.0, 0.0, lu, lv, n_pts);
+        let d_fit: f64 = |g2|::min_pt_to_loop_dist(cf.cx, cf.cy, lu, lv, n_pts);
+        let min_edge_d: f64 = match orig_in {
+            true -> |math|::min_f64(d_orig, d_fit),
+            false -> 0.0 - d_orig
+        };
+        let pin_clr: f64 = match tgt.pin_diameter_mm > 0.0 {
+            true -> min_edge_d - 0.5 * tgt.pin_diameter_mm,
+            false -> min_edge_d
+        };
+        let req_iou: f64 = match tgt.min_iou > 0.0 {
+            true -> tgt.min_iou,
+            false -> 0.85
+        };
+        let req_haus: f64 = match tgt.max_hausdorff_mm > 0.0 {
+            true -> tgt.max_hausdorff_mm,
+            false -> 0.30
+        };
+        let ok: bool8 = iou >= req_iou && haus <= req_haus && (tgt.pin_diameter_mm <= 0.0 || pin_clr >= tgt.min_pin_clearance_mm);
+        OpeningCheckResult {
+            verdict: |vd|::exact_verdict(ok),
+            iou: iou,
+            hausdorff_mm: haus,
+            fit_radius_mm: cf.r,
+            fit_cx_mm: cf.cx,
+            fit_cy_mm: cf.cy,
+            center_err_mm: cerr,
+            pin_clearance_mm: pin_clr,
+            rim_edges: n_pts,
+            max_radial_res_mm: cf.max_res,
+            best_slice_offset_mm: offset_mm,
+            loop_found: true
+        }
+    }
+
+    machine find_loops(
+        segs: @[Seg2D],
+        seg_cnt: u32,
+        wt2: f64,
+        tgt: @OpeningTarget,
+        offset_mm: f64,
+        used: @mutable [u8],
+        lu: @mutable [f64],
+        lv: @mutable [f64],
+        best: @mutable OpeningCheckResult,
+        s: u32
+    )
+        terminates by seg_cnt -| s
+        reaches none
+    {
+        let act: bool8 = s < seg_cnt && (s as u64) < segs.length && (s as u64) < used.length;
+        match act && used[s as u64] == 0u8 {
+            true -> {
+                used[s as u64] = 1u8;
+                match lu.length >= 2u64 && lv.length >= 2u64 {
+                    true -> {
+                        lu[0] = segs[s as u64].u0;
+                        lv[0] = segs[s as u64].v0;
+                        lu[1] = segs[s as u64].u1;
+                        lv[1] = segs[s as u64].v1;
+                        mutable closed: bool8 = false;
+                        let raw_n: u32 = chain_loop(segs, seg_cnt, used, lu, lv, wt2, 2u32, @mutable closed, MAX_LOOP_PTS as u32);
+                        mutable su: [f64; 256];
+                        mutable sv: [f64; 256];
+                        let n_pts: u32 = match closed && raw_n >= 3u32 {
+                            true -> |g2|::simplify_collinear_loop(@lu[..], @lv[..], raw_n, @mutable su[..], @mutable sv[..]),
+                            false -> 0u32
+                        };
+                        match closed && n_pts >= 3u32 && |g2|::poly_abs_area(@su[..], @sv[..], n_pts) > 1.0e-4 {
+                            true -> {
+                                let cand: OpeningCheckResult = score_candidate(@su[..], @sv[..], n_pts, tgt, offset_mm);
+                                let better: bool8 = !best.loop_found || cand.iou > best.iou + 0.005 || (|math|::abs_f64(cand.iou - best.iou) <= 0.005
+                                    && cand.hausdorff_mm < best.hausdorff_mm);
+                                match better {
+                                    true -> {
+                                        $best = cand;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> find_loops(segs, seg_cnt, wt2, tgt, offset_mm, used, lu, lv, best, s + 1u32),
+            false -> {}
+        }
+    }
+}
+
+public machine evaluate_opening_slice(
+    vx: @[f64],
+    vy: @[f64],
+    vz: @[f64],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u32,
+    tc: u32,
+    tgt: @OpeningTarget
+) -> OpeningCheckResult
+    reaches none
+{
+    let fr: |g2|::Frame2D = |g2|::make_frame(tgt.nx, tgt.ny, tgt.nz);
+    let valid_in: bool8 = fr.valid && tgt.target_radius_mm > 1.0e-6 && vc >= 3u32 && tc > 0u32;
+    transition !valid_in {
+        true -> OpeningCheckResult { verdict: |vd|::VERDICT_UNKNOWN, .. },
+        false -> run_scan(vx, vy, vz, ti0, ti1, ti2, vc, tc, tgt, @fr)
+    }
+
+    machine run_scan(
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vc: u32,
+        tc: u32,
+        tgt: @OpeningTarget,
+        fr: @|g2|::Frame2D
+    ) -> OpeningCheckResult
+        reaches none
+    {
+        let n_raw: u32 = match tgt.scan_slices > 1u32 && tgt.scan_half_span_mm > 1.0e-6 {
+            true ->
+                match tgt.scan_slices <= 9u32 {
+                    true -> tgt.scan_slices,
+                    false -> 9u32
+                },
+            false -> 1u32
+        };
+        mutable best: OpeningCheckResult = OpeningCheckResult {
+            verdict: |vd|::VERDICT_FAIL,
+            hausdorff_mm: |g2|::HUGE_F64,
+            center_err_mm: |g2|::HUGE_F64,
+            pin_clearance_mm: 0.0 - |g2|::HUGE_F64,
+            ..
+        };
+        scan_k(vx, vy, vz, ti0, ti1, ti2, vc, tc, tgt, fr, n_raw, 0u32, @mutable best);
+        best
+    }
+
+    machine scan_k(
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vc: u32,
+        tc: u32,
+        tgt: @OpeningTarget,
+        fr: @|g2|::Frame2D,
+        n_slices: u32,
+        k: u32,
+        best: @mutable OpeningCheckResult
+    )
+        terminates by n_slices -| k
+        reaches none
+    {
+        let act: bool8 = k < n_slices;
+        match act {
+            true -> {
+                let off: f64 = match n_slices <= 1u32 {
+                    true -> tgt.slice_offset_mm,
+                    false ->
+                        tgt.slice_offset_mm + (2.0 * (|floats|::F64::from_u32(k) / |floats|::F64::from_u32(n_slices -| 1u32)) - 1.0) * tgt.scan_half_span_mm
+                };
+                let cur: OpeningCheckResult = evaluate_single_slice(vx, vy, vz, ti0, ti1, ti2, vc, tc, tgt, fr, off);
+                let better: bool8 = k == 0u32 || (cur.verdict == |vd|::VERDICT_PASS && best.verdict != |vd|::VERDICT_PASS) || (cur.verdict == best.verdict
+                    && cur.loop_found && (!best.loop_found || cur.iou > best.iou + 0.002 || (|math|::abs_f64(cur.iou - best.iou) <= 0.002 && cur.hausdorff_mm < best.hausdorff_mm)));
+                match better {
+                    true -> {
+                        $best = cur;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        let done_fast: bool8 = best.verdict == |vd|::VERDICT_PASS && best.iou >= 0.98 && best.hausdorff_mm <= 0.08;
+        transition act && !done_fast {
+            true -> scan_k(vx, vy, vz, ti0, ti1, ti2, vc, tc, tgt, fr, n_slices, k + 1u32, best),
+            false -> {}
+        }
+    }
+}

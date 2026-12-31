@@ -1,0 +1,956 @@
+// Offline Scan-to-Class-A Analytic Skin + Exact Feature-Cut Shell Reconstructor CLI
+// (`fabrica-headless reconstruct-cad`).
+//
+// Reconstructs a 100% glass-smooth, zero-noise, watertight 2-manifold hollow clamshell half
+// directly from any raw 1:1 OEM binary `.stl` scan + exact analytic feature cutouts (circles,
+// rounded rectangles, straight louver arrays, blind pockets, and trademark inpaint erasures),
+// then runs crease-locked QEM simplification and emits an embedded `FCAD` v1 `.omg` asset + `.stl`.
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use {system}/arguments/arguments.omg as argv;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg as err;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {geometry}/loft/loft_core.omg as core;
+use {geometry}/cad_ingest/cad_asset.omg as ca;
+use {geometry}/cad_ingest/scan_denoise.omg as sd;
+use {geometry}/cad_ingest/skin/skin_cuts.omg as sf;
+use {geometry}/cad_ingest/skin/skin_emit.omg as ssc;
+use {geometry}/cad_ingest/bilateral_denoise.omg as bd;
+use {geometry}/cad_ingest/qem_simplify.omg as qem;
+use {geometry}/cad_ingest/crease_emit.omg as ce;
+use {geometry}/reference/ref_extract.omg as refx;
+use {geometry}/subd/subd_fit_io.omg as fio;
+use cli/commands_cad.omg as cad;
+use reference/ref_inspect.omg as refi;
+
+const OUT_WHT: u64 = 131072u64;
+const OUT_STL: u64 = 12582912u64;
+
+data ReconWork {
+    y_max: [f32; 108000];
+    y_min: [f32; 108000];
+    y_skin: [f32; 108000];
+    y_seam: [f32; 108000];
+    y_tmp: [f32; 108000];
+    sdf_out: [f32; 108000];
+    occ: [u8; 108000];
+    outside: [u8; 108000];
+    mask_imp: [u8; 108000];
+    ht_keys: [u64; 1048576];
+    ht_vals: [u32; 1048576];
+    vx: [f32; 450000];
+    vy: [f32; 450000];
+    vz: [f32; 450000];
+    qs: [|sd|::Quadric; 450000];
+    ti0: [u32; 900000];
+    ti1: [u32; 900000];
+    ti2: [u32; 900000];
+    vf_off: [u32; 450001];
+    vf_idx: [u32; 2700000];
+    fnx: [f32; 900000];
+    fny: [f32; 900000];
+    fnz: [f32; 900000];
+    farea: [f32; 900000];
+    nx2: [f32; 900000];
+    ny2: [f32; 900000];
+    nz2: [f32; 900000];
+    uf_parent: [u32; 450000];
+    v_locked: [u8; 450000];
+    e_keys: [u64; 2097152];
+    e_f0: [u32; 2097152];
+    e_f1: [u32; 2097152];
+    heap: [|qem|::EdgeItem; 2097152];
+}
+
+data ReconOut {
+    lv: [|core|::LoftVertex; 131072];
+    li: [u32; 196608];
+    wv: [|core|::LoftVertex; 65536];
+    wi: [u32; 196608];
+    ht_keys: [u64; 131072];
+    ht_vals: [u32; 131072];
+    raw_fcad: [u8; 1048576];
+    b64: [u8; 1572864];
+    omg: [u8; 1572864];
+}
+
+data ReconOpts [copy] {
+    cfg: |sf|::SkinConfig;
+    target_tris: u32;
+    crease_deg: f64;
+    cut_cnt: u32;
+    cuts: [|sf|::SkinCut; 64];
+}
+
+machine read_arg(
+    idx: u64,
+    buf: @mutable [u8]
+) -> u64
+    ensures result <= buf.length
+    reaches |process|::ProcessArguments
+{
+    let rd: |argv|::ArgumentRead = |argv|::ProcessArgumentReader::read_argument(idx, buf);
+    transition rd {
+        |argv|::ArgumentRead::Ok { length } if length <= buf.length -> length,
+        _ -> 0u64
+    }
+}
+
+machine parse_f64_or(
+    b: @[u8],
+    def: f64
+) -> f64
+    reaches none
+{
+    mutable ok: bool8 = false;
+    let v: f64 = |refx|::parse_f64_slice(b, @mutable ok);
+    transition ok {
+        true -> v,
+        false -> def
+    }
+}
+
+machine parse_u32_or(
+    b: @[u8],
+    def: u32
+) -> u32
+    reaches none
+{
+    mutable ok: bool8 = false;
+    let v: u64 = |refi|::parse_u64_dec(b, @mutable ok);
+    transition ok {
+        true -> |cv|::narrow_u64_to_u32_saturating(v),
+        false -> def
+    }
+}
+
+machine read_f64_arg(
+    idx: u64,
+    def: f64
+) -> f64
+    reaches |process|::ProcessArguments
+{
+    mutable b: [u8; 64];
+    let n: u64 = read_arg(idx, @mutable b[..]);
+    transition n > 0u64 {
+        true -> parse_f64_or(@b[..n], def),
+        false -> def
+    }
+}
+
+machine read_u32_arg(
+    idx: u64,
+    def: u32
+) -> u32
+    reaches |process|::ProcessArguments
+{
+    mutable b: [u8; 64];
+    let n: u64 = read_arg(idx, @mutable b[..]);
+    transition n > 0u64 {
+        true -> parse_u32_or(@b[..n], def),
+        false -> def
+    }
+}
+
+machine copy_bytes(
+    src: @[u8],
+    dst: @mutable [u8]
+) -> u64
+    ensures result <= dst.length
+    reaches none
+{
+    let n: u64 = match src.length <= dst.length {
+        true -> src.length,
+        false -> dst.length
+    };
+    step(src, dst, 0u64, n);
+    n
+
+    machine step(
+        src: @[u8],
+        dst: @mutable [u8],
+        i: u64,
+        n: u64
+    )
+        requires n <= src.length && n <= dst.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n {
+            true -> {
+                dst[i] = src[i];
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> step(src, dst, i + 1u64, n)
+        }
+    }
+}
+
+machine append_bytes(
+    dst: @mutable [u8],
+    pos: @mutable u64,
+    s: @[u8]
+)
+    reaches none
+{
+    step(dst, pos, s, 0u64);
+
+    machine step(
+        dst: @mutable [u8],
+        pos: @mutable u64,
+        s: @[u8],
+        i: u64
+    )
+        requires i <= s.length
+        terminates by s.length - i
+        reaches none
+    {
+        let p: u64 = $pos;
+        match i < s.length && p < dst.length {
+            true -> {
+                dst[p] = s[i];
+                $pos = p +| 1u64;
+            },
+            false -> {}
+        };
+        transition i == s.length {
+            true -> {},
+            false -> step(dst, pos, s, i + 1u64)
+        }
+    }
+}
+
+machine append_u64_dec(
+    dst: @mutable [u8],
+    pos: @mutable u64,
+    v: u64
+)
+    reaches none
+{
+    mutable tmp: [u8; 24];
+    mutable n: u64 = 0u64;
+    match v == 0u64 {
+        true -> {
+            tmp[0u64] = 48u8;
+            n = 1u64;
+        },
+        false -> digits(v, @mutable tmp[..], @mutable n)
+    };
+    let nc: u64 = match n <= 24u64 {
+        true -> n,
+        false -> 24u64
+    };
+    match nc <= 24u64 {
+        true -> emit_rev(@tmp[..], nc, dst, pos),
+        false -> {}
+    };
+
+    machine digits(
+        x: u64,
+        tmp: @mutable [u8],
+        n: @mutable u64
+    )
+        terminates by x
+        reaches none
+    {
+        match x > 0u64 {
+            true -> {
+                let d: u64 = x % 10u64;
+                let k: u64 = $n;
+                match k < tmp.length {
+                    true -> {
+                        tmp[k] = (48u64 +| d) as u8;
+                        $n = k +| 1u64;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition x == 0u64 {
+            true -> {},
+            false -> digits(x / 10u64, tmp, n)
+        }
+    }
+
+    machine emit_rev(
+        tmp: @[u8],
+        rem: u64,
+        dst: @mutable [u8],
+        pos: @mutable u64
+    )
+        requires rem <= tmp.length
+        terminates by rem
+        reaches none
+    {
+        match rem > 0u64 {
+            true -> {
+                let p: u64 = $pos;
+                match p < dst.length {
+                    true -> {
+                        dst[p] = tmp[rem - 1u64];
+                        $pos = p +| 1u64;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition rem == 0u64 {
+            true -> {},
+            false -> emit_rev(tmp, rem - 1u64, dst, pos)
+        }
+    }
+}
+
+machine push_cut(
+    opts: @mutable ReconOpts,
+    c: |sf|::SkinCut
+)
+    reaches none
+{
+    let i: u64 = opts.cut_cnt as u64;
+    match i < 64u64 {
+        true -> {
+            opts.cuts[i] = c;
+            opts.cut_cnt = opts.cut_cnt +| 1u32;
+        },
+        false -> {}
+    };
+}
+
+public machine run_reconstruct_cad(
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable in_buf: [u8; 2048];
+    mutable out_buf: [u8; 2048];
+    mutable stl_buf: [u8; 2048];
+    mutable fn_buf: [u8; 128];
+    let in_len: u64 = read_arg(2u64, @mutable in_buf[..]);
+    let out_len_0: u64 = read_arg(3u64, @mutable out_buf[..]);
+    mutable out_len: u64 = out_len_0;
+    mutable stl_len: u64 = 0u64;
+    mutable fn_len: u64 = copy_bytes("asset_b64", @mutable fn_buf[..]);
+
+    mutable opts: ReconOpts = ReconOpts {
+        cfg: |sf|::SkinConfig {
+            pull_dir: 1.0,
+            step_mm: 0.70,
+            wall_mm: 2.2,
+            fixed_seam_y: 0.0,
+            use_fixed_seam: false,
+            sym_x: false,
+            fair_iters: 10u32,
+            sigma_h: 0.40,
+            inpaint_iters: 60u32,
+            clip_y_min: -1.0e6,
+            clip_y_max: 1.0e6,
+            axis_mode: 0u32,
+            tx_mm: 0.0,
+            ty_mm: 0.0,
+            tz_mm: 0.0,
+            scale: 1.0
+        },
+        target_tris: 14000u32,
+        crease_deg: 28.0,
+        cut_cnt: 0u32,
+        ..
+    };
+
+    let start_flag: u64 = match out_len_0 >= 2u64 && out_buf[0u64] == 45u8 && out_buf[1u64] == 45u8 {
+        true -> {
+            out_len = 0u64;
+            3u64
+        },
+        false -> 4u64
+    };
+    parse_flags(start_flag, @mutable opts, @mutable out_buf[..], @mutable out_len, @mutable stl_buf[..], @mutable stl_len, @mutable fn_buf[..], @mutable fn_len);
+
+    let out_c: u64 = match out_len <= 2048u64 {
+        true -> out_len,
+        false -> 2048u64
+    };
+    let stl_c: u64 = match stl_len <= 2048u64 {
+        true -> stl_len,
+        false -> 2048u64
+    };
+    let fn_c: u64 = match fn_len <= 128u64 {
+        true -> fn_len,
+        false -> 128u64
+    };
+    let ipath: @[u8] = @in_buf[..in_len];
+    let opath: @[u8] = @out_buf[..out_c];
+    let spath: @[u8] = @stl_buf[..stl_c];
+    let fn_name: @[u8] = @fn_buf[..fn_c];
+
+    let rc: i32 = match in_len == 0u64 {
+        true -> {
+            |err|::ErrorConsole::write_line("reconstruct-cad: missing input .stl path");
+            1i32
+        },
+        false -> blocks? exec_reconstruct(ipath, opath, spath, fn_name, @opts)
+    };
+    rc
+
+    machine parse_flags(
+        idx: u64,
+        opts: @mutable ReconOpts,
+        out_buf: @mutable [u8],
+        out_len: @mutable u64,
+        stl_buf: @mutable [u8],
+        stl_len: @mutable u64,
+        fn_buf: @mutable [u8],
+        fn_len: @mutable u64
+    )
+        requires idx <= 256u64
+        terminates by 256u64 - idx
+        reaches |process|::ProcessArguments
+    {
+        mutable fb: [u8; 64];
+        let fl: u64 = read_arg(idx, @mutable fb[..]);
+        let f: @[u8] = @fb[..fl];
+        mutable step: u64 = 1u64;
+        match fl > 0u64 {
+            true ->
+                match {
+                    |slice|::bytes_equal(f, "--out-omg") -> {
+                        $out_len = read_arg(idx +| 1u64, out_buf);
+                        step = 2u64;
+                    },
+                    |slice|::bytes_equal(f, "--out-stl") -> {
+                        $stl_len = read_arg(idx +| 1u64, stl_buf);
+                        step = 2u64;
+                    },
+                    |slice|::bytes_equal(f, "--fn-name") -> {
+                        $fn_len = read_arg(idx +| 1u64, fn_buf);
+                        step = 2u64;
+                    },
+                    |slice|::bytes_equal(f, "--pull") -> {
+                        mutable vb: [u8; 16];
+                        let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                        opts.cfg.pull_dir = match |slice|::bytes_equal(@vb[..vl], "-y") {
+                            true -> -1.0,
+                            false -> 1.0
+                        };
+                        step = 2u64;
+                    },
+                    |slice|::bytes_equal(f, "--step-mm") -> {
+                        opts.cfg.step_mm = read_f64_arg(idx +| 1u64, 0.70);
+                        step = 2u64;
+                    },
+                    |slice|::bytes_equal(f, "--wall-mm") -> {
+                        opts.cfg.wall_mm = read_f64_arg(idx +| 1u64, 2.2);
+                        step = 2u64;
+                    },
+                    |slice|::bytes_equal(f, "--fixed-seam") -> {
+                        opts.cfg.use_fixed_seam = true;
+                        opts.cfg.fixed_seam_y = read_f64_arg(idx +| 1u64, 0.0);
+                        step = 2u64;
+                    },
+                    |slice|::bytes_equal(f, "--sym-x") -> {
+                        opts.cfg.sym_x = true;
+                        step = 1u64;
+                    },
+                    |slice|::bytes_equal(f, "--fair-iters") -> {
+                        opts.cfg.fair_iters = read_u32_arg(idx +| 1u64, 10u32);
+                        step = 2u64;
+                    },
+                    |slice|::bytes_equal(f, "--sigma-h") -> {
+                        opts.cfg.sigma_h = read_f64_arg(idx +| 1u64, 0.40);
+                        step = 2u64;
+                    },
+                    |slice|::bytes_equal(f, "--inpaint-iters") -> {
+                        opts.cfg.inpaint_iters = read_u32_arg(idx +| 1u64, 60u32);
+                        step = 2u64;
+                    },
+                    |slice|::bytes_equal(f, "--clip-y") -> {
+                        opts.cfg.clip_y_min = read_f64_arg(idx +| 1u64, -1.0e6);
+                        opts.cfg.clip_y_max = read_f64_arg(idx +| 2u64, 1.0e6);
+                        step = 3u64;
+                    },
+                    |slice|::bytes_equal(f, "--axis-mode") -> {
+                        opts.cfg.axis_mode = read_u32_arg(idx +| 1u64, 0u32);
+                        step = 2u64;
+                    },
+                    |slice|::bytes_equal(f, "--offset") -> {
+                        opts.cfg.tx_mm = read_f64_arg(idx +| 1u64, 0.0);
+                        opts.cfg.ty_mm = read_f64_arg(idx +| 2u64, 0.0);
+                        opts.cfg.tz_mm = read_f64_arg(idx +| 3u64, 0.0);
+                        step = 4u64;
+                    },
+                    |slice|::bytes_equal(f, "--scale") -> {
+                        opts.cfg.scale = read_f64_arg(idx +| 1u64, 1.0);
+                        step = 2u64;
+                    },
+                    |slice|::bytes_equal(f, "--target-tris") -> {
+                        opts.target_tris = read_u32_arg(idx +| 1u64, 14000u32);
+                        step = 2u64;
+                    },
+                    |slice|::bytes_equal(f, "--crease-deg") -> {
+                        opts.crease_deg = read_f64_arg(idx +| 1u64, 28.0);
+                        step = 2u64;
+                    },
+                    |slice|::bytes_equal(f, "--cut-circle") -> {
+                        push_cut(
+                            opts,
+                            |sf|::SkinCut {
+                                kind: |sf|::CUT_CIRCLE,
+                                cx: read_f64_arg(idx +| 1u64, 0.0),
+                                cz: read_f64_arg(idx +| 2u64, 0.0),
+                                rad: read_f64_arg(idx +| 3u64, 5.0),
+                                inpaint_pad: read_f64_arg(idx +| 4u64, 1.5),
+                                ..
+                            }
+                        );
+                        step = 5u64;
+                    },
+                    |slice|::bytes_equal(f, "--cut-rrect") -> {
+                        push_cut(
+                            opts,
+                            |sf|::SkinCut {
+                                kind: |sf|::CUT_RRECT,
+                                cx: read_f64_arg(idx +| 1u64, 0.0),
+                                cz: read_f64_arg(idx +| 2u64, 0.0),
+                                hx: read_f64_arg(idx +| 3u64, 10.0),
+                                hz: read_f64_arg(idx +| 4u64, 10.0),
+                                rad: read_f64_arg(idx +| 5u64, 2.0),
+                                inpaint_pad: read_f64_arg(idx +| 6u64, 1.5),
+                                ..
+                            }
+                        );
+                        step = 7u64;
+                    },
+                    |slice|::bytes_equal(f, "--cut-vents") -> {
+                        push_cut(
+                            opts,
+                            |sf|::SkinCut {
+                                kind: |sf|::CUT_VENTS,
+                                cx: read_f64_arg(idx +| 1u64, 0.0),
+                                cz: read_f64_arg(idx +| 2u64, 0.0),
+                                p0: read_f64_arg(idx +| 3u64, 4.0),
+                                p1: read_f64_arg(idx +| 4u64, 4.0),
+                                nx: read_u32_arg(idx +| 5u64, 1u32),
+                                nz: read_u32_arg(idx +| 6u64, 1u32),
+                                hx: read_f64_arg(idx +| 7u64, 1.0),
+                                hz: read_f64_arg(idx +| 8u64, 3.0),
+                                rad: read_f64_arg(idx +| 9u64, 0.4),
+                                inpaint_pad: read_f64_arg(idx +| 10u64, 1.5)
+                            }
+                        );
+                        step = 11u64;
+                    },
+                    |slice|::bytes_equal(f, "--cut-crescent") -> {
+                        push_cut(
+                            opts,
+                            |sf|::SkinCut {
+                                kind: |sf|::CUT_CRESCENT_VENTS,
+                                cx: read_f64_arg(idx +| 1u64, 0.0),
+                                cz: read_f64_arg(idx +| 2u64, 0.0),
+                                p0: read_f64_arg(idx +| 3u64, 5.2),
+                                p1: read_f64_arg(idx +| 4u64, 58.0),
+                                nx: read_u32_arg(idx +| 5u64, 17u32),
+                                nz: 1u32,
+                                hx: read_f64_arg(idx +| 6u64, 1.4),
+                                hz: read_f64_arg(idx +| 7u64, 10.0),
+                                rad: read_f64_arg(idx +| 8u64, 0.5),
+                                inpaint_pad: read_f64_arg(idx +| 9u64, 2.0)
+                            }
+                        );
+                        step = 10u64;
+                    },
+                    |slice|::bytes_equal(f, "--cut-erase") -> {
+                        push_cut(
+                            opts,
+                            |sf|::SkinCut {
+                                kind: |sf|::CUT_ERASE,
+                                cx: read_f64_arg(idx +| 1u64, 0.0),
+                                cz: read_f64_arg(idx +| 2u64, 0.0),
+                                hx: read_f64_arg(idx +| 3u64, 10.0),
+                                hz: read_f64_arg(idx +| 4u64, 5.0),
+                                rad: read_f64_arg(idx +| 5u64, 1.0),
+                                inpaint_pad: 0.5,
+                                ..
+                            }
+                        );
+                        step = 6u64;
+                    },
+                    |slice|::bytes_equal(f, "--cut-pocket") -> {
+                        push_cut(
+                            opts,
+                            |sf|::SkinCut {
+                                kind: |sf|::CUT_POCKET,
+                                cx: read_f64_arg(idx +| 1u64, 0.0),
+                                cz: read_f64_arg(idx +| 2u64, 0.0),
+                                hx: read_f64_arg(idx +| 3u64, 10.0),
+                                hz: read_f64_arg(idx +| 4u64, 10.0),
+                                rad: read_f64_arg(idx +| 5u64, 2.0),
+                                p0: read_f64_arg(idx +| 6u64, 0.0),
+                                inpaint_pad: read_f64_arg(idx +| 7u64, 1.5),
+                                ..
+                            }
+                        );
+                        step = 8u64;
+                    },
+                    |slice|::bytes_equal(f, "--cut-seam-arch") -> {
+                        push_cut(
+                            opts,
+                            |sf|::SkinCut {
+                                kind: |sf|::CUT_SEAM_ARCH,
+                                cx: read_f64_arg(idx +| 1u64, 0.0),
+                                cz: read_f64_arg(idx +| 2u64, 0.0),
+                                hx: read_f64_arg(idx +| 3u64, 9.5),
+                                hz: read_f64_arg(idx +| 4u64, 10.0),
+                                p0: read_f64_arg(idx +| 5u64, 9.0),
+                                p1: read_f64_arg(idx +| 6u64, 2.0),
+                                ..
+                            }
+                        );
+                        step = 7u64;
+                    },
+                    _ -> {}
+                },
+            false -> {}
+        };
+        let nxt: u64 = idx +| step;
+        transition fl == 0u64 || nxt <= idx || nxt >= 256u64 {
+            true -> {},
+            false -> parse_flags(nxt, opts, out_buf, out_len, stl_buf, stl_len, fn_buf, fn_len)
+        }
+    }
+}
+
+machine exec_reconstruct(
+    ipath: @[u8],
+    opath: @[u8],
+    spath: @[u8],
+    fn_name: @[u8],
+    opts: @ReconOpts
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let fsz: u64 = blocks? |refi|::file_byte_len(ipath);
+    let rc: i32 = match fsz < 84u64 || fsz > 268435456u64 {
+        true -> {
+            |err|::ErrorConsole::write_line("reconstruct-cad: cannot read input .stl");
+            2i32
+        },
+        false ->
+            match |pages|::allocate_zeroed::<u8>(fsz) {
+                |pages|::ZeroedAllocation::Failed -> 2i32,
+                |pages|::ZeroedAllocation::Ready { storage as own_f } -> {
+                    mutable fp: |pages|::PageBuffer<u8> = move own_f;
+                    let fb: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable fp);
+                    let got: u64 = blocks? |refi|::load_or_probe_mesh(ipath, false, false, fb);
+                    let r1: i32 = match got == fsz && got <= fb.length {
+                        false -> 2i32,
+                        true -> blocks? run_pipeline(ipath, opath, spath, fn_name, opts, @fb[..got])
+                    };
+                    |pages|::release_plain::<u8>(move fp);
+                    r1
+                }
+            }
+    };
+    rc
+}
+
+machine run_pipeline(
+    ipath: @[u8],
+    opath: @[u8],
+    spath: @[u8],
+    fn_name: @[u8],
+    opts: @ReconOpts,
+    bytes: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let rc: i32 = match |pages|::allocate_zeroed::<ReconWork>(1u64) {
+        |pages|::ZeroedAllocation::Failed -> 2i32,
+        |pages|::ZeroedAllocation::Ready { storage as own_w } -> {
+            mutable wp: |pages|::PageBuffer<ReconWork> = move own_w;
+            let r1: i32 = match |pages|::allocate_zeroed::<ReconOut>(1u64) {
+                |pages|::ZeroedAllocation::Failed -> 2i32,
+                |pages|::ZeroedAllocation::Ready { storage as own_o } -> {
+                    mutable op: |pages|::PageBuffer<ReconOut> = move own_o;
+                    let ws: @mutable [ReconWork] = |pages|::as_mut_slice::<ReconWork>(@mutable wp);
+                    let os: @mutable [ReconOut] = |pages|::as_mut_slice::<ReconOut>(@mutable op);
+                    let r2: i32 = match ws.length > 0u64 && os.length > 0u64 {
+                        true -> blocks? run_body(ipath, opath, spath, fn_name, opts, bytes, @mutable ws[0u64], @mutable os[0u64]),
+                        false -> 2i32
+                    };
+                    |pages|::release_plain::<ReconOut>(move op);
+                    r2
+                }
+            };
+            |pages|::release_plain::<ReconWork>(move wp);
+            r1
+        }
+    };
+    rc
+}
+
+machine run_body(
+    ipath: @[u8],
+    opath: @[u8],
+    spath: @[u8],
+    fn_name: @[u8],
+    opts: @ReconOpts,
+    bytes: @[u8],
+    rw: @mutable ReconWork,
+    ro: @mutable ReconOut
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let srep: |ssc|::SkinReport = |ssc|::reconstruct_class_a_shell(
+        bytes,
+        opts.cfg,
+        @opts.cuts[..],
+        opts.cut_cnt,
+        @mutable rw.y_max[..],
+        @mutable rw.y_min[..],
+        @mutable rw.y_skin[..],
+        @mutable rw.y_seam[..],
+        @mutable rw.y_tmp[..],
+        @mutable rw.sdf_out[..],
+        @mutable rw.occ[..],
+        @mutable rw.outside[..],
+        @mutable rw.mask_imp[..],
+        @mutable rw.ht_keys[..],
+        @mutable rw.ht_vals[..],
+        @mutable rw.vx[..],
+        @mutable rw.vy[..],
+        @mutable rw.vz[..],
+        @mutable rw.ti0[..],
+        @mutable rw.ti1[..],
+        @mutable rw.ti2[..]
+    );
+
+    match srep.vcount > 0u32 && srep.tcount > 0u32 && !srep.overflow {
+        true ->
+            |bd|::bilateral_normal_denoise(
+                srep.vcount,
+                srep.tcount,
+                @mutable rw.vx[..],
+                @mutable rw.vy[..],
+                @mutable rw.vz[..],
+                @rw.ti0[..],
+                @rw.ti1[..],
+                @rw.ti2[..],
+                @mutable rw.vf_off[..],
+                @mutable rw.vf_idx[..],
+                @mutable rw.fnx[..],
+                @mutable rw.fny[..],
+                @mutable rw.fnz[..],
+                @mutable rw.farea[..],
+                @mutable rw.nx2[..],
+                @mutable rw.ny2[..],
+                @mutable rw.nz2[..],
+                5u32,
+                28.0
+            ),
+        false -> {}
+    };
+
+    let qrep: |qem|::QemReport = match srep.vcount > 0u32 && srep.tcount > 0u32 && !srep.overflow {
+        true ->
+            |qem|::qem_simplify_mesh(
+                srep.vcount,
+                srep.tcount,
+                opts.target_tris,
+                opts.crease_deg,
+                @mutable rw.vx[..],
+                @mutable rw.vy[..],
+                @mutable rw.vz[..],
+                @mutable rw.ti0[..],
+                @mutable rw.ti1[..],
+                @mutable rw.ti2[..],
+                @mutable rw.qs[..],
+                @mutable rw.uf_parent[..],
+                @mutable rw.v_locked[..],
+                @mutable rw.e_keys[..],
+                @mutable rw.e_f0[..],
+                @mutable rw.e_f1[..],
+                @mutable rw.vf_off[..],
+                @mutable rw.vf_idx[..],
+                @mutable rw.heap[..]
+            ),
+        false -> |qem|::QemReport { .. }
+    };
+
+    mutable cur: |core|::MeshCursor = |core|::MeshCursor { .. };
+    let ok_emit: bool8 = match srep.vcount > 0u32 && srep.tcount > 0u32 && !srep.overflow {
+        true ->
+            |ce|::emit_crease_split_loft(
+                srep.vcount,
+                srep.tcount,
+                opts.crease_deg,
+                @rw.vx[..],
+                @rw.vy[..],
+                @rw.vz[..],
+                @rw.ti0[..],
+                @rw.ti1[..],
+                @rw.ti2[..],
+                @mutable rw.vf_off[..],
+                @mutable rw.vf_idx[..],
+                @mutable rw.fnx[..],
+                @mutable rw.fny[..],
+                @mutable rw.fnz[..],
+                @mutable rw.farea[..],
+                @mutable ro.lv[..],
+                @mutable ro.li[..],
+                @mutable cur
+            ),
+        false -> false
+    };
+
+    |console|::Console::write("CLASS_A_RECON grid=");
+    |refi|::write_u64(srep.nx as u64);
+    |console|::Console::write("x");
+    |refi|::write_u64(srep.nz as u64);
+    |console|::Console::write(" raw_t=");
+    |refi|::write_u64(srep.raw_tris as u64);
+    |console|::Console::write(" ms_v=");
+    |refi|::write_u64(srep.vcount as u64);
+    |console|::Console::write(" ms_t=");
+    |refi|::write_u64(srep.tcount as u64);
+    |console|::Console::write(" qem_t=");
+    |refi|::write_u64(qrep.final_tris as u64);
+    |console|::Console::write(" bnd=");
+    |refi|::write_u64(qrep.boundaries_locked as u64);
+    |console|::Console::write(" creases=");
+    |refi|::write_u64(qrep.creases_locked as u64);
+    |console|::Console::write_line("");
+
+    let r2: i32 = match ok_emit && cur.icount > 0u32 {
+        true -> blocks? emit_recon_out(ipath, opath, spath, fn_name, ro, cur.vcount, cur.icount),
+        false -> {
+            |err|::ErrorConsole::write_line("reconstruct-cad: emitted 0 triangles");
+            2i32
+        }
+    };
+    r2
+}
+
+machine emit_recon_out(
+    ipath: @[u8],
+    opath: @[u8],
+    spath: @[u8],
+    fn_name: @[u8],
+    ro: @mutable ReconOut,
+    vcount: u32,
+    icount: u32
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable wvc: u32 = 0u32;
+    let raw_len: u64 = |ca|::weld_and_encode_fcad_from_loft(
+        @ro.lv[..],
+        vcount,
+        @ro.li[..],
+        icount,
+        10.0,
+        @mutable ro.ht_keys[..],
+        @mutable ro.ht_vals[..],
+        OUT_WHT - 1u64,
+        @mutable ro.wv[..],
+        @mutable ro.wi[..],
+        @mutable ro.raw_fcad[..],
+        @mutable wvc
+    );
+    let b64_len: u64 = match raw_len > 0u64 {
+        true -> |ca|::encode_base64(@ro.raw_fcad[..], raw_len, @mutable ro.b64[..]),
+        false -> 0u64
+    };
+    let hdr: |ca|::FcadHeader = match b64_len > 0u64 && b64_len <= ro.b64.length {
+        true -> |ca|::parse_fcad_b64_header(@ro.b64[..b64_len]),
+        false -> |ca|::FcadHeader { .. }
+    };
+    |console|::Console::write("FCAD_OUT welded_v=");
+    |refi|::write_u64(wvc as u64);
+    |console|::Console::write(" tris=");
+    |refi|::write_u64(hdr.tcount as u64);
+    |console|::Console::write(" raw_bytes=");
+    |refi|::write_u64(raw_len);
+    |console|::Console::write(" b64_bytes=");
+    |refi|::write_u64(b64_len);
+    |console|::Console::write(" bbox_mm=[");
+    |refi|::write_f64_2(hdr.min_x);
+    |console|::Console::write("..");
+    |refi|::write_f64_2(hdr.max_x);
+    |console|::Console::write(", ");
+    |refi|::write_f64_2(hdr.min_y);
+    |console|::Console::write("..");
+    |refi|::write_f64_2(hdr.max_y);
+    |console|::Console::write(", ");
+    |refi|::write_f64_2(hdr.min_z);
+    |console|::Console::write("..");
+    |refi|::write_f64_2(hdr.max_z);
+    |console|::Console::write_line("]");
+
+    let ok_omg: bool8 = match opath.length > 0u64 && hdr.valid && b64_len <= ro.b64.length {
+        false -> opath.length == 0u64 && hdr.valid,
+        true -> {
+            mutable pos: u64 = 0u64;
+            append_bytes(@mutable ro.omg[..], @mutable pos, "// Auto-reconstructed Class-A FCAD v1 asset by `fabrica-headless reconstruct-cad`.\n// Source: ");
+            append_bytes(@mutable ro.omg[..], @mutable pos, ipath);
+            append_bytes(@mutable ro.omg[..], @mutable pos, "\n// Welded verts: ");
+            append_u64_dec(@mutable ro.omg[..], @mutable pos, wvc as u64);
+            append_bytes(@mutable ro.omg[..], @mutable pos, " | Triangles: ");
+            append_u64_dec(@mutable ro.omg[..], @mutable pos, hdr.tcount as u64);
+            append_bytes(@mutable ro.omg[..], @mutable pos, " | Raw bytes: ");
+            append_u64_dec(@mutable ro.omg[..], @mutable pos, raw_len);
+            append_bytes(@mutable ro.omg[..], @mutable pos, "\npublic machine ");
+            append_bytes(@mutable ro.omg[..], @mutable pos, fn_name);
+            append_bytes(@mutable ro.omg[..], @mutable pos, "() -> @[u8]\n    reaches none\n{\n    \"");
+            append_bytes(@mutable ro.omg[..], @mutable pos, @ro.b64[..b64_len]);
+            append_bytes(@mutable ro.omg[..], @mutable pos, "\"\n}\n");
+            let safe_p: u64 = match pos <= ro.omg.length {
+                true -> pos,
+                false -> ro.omg.length
+            };
+            blocks? |cad|::write_file_bytes(opath, @ro.omg[..safe_p])
+        }
+    };
+
+    match spath.length > 0u64 && hdr.valid {
+        true ->
+            match |pages|::allocate_zeroed::<u8>(OUT_STL) {
+                |pages|::ZeroedAllocation::Failed -> {},
+                |pages|::ZeroedAllocation::Ready { storage as own_s } -> {
+                    mutable sp: |pages|::PageBuffer<u8> = move own_s;
+                    let sb: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable sp);
+                    let sl: u64 = |fio|::export_loft_to_binary_stl_mm(@ro.wv[..], wvc, @ro.wi[..], icount, sb);
+                    match sl > 84u64 && sl <= sb.length {
+                        true -> {
+                            _ = blocks? |cad|::write_file_bytes(spath, @sb[..sl]);
+                        },
+                        false -> {}
+                    };
+                    |pages|::release_plain::<u8>(move sp);
+                }
+            },
+        false -> {}
+    };
+
+    transition ok_omg {
+        true -> 0i32,
+        false -> 2i32
+    }
+}

@@ -1,0 +1,1136 @@
+// Pure-Omega Multi-Pipeline Factory Tournament Runner (`fabrica-headless factory-tournament`).
+//
+// Usage:
+//   fabrica-headless factory-tournament <ref_scan.stl> --contract <file.fcon>
+//     --pipelines fa_qem,hybrid_skin,analytic_brep --out-dir <dir>
+//     [--axis-mode 0..4] [--offset tx ty tz] [--target-tris 18000] [--cell-mm 0.35]
+//     [--denoise 14] [--sigma-deg 24] [--crease-deg 34]
+//     [--erase-box x0 y0 z0 x1 y1 z1] [--fn-name asset_b64] [--rot-x/y/z deg] [--script <file>]
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg as err;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {fabrica_design}/metrology/stratified_probe.omg as sp;
+use {fabrica_design}/metrology/verdict.omg as vd;
+use {fabrica_factory}/core/contract.omg as con;
+use {fabrica_factory}/core/pipeline_iface.omg as pipe;
+use {fabrica_factory}/pipelines/contract_eval.omg as ceval;
+use {fabrica_factory}/pipelines/pipeline_dispatch.omg as disp;
+use {fabrica_rendering}/diagnostics/rimcheck.omg as rim;
+use {fabrica_rendering}/diagnostics/zebra_diag.omg as zdiag;
+use {geometry}/cad_ingest/crease_emit.omg as ce;
+use {geometry}/cad_ingest/fa_qem.omg as faq;
+use {geometry}/cad_ingest/hybrid_skin.omg as hsk;
+use {geometry}/cad_ingest/qem_simplify.omg as qem;
+use {geometry}/cad_ingest/scan_denoise.omg as sd;
+use {geometry}/cad_ingest/trademark_erase.omg as tme;
+use {geometry}/loft/loft_core.omg as lcore;
+use {geometry}/reference/ref_diff.omg as refd;
+use cli/commands_cad.omg as cad;
+use factory/factory_analytic_pipe.omg as fap;
+use factory/factory_cli_io.omg as fio;
+use factory/factory_mesh_io.omg as fmio;
+use reference/ref_inspect.omg as refi;
+
+const HUGE_F64: f64 = 1.0e30;
+
+data RefMeshArena {
+    ht_keys: [u64; 2097152];
+    ht_vals: [u32; 2097152];
+    vx6: [f64; 524288];
+    vy6: [f64; 524288];
+    vz6: [f64; 524288];
+    vx3: [f32; 524288];
+    vy3: [f32; 524288];
+    vz3: [f32; 524288];
+    ti0: [u32; 1048576];
+    ti1: [u32; 1048576];
+    ti2: [u32; 1048576];
+    stl_buf: [u8; 67108864];
+    stl_len: u64;
+    vc: u32;
+    tc: u32;
+    open_edges: u32;
+    cx: f64;
+    cy: f64;
+    cz: f64;
+    bw: f64;
+    bd: f64;
+    bh: f64;
+}
+
+data ScanPipeArena {
+    ht_keys: [u64; 1048576];
+    ht_vals: [u32; 1048576];
+    vx: [f32; 524288];
+    vy: [f32; 524288];
+    vz: [f32; 524288];
+    sx: [f64; 524288];
+    sy: [f64; 524288];
+    sz: [f64; 524288];
+    cnt_v: [u32; 524288];
+    mnx: [f32; 524288];
+    mny: [f32; 524288];
+    mnz: [f32; 524288];
+    mxx: [f32; 524288];
+    mxy: [f32; 524288];
+    mxz: [f32; 524288];
+    qs: [|sd|::Quadric; 524288];
+    ti0: [u32; 1048576];
+    ti1: [u32; 1048576];
+    ti2: [u32; 1048576];
+    vf_off: [u32; 524289];
+    vf_idx: [u32; 3145728];
+    fn_buf: [|lcore|::Vec3F; 1048576];
+    gn_buf: [|lcore|::Vec3F; 1048576];
+    farea: [f32; 1048576];
+    fnx: [f32; 1048576];
+    fny: [f32; 1048576];
+    fnz: [f32; 1048576];
+    vnorm: [|lcore|::Vec3F; 524288];
+    uf_parent: [u32; 524288];
+    v_locked: [u8; 524288];
+    v_reg: [u8; 524288];
+    bd_next: [u32; 524288];
+    bd_vis: [u8; 524288];
+    loop_verts: [u32; 16384];
+    e_keys: [u64; 2097152];
+    e_f0: [u32; 2097152];
+    e_f1: [u32; 2097152];
+    heap: [|qem|::EdgeItem; 2097152];
+    remap: [u32; 524288];
+}
+
+data TourState {
+    candidates: [|pipe|::PipelineCandidateResult; 4];
+    evals: [|ceval|::ContractEvalResult; 4];
+    count: u32;
+}
+
+public machine run_factory_tournament(
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable rbuf: [u8; 2048];
+    let rlen: u64 = |fio|::read_arg(2u64, @mutable rbuf[..]);
+    let rpath: @[u8] = @rbuf[..rlen];
+
+    mutable opts: |fio|::FactoryCliOpts = |fio|::default_factory_opts();
+    mutable ps: |fio|::FactoryCliPaths;
+    |fio|::parse_factory_flags(3u64, @mutable opts, @mutable ps);
+
+    let clen: u64 = |fio|::min_u64(ps.contract_len, ps.contract_buf.length);
+    let olen: u64 = |fio|::min_u64(ps.out_dir_len, ps.out_dir_buf.length);
+    let rc: i32 = match rlen == 0u64 || clen == 0u64 || olen == 0u64 {
+        true -> {
+            |err|::ErrorConsole::write_line("usage: fabrica-headless factory-tournament <ref_scan.stl> --contract <file.fcon> --pipelines fa_qem,hybrid_skin,analytic_brep --out-dir <dir> [--axis-mode 0..4] [--offset tx ty tz] [--target-tris 18000] [--cell-mm 0.35] [--denoise 14] [--sigma-deg 24] [--crease-deg 34] [--erase-box x0 y0 z0 x1 y1 z1] [--fn-name asset_b64] [--rot-x/y/z deg] [--script <file>]");
+            2i32
+        },
+        false -> blocks? exec_tournament(rpath, @ps.contract_buf[..clen], @ps.out_dir_buf[..olen], @opts, @ps)
+    };
+    rc
+}
+
+machine exec_tournament(
+    rpath: @[u8],
+    cpath: @[u8],
+    out_dir: @[u8],
+    opts: @|fio|::FactoryCliOpts,
+    ps: @|fio|::FactoryCliPaths
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    _ = blocks? |fio|::ensure_dir(out_dir);
+    mutable contract: |con|::AcceptanceContract = |con|::make_empty_contract();
+    let con_ok: bool8 = blocks? |fio|::parse_contract_file(cpath, @mutable contract);
+    mutable dummy: [u8; 1];
+    let need: u64 = match con_ok {
+        true -> blocks? |refi|::load_or_probe_mesh(rpath, true, true, @mutable dummy[..]),
+        false -> 0u64
+    };
+    let rc: i32 = match {
+        !con_ok -> {
+            |err|::ErrorConsole::write("factory-tournament: cannot parse contract: ");
+            |err|::ErrorConsole::write_line(cpath);
+            2i32
+        },
+        need == 0u64 || need > 268435456u64 -> {
+            |err|::ErrorConsole::write("factory-tournament: cannot read scan: ");
+            |err|::ErrorConsole::write_line(rpath);
+            2i32
+        },
+        _ ->
+            match |pages|::allocate_zeroed::<u8>(need) {
+                |pages|::ZeroedAllocation::Failed -> 2i32,
+                |pages|::ZeroedAllocation::Ready { storage as own_in } -> {
+                    mutable in_pg: |pages|::PageBuffer<u8> = move own_in;
+                    let ib: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable in_pg);
+                    let got: u64 = blocks? |refi|::load_or_probe_mesh(rpath, true, false, ib);
+                    let safe_got: u64 = |fio|::min_u64(got, ib.length);
+                    let r1: i32 = match safe_got < 84u64 {
+                        true -> 2i32,
+                        false -> blocks? alloc_and_run_tour(rpath, @ib[..safe_got], @contract, out_dir, opts, ps)
+                    };
+                    |pages|::release_plain::<u8>(move in_pg);
+                    r1
+                }
+            }
+    };
+    rc
+}
+
+machine alloc_and_run_tour(
+    rpath: @[u8],
+    raw_scan: @[u8],
+    contract: @|con|::AcceptanceContract,
+    out_dir: @[u8],
+    opts: @|fio|::FactoryCliOpts,
+    ps: @|fio|::FactoryCliPaths
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let rc: i32 = match |pages|::allocate_zeroed::<RefMeshArena>(1u64) {
+        |pages|::ZeroedAllocation::Failed -> 2i32,
+        |pages|::ZeroedAllocation::Ready { storage as own_r } -> {
+            mutable r_pg: |pages|::PageBuffer<RefMeshArena> = move own_r;
+            let r_sl: @mutable [RefMeshArena] = |pages|::as_mut_slice::<RefMeshArena>(@mutable r_pg);
+            let res: i32 = match r_sl.length >= 1u64 {
+                false -> 2i32,
+                true ->
+                    match |pages|::allocate_zeroed::<|fap|::CandOutArena>(1u64) {
+                        |pages|::ZeroedAllocation::Failed -> 2i32,
+                        |pages|::ZeroedAllocation::Ready { storage as own_c } -> {
+                            mutable c_pg: |pages|::PageBuffer<|fap|::CandOutArena> = move own_c;
+                            let c_sl: @mutable [|fap|::CandOutArena] = |pages|::as_mut_slice::<|fap|::CandOutArena>(@mutable c_pg);
+                            let r2: i32 = match c_sl.length >= 1u64 {
+                                false -> 2i32,
+                                true -> blocks? run_all_pipelines(rpath, raw_scan, contract, out_dir, opts, ps, @mutable r_sl[0u64], @mutable c_sl[0u64])
+                            };
+                            |pages|::release_plain::<|fap|::CandOutArena>(move c_pg);
+                            r2
+                        }
+                    }
+            };
+            |pages|::release_plain::<RefMeshArena>(move r_pg);
+            res
+        }
+    };
+    rc
+}
+
+machine compute_ref_stats(
+    ref_m: @mutable RefMeshArena
+)
+    reaches none
+{
+    let vn: u64 = |fio|::min_u64(ref_m.vc as u64, ref_m.vx6.length);
+    mutable bb: [f64; 6] = [
+        HUGE_F64,
+        0.0 - HUGE_F64,
+        HUGE_F64,
+        0.0 - HUGE_F64,
+        HUGE_F64,
+        0.0 - HUGE_F64
+    ];
+    scan_bb(@ref_m.vx6[..], @ref_m.vy6[..], @ref_m.vz6[..], vn, @mutable bb[..], 0u64);
+    match vn > 0u64 {
+        true -> {
+            ref_m.bw = bb[1] - bb[0];
+            ref_m.bd = bb[3] - bb[2];
+            ref_m.bh = bb[5] - bb[4];
+            ref_m.cx = 0.5 * (bb[0] + bb[1]);
+            ref_m.cy = 0.5 * (bb[2] + bb[3]);
+            ref_m.cz = 0.5 * (bb[4] + bb[5]);
+        },
+        false -> {}
+    };
+
+    machine scan_bb(
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        vn: u64,
+        bb: @mutable [f64],
+        i: u64
+    )
+        requires vn <= vx.length && vn <= vy.length && vn <= vz.length && bb.length >= 6u64 && i <= vn
+        terminates by vn - i
+        reaches none
+    {
+        match i < vn {
+            true -> {
+                bb[0] = |math|::min_f64(bb[0], vx[i]);
+                bb[1] = |math|::max_f64(bb[1], vx[i]);
+                bb[2] = |math|::min_f64(bb[2], vy[i]);
+                bb[3] = |math|::max_f64(bb[3], vy[i]);
+                bb[4] = |math|::min_f64(bb[4], vz[i]);
+                bb[5] = |math|::max_f64(bb[5], vz[i]);
+            },
+            false -> {}
+        };
+        transition i == vn {
+            true -> {},
+            false -> scan_bb(vx, vy, vz, vn, bb, i + 1u64)
+        }
+    }
+}
+
+machine run_all_pipelines(
+    rpath: @[u8],
+    raw_scan: @[u8],
+    contract: @|con|::AcceptanceContract,
+    out_dir: @[u8],
+    opts: @|fio|::FactoryCliOpts,
+    ps: @|fio|::FactoryCliPaths,
+    ref_m: @mutable RefMeshArena,
+    cout: @mutable |fap|::CandOutArena
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let xf: |sd|::IngestTransform = |sd|::IngestTransform {
+        axis_mode: opts.axis_mode,
+        tx_mm: opts.tx_mm,
+        ty_mm: opts.ty_mm,
+        tz_mm: opts.tz_mm,
+        scale: 1.0
+    };
+    let rcnt: |sd|::IndexedCounts = |fmio|::weld_binary_stl_exact(
+        raw_scan,
+        xf,
+        @mutable ref_m.ht_keys[..],
+        @mutable ref_m.ht_vals[..],
+        @mutable ref_m.vx6[..],
+        @mutable ref_m.vy6[..],
+        @mutable ref_m.vz6[..],
+        @mutable ref_m.vx3[..],
+        @mutable ref_m.vy3[..],
+        @mutable ref_m.vz3[..],
+        @mutable ref_m.ti0[..],
+        @mutable ref_m.ti1[..],
+        @mutable ref_m.ti2[..]
+    );
+    ref_m.vc = rcnt.vcount;
+    ref_m.tc = rcnt.tcount;
+    compute_ref_stats(ref_m);
+    ref_m.stl_len = |fmio|::write_indexed_stl_f64(
+        @ref_m.vx6[..],
+        @ref_m.vy6[..],
+        @ref_m.vz6[..],
+        @ref_m.ti0[..],
+        @ref_m.ti1[..],
+        @ref_m.ti2[..],
+        ref_m.vc,
+        ref_m.tc,
+        "Fabrica Reference Scan (transformed mm)",
+        @mutable ref_m.stl_buf[..]
+    );
+    let ref_probe: |sp|::StratifiedProbeReport = match ref_m.tc <= 1200u32 && ref_m.vc >= 3u32 {
+        true ->
+            |sp|::stratified_surface_audit(
+                @ref_m.vx6[..],
+                @ref_m.vy6[..],
+                @ref_m.vz6[..],
+                @ref_m.ti0[..],
+                @ref_m.ti1[..],
+                @ref_m.ti2[..],
+                ref_m.vc,
+                ref_m.tc,
+                @ref_m.vx6[..0u64],
+                @ref_m.vy6[..0u64],
+                @ref_m.vz6[..0u64],
+                @ref_m.ti0[..0u64],
+                @ref_m.ti1[..0u64],
+                @ref_m.ti2[..0u64],
+                0u32,
+                0u32,
+                1.0,
+                25u32,
+                false
+            ),
+        false -> |sp|::StratifiedProbeReport { .. }
+    };
+    ref_m.open_edges = ref_probe.open_boundary_edges;
+
+    mutable ts: TourState;
+    let need_scan_arena: bool8 = (opts.pipeline_mask & (|disp|::MASK_FA_QEM | |disp|::MASK_HYBRID_SKIN)) != 0u8;
+    match need_scan_arena {
+        true ->
+            match |pages|::allocate_zeroed::<ScanPipeArena>(1u64) {
+                |pages|::ZeroedAllocation::Failed -> {},
+                |pages|::ZeroedAllocation::Ready { storage as own_s } -> {
+                    mutable s_pg: |pages|::PageBuffer<ScanPipeArena> = move own_s;
+                    let s_sl: @mutable [ScanPipeArena] = |pages|::as_mut_slice::<ScanPipeArena>(@mutable s_pg);
+                    match s_sl.length >= 1u64 {
+                        true -> {
+                            match (opts.pipeline_mask & |disp|::MASK_FA_QEM) != 0u8 {
+                                true ->
+                                    blocks? run_scan_candidate(
+                                        |pipe|::PIPE_FA_QEM,
+                                        rpath,
+                                        raw_scan,
+                                        contract,
+                                        out_dir,
+                                        opts,
+                                        ps,
+                                        ref_m,
+                                        @mutable s_sl[0u64],
+                                        cout,
+                                        @mutable ts
+                                    ),
+                                false -> {}
+                            };
+                            match (opts.pipeline_mask & |disp|::MASK_HYBRID_SKIN) != 0u8 {
+                                true ->
+                                    blocks? run_scan_candidate(
+                                        |pipe|::PIPE_HYBRID_SKIN,
+                                        rpath,
+                                        raw_scan,
+                                        contract,
+                                        out_dir,
+                                        opts,
+                                        ps,
+                                        ref_m,
+                                        @mutable s_sl[0u64],
+                                        cout,
+                                        @mutable ts
+                                    ),
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                    |pages|::release_plain::<ScanPipeArena>(move s_pg);
+                }
+            },
+        false -> {}
+    };
+
+    match (opts.pipeline_mask & |disp|::MASK_ANALYTIC_BREP) != 0u8 {
+        true -> {
+            let ao: |fap|::PipeExecOutcome = |fap|::exec_analytic_brep_pipe(contract, ref_m.cx, ref_m.cy, ref_m.cz, ref_m.bw, ref_m.bd, ref_m.bh, cout);
+            blocks? finalize_candidate(|pipe|::PIPE_ANALYTIC_BREP, ao.fidelity, ao.degrade_reason, true, contract, out_dir, opts, ref_m, cout, @mutable ts);
+        },
+        false -> {}
+    };
+
+    let slen: u64 = |fio|::min_u64(ps.script_len, ps.script_buf.length);
+    match (opts.pipeline_mask & |disp|::MASK_CHECKED_SCRIPT) != 0u8 && slen > 0u64 {
+        true -> {
+            let so: |fap|::PipeExecOutcome = blocks? |fap|::exec_checked_script_pipe(@ps.script_buf[..slen], cout);
+            blocks? finalize_candidate(|pipe|::PIPE_CHECKED_SCRIPT, so.fidelity, so.degrade_reason, true, contract, out_dir, opts, ref_m, cout, @mutable ts);
+        },
+        false -> {}
+    };
+
+    let dec: |pipe|::TournamentDecision = |pipe|::rank_tournament(@ts.candidates[..], ts.count);
+
+    mutable md_buf: [u8; 8192];
+    let md_len: u64 = |pipe|::format_tournament_markdown(@ts.candidates[..], ts.count, @dec, @mutable md_buf[..]);
+    mutable js_buf: [u8; 8192];
+    let js_len: u64 = |pipe|::format_tournament_json(@ts.candidates[..], ts.count, @dec, @mutable js_buf[..]);
+
+    mutable pbuf: [u8; 2048];
+    let md_p: u64 = |fio|::join_path(out_dir, "scorecard", ".md", @mutable pbuf[..]);
+    _ = blocks? |cad|::write_file_bytes(@pbuf[..md_p], @md_buf[..md_len]);
+    let js_p: u64 = |fio|::join_path(out_dir, "scorecard", ".json", @mutable pbuf[..]);
+    _ = blocks? |cad|::write_file_bytes(@pbuf[..js_p], @js_buf[..js_len]);
+
+    let rep_idx: i32 = match dec.winner_idx >= 0 {
+        true -> dec.winner_idx,
+        false -> dec.rank_order[0u64]
+    };
+    match rep_idx >= 0 && (rep_idx as u32) < ts.count && (rep_idx as u64) < 4u64 {
+        true -> {
+            let mi: |con|::ModelReportInput = |ceval|::eval_to_model_report_input(@ts.evals[rep_idx as u64]);
+            mutable rpt_buf: [u8; 16384];
+            let rpt_len: u64 = |con|::format_model_report(contract, @mi, @mutable rpt_buf[..]);
+            let rp: u64 = |fio|::join_path(out_dir, "model_report", ".txt", @mutable pbuf[..]);
+            _ = blocks? |cad|::write_file_bytes(@pbuf[..rp], @rpt_buf[..rpt_len]);
+        },
+        false -> {}
+    };
+
+    |console|::Console::write(@md_buf[..md_len]);
+    |console|::Console::write("WINNER=");
+    match dec.winner_idx >= 0 {
+        true -> |console|::Console::write_line(|pipe|::pipeline_name_bytes(dec.winner_pipeline_id)),
+        false -> |console|::Console::write_line("NONE")
+    };
+
+    let exit_rc: i32 = match dec.winner_idx >= 0 {
+        true -> 0i32,
+        false -> 1i32
+    };
+    exit_rc
+}
+
+// === Shared Candidate Evaluation, Artifacts & Diagnostics Writer ===
+
+machine finalize_candidate(
+    pipe_id: u8,
+    fidelity: u8,
+    degrade: u8,
+    require_closed: bool8,
+    contract: @|con|::AcceptanceContract,
+    out_dir: @[u8],
+    opts: @|fio|::FactoryCliOpts,
+    ref_m: @RefMeshArena,
+    cout: @|fap|::CandOutArena,
+    ts: @mutable TourState
+)
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let pname: @[u8] = |pipe|::pipeline_name_bytes(pipe_id);
+    mutable pbuf: [u8; 2048];
+    let stl_s: @[u8] = @cout.stl_buf[..|fio|::min_u64(cout.stl_len, cout.stl_buf.length)];
+    let step_s: @[u8] = @cout.step_buf[..|fio|::min_u64(cout.step_len, cout.step_buf.length)];
+
+    match stl_s.length > 0u64 {
+        true -> {
+            let sp_len: u64 = |fio|::join_path(out_dir, pname, ".stl", @mutable pbuf[..]);
+            _ = blocks? |cad|::write_file_bytes(@pbuf[..sp_len], stl_s);
+        },
+        false -> {}
+    };
+    match step_s.length > 0u64 {
+        true -> {
+            let st_len: u64 = |fio|::join_path(out_dir, pname, ".step", @mutable pbuf[..]);
+            _ = blocks? |cad|::write_file_bytes(@pbuf[..st_len], step_s);
+        },
+        false -> {}
+    };
+
+    let ref_s: @[u8] = @ref_m.stl_buf[..|fio|::min_u64(ref_m.stl_len, ref_m.stl_buf.length)];
+    let rd: |refd|::RefDiffReport = match stl_s.length >= 84u64 && ref_s.length >= 84u64 {
+        true -> |fio|::compute_ref_diff_stl(stl_s, ref_s, contract),
+        false -> |refd|::RefDiffReport { .. }
+    };
+
+    mutable ecfg: |ceval|::ContractEvalConfig = |ceval|::default_eval_config(pipe_id, fidelity, degrade);
+    ecfg.require_closed_mesh = require_closed;
+    ecfg.probe_tol_mm = match opts.fb_count > 0u32 {
+        true -> |math|::max_f64(contract.max_p95_mm * 2.5, 1.0),
+        false -> |math|::max_f64(contract.max_p95_mm, 0.25)
+    };
+    ecfg.max_probes = 100u32;
+    match rd.ok {
+        true -> {
+            ecfg.has_ref_metrics = true;
+            ecfg.med_mm = rd.median_mm;
+            ecfg.p95_mm = rd.p95_mm;
+            ecfg.min_sil_iou = rd.min_iou;
+        },
+        false -> {}
+    };
+
+    let ev: |ceval|::ContractEvalResult = |ceval|::evaluate_mesh_against_contract(
+        @cout.vx6[..],
+        @cout.vy6[..],
+        @cout.vz6[..],
+        @cout.ti0[..],
+        @cout.ti1[..],
+        @cout.ti2[..],
+        cout.vc,
+        cout.tc,
+        @ref_m.vx6[..],
+        @ref_m.vy6[..],
+        @ref_m.vz6[..],
+        @ref_m.ti0[..],
+        @ref_m.ti1[..],
+        @ref_m.ti2[..],
+        ref_m.vc,
+        ref_m.tc,
+        contract,
+        @ecfg,
+        stl_s,
+        step_s
+    );
+
+    let mi_c: |con|::ModelReportInput = |ceval|::eval_to_model_report_input(@ev);
+    mutable crpt_buf: [u8; 16384];
+    let crpt_len: u64 = |con|::format_model_report(contract, @mi_c, @mutable crpt_buf[..]);
+    let crpt_p: u64 = |fio|::join_path(out_dir, pname, "_report.txt", @mutable pbuf[..]);
+    _ = blocks? |cad|::write_file_bytes(@pbuf[..crpt_p], @crpt_buf[..crpt_len]);
+
+    mutable markers: [|zdiag|::SomMarker; 24];
+    let mc: u64 = fill_som(contract, @mutable markers[..]);
+    mutable rims: [|rim|::RimTarget; 8];
+    let rc: u64 = fill_rim(contract, @ev, @mutable rims[..]);
+    mutable dstats: |zdiag|::DiagStats;
+    let dp: u64 = |fio|::join_path(out_dir, pname, "_diag.png", @mutable pbuf[..]);
+    _ = blocks? |fio|::write_zebra_diag_png_f32(
+        @cout.vx3[..],
+        @cout.vy3[..],
+        @cout.vz3[..],
+        @cout.ti0[..],
+        @cout.ti1[..],
+        @cout.ti2[..],
+        cout.vc,
+        cout.tc,
+        @markers[..mc],
+        opts.rot_x_deg,
+        opts.rot_y_deg,
+        opts.rot_z_deg,
+        @pbuf[..dp],
+        @mutable dstats
+    );
+    let rp: u64 = |fio|::join_path(out_dir, pname, "_rimcheck.png", @mutable pbuf[..]);
+    _ = blocks? |fio|::write_rimcheck_png_f32(
+        @cout.vx3[..],
+        @cout.vy3[..],
+        @cout.vz3[..],
+        @cout.ti0[..],
+        @cout.ti1[..],
+        @cout.ti2[..],
+        cout.vc,
+        cout.tc,
+        @rims[..rc],
+        @pbuf[..rp]
+    );
+
+    let idx: u64 = ts.count as u64;
+    match idx < 4u64 {
+        true -> {
+            ts.evals[idx] = ev;
+            ts.candidates[idx] = ev.candidate;
+            ts.count = ts.count +| 1u32;
+        },
+        false -> {}
+    };
+
+    machine fill_som(
+        c: @|con|::AcceptanceContract,
+        dst: @mutable [|zdiag|::SomMarker]
+    ) -> u64
+        ensures result <= dst.length
+        reaches none
+    {
+        let lim: u64 = |fio|::min_u64(c.opening_count as u64, |fio|::min_u64(24u64, dst.length));
+        lp(c, dst, lim, 0u64);
+        lim
+
+        machine lp(
+            c: @|con|::AcceptanceContract,
+            d: @mutable [|zdiag|::SomMarker],
+            lim: u64,
+            i: u64
+        )
+            requires lim <= 24u64 && lim <= d.length && i <= lim
+            terminates by lim - i
+            reaches none
+        {
+            match i < lim {
+                true -> {
+                    let op: |con|::ContractOpening = c.openings[i];
+                    d[i] = |zdiag|::SomMarker {
+                        x: op.cx,
+                        y: op.cy,
+                        z: op.cz,
+                        kind: |zdiag|::SOM_HOLE,
+                        index: (i as u32) +| 1u32
+                    };
+                },
+                false -> {}
+            };
+            transition i == lim {
+                true -> {},
+                false -> lp(c, d, lim, i + 1u64)
+            }
+        }
+    }
+
+    machine fill_rim(
+        c: @|con|::AcceptanceContract,
+        ev: @|ceval|::ContractEvalResult,
+        dst: @mutable [|rim|::RimTarget]
+    ) -> u64
+        ensures result <= dst.length
+        reaches none
+    {
+        let lim: u64 = |fio|::min_u64(c.opening_count as u64, |fio|::min_u64(8u64, dst.length));
+        lp(c, ev, dst, lim, 0u64);
+        lim
+
+        machine lp(
+            c: @|con|::AcceptanceContract,
+            ev: @|ceval|::ContractEvalResult,
+            d: @mutable [|rim|::RimTarget],
+            lim: u64,
+            i: u64
+        )
+            requires lim <= 8u64 && lim <= d.length && i <= lim
+            terminates by lim - i
+            reaches none
+        {
+            match i < lim {
+                true -> {
+                    let op: |con|::ContractOpening = c.openings[i];
+                    let has_e: bool8 = i < (ev.opening_count as u64);
+                    let pass: bool8 = has_e && ev.openings[i].verdict == |vd|::VERDICT_PASS;
+                    d[i] = |rim|::RimTarget {
+                        cx: op.cx,
+                        cy: op.cy,
+                        cz: op.cz,
+                        nx: op.nx,
+                        ny: op.ny,
+                        nz: op.nz,
+                        target_radius_mm: op.target_radius_mm,
+                        label_idx: (i as u32) +| 1u32,
+                        passed: pass,
+                        iou: match has_e {
+                            true -> ev.openings[i].iou,
+                            false -> 0.0
+                        },
+                        hausdorff_mm: match has_e {
+                            true -> ev.openings[i].hausdorff_mm,
+                            false -> 0.0
+                        }
+                    };
+                },
+                false -> {}
+            };
+            transition i == lim {
+                true -> {},
+                false -> lp(c, ev, d, lim, i + 1u64)
+            }
+        }
+    }
+}
+
+// === Pipelines A (`fa_qem`) & B (`hybrid_skin`) ===
+
+machine run_scan_candidate(
+    pipe_id: u8,
+    rpath: @[u8],
+    raw_scan: @[u8],
+    contract: @|con|::AcceptanceContract,
+    out_dir: @[u8],
+    opts: @|fio|::FactoryCliOpts,
+    ps: @|fio|::FactoryCliPaths,
+    ref_m: @RefMeshArena,
+    sw: @mutable ScanPipeArena,
+    cout: @mutable |fap|::CandOutArena,
+    ts: @mutable TourState
+)
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let xf: |sd|::IngestTransform = |sd|::IngestTransform {
+        axis_mode: opts.axis_mode,
+        tx_mm: opts.tx_mm,
+        ty_mm: opts.ty_mm,
+        tz_mm: opts.tz_mm,
+        scale: 1.0
+    };
+    let cnt: |sd|::IndexedCounts = |sd|::ingest_stl_lindstrom_qem(
+        raw_scan,
+        xf,
+        opts.cell_mm,
+        @mutable sw.ht_keys[..],
+        @mutable sw.ht_vals[..],
+        @mutable sw.vx[..],
+        @mutable sw.vy[..],
+        @mutable sw.vz[..],
+        @mutable sw.sx[..],
+        @mutable sw.sy[..],
+        @mutable sw.sz[..],
+        @mutable sw.cnt_v[..],
+        @mutable sw.mnx[..],
+        @mutable sw.mny[..],
+        @mutable sw.mnz[..],
+        @mutable sw.mxx[..],
+        @mutable sw.mxy[..],
+        @mutable sw.mxz[..],
+        @mutable sw.qs[..],
+        @mutable sw.ti0[..],
+        @mutable sw.ti1[..],
+        @mutable sw.ti2[..]
+    );
+    mutable vc: u32 = cnt.vcount;
+    mutable tc: u32 = cnt.tcount;
+
+    apply_erase_boxes(opts, vc, tc, sw, 0u64);
+    _ = |faq|::guided_normal_denoise(
+        vc,
+        tc,
+        @mutable sw.vx[..],
+        @mutable sw.vy[..],
+        @mutable sw.vz[..],
+        @sw.ti0[..],
+        @sw.ti1[..],
+        @sw.ti2[..],
+        @mutable sw.vf_off[..],
+        @mutable sw.vf_idx[..],
+        @mutable sw.e_keys[..],
+        @mutable sw.e_f0[..],
+        @mutable sw.e_f1[..],
+        @mutable sw.v_locked[..],
+        @mutable sw.fn_buf[..],
+        @mutable sw.gn_buf[..],
+        @mutable sw.farea[..],
+        opts.denoise_iters,
+        opts.crease_deg,
+        opts.sigma_deg
+    );
+    mutable holes: |faq|::VouchedHoleList = |faq|::detect_and_vouch_holes(
+        vc,
+        tc,
+        @sw.vx[..],
+        @sw.vy[..],
+        @sw.vz[..],
+        @sw.ti0[..],
+        @sw.ti1[..],
+        @sw.ti2[..],
+        @mutable sw.e_keys[..],
+        @mutable sw.e_f0[..],
+        @mutable sw.e_f1[..],
+        @mutable sw.bd_next[..],
+        @mutable sw.bd_vis[..],
+        @mutable sw.loop_verts[..]
+    );
+
+    let is_hybrid: bool8 = pipe_id == |pipe|::PIPE_HYBRID_SKIN;
+    match is_hybrid {
+        true -> {
+            augment_holes_with_contract(vc, @sw.vx[..], @sw.vy[..], @sw.vz[..], @sw.bd_next[..], contract, @mutable holes);
+            _ = |hsk|::classify_protected_regions(
+                vc,
+                tc,
+                @sw.vx[..],
+                @sw.vy[..],
+                @sw.vz[..],
+                @sw.ti0[..],
+                @sw.ti1[..],
+                @sw.ti2[..],
+                @mutable sw.vf_off[..],
+                @mutable sw.vf_idx[..],
+                @mutable sw.v_reg[..],
+                opts.crease_deg,
+                0.15
+            );
+            _ = |hsk|::hybrid_skin_splice_bores(
+                @mutable vc,
+                @mutable tc,
+                @mutable sw.vx[..],
+                @mutable sw.vy[..],
+                @mutable sw.vz[..],
+                @mutable sw.ti0[..],
+                @mutable sw.ti1[..],
+                @mutable sw.ti2[..],
+                @holes,
+                @sw.v_reg[..],
+                @mutable sw.vf_off[..],
+                @mutable sw.vf_idx[..],
+                @mutable sw.e_keys[..],
+                @mutable sw.e_f0[..],
+                @mutable sw.e_f1[..],
+                @mutable sw.vnorm[..],
+                2u32,
+                0.65,
+                0.05
+            );
+        },
+        false -> {}
+    };
+
+    mutable qcfg: |faq|::FaQemConfig = |faq|::default_fa_qem_config();
+    qcfg.groove_deg = |math|::min_f64(18.0, opts.crease_deg);
+    let tgt: u32 = match opts.target_tris > 0u32 {
+        true -> opts.target_tris,
+        false ->
+            match contract.max_tris > 0u32 {
+                true -> contract.max_tris,
+                false -> 18000u32
+            }
+    };
+    _ = |faq|::fa_qem_simplify(
+        vc,
+        tc,
+        tgt,
+        qcfg,
+        @holes,
+        @mutable sw.vx[..],
+        @mutable sw.vy[..],
+        @mutable sw.vz[..],
+        @mutable sw.ti0[..],
+        @mutable sw.ti1[..],
+        @mutable sw.ti2[..],
+        @mutable sw.qs[..],
+        @mutable sw.uf_parent[..],
+        @mutable sw.v_locked[..],
+        @mutable sw.e_keys[..],
+        @mutable sw.e_f0[..],
+        @mutable sw.e_f1[..],
+        @mutable sw.vf_off[..],
+        @mutable sw.vf_idx[..],
+        @mutable sw.heap[..]
+    );
+
+    let comp: |sd|::IndexedCounts = |fmio|::compact_live_mesh(
+        vc,
+        tc,
+        @sw.vx[..],
+        @sw.vy[..],
+        @sw.vz[..],
+        @sw.ti0[..],
+        @sw.ti1[..],
+        @sw.ti2[..],
+        @mutable sw.remap[..],
+        @mutable cout.vx6[..],
+        @mutable cout.vy6[..],
+        @mutable cout.vz6[..],
+        @mutable cout.vx3[..],
+        @mutable cout.vy3[..],
+        @mutable cout.vz3[..],
+        @mutable cout.ti0[..],
+        @mutable cout.ti1[..],
+        @mutable cout.ti2[..]
+    );
+    cout.vc = comp.vcount;
+    cout.tc = comp.tcount;
+
+    let pname: @[u8] = |pipe|::pipeline_name_bytes(pipe_id);
+    let fnn_len: u64 = |fio|::min_u64(ps.fn_name_len, ps.fn_name_buf.length);
+    let fnn: @[u8] = match fnn_len > 0u64 {
+        true -> @ps.fn_name_buf[..fnn_len],
+        false -> "asset_b64"
+    };
+    mutable pbuf: [u8; 2048];
+    let omg_p: u64 = |fio|::join_path(out_dir, pname, "_asset.omg", @mutable pbuf[..]);
+    _ = blocks? |fio|::emit_fcad_omg_from_indexed(
+        cout.vc,
+        cout.tc,
+        opts.crease_deg,
+        @cout.vx3[..],
+        @cout.vy3[..],
+        @cout.vz3[..],
+        @cout.ti0[..],
+        @cout.ti1[..],
+        @cout.ti2[..],
+        @mutable sw.vf_off[..],
+        @mutable sw.vf_idx[..],
+        @mutable sw.fnx[..],
+        @mutable sw.fny[..],
+        @mutable sw.fnz[..],
+        @mutable sw.farea[..],
+        rpath,
+        fnn,
+        @pbuf[..omg_p]
+    );
+
+    cout.stl_len = |fmio|::write_indexed_stl_f64(
+        @cout.vx6[..],
+        @cout.vy6[..],
+        @cout.vz6[..],
+        @cout.ti0[..],
+        @cout.ti1[..],
+        @cout.ti2[..],
+        cout.vc,
+        cout.tc,
+        "Fabrica Tournament Scan Pipeline STL (mm)",
+        @mutable cout.stl_buf[..]
+    );
+    cout.step_len = |fmio|::write_indexed_step_ap214(
+        @cout.vx6[..],
+        @cout.vy6[..],
+        @cout.vz6[..],
+        @cout.ti0[..],
+        @cout.ti1[..],
+        @cout.ti2[..],
+        cout.vc,
+        cout.tc,
+        pname,
+        @mutable cout.v_pt_ids[..],
+        @mutable cout.face_ids[..],
+        @mutable cout.step_buf[..]
+    );
+
+    let fid: u8 = match is_hybrid {
+        true -> |con|::FIDELITY_HYBRID_SKIN,
+        false -> |con|::FIDELITY_DECIMATED_MESH
+    };
+    let req_closed: bool8 = ref_m.open_edges == 0u32 && cout.tc <= 1200u32;
+    blocks? finalize_candidate(pipe_id, fid, |con|::DEGRADE_NONE, req_closed, contract, out_dir, opts, ref_m, cout, ts);
+
+    machine apply_erase_boxes(
+        opts: @|fio|::FactoryCliOpts,
+        vc: u32,
+        tc: u32,
+        sw: @mutable ScanPipeArena,
+        k: u64
+    )
+        requires k <= 4u64
+        terminates by 4u64 - k
+        reaches none
+    {
+        match k < 4u64 && k < (opts.fb_count as u64) {
+            true ->
+                |tme|::erase_trademark_box(
+                    opts.fbs[k],
+                    vc,
+                    tc,
+                    180u32,
+                    @mutable sw.vx[..],
+                    @mutable sw.vy[..],
+                    @mutable sw.vz[..],
+                    @sw.ti0[..],
+                    @sw.ti1[..],
+                    @sw.ti2[..],
+                    @mutable sw.sx[..],
+                    @mutable sw.sy[..],
+                    @mutable sw.sz[..],
+                    @mutable sw.cnt_v[..]
+                ),
+            false -> {}
+        };
+        transition k == 4u64 {
+            true -> {},
+            false -> apply_erase_boxes(opts, vc, tc, sw, k + 1u64)
+        }
+    }
+
+    machine augment_holes_with_contract(
+        vc: u32,
+        vx: @[f32],
+        vy: @[f32],
+        vz: @[f32],
+        bd_next: @[u32],
+        c: @|con|::AcceptanceContract,
+        holes: @mutable |faq|::VouchedHoleList
+    )
+        reaches none
+    {
+        let oc: u64 = |fio|::min_u64(c.opening_count as u64, 24u64);
+        let vn: u64 = |fio|::min_u64(vc as u64, |fio|::min_u64(vx.length, |fio|::min_u64(vy.length, |fio|::min_u64(vz.length, bd_next.length))));
+        step_op(vn, vx, vy, vz, bd_next, c, holes, oc, 0u64)
+
+        machine find_near_hole(
+            holes: @|faq|::VouchedHoleList,
+            op: |con|::ContractOpening,
+            lim: u64,
+            i: u64
+        ) -> i32
+            requires lim <= |faq|::MAX_VOUCHED_HOLES && i <= lim
+            terminates by lim - i
+            reaches none
+        {
+            let hit: bool8 = match i < lim {
+                false -> false,
+                true -> {
+                    let h: |faq|::VouchedHole = holes.holes[i];
+                    let dx: f64 = h.cx - op.cx;
+                    let dy: f64 = h.cy - op.cy;
+                    let dz: f64 = h.cz - op.cz;
+                    dx * dx + dy * dy + dz * dz <= 4.0
+                }
+            };
+            transition {
+                hit -> i as i32,
+                i == lim -> -1,
+                _ -> find_near_hole(holes, op, lim, i + 1u64)
+            }
+        }
+
+        machine has_near_rim_vert(
+            vn: u64,
+            vx: @[f32],
+            vy: @[f32],
+            vz: @[f32],
+            bd: @[u32],
+            op: |con|::ContractOpening,
+            i: u64
+        ) -> bool8
+            requires vn <= vx.length && vn <= vy.length && vn <= vz.length && vn <= bd.length && i <= vn
+            terminates by vn - i
+            reaches none
+        {
+            let hit: bool8 = match i < vn {
+                false -> false,
+                true -> {
+                    let dx: f64 = |floats|::F64::from_f32(vx[i]) - op.cx;
+                    let dy: f64 = |floats|::F64::from_f32(vy[i]) - op.cy;
+                    let dz: f64 = |floats|::F64::from_f32(vz[i]) - op.cz;
+                    let ax: f64 = dx * op.nx + dy * op.ny + dz * op.nz;
+                    let rx: f64 = dx - ax * op.nx;
+                    let ry: f64 = dy - ax * op.ny;
+                    let rz: f64 = dz - ax * op.nz;
+                    let rr: f64 = |math|::sqrt_f64(rx * rx + ry * ry + rz * rz);
+                    let near_r: bool8 = |math|::abs_f64(rr - op.target_radius_mm) <= 2.0;
+                    near_r && (bd[i] != |ce|::DEAD_TRI || |math|::abs_f64(ax) <= 2.0)
+                }
+            };
+            transition hit || i == vn {
+                true -> hit,
+                false -> has_near_rim_vert(vn, vx, vy, vz, bd, op, i + 1u64)
+            }
+        }
+
+        machine step_op(
+            vn: u64,
+            vx: @[f32],
+            vy: @[f32],
+            vz: @[f32],
+            bd: @[u32],
+            c: @|con|::AcceptanceContract,
+            holes: @mutable |faq|::VouchedHoleList,
+            oc: u64,
+            i: u64
+        )
+            requires vn <= vx.length && vn <= vy.length && vn <= vz.length && vn <= bd.length && oc <= 24u64 && i <= oc
+            terminates by oc - i
+            reaches none
+        {
+            match i < oc {
+                true -> {
+                    let op: |con|::ContractOpening = c.openings[i];
+                    let nh: u64 = |fio|::min_u64(holes.count as u64, |faq|::MAX_VOUCHED_HOLES);
+                    let m_idx: i32 = find_near_hole(holes, op, nh, 0u64);
+                    let vh: |faq|::VouchedHole = |faq|::VouchedHole {
+                        cx: op.cx,
+                        cy: op.cy,
+                        cz: op.cz,
+                        nx: op.nx,
+                        ny: op.ny,
+                        nz: op.nz,
+                        radius_mm: op.target_radius_mm,
+                        vouched_radius_mm: op.target_radius_mm,
+                        cohort_count: 1u32,
+                        rim_count: 32u32,
+                        residual_mm: 0.0,
+                        aspect: 1.0
+                    };
+                    match {
+                        m_idx >= 0 && (m_idx as u64) < |faq|::MAX_VOUCHED_HOLES -> {
+                            holes.holes[m_idx as u64] = vh;
+                        },
+                        nh < |faq|::MAX_VOUCHED_HOLES && has_near_rim_vert(vn, vx, vy, vz, bd, op, 0u64) -> {
+                            holes.holes[nh] = vh;
+                            holes.count = (nh + 1u64) as u32;
+                        },
+                        _ -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition i == oc {
+                true -> {},
+                false -> step_op(vn, vx, vy, vz, bd, c, holes, oc, i + 1u64)
+            }
+        }
+    }
+}

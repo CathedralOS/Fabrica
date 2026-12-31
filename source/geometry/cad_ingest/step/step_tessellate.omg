@@ -1,0 +1,1012 @@
+// Curvature-Adaptive ISO 10303-21 STEP B-Rep Face Tessellator (`cad_ingest/step_tessellate.omg`).
+//
+// Tessellates parsed `ADVANCED_FACE` B-Rep solids (`PLANE`, `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`,
+// `SPHERICAL_SURFACE`, `TOROIDAL_SURFACE`) with multi-loop inner holes (`FACE_OUTER_BOUND` + `FACE_BOUND`)
+// via hole-bridged 2D ear-clipping and emits exact analytical surface normals into `LoftVertex` (cm).
+//
+// Pure Omega (`reaches none`), zero heap allocation.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use loft/loft_core.omg as core;
+use reference/ref_extract.omg as refx;
+use cad_ingest/step/step_import.omg as si;
+use cad_ingest/step/earclip_2d.omg as ec;
+use cad_ingest/step/step_analytic.omg as sa;
+use cad_ingest/step/step_bspline.omg as sb;
+
+machine u32_sat(
+    v: f64
+) -> u32
+    reaches none
+{
+    let s: u32 in |numeric_policy|::Saturating = |floats|::U32::from_f64(v);
+    s as - |numeric_policy|::Saturating
+}
+
+machine acos_f64(
+    x: f64
+) -> f64
+    reaches none
+{
+    let c: f64 = |core|::clamp_range(x, -1.0, 1.0);
+    |refx|::atan2_f64(|math|::sqrt_f64(|math|::max_f64(0.0, 1.0 - c * c)), c)
+}
+
+public data StepAxis [copy] {
+    ox: f64;
+    oy: f64;
+    oz: f64;
+    ux: f64;
+    uy: f64;
+    uz: f64;
+    vx: f64;
+    vy: f64;
+    vz: f64;
+    zx: f64;
+    zy: f64;
+    zz: f64;
+    valid: bool8;
+}
+
+public data StepTessReport [copy] {
+    faces_ok: u32;
+    faces_skipped: u32;
+    verts_out: u32;
+    tris_out: u32;
+}
+
+machine get_ent(
+    ents: @[|si|::StepEntity],
+    id: u32
+) -> |si|::StepEntity
+    reaches none
+{
+    let iu: u64 = id as u64;
+    transition iu < ents.length {
+        true -> ents[iu],
+        false -> |si|::StepEntity { .. }
+    }
+}
+
+machine get_point(
+    ents: @[|si|::StepEntity],
+    id: u32
+) -> |core|::Vec3F
+    reaches none
+{
+    let e: |si|::StepEntity = get_ent(ents, id);
+    let p: |si|::StepEntity = match e.kind == |si|::STEP_VERTEX {
+        true -> get_ent(ents, e.r0),
+        false -> e
+    };
+    |core|::v3(p.f0, p.f1, p.f2)
+}
+
+machine get_axis2(
+    ents: @[|si|::StepEntity],
+    id: u32
+) -> StepAxis
+    reaches none
+{
+    let ax: |si|::StepEntity = get_ent(ents, id);
+    let ok: bool8 = ax.kind == |si|::STEP_AXIS2;
+    let o: |core|::Vec3F = match ok {
+        true -> get_point(ents, ax.r0),
+        false -> |core|::v3(0.0, 0.0, 0.0)
+    };
+    let z_e: |si|::StepEntity = match ok {
+        true -> get_ent(ents, ax.r1),
+        false -> |si|::StepEntity { .. }
+    };
+    let x_e: |si|::StepEntity = match ok {
+        true -> get_ent(ents, ax.r2),
+        false -> |si|::StepEntity { .. }
+    };
+    let zv: |core|::Vec3F = match z_e.kind == |si|::STEP_DIR {
+        true -> |core|::v3_norm(|core|::v3(z_e.f0, z_e.f1, z_e.f2)),
+        false -> |core|::v3(0.0, 0.0, 1.0)
+    };
+    let x_raw: |core|::Vec3F = match x_e.kind == |si|::STEP_DIR {
+        true -> |core|::v3(x_e.f0, x_e.f1, x_e.f2),
+        false ->
+            match |core|::abs_f64(zv.x) < 0.9 {
+                true -> |core|::v3(1.0, 0.0, 0.0),
+                false -> |core|::v3(0.0, 1.0, 0.0)
+            }
+    };
+    let d: f64 = |core|::v3_dot(x_raw, zv);
+    let uv: |core|::Vec3F = |core|::v3_norm(|core|::v3(x_raw.x - zv.x * d, x_raw.y - zv.y * d, x_raw.z - zv.z * d));
+    let vv: |core|::Vec3F = |core|::v3_norm(|core|::v3_cross(zv, uv));
+    StepAxis {
+        ox: o.x,
+        oy: o.y,
+        oz: o.z,
+        ux: uv.x,
+        uy: uv.y,
+        uz: uv.z,
+        vx: vv.x,
+        vy: vv.y,
+        vz: vv.z,
+        zx: zv.x,
+        zy: zv.y,
+        zz: zv.z,
+        valid: ok
+    }
+}
+
+machine dist3(
+    a: |core|::Vec3F,
+    b: |core|::Vec3F
+) -> f64
+    reaches none
+{
+    let d: |core|::Vec3F = |core|::v3_sub(a, b);
+    |math|::sqrt_f64(|core|::v3_dot(d, d))
+}
+
+// Sample a single ORIENTED_EDGE into 3D points (omitting the final endpoint so adjacent edges chain cleanly).
+machine sample_oriented_edge(
+    ents: @[|si|::StepEntity],
+    ref_lists: @[u32],
+    oe_id: u32,
+    chord_mm: f64,
+    pts_x: @mutable [f64],
+    pts_y: @mutable [f64],
+    pts_z: @mutable [f64],
+    pcount: @mutable u64
+)
+    reaches none
+{
+    let oe: |si|::StepEntity = get_ent(ents, oe_id);
+    let ec: |si|::StepEntity = match oe.kind == |si|::STEP_ORIENTED_EDGE {
+        true -> get_ent(ents, oe.r0),
+        false -> oe
+    };
+    let fwd_oe: bool8 = match oe.kind == |si|::STEP_ORIENTED_EDGE {
+        true -> oe.sense,
+        false -> true
+    };
+    match ec.kind == |si|::STEP_EDGE_CURVE {
+        true -> {
+            let p_start: |core|::Vec3F = match fwd_oe {
+                true -> get_point(ents, ec.r0),
+                false -> get_point(ents, ec.r1)
+            };
+            let p_end: |core|::Vec3F = match fwd_oe {
+                true -> get_point(ents, ec.r1),
+                false -> get_point(ents, ec.r0)
+            };
+            let curve: |si|::StepEntity = get_ent(ents, ec.r2);
+            let dir_curve: bool8 = match fwd_oe {
+                true -> ec.sense,
+                false -> !ec.sense
+            };
+            match curve.kind {
+                |si|::STEP_CIRCLE -> {
+                    let ax: StepAxis = get_axis2(ents, curve.r0);
+                    let r: f64 = |math|::max_f64(curve.f0, 0.05);
+                    let a0: f64 = |refx|::atan2_f64(
+                        (p_start.x - ax.ox) * ax.vx + (p_start.y - ax.oy) * ax.vy + (p_start.z - ax.oz) * ax.vz,
+                        (p_start.x - ax.ox) * ax.ux + (p_start.y - ax.oy) * ax.uy + (p_start.z - ax.oz) * ax.uz
+                    );
+                    let a1: f64 = |refx|::atan2_f64(
+                        (p_end.x - ax.ox) * ax.vx + (p_end.y - ax.oy) * ax.vy + (p_end.z - ax.oz) * ax.vz,
+                        (p_end.x - ax.ox) * ax.ux + (p_end.y - ax.oy) * ax.uy + (p_end.z - ax.oz) * ax.uz
+                    );
+                    let full_circle: bool8 = dist3(p_start, p_end) < 1.0e-4;
+                    let raw_da: f64 = match full_circle {
+                        true ->
+                            match dir_curve {
+                                true -> |core|::TAU,
+                                false -> 0.0 - |core|::TAU
+                            },
+                        false -> {
+                            let d0: f64 = a1 - a0;
+                            match dir_curve {
+                                true ->
+                                    match d0 <= 1.0e-6 {
+                                        true -> d0 + |core|::TAU,
+                                        false -> d0
+                                    },
+                                false ->
+                                    match d0 >= -1.0e-6 {
+                                        true -> d0 - |core|::TAU,
+                                        false -> d0
+                                    }
+                            }
+                        }
+                    };
+                    // Adaptive chordal segments: max sagitta <= chord_mm
+                    let ratio: f64 = |core|::clamp_range(1.0 - chord_mm / r, -1.0, 0.9999);
+                    let max_step: f64 = |math|::max_f64(2.0 * acos_f64(ratio), 0.08);
+                    let est_n: u32 = u32_sat(|core|::abs_f64(raw_da) / max_step + 1.0);
+                    let segs: u32 = match {
+                        full_circle && est_n < 24u32 -> 24u32,
+                        est_n < 4u32 -> 4u32,
+                        est_n > 48u32 -> 48u32,
+                        _ -> est_n
+                    };
+                    emit_arc(ax, r, a0, raw_da, segs, 0u32, pts_x, pts_y, pts_z, pcount);
+                },
+                |si|::STEP_ELLIPSE -> {
+                    let ax: StepAxis = get_axis2(ents, curve.r0);
+                    let ra: f64 = |math|::max_f64(curve.f0, 0.05);
+                    let rb: f64 = |math|::max_f64(curve.f1, 0.05);
+                    let a0: f64 = |refx|::atan2_f64(
+                        ((p_start.x - ax.ox) * ax.vx + (p_start.y - ax.oy) * ax.vy + (p_start.z - ax.oz) * ax.vz) / rb,
+                        ((p_start.x - ax.ox) * ax.ux + (p_start.y - ax.oy) * ax.uy + (p_start.z - ax.oz) * ax.uz) / ra
+                    );
+                    let a1: f64 = |refx|::atan2_f64(
+                        ((p_end.x - ax.ox) * ax.vx + (p_end.y - ax.oy) * ax.vy + (p_end.z - ax.oz) * ax.vz) / rb,
+                        ((p_end.x - ax.ox) * ax.ux + (p_end.y - ax.oy) * ax.uy + (p_end.z - ax.oz) * ax.uz) / ra
+                    );
+                    let full_e: bool8 = dist3(p_start, p_end) < 1.0e-4;
+                    let raw_da: f64 = match full_e {
+                        true ->
+                            match dir_curve {
+                                true -> |core|::TAU,
+                                false -> 0.0 - |core|::TAU
+                            },
+                        false -> {
+                            let d0: f64 = a1 - a0;
+                            match dir_curve {
+                                true ->
+                                    match d0 <= 1.0e-6 {
+                                        true -> d0 + |core|::TAU,
+                                        false -> d0
+                                    },
+                                false ->
+                                    match d0 >= -1.0e-6 {
+                                        true -> d0 - |core|::TAU,
+                                        false -> d0
+                                    }
+                            }
+                        }
+                    };
+                    let segs: u32 = match full_e {
+                        true -> 24u32,
+                        false -> |math|::max_u32(6u32, |math|::min_u32(28u32, u32_sat(|core|::abs_f64(raw_da) / 0.22 + 2.0)))
+                    };
+                    emit_ellipse_arc(ax, ra, rb, a0, raw_da, segs, 0u32, pts_x, pts_y, pts_z, pcount);
+                },
+                |si|::STEP_BSPLINE_CURVE -> {
+                    // Sample control polygon vertices smoothly (start -> interior control points -> before end)
+                    let c_start: u64 = curve.r0 as u64;
+                    let c_cnt: u64 = curve.r1 as u64;
+                    match c_cnt >= 2u64 && c_start +| c_cnt <= ref_lists.length {
+                        true -> emit_bspline_pts(ents, ref_lists, c_start, c_cnt, dir_curve, pts_x, pts_y, pts_z, pcount),
+                        false -> push_pt(p_start, pts_x, pts_y, pts_z, pcount)
+                    };
+                },
+                _ -> {
+                    // LINE or fallback: emit start vertex
+                    push_pt(p_start, pts_x, pts_y, pts_z, pcount);
+                }
+            };
+        },
+        false -> {}
+    };
+
+    machine push_pt(
+        p: |core|::Vec3F,
+        px: @mutable [f64],
+        py: @mutable [f64],
+        pz: @mutable [f64],
+        pc: @mutable u64
+    )
+        reaches none
+    {
+        let i: u64 = $pc;
+        match i < px.length && i < py.length && i < pz.length {
+            true -> {
+                // Skip exact duplicates of previous point
+                let dup: bool8 = i > 0u64 && |core|::abs_f64(px[i - 1u64] - p.x) + |core|::abs_f64(py[i - 1u64] - p.y) + |core|::abs_f64(pz[i - 1u64] - p.z) < 1.0e-5;
+                match !dup {
+                    true -> {
+                        px[i] = p.x;
+                        py[i] = p.y;
+                        pz[i] = p.z;
+                        $pc = i +| 1u64;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+    }
+
+    machine emit_arc(
+        ax: StepAxis,
+        r: f64,
+        a0: f64,
+        da: f64,
+        segs: u32,
+        k: u32,
+        px: @mutable [f64],
+        py: @mutable [f64],
+        pz: @mutable [f64],
+        pc: @mutable u64
+    )
+        requires k <= segs
+        terminates by segs - k
+        reaches none
+    {
+        match k < segs {
+            true -> {
+                let ang: f64 = a0 + da * |floats|::F64::from_u32(k) / |floats|::F64::from_u32(segs);
+                let ca: f64 = |math|::cos(ang);
+                let sa: f64 = |math|::sin(ang);
+                let pt: |core|::Vec3F = |core|::v3(
+                    ax.ox + r * (ax.ux * ca + ax.vx * sa),
+                    ax.oy + r * (ax.uy * ca + ax.vy * sa),
+                    ax.oz + r * (ax.uz * ca + ax.vz * sa)
+                );
+                push_pt(pt, px, py, pz, pc);
+            },
+            false -> {}
+        };
+        transition k == segs {
+            true -> {},
+            false -> emit_arc(ax, r, a0, da, segs, k + 1u32, px, py, pz, pc)
+        }
+    }
+
+    machine emit_ellipse_arc(
+        ax: StepAxis,
+        ra: f64,
+        rb: f64,
+        a0: f64,
+        da: f64,
+        segs: u32,
+        k: u32,
+        px: @mutable [f64],
+        py: @mutable [f64],
+        pz: @mutable [f64],
+        pc: @mutable u64
+    )
+        requires k <= segs
+        terminates by segs - k
+        reaches none
+    {
+        match k < segs {
+            true -> {
+                let ang: f64 = a0 + da * |floats|::F64::from_u32(k) / |floats|::F64::from_u32(segs);
+                let ca: f64 = |math|::cos(ang);
+                let sa: f64 = |math|::sin(ang);
+                let pt: |core|::Vec3F = |core|::v3(
+                    ax.ox + ra * ax.ux * ca + rb * ax.vx * sa,
+                    ax.oy + ra * ax.uy * ca + rb * ax.vy * sa,
+                    ax.oz + ra * ax.uz * ca + rb * ax.vz * sa
+                );
+                push_pt(pt, px, py, pz, pc);
+            },
+            false -> {}
+        };
+        transition k == segs {
+            true -> {},
+            false -> emit_ellipse_arc(ax, ra, rb, a0, da, segs, k + 1u32, px, py, pz, pc)
+        }
+    }
+
+    machine emit_bspline_pts(
+        ents: @[|si|::StepEntity],
+        rl: @[u32],
+        st: u64,
+        cnt: u64,
+        fwd: bool8,
+        px: @mutable [f64],
+        py: @mutable [f64],
+        pz: @mutable [f64],
+        pc: @mutable u64
+    )
+        requires st +| cnt <= rl.length && cnt >= 2u64
+        reaches none
+    {
+        step_k(ents, rl, st, cnt, cnt - 1u64, fwd, 0u64, px, py, pz, pc);
+
+        machine step_k(
+            ents: @[|si|::StepEntity],
+            rl: @[u32],
+            st: u64,
+            cnt: u64,
+            lim: u64,
+            fwd: bool8,
+            k: u64,
+            px: @mutable [f64],
+            py: @mutable [f64],
+            pz: @mutable [f64],
+            pc: @mutable u64
+        )
+            requires st +| cnt <= rl.length && cnt >= 2u64 && lim == cnt - 1u64 && k <= lim
+            terminates by lim - k
+            reaches none
+        {
+            match k < lim {
+                true -> {
+                    let idx: u64 = match fwd {
+                        true -> st +| k,
+                        false -> st +| (lim - k)
+                    };
+                    match idx < rl.length {
+                        true -> push_pt(get_point(ents, rl[idx]), px, py, pz, pc),
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition k == lim {
+                true -> {},
+                false -> step_k(ents, rl, st, cnt, lim, fwd, k + 1u64, px, py, pz, pc)
+            }
+        }
+    }
+}
+
+machine sample_edge_loop(
+    ents: @[|si|::StepEntity],
+    ref_lists: @[u32],
+    loop_id: u32,
+    chord_mm: f64,
+    pts_x: @mutable [f64],
+    pts_y: @mutable [f64],
+    pts_z: @mutable [f64]
+) -> u64
+    reaches none
+{
+    let lp: |si|::StepEntity = get_ent(ents, loop_id);
+    mutable pc: u64 = 0u64;
+    match lp.kind == |si|::STEP_EDGE_LOOP {
+        true -> {
+            let st: u64 = lp.r0 as u64;
+            let cnt: u64 = lp.r1 as u64;
+            match st +| cnt <= ref_lists.length {
+                true -> step_e(ents, ref_lists, st, cnt, chord_mm, pts_x, pts_y, pts_z, @mutable pc, 0u64),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    pc
+
+    machine step_e(
+        ents: @[|si|::StepEntity],
+        rl: @[u32],
+        st: u64,
+        cnt: u64,
+        ch: f64,
+        px: @mutable [f64],
+        py: @mutable [f64],
+        pz: @mutable [f64],
+        pc: @mutable u64,
+        k: u64
+    )
+        requires st +| cnt <= rl.length && k <= cnt
+        terminates by cnt - k
+        reaches none
+    {
+        let idx: u64 = st +| k;
+        match k < cnt && idx < rl.length {
+            true -> sample_oriented_edge(ents, rl, rl[idx], ch, px, py, pz, pc),
+            false -> {}
+        };
+        transition k == cnt {
+            true -> {},
+            false -> step_e(ents, rl, st, cnt, ch, px, py, pz, pc, k + 1u64)
+        }
+    }
+}
+
+// Tessellate all parsed `ADVANCED_FACE` entities in a STEP B-Rep into `LoftVertex` (cm!) with
+// exact analytical surface normals!
+public machine tessellate_step_brep(
+    ents: @[|si|::StepEntity],
+    ref_lists: @[u32],
+    face_ids: @[u32],
+    face_count: u32,
+    chord_mm: f64,
+    verts: @mutable [|core|::LoftVertex],
+    indices: @mutable [u32],
+    cur: @mutable |core|::MeshCursor
+) -> StepTessReport
+    reaches none
+{
+    let fn_cnt: u64 = |math|::min_u64(face_count as u64, face_ids.length);
+    let v0: u32 = cur.vcount;
+    let i0: u32 = cur.icount;
+    mutable ok_f: u32 = 0u32;
+    mutable sk_f: u32 = 0u32;
+    step_faces(ents, ref_lists, face_ids, fn_cnt, chord_mm, verts, indices, cur, @mutable ok_f, @mutable sk_f, 0u64);
+    StepTessReport {
+        faces_ok: ok_f,
+        faces_skipped: sk_f,
+        verts_out: cur.vcount -| v0,
+        tris_out: (cur.icount -| i0) / 3u32
+    }
+
+    machine step_faces(
+        ents: @[|si|::StepEntity],
+        rl: @[u32],
+        fids: @[u32],
+        fn_cnt: u64,
+        ch: f64,
+        verts: @mutable [|core|::LoftVertex],
+        indices: @mutable [u32],
+        cur: @mutable |core|::MeshCursor,
+        ok_f: @mutable u32,
+        sk_f: @mutable u32,
+        fi: u64
+    )
+        requires fn_cnt <= fids.length && fi <= fn_cnt
+        terminates by fn_cnt - fi
+        reaches none
+    {
+        match fi < fn_cnt && !cur.overflow {
+            true -> {
+                let done: bool8 = tessellate_one_face(ents, rl, fids[fi], ch, verts, indices, cur);
+                match done {
+                    true -> {
+                        $ok_f = ($ok_f) +| 1u32;
+                    },
+                    false -> {
+                        $sk_f = ($sk_f) +| 1u32;
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition fi == fn_cnt || cur.overflow {
+            true -> {},
+            false -> step_faces(ents, rl, fids, fn_cnt, ch, verts, indices, cur, ok_f, sk_f, fi + 1u64)
+        }
+    }
+
+    machine tessellate_one_face(
+        ents: @[|si|::StepEntity],
+        rl: @[u32],
+        fid: u32,
+        ch: f64,
+        verts: @mutable [|core|::LoftVertex],
+        indices: @mutable [u32],
+        cur: @mutable |core|::MeshCursor
+    ) -> bool8
+        reaches none
+    {
+        let face: |si|::StepEntity = get_ent(ents, fid);
+        let surf: |si|::StepEntity = get_ent(ents, face.r2);
+        let b_start: u64 = face.r0 as u64;
+        let b_cnt: u64 = face.r1 as u64;
+        let ok: bool8 = face.kind == |si|::STEP_ADV_FACE && b_cnt > 0u64 && b_start +| b_cnt <= rl.length;
+        let is_plane: bool8 = ok && surf.kind == |si|::STEP_PLANE;
+        let is_cyl: bool8 = ok && surf.kind == |si|::STEP_CYLINDER;
+        let is_cone: bool8 = ok && surf.kind == |si|::STEP_CONE;
+        let is_sph: bool8 = ok && surf.kind == |si|::STEP_SPHERE;
+        let is_tor: bool8 = ok && surf.kind == |si|::STEP_TORUS;
+        let is_bs: bool8 = ok && surf.kind == |si|::STEP_BSPLINE_SURFACE;
+        transition {
+            is_plane -> tess_planar_face(ents, rl, face, surf, ch, verts, indices, cur),
+            is_cyl -> tess_curved_analytic_face(ents, rl, face, surf, ch, 3u32, verts, indices, cur),
+            is_cone -> tess_curved_analytic_face(ents, rl, face, surf, ch, 0u32, verts, indices, cur),
+            is_sph -> tess_curved_analytic_face(ents, rl, face, surf, ch, 1u32, verts, indices, cur),
+            is_tor -> tess_curved_analytic_face(ents, rl, face, surf, ch, 2u32, verts, indices, cur),
+            is_bs -> tess_curved_analytic_face(ents, rl, face, surf, ch, 4u32, verts, indices, cur),
+            _ -> false
+        }
+    }
+
+    machine tess_curved_analytic_face(
+        ents: @[|si|::StepEntity],
+        rl: @[u32],
+        face: |si|::StepEntity,
+        surf: |si|::StepEntity,
+        ch: f64,
+        mode: u32,
+        verts: @mutable [|core|::LoftVertex],
+        indices: @mutable [u32],
+        cur: @mutable |core|::MeshCursor
+    ) -> bool8
+        reaches none
+    {
+        let ax: StepAxis = get_axis2(ents, surf.r0);
+        let sgn: f64 = match face.sense {
+            true -> 1.0,
+            false -> -1.0
+        };
+        let b_start: u64 = face.r0 as u64;
+        let b_cnt: u64 = face.r1 as u64;
+        mutable bx: [f64; 256];
+        mutable by: [f64; 256];
+        mutable bz: [f64; 256];
+        mutable bn: u64 = 0u64;
+        gather_bounds(ents, rl, b_start, b_cnt, ch, @mutable bx[..], @mutable by [..], @mutable bz[..], @mutable bn, 0u64);
+        let bn_c: u64 = |math|::min_u64(bn, 256u64);
+        let sf: |sa|::SurfFrame = |sa|::SurfFrame {
+            ox: ax.ox,
+            oy: ax.oy,
+            oz: ax.oz,
+            ux: ax.ux,
+            uy: ax.uy,
+            uz: ax.uz,
+            vx: ax.vx,
+            vy: ax.vy,
+            vz: ax.vz,
+            zx: ax.zx,
+            zy: ax.zy,
+            zz: ax.zz
+        };
+        let r_cyl: f64 = |math|::max_f64(surf.f0, 0.05);
+        transition mode {
+            0u32 -> |sa|::tess_conical_face_from_pts(sf, surf.f0, surf.f1, sgn, @bx[..], @by [..], @bz[..], bn_c, b_cnt >= 2u64, verts, indices, cur),
+            3u32 -> |sa|::tess_conical_face_from_pts(sf, r_cyl, 0.0, sgn, @bx[..], @by [..], @bz[..], bn_c, b_cnt >= 2u64, verts, indices, cur),
+            1u32 -> |sa|::tess_spherical_face_from_pts(sf, surf.f0, sgn, @bx[..], @by [..], @bz[..], bn_c, verts, indices, cur),
+            2u32 -> |sa|::tess_toroidal_face_from_pts(sf, surf.f0, surf.f1, sgn, @bx[..], @by [..], @bz[..], bn_c, verts, indices, cur),
+            _ -> |sb|::tess_bspline_surface_face(ents, rl, surf, sgn, @bx[..], @by [..], @bz[..], bn_c, verts, indices, cur)
+        }
+
+        machine gather_bounds(
+            ents: @[|si|::StepEntity],
+            rl: @[u32],
+            bst: u64,
+            bcnt: u64,
+            ch: f64,
+            bx: @mutable [f64],
+            by: @mutable [f64],
+            bz: @mutable [f64],
+            bn: @mutable u64,
+            k: u64
+        )
+            requires k <= bcnt
+            terminates by bcnt - k
+            reaches none
+        {
+            match k < bcnt && bst +| k < rl.length {
+                true -> {
+                    let bnd: |si|::StepEntity = get_ent(ents, rl[bst +| k]);
+                    mutable lx: [f64; 128];
+                    mutable ly: [f64; 128];
+                    mutable lz: [f64; 128];
+                    let n: u64 = sample_edge_loop(ents, rl, bnd.r0, ch, @mutable lx[..], @mutable ly[..], @mutable lz[..]);
+                    append_pts(@lx[..], @ly[..], @lz[..], |math|::min_u64(n, 128u64), bx, by, bz, bn, 0u64);
+                },
+                false -> {}
+            };
+            transition k == bcnt {
+                true -> {},
+                false -> gather_bounds(ents, rl, bst, bcnt, ch, bx, by, bz, bn, k + 1u64)
+            }
+
+            machine append_pts(
+                sx: @[f64],
+                sy: @[f64],
+                sz: @[f64],
+                n: u64,
+                dx: @mutable [f64],
+                dy: @mutable [f64],
+                dz: @mutable [f64],
+                dn: @mutable u64,
+                i: u64
+            )
+                requires n <= sx.length && n <= sy.length && n <= sz.length && i <= n
+                terminates by n - i
+                reaches none
+            {
+                let pos: u64 = $dn;
+                match i < n && pos < dx.length && pos < dy.length && pos < dz.length {
+                    true -> {
+                        dx[pos] = sx[i];
+                        dy[pos] = sy[i];
+                        dz[pos] = sz[i];
+                        $dn = pos +| 1u64;
+                    },
+                    false -> {}
+                };
+                transition i == n {
+                    true -> {},
+                    false -> append_pts(sx, sy, sz, n, dx, dy, dz, dn, i + 1u64)
+                }
+            }
+        }
+    }
+
+    // Exact analytic planar face with arbitrary outer boundary + inner hole loops!
+    machine tess_planar_face(
+        ents: @[|si|::StepEntity],
+        rl: @[u32],
+        face: |si|::StepEntity,
+        surf: |si|::StepEntity,
+        ch: f64,
+        verts: @mutable [|core|::LoftVertex],
+        indices: @mutable [u32],
+        cur: @mutable |core|::MeshCursor
+    ) -> bool8
+        reaches none
+    {
+        let ax: StepAxis = get_axis2(ents, surf.r0);
+        let sgn: f64 = match face.sense {
+            true -> 1.0,
+            false -> -1.0
+        };
+        let fnm: |core|::Vec3F = |core|::v3(ax.zx * sgn, ax.zy * sgn, ax.zz * sgn);
+        // Right-handed 2D chart (eu, ev) with eu x ev == fnm
+        let eu: |core|::Vec3F = |core|::v3(ax.ux, ax.uy, ax.uz);
+        let ev: |core|::Vec3F = |core|::v3(ax.vx * sgn, ax.vy * sgn, ax.vz * sgn);
+
+        mutable pu: [f64; 384];
+        mutable pv: [f64; 384];
+        mutable pn: u64 = 0u64;
+        let b_start: u64 = face.r0 as u64;
+        let b_cnt: u64 = face.r1 as u64;
+        // Pass 1: find FACE_OUTER_BOUND (or largest area loop if all are FACE_BOUND)
+        load_outer_then_holes(ents, rl, b_start, b_cnt, ax, eu, ev, ch, @mutable pu[..], @mutable pv[..], @mutable pn);
+
+        let done_p: bool8 = match pn >= 3u64 && pn <= 384u64 {
+            true -> {
+                mutable t0: [u32; 384];
+                mutable t1: [u32; 384];
+                mutable t2: [u32; 384];
+                let tc_raw: u64 = |ec|::earclip_2d(@pu[..], @pv[..], pn, @mutable t0[..], @mutable t1[..], @mutable t2[..]);
+                let tc: u64 = match tc_raw <= 384u64 {
+                    true -> tc_raw,
+                    false -> 384u64
+                };
+                let base_v: u32 = cur.vcount;
+                emit_plane_verts(ax, eu, ev, fnm, @pu[..], @pv[..], pn, verts, cur, 0u64);
+                emit_plane_tris(@t0[..], @t1[..], @t2[..], tc, base_v, indices, cur, 0u64);
+                tc > 0u64 && !cur.overflow
+            },
+            false -> false
+        };
+        done_p
+
+        machine proj_loop_2d(
+            ents: @[|si|::StepEntity],
+            rl: @[u32],
+            loop_id: u32,
+            ax: StepAxis,
+            eu: |core|::Vec3F,
+            ev: |core|::Vec3F,
+            ch: f64,
+            ou: @mutable [f64],
+            ov: @mutable [f64]
+        ) -> u64
+            reaches none
+        {
+            mutable lx: [f64; 128];
+            mutable ly: [f64; 128];
+            mutable lz: [f64; 128];
+            let n: u64 = sample_edge_loop(ents, rl, loop_id, ch, @mutable lx[..], @mutable ly[..], @mutable lz[..]);
+            let m0: u64 = match n <= 128u64 {
+                true -> n,
+                false -> 128u64
+            };
+            let m1: u64 = match m0 <= ou.length {
+                true -> m0,
+                false -> ou.length
+            };
+            let m: u64 = match m1 <= ov.length {
+                true -> m1,
+                false -> ov.length
+            };
+            proj_k(@lx[..], @ly[..], @lz[..], ax, eu, ev, ou, ov, 0u64, m);
+            m
+
+            machine proj_k(
+                lx: @[f64],
+                ly: @[f64],
+                lz: @[f64],
+                ax: StepAxis,
+                eu: |core|::Vec3F,
+                ev: |core|::Vec3F,
+                ou: @mutable [f64],
+                ov: @mutable [f64],
+                i: u64,
+                m: u64
+            )
+                requires m <= lx.length && m <= ly.length && m <= lz.length && m <= ou.length && m <= ov.length && i <= m
+                terminates by m - i
+                reaches none
+            {
+                match i < m {
+                    true -> {
+                        let dx: f64 = lx[i] - ax.ox;
+                        let dy: f64 = ly[i] - ax.oy;
+                        let dz: f64 = lz[i] - ax.oz;
+                        ou[i] = dx * eu.x + dy * eu.y + dz * eu.z;
+                        ov[i] = dx * ev.x + dy * ev.y + dz * ev.z;
+                    },
+                    false -> {}
+                };
+                transition i == m {
+                    true -> {},
+                    false -> proj_k(lx, ly, lz, ax, eu, ev, ou, ov, i + 1u64, m)
+                }
+            }
+        }
+
+        machine load_outer_then_holes(
+            ents: @[|si|::StepEntity],
+            rl: @[u32],
+            bst: u64,
+            bcnt: u64,
+            ax: StepAxis,
+            eu: |core|::Vec3F,
+            ev: |core|::Vec3F,
+            ch: f64,
+            pu: @mutable [f64],
+            pv: @mutable [f64],
+            pn: @mutable u64
+        )
+            reaches none
+        {
+            // Find outer bound index (largest |area| among all bounds — handles both FACE_OUTER_BOUND and Fusion FACE_BOUND!)
+            mutable outer_k: u64 = 0u64;
+            mutable best_abs_a: f64 = -1.0;
+            find_outer(ents, rl, bst, bcnt, ax, eu, ev, ch, @mutable outer_k, @mutable best_abs_a, 0u64);
+            match bst +| outer_k < rl.length {
+                true -> {
+                    let bnd: |si|::StepEntity = get_ent(ents, rl[bst +| outer_k]);
+                    let on: u64 = proj_loop_2d(ents, rl, bnd.r0, ax, eu, ev, ch, pu, pv);
+                    match on >= 3u64 && on <= pu.length && on <= pv.length {
+                        true -> {
+                            // Ensure outer loop is CCW (area > 0)
+                            match |ec|::poly_signed_area_2d(pu, pv, on) < 0.0 {
+                                true -> |ec|::reverse_2d(pu, pv, on),
+                                false -> {}
+                            };
+                            $pn = on;
+                            // Bridge every other bound as a CW inner hole
+                            add_holes(ents, rl, bst, bcnt, outer_k, ax, eu, ev, ch, pu, pv, pn, 0u64);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+
+            machine find_outer(
+                ents: @[|si|::StepEntity],
+                rl: @[u32],
+                bst: u64,
+                bcnt: u64,
+                ax: StepAxis,
+                eu: |core|::Vec3F,
+                ev: |core|::Vec3F,
+                ch: f64,
+                out_k: @mutable u64,
+                best_a: @mutable f64,
+                k: u64
+            )
+                requires k <= bcnt
+                terminates by bcnt - k
+                reaches none
+            {
+                match k < bcnt && bst +| k < rl.length {
+                    true -> {
+                        let bnd: |si|::StepEntity = get_ent(ents, rl[bst +| k]);
+                        mutable tu: [f64; 128];
+                        mutable tv: [f64; 128];
+                        let n: u64 = proj_loop_2d(ents, rl, bnd.r0, ax, eu, ev, ch, @mutable tu[..], @mutable tv[..]);
+                        let aa: f64 = match n >= 3u64 && n <= 128u64 {
+                            true -> |core|::abs_f64(|ec|::poly_signed_area_2d(@tu[..], @tv[..], n)),
+                            false -> 0.0
+                        };
+                        match aa >($best_a) {
+                            true -> {
+                                $best_a = aa;
+                                $out_k = k;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                transition k == bcnt {
+                    true -> {},
+                    false -> find_outer(ents, rl, bst, bcnt, ax, eu, ev, ch, out_k, best_a, k + 1u64)
+                }
+            }
+
+            machine add_holes(
+                ents: @[|si|::StepEntity],
+                rl: @[u32],
+                bst: u64,
+                bcnt: u64,
+                outer_k: u64,
+                ax: StepAxis,
+                eu: |core|::Vec3F,
+                ev: |core|::Vec3F,
+                ch: f64,
+                pu: @mutable [f64],
+                pv: @mutable [f64],
+                pn: @mutable u64,
+                k: u64
+            )
+                requires k <= bcnt
+                terminates by bcnt - k
+                reaches none
+            {
+                match k < bcnt && k != outer_k && bst +| k < rl.length {
+                    true -> {
+                        let bnd: |si|::StepEntity = get_ent(ents, rl[bst +| k]);
+                        mutable hu: [f64; 128];
+                        mutable hv: [f64; 128];
+                        let hn: u64 = proj_loop_2d(ents, rl, bnd.r0, ax, eu, ev, ch, @mutable hu[..], @mutable hv[..]);
+                        match hn >= 3u64 && hn <= 128u64 {
+                            true -> {
+                                // Ensure inner hole is CW (area < 0)
+                                match |ec|::poly_signed_area_2d(@hu[..], @hv[..], hn) > 0.0 {
+                                    true -> |ec|::reverse_2d(@mutable hu[..], @mutable hv[..], hn),
+                                    false -> {}
+                                };
+                                |ec|::bridge_hole_into_poly(pu, pv, pn, @hu[..], @hv[..], hn);
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                transition k == bcnt {
+                    true -> {},
+                    false -> add_holes(ents, rl, bst, bcnt, outer_k, ax, eu, ev, ch, pu, pv, pn, k + 1u64)
+                }
+            }
+        }
+
+        machine emit_plane_verts(
+            ax: StepAxis,
+            eu: |core|::Vec3F,
+            ev: |core|::Vec3F,
+            fnm: |core|::Vec3F,
+            pu: @[f64],
+            pv: @[f64],
+            pn: u64,
+            verts: @mutable [|core|::LoftVertex],
+            cur: @mutable |core|::MeshCursor,
+            i: u64
+        )
+            requires pn <= pu.length && pn <= pv.length && i <= pn
+            terminates by pn - i
+            reaches none
+        {
+            match i < pn {
+                true -> {
+                    let px: f64 = (ax.ox + eu.x * pu[i] + ev.x * pv[i]) * 0.1;
+                    let py: f64 = (ax.oy + eu.y * pu[i] + ev.y * pv[i]) * 0.1;
+                    let pz: f64 = (ax.oz + eu.z * pu[i] + ev.z * pv[i]) * 0.1;
+                    _ = |core|::push_loft_vertex(verts, cur, px, py, pz, fnm.x, fnm.y, fnm.z, 0.5, 0.5);
+                },
+                false -> {}
+            };
+            transition i == pn {
+                true -> {},
+                false -> emit_plane_verts(ax, eu, ev, fnm, pu, pv, pn, verts, cur, i + 1u64)
+            }
+        }
+
+        machine emit_plane_tris(
+            t0: @[u32],
+            t1: @[u32],
+            t2: @[u32],
+            tc: u64,
+            base_v: u32,
+            indices: @mutable [u32],
+            cur: @mutable |core|::MeshCursor,
+            i: u64
+        )
+            requires tc <= t0.length && tc <= t1.length && tc <= t2.length && i <= tc
+            terminates by tc - i
+            reaches none
+        {
+            match i < tc {
+                true -> {
+                    _ = |core|::push_loft_tri(indices, cur, base_v +| t0[i], base_v +| t1[i], base_v +| t2[i]);
+                },
+                false -> {}
+            };
+            transition i == tc {
+                true -> {},
+                false -> emit_plane_tris(t0, t1, t2, tc, base_v, indices, cur, i + 1u64)
+            }
+        }
+    }
+}

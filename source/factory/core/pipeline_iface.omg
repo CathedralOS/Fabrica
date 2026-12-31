@@ -1,0 +1,458 @@
+// Pure-Omega Pluggable Pipeline Interface & Tournament Ranker (`core/pipeline_iface.omg`).
+// Strictly enforces "The Validator Decides": disqualified candidates can never win.
+// Zero heap allocation, `reaches none`, `wasm32_freestanding`-compatible.
+use core/contract.omg as con;
+use core/text_fmt.omg as fmt;
+
+public const PIPE_FA_QEM: u8 = 0u8;
+public const PIPE_HYBRID_SKIN: u8 = 1u8;
+public const PIPE_ANALYTIC_BREP: u8 = 2u8;
+public const PIPE_CHECKED_SCRIPT: u8 = 3u8;
+public const PIPE_UNKNOWN: u8 = 255u8;
+
+public const MAX_TOURNAMENT_CANDIDATES: u32 = 16u32;
+
+public data PipelineCandidateResult [copy] {
+    pipeline_id: u8;
+    ran_ok: bool8;
+    fidelity: u8;
+    degrade_reason: u8;
+    vcount: u32;
+    tcount: u32;
+    med_mm: f64;
+    p95_mm: f64;
+    min_sil_iou: f64;
+    min_opening_iou: f64;
+    max_opening_hausdorff_mm: f64;
+    min_pin_clearance_mm: f64;
+    grooves_passed: u32;
+    grooves_total: u32;
+    stl_readback_pass: bool8;
+    step_readback_pass: bool8;
+    open_edges: u32;
+    contract_fail_count: u32;
+    contract_unknown_count: u32;
+    contract_pass_count: u32;
+    score_f64: f64;
+}
+
+public data TournamentDecision [copy] {
+    winner_idx: i32;
+    winner_pipeline_id: u8;
+    qualified_count: u32;
+    disqualified_count: u32;
+    candidate_count: u32;
+    rank_order: [i32; 16];
+}
+
+public machine pipeline_name_bytes(
+    id: u8
+) -> @[u8]
+    reaches none
+{
+    transition {
+        id == PIPE_FA_QEM -> "fa_qem",
+        id == PIPE_HYBRID_SKIN -> "hybrid_skin",
+        id == PIPE_ANALYTIC_BREP -> "analytic_brep",
+        id == PIPE_CHECKED_SCRIPT -> "checked_script",
+        _ -> "unknown"
+    }
+}
+
+public machine parse_pipeline_id(
+    name: @[u8]
+) -> u8
+    reaches none
+{
+    let res: u8 = match {
+        |fmt|::ascii_eq(name, "fa_qem") || |fmt|::ascii_eq(name, "fa-qem") -> PIPE_FA_QEM,
+        |fmt|::ascii_eq(name, "hybrid_skin") || |fmt|::ascii_eq(name, "hybrid-skin") -> PIPE_HYBRID_SKIN,
+        |fmt|::ascii_eq(name, "analytic_brep") || |fmt|::ascii_eq(name, "analytic-brep") -> PIPE_ANALYTIC_BREP,
+        |fmt|::ascii_eq(name, "checked_script") || |fmt|::ascii_eq(name, "checked-script") -> PIPE_CHECKED_SCRIPT,
+        _ -> PIPE_UNKNOWN
+    };
+    res
+}
+
+public machine make_empty_candidate(
+    pipeline_id: u8
+) -> PipelineCandidateResult
+    reaches none
+{
+    PipelineCandidateResult {
+        pipeline_id: pipeline_id,
+        ran_ok: false,
+        fidelity: |con|::FIDELITY_NONE,
+        degrade_reason: |con|::DEGRADE_PIPELINE_ERROR,
+        vcount: 0u32,
+        tcount: 0u32,
+        med_mm: 0.0,
+        p95_mm: 0.0,
+        min_sil_iou: 0.0,
+        min_opening_iou: 0.0,
+        max_opening_hausdorff_mm: 0.0,
+        min_pin_clearance_mm: 0.0,
+        grooves_passed: 0u32,
+        grooves_total: 0u32,
+        stl_readback_pass: false,
+        step_readback_pass: false,
+        open_edges: 0u32,
+        contract_fail_count: 0u32,
+        contract_unknown_count: 0u32,
+        contract_pass_count: 0u32,
+        score_f64: 0.0
+    }
+}
+
+public machine candidate_is_qualified(
+    r: @PipelineCandidateResult
+) -> bool8
+    reaches none
+{
+    r.ran_ok && r.contract_fail_count == 0u32
+}
+
+// Strict total-order comparator for tournament ranking:
+// 1. Qualified (`ran_ok && contract_fail_count == 0`) always beats disqualified.
+// 2. Among qualified: highest `fidelity` -> smallest `max_opening_hausdorff_mm` ->
+//    smallest `p95_mm` -> lowest `tcount` -> highest `score_f64`.
+// 3. Among disqualified: `ran_ok` first -> fewest `contract_fail_count` -> highest `fidelity` -> highest `score_f64`.
+public machine candidate_beats(
+    a: @PipelineCandidateResult,
+    b: @PipelineCandidateResult
+) -> bool8
+    reaches none
+{
+    let qa: bool8 = candidate_is_qualified(a);
+    let qb: bool8 = candidate_is_qualified(b);
+    let res: bool8 = match {
+        qa && !qb -> true,
+        !qa && qb -> false,
+        qa && qb ->
+            match {
+                a.fidelity != b.fidelity -> a.fidelity > b.fidelity,
+                a.max_opening_hausdorff_mm != b.max_opening_hausdorff_mm -> a.max_opening_hausdorff_mm < b.max_opening_hausdorff_mm,
+                a.p95_mm != b.p95_mm -> a.p95_mm < b.p95_mm,
+                a.tcount != b.tcount -> a.tcount < b.tcount,
+                _ -> a.score_f64 > b.score_f64
+            },
+        _ ->
+            match {
+                a.ran_ok != b.ran_ok -> a.ran_ok,
+                a.contract_fail_count != b.contract_fail_count -> a.contract_fail_count < b.contract_fail_count,
+                a.fidelity != b.fidelity -> a.fidelity > b.fidelity,
+                _ -> a.score_f64 > b.score_f64
+            }
+    };
+    res
+}
+
+machine clamp_cand(
+    n: u64,
+    len: u64
+) -> u64
+    ensures result <= 16u64 && result <= len
+    reaches none
+{
+    let m1: u64 = match n <= len {
+        true -> n,
+        false -> len
+    };
+    transition m1 <= 16u64 {
+        true -> m1,
+        false -> 16u64
+    }
+}
+
+// Ranks candidates and crowns the winner (or `winner_idx = -1` if none pass the validator).
+public machine rank_tournament(
+    results: @[PipelineCandidateResult],
+    count: u32
+) -> TournamentDecision
+    reaches none
+{
+    let n: u64 = clamp_cand(count as u64, results.length);
+    mutable order: [i32; 16] = [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1];
+    mutable qual: u32 = 0u32;
+    mutable disq: u32 = 0u32;
+    init_order(results, n, 0u64, @mutable order, @mutable qual, @mutable disq);
+    insertion_sort(results, n, 1u64, @mutable order);
+    let has_winner: bool8 = n > 0u64 && qual > 0u32 && order[0u64] >= 0 && (order[0u64] as u64) < n;
+    let w_idx: i32 = match has_winner {
+        true -> order[0u64],
+        false -> -1
+    };
+    let w_pipe: u8 = match has_winner {
+        true -> results[order[0u64] as u64].pipeline_id,
+        false -> PIPE_UNKNOWN
+    };
+    TournamentDecision {
+        winner_idx: w_idx,
+        winner_pipeline_id: w_pipe,
+        qualified_count: qual,
+        disqualified_count: disq,
+        candidate_count: n as u32,
+        rank_order: order
+    }
+
+    machine init_order(
+        res: @[PipelineCandidateResult],
+        lim: u64,
+        i: u64,
+        ord: @mutable [i32; 16],
+        q: @mutable u32,
+        d: @mutable u32
+    )
+        requires lim <= 16u64 && lim <= res.length && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                ord[i] = i as i32;
+                let r: PipelineCandidateResult = res[i];
+                match candidate_is_qualified(@r) {
+                    true -> {
+                        $q = $q +| 1u32;
+                    },
+                    false -> {
+                        $d = $d +| 1u32;
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> init_order(res, lim, i + 1u64, ord, q, d),
+            false -> {}
+        }
+    }
+
+    machine bubble_left(
+        res: @[PipelineCandidateResult],
+        lim: u64,
+        j: u64,
+        ord: @mutable [i32; 16]
+    )
+        requires lim <= 16u64 && lim <= res.length && j < lim
+        terminates by j
+        reaches none
+    {
+        let can_step: bool8 = j > 0u64;
+        let swap: bool8 = match can_step {
+            true -> {
+                let ia: i32 = ord[j];
+                let ib: i32 = ord[j - 1u64];
+                let valid_idx: bool8 = ia >= 0 && ib >= 0 && (ia as u64) < lim && (ib as u64) < lim;
+                match valid_idx {
+                    true -> {
+                        let ra: PipelineCandidateResult = res[ia as u64];
+                        let rb: PipelineCandidateResult = res[ib as u64];
+                        let do_swap: bool8 = candidate_beats(@ra, @rb);
+                        match do_swap {
+                            true -> {
+                                ord[j] = ib;
+                                ord[j - 1u64] = ia;
+                            },
+                            false -> {}
+                        };
+                        do_swap
+                    },
+                    false -> false
+                }
+            },
+            false -> false
+        };
+        transition swap {
+            true -> bubble_left(res, lim, j - 1u64, ord),
+            false -> {}
+        }
+    }
+
+    machine insertion_sort(
+        res: @[PipelineCandidateResult],
+        lim: u64,
+        i: u64,
+        ord: @mutable [i32; 16]
+    )
+        requires lim <= 16u64 && lim <= res.length && i <= 16u64
+        terminates by 16u64 - i
+        reaches none
+    {
+        match i < lim {
+            true -> bubble_left(res, lim, i, ord),
+            false -> {}
+        };
+        transition i < lim {
+            true -> insertion_sort(res, lim, i + 1u64, ord),
+            false -> {}
+        }
+    }
+}
+
+machine clamp_len(
+    v: u64,
+    lim: u64
+) -> u64
+    ensures result <= lim
+    reaches none
+{
+    transition v <= lim {
+        true -> v,
+        false -> lim
+    }
+}
+
+// Formats Markdown Tournament Scorecard table.
+public machine format_tournament_markdown(
+    results: @[PipelineCandidateResult],
+    count: u32,
+    decision: @TournamentDecision,
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let n: u64 = clamp_cand(count as u64, results.length);
+    mutable w: |fmt|::BufWriter = |fmt|::bw_init();
+    |fmt|::bw_bytes(@mutable w, out, "# Tournament Scorecard\nWinner: ");
+    match decision.winner_idx >= 0 {
+        true -> |fmt|::bw_bytes(@mutable w, out, pipeline_name_bytes(decision.winner_pipeline_id)),
+        false -> |fmt|::bw_bytes(@mutable w, out, "NONE (all disqualified)")
+    };
+    |fmt|::bw_bytes(@mutable w, out, " | Qualified: ");
+    |fmt|::bw_u32(@mutable w, out, decision.qualified_count);
+    |fmt|::bw_bytes(@mutable w, out, "/");
+    |fmt|::bw_u32(@mutable w, out, decision.candidate_count);
+    |fmt|::bw_bytes(@mutable w, out, "\n\n| Rank | Pipeline | Status | Fidelity | MaxHaus(mm) | P95(mm) | Tris | Fails | Degrade |\n");
+    |fmt|::bw_bytes(@mutable w, out, "| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
+    emit_rows(@mutable w, out, results, decision, n, 0u64);
+    clamp_len(w.pos, out.length)
+
+    machine emit_rows(
+        wr: @mutable |fmt|::BufWriter,
+        dst: @mutable [u8],
+        res: @[PipelineCandidateResult],
+        dec: @TournamentDecision,
+        lim: u64,
+        i: u64
+    )
+        requires lim <= 16u64 && lim <= res.length && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                let idx: i32 = dec.rank_order[i];
+                match idx >= 0 && (idx as u64) < lim {
+                    true -> {
+                        let r: PipelineCandidateResult = res[idx as u64];
+                        let qual: bool8 = candidate_is_qualified(@r);
+                        |fmt|::bw_bytes(wr, dst, "| ");
+                        |fmt|::bw_u64(wr, dst, i + 1u64);
+                        |fmt|::bw_bytes(wr, dst, " | ");
+                        |fmt|::bw_bytes(wr, dst, pipeline_name_bytes(r.pipeline_id));
+                        |fmt|::bw_bytes(wr, dst, " | ");
+                        match idx == dec.winner_idx {
+                            true -> |fmt|::bw_bytes(wr, dst, "WINNER"),
+                            false ->
+                                match qual {
+                                    true -> |fmt|::bw_bytes(wr, dst, "PASS"),
+                                    false -> |fmt|::bw_bytes(wr, dst, "DISQ")
+                                }
+                        };
+                        |fmt|::bw_bytes(wr, dst, " | ");
+                        |fmt|::bw_bytes(wr, dst, |con|::fidelity_name(r.fidelity));
+                        |fmt|::bw_kv_f64(wr, dst, " | ", r.max_opening_hausdorff_mm);
+                        |fmt|::bw_kv_f64(wr, dst, " | ", r.p95_mm);
+                        |fmt|::bw_kv_u32(wr, dst, " | ", r.tcount);
+                        |fmt|::bw_kv_u32(wr, dst, " | ", r.contract_fail_count);
+                        |fmt|::bw_bytes(wr, dst, " | ");
+                        |fmt|::bw_bytes(wr, dst, |con|::degrade_reason_name(r.degrade_reason));
+                        |fmt|::bw_bytes(wr, dst, " |\n");
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> emit_rows(wr, dst, res, dec, lim, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+// Formats JSON Tournament Scorecard.
+public machine format_tournament_json(
+    results: @[PipelineCandidateResult],
+    count: u32,
+    decision: @TournamentDecision,
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let n: u64 = clamp_cand(count as u64, results.length);
+    mutable w: |fmt|::BufWriter = |fmt|::bw_init();
+    |fmt|::bw_bytes(@mutable w, out, "{\"winner_idx\":");
+    |fmt|::bw_i32(@mutable w, out, decision.winner_idx);
+    |fmt|::bw_bytes(@mutable w, out, ",\"winner_pipeline\":\"");
+    |fmt|::bw_bytes(@mutable w, out, pipeline_name_bytes(decision.winner_pipeline_id));
+    |fmt|::bw_bytes(@mutable w, out, "\",\"qualified_count\":");
+    |fmt|::bw_u32(@mutable w, out, decision.qualified_count);
+    |fmt|::bw_bytes(@mutable w, out, ",\"disqualified_count\":");
+    |fmt|::bw_u32(@mutable w, out, decision.disqualified_count);
+    |fmt|::bw_bytes(@mutable w, out, ",\"candidates\":[");
+    emit_json_rows(@mutable w, out, results, decision, n, 0u64);
+    |fmt|::bw_bytes(@mutable w, out, "]}\n");
+    clamp_len(w.pos, out.length)
+
+    machine emit_json_rows(
+        wr: @mutable |fmt|::BufWriter,
+        dst: @mutable [u8],
+        res: @[PipelineCandidateResult],
+        dec: @TournamentDecision,
+        lim: u64,
+        i: u64
+    )
+        requires lim <= 16u64 && lim <= res.length && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                match i > 0u64 {
+                    true -> |fmt|::bw_byte(wr, dst, 44u8),
+                    false -> {}
+                };
+                let idx: i32 = dec.rank_order[i];
+                match idx >= 0 && (idx as u64) < lim {
+                    true -> {
+                        let r: PipelineCandidateResult = res[idx as u64];
+                        |fmt|::bw_bytes(wr, dst, "{\"rank\":");
+                        |fmt|::bw_u64(wr, dst, i + 1u64);
+                        |fmt|::bw_bytes(wr, dst, ",\"pipeline\":\"");
+                        |fmt|::bw_bytes(wr, dst, pipeline_name_bytes(r.pipeline_id));
+                        |fmt|::bw_bytes(wr, dst, "\",\"qualified\":");
+                        |fmt|::bw_bool(wr, dst, candidate_is_qualified(@r));
+                        |fmt|::bw_bytes(wr, dst, ",\"fidelity\":\"");
+                        |fmt|::bw_bytes(wr, dst, |con|::fidelity_name(r.fidelity));
+                        |fmt|::bw_kv_f64(wr, dst, "\",\"max_haus_mm\":", r.max_opening_hausdorff_mm);
+                        |fmt|::bw_kv_f64(wr, dst, ",\"p95_mm\":", r.p95_mm);
+                        |fmt|::bw_kv_u32(wr, dst, ",\"tcount\":", r.tcount);
+                        |fmt|::bw_kv_u32(wr, dst, ",\"fails\":", r.contract_fail_count);
+                        |fmt|::bw_kv_f64(wr, dst, ",\"score\":", r.score_f64);
+                        |fmt|::bw_byte(wr, dst, 125u8);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> emit_json_rows(wr, dst, res, dec, lim, i + 1u64),
+            false -> {}
+        }
+    }
+}

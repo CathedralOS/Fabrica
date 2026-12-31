@@ -1,0 +1,1071 @@
+// Shared Pure-Omega Factory CLI Flag Parsing, File/Dir Helpers, Zero-GPU Zebra & RimCheck
+// PNG Writers, Bidirectional Ref-Diff Helper, and FCAD v1 `.omg` Emitter (`factory/factory_cli_io.omg`).
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use {system}/arguments/arguments.omg as argv;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {fabrica_factory}/core/contract.omg as con;
+use {fabrica_factory}/core/pipeline_iface.omg as pipe;
+use {fabrica_factory}/core/text_fmt.omg as fmt;
+use {fabrica_factory}/pipelines/pipeline_dispatch.omg as disp;
+use {fabrica_rendering}/diagnostics/diag_mesh.omg as dm;
+use {fabrica_rendering}/diagnostics/rimcheck.omg as rim;
+use {fabrica_rendering}/diagnostics/zebra_diag.omg as zdiag;
+use {geometry}/cad_ingest/cad_asset.omg as ca;
+use {geometry}/cad_ingest/crease_emit.omg as ce;
+use {geometry}/cad_ingest/scan_denoise.omg as sd;
+use {geometry}/loft/loft_core.omg as core;
+use {geometry}/reference/ref_diff.omg as refd;
+use {geometry}/reference/ref_extract.omg as refx;
+use cli/commands_cad.omg as cad;
+use media/png.omg;
+use reference/ref_inspect.omg as refi;
+
+public const FCAD_WHT: u64 = 131072u64;
+
+public data FactoryCliOpts [copy] {
+    axis_mode: u32;
+    tx_mm: f64;
+    ty_mm: f64;
+    tz_mm: f64;
+    rot_x_deg: f64;
+    rot_y_deg: f64;
+    rot_z_deg: f64;
+    has_rot: bool8;
+    target_tris: u32;
+    cell_mm: f64;
+    denoise_iters: u32;
+    sigma_deg: f64;
+    crease_deg: f64;
+    fb_count: u32;
+    fbs: [|sd|::FlattenBox; 4];
+    pipeline_mask: u8;
+}
+
+public data FactoryCliPaths {
+    contract_buf: [u8; 2048];
+    contract_len: u64;
+    out_dir_buf: [u8; 2048];
+    out_dir_len: u64;
+    rimcheck_buf: [u8; 2048];
+    rimcheck_len: u64;
+    fn_name_buf: [u8; 128];
+    fn_name_len: u64;
+    script_buf: [u8; 2048];
+    script_len: u64;
+}
+
+public data FcadEmitWork {
+    lv: [|core|::LoftVertex; 131072];
+    li: [u32; 196608];
+    wv: [|core|::LoftVertex; 65536];
+    wi: [u32; 196608];
+    ht_keys: [u64; 131072];
+    ht_vals: [u32; 131072];
+    raw_fcad: [u8; 1048576];
+    b64: [u8; 1572864];
+    omg: [u8; 1572864];
+}
+
+public data RefDiffBufs {
+    pa: [|refd|::Pt3; 4096];
+    pb: [|refd|::Pt3; 4096];
+    grid: [u32; 32768];
+    pt_next: [u32; 4096];
+    dists: [f64; 8192];
+    sil: [u64; 3456];
+}
+
+public machine default_factory_opts(
+) -> FactoryCliOpts
+    reaches none
+{
+    FactoryCliOpts {
+        axis_mode: 0u32,
+        tx_mm: 0.0,
+        ty_mm: 0.0,
+        tz_mm: 0.0,
+        rot_x_deg: 25.0,
+        rot_y_deg: 35.0,
+        rot_z_deg: 0.0,
+        has_rot: false,
+        target_tris: 18000u32,
+        cell_mm: 0.35,
+        denoise_iters: 14u32,
+        sigma_deg: 24.0,
+        crease_deg: 34.0,
+        fb_count: 0u32,
+        pipeline_mask: |disp|::MASK_FA_QEM | |disp|::MASK_HYBRID_SKIN | |disp|::MASK_ANALYTIC_BREP,
+        ..
+    }
+}
+
+public machine min_u64(
+    a: u64,
+    b: u64
+) -> u64
+    ensures result <= a && result <= b
+    reaches none
+{
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+public machine read_arg(
+    idx: u64,
+    buf: @mutable [u8]
+) -> u64
+    ensures result <= buf.length
+    reaches |process|::ProcessArguments
+{
+    let rd: |argv|::ArgumentRead = |argv|::ProcessArgumentReader::read_argument(idx, buf);
+    transition rd {
+        |argv|::ArgumentRead::Ok { length } if length <= buf.length -> length,
+        _ -> 0u64
+    }
+}
+
+public machine parse_f64_or(
+    b: @[u8],
+    def: f64
+) -> f64
+    reaches none
+{
+    mutable ok: bool8 = false;
+    let v: f64 = |refx|::parse_f64_slice(b, @mutable ok);
+    transition ok {
+        true -> v,
+        false -> def
+    }
+}
+
+public machine parse_u32_or(
+    b: @[u8],
+    def: u32
+) -> u32
+    reaches none
+{
+    mutable ok: bool8 = false;
+    let v: u64 = |refi|::parse_u64_dec(b, @mutable ok);
+    transition ok {
+        true -> |cv|::narrow_u64_to_u32_saturating(v),
+        false -> def
+    }
+}
+
+public machine parse_pipeline_mask(
+    spec: @[u8]
+) -> u8
+    reaches none
+{
+    transition spec.length == 0u64 {
+        true -> |disp|::MASK_FA_QEM | |disp|::MASK_HYBRID_SKIN | |disp|::MASK_ANALYTIC_BREP,
+        false -> scan(spec, 0u64, 0u8)
+    }
+
+    machine is_sep(
+        c: u8
+    ) -> bool8
+        reaches none
+    {
+        c == 44u8 || c == 32u8 || c == 9u8 || c == 59u8 || c == 124u8
+    }
+
+    machine skip_s(
+        s: @[u8],
+        p: u64
+    ) -> u64
+        requires p <= s.length
+        ensures result <= s.length
+        terminates by s.length - p
+        reaches none
+    {
+        let go: bool8 = p < s.length && is_sep(s[p]);
+        transition go {
+            true -> skip_s(s, p + 1u64),
+            false -> p
+        }
+    }
+
+    machine scan_t(
+        s: @[u8],
+        p: u64
+    ) -> u64
+        requires p <= s.length
+        ensures result >= p && result <= s.length
+        terminates by s.length - p
+        reaches none
+    {
+        let go: bool8 = p < s.length && !is_sep(s[p]);
+        transition go {
+            true -> scan_t(s, p + 1u64),
+            false -> p
+        }
+    }
+
+    machine scan(
+        s: @[u8],
+        p: u64,
+        mask: u8
+    ) -> u8
+        requires p <= s.length
+        terminates by s.length - p
+        reaches none
+    {
+        let st: u64 = skip_s(s, p);
+        let en: u64 = scan_t(s, st);
+        let has: bool8 = st < en && en <= s.length;
+        let bit: u8 = match has {
+            false -> 0u8,
+            true -> {
+                let tok: @[u8] = @s[st..en];
+                let pid: u8 = |pipe|::parse_pipeline_id(tok);
+                match {
+                    |fmt|::ascii_eq(tok, "all") -> |disp|::MASK_ALL,
+                    pid == |pipe|::PIPE_FA_QEM -> |disp|::MASK_FA_QEM,
+                    pid == |pipe|::PIPE_HYBRID_SKIN -> |disp|::MASK_HYBRID_SKIN,
+                    pid == |pipe|::PIPE_ANALYTIC_BREP -> |disp|::MASK_ANALYTIC_BREP,
+                    pid == |pipe|::PIPE_CHECKED_SCRIPT -> |disp|::MASK_CHECKED_SCRIPT,
+                    _ -> 0u8
+                }
+            }
+        };
+        let nm: u8 = mask | bit;
+        transition has && en > p {
+            true -> scan(s, en, nm),
+            false -> nm
+        }
+    }
+}
+
+public machine parse_factory_flags(
+    start_idx: u64,
+    opts: @mutable FactoryCliOpts,
+    ps: @mutable FactoryCliPaths
+)
+    requires start_idx <= 96u64
+    reaches |process|::ProcessArguments
+{
+    walk(start_idx, opts, ps)
+
+    machine walk(
+        idx: u64,
+        opts: @mutable FactoryCliOpts,
+        ps: @mutable FactoryCliPaths
+    )
+        requires idx <= 96u64
+        terminates by 96u64 - idx
+        reaches |process|::ProcessArguments
+    {
+        mutable ab: [u8; 64];
+        mutable vb: [u8; 256];
+        let al: u64 = match idx < 96u64 {
+            true -> read_arg(idx, @mutable ab[..]),
+            false -> 0u64
+        };
+        let a: @[u8] = @ab[..al];
+        let step: u64 = match {
+            al == 0u64 -> 0u64,
+            |slice|::bytes_equal(a, "--contract") -> {
+                ps.contract_len = read_arg(idx +| 1u64, @mutable ps.contract_buf[..]);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--out-dir") -> {
+                ps.out_dir_len = read_arg(idx +| 1u64, @mutable ps.out_dir_buf[..]);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--rimcheck") -> {
+                ps.rimcheck_len = read_arg(idx +| 1u64, @mutable ps.rimcheck_buf[..]);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--fn-name") -> {
+                ps.fn_name_len = read_arg(idx +| 1u64, @mutable ps.fn_name_buf[..]);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--script") -> {
+                ps.script_len = read_arg(idx +| 1u64, @mutable ps.script_buf[..]);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--pipelines") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                let pm: u8 = parse_pipeline_mask(@vb[..vl]);
+                match pm != 0u8 {
+                    true -> {
+                        opts.pipeline_mask = pm;
+                    },
+                    false -> {}
+                };
+                2u64
+            },
+            |slice|::bytes_equal(a, "--axis-mode") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                opts.axis_mode = parse_u32_or(@vb[..vl], opts.axis_mode);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--target-tris") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                opts.target_tris = parse_u32_or(@vb[..vl], opts.target_tris);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--cell-mm") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                opts.cell_mm = parse_f64_or(@vb[..vl], opts.cell_mm);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--denoise") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                opts.denoise_iters = parse_u32_or(@vb[..vl], opts.denoise_iters);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--sigma-deg") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                opts.sigma_deg = parse_f64_or(@vb[..vl], opts.sigma_deg);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--crease-deg") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                opts.crease_deg = parse_f64_or(@vb[..vl], opts.crease_deg);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--rot-x") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                opts.rot_x_deg = parse_f64_or(@vb[..vl], opts.rot_x_deg);
+                opts.has_rot = true;
+                2u64
+            },
+            |slice|::bytes_equal(a, "--rot-y") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                opts.rot_y_deg = parse_f64_or(@vb[..vl], opts.rot_y_deg);
+                opts.has_rot = true;
+                2u64
+            },
+            |slice|::bytes_equal(a, "--rot-z") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                opts.rot_z_deg = parse_f64_or(@vb[..vl], opts.rot_z_deg);
+                opts.has_rot = true;
+                2u64
+            },
+            |slice|::bytes_equal(a, "--offset") -> {
+                let l1: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                opts.tx_mm = parse_f64_or(@vb[..l1], 0.0);
+                let l2: u64 = read_arg(idx +| 2u64, @mutable vb[..]);
+                opts.ty_mm = parse_f64_or(@vb[..l2], 0.0);
+                let l3: u64 = read_arg(idx +| 3u64, @mutable vb[..]);
+                opts.tz_mm = parse_f64_or(@vb[..l3], 0.0);
+                4u64
+            },
+            |slice|::bytes_equal(a, "--erase-box") -> {
+                let k: u64 = opts.fb_count as u64;
+                match k < 4u64 {
+                    true -> {
+                        let l0: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                        let x0: f64 = parse_f64_or(@vb[..l0], 0.0);
+                        let l1: u64 = read_arg(idx +| 2u64, @mutable vb[..]);
+                        let y0: f64 = parse_f64_or(@vb[..l1], 0.0);
+                        let l2: u64 = read_arg(idx +| 3u64, @mutable vb[..]);
+                        let z0: f64 = parse_f64_or(@vb[..l2], 0.0);
+                        let l3: u64 = read_arg(idx +| 4u64, @mutable vb[..]);
+                        let x1: f64 = parse_f64_or(@vb[..l3], 0.0);
+                        let l4: u64 = read_arg(idx +| 5u64, @mutable vb[..]);
+                        let y1: f64 = parse_f64_or(@vb[..l4], 0.0);
+                        let l5: u64 = read_arg(idx +| 6u64, @mutable vb[..]);
+                        let z1: f64 = parse_f64_or(@vb[..l5], 0.0);
+                        opts.fbs[k] = |sd|::FlattenBox {
+                            enabled: true,
+                            min_x: x0,
+                            min_y: y0,
+                            min_z: z0,
+                            max_x: x1,
+                            max_y: y1,
+                            max_z: z1,
+                            axis: 3u32,
+                            target_val: 0.0
+                        };
+                        opts.fb_count = opts.fb_count +| 1u32;
+                    },
+                    false -> {}
+                };
+                7u64
+            },
+            _ -> 1u64
+        };
+        let nxt: u64 = idx +| step;
+        transition step > 0u64 && nxt > idx && nxt < 96u64 {
+            true -> walk(nxt, opts, ps),
+            false -> {}
+        }
+    }
+}
+
+public machine ensure_dir(
+    dir: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let ok: bool8 = match dir.length > 0u64 && |bytes|::no_nul(dir) {
+        true -> {
+            _ = blocks? |fs|::Filesystem::create_dir_all(dir as + |paths|::Path);
+            true
+        },
+        false -> false
+    };
+    ok
+}
+
+public machine join_path(
+    dir: @[u8],
+    name: @[u8],
+    suffix: @[u8],
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    mutable w: |fmt|::BufWriter = |fmt|::bw_init();
+    |fmt|::bw_bytes(@mutable w, out, dir);
+    match dir.length > 0u64 && dir[dir.length - 1u64] != 47u8 {
+        true -> |fmt|::bw_byte(@mutable w, out, 47u8),
+        false -> {}
+    };
+    |fmt|::bw_bytes(@mutable w, out, name);
+    |fmt|::bw_bytes(@mutable w, out, suffix);
+    min_u64(w.pos, out.length)
+}
+
+public machine parse_contract_file(
+    path: @[u8],
+    out_con: @mutable |con|::AcceptanceContract
+) -> bool8
+    blocks?
+    terminates?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable buf: [u8; 32768];
+    let rd: |cad|::FileReadResult = blocks? |cad|::read_file_bytes(path, @mutable buf[..]);
+    let ok: bool8 = match rd.ok && rd.length > 0u64 && rd.length <= buf.length {
+        false -> false,
+        true -> {
+            let pr: |con|::ContractParseResult = |con|::parse_contract_text(@buf[..rd.length], out_con);
+            match pr.ok {
+                true -> {
+                    |con|::lock_contract(out_con);
+                    true
+                },
+                false -> false
+            }
+        }
+    };
+    ok
+}
+
+// === Zero-GPU PNG Diagnostic Writers (O(T) hashed, uncapped vertex counts, OS-page-backed!) ===
+
+machine render_zebra_fast_alloc(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vn: u64,
+    tn: u64,
+    markers: @[|zdiag|::SomMarker],
+    rot_x: f64,
+    rot_y: f64,
+    rot_z: f64,
+    rgba_sl: @mutable [u8],
+    z_sl: @mutable [f32],
+    stats_out: @mutable |zdiag|::DiagStats
+) -> bool8
+    reaches |vm|::OsPageMemory
+{
+    let ht_cap: u64 = |dm|::edge_hash_cap_for_tris(tn);
+    let ok: bool8 = match |pages|::allocate_zeroed::<f32>(vn) {
+        |pages|::ZeroedAllocation::Failed -> false,
+        |pages|::ZeroedAllocation::Ready { storage as nx_own } -> {
+            mutable nx_buf: |pages|::PageBuffer<f32> = move nx_own;
+            let r1: bool8 = match |pages|::allocate_zeroed::<f32>(vn) {
+                |pages|::ZeroedAllocation::Failed -> false,
+                |pages|::ZeroedAllocation::Ready { storage as ny_own } -> {
+                    mutable ny_buf: |pages|::PageBuffer<f32> = move ny_own;
+                    let r2: bool8 = match |pages|::allocate_zeroed::<f32>(vn) {
+                        |pages|::ZeroedAllocation::Failed -> false,
+                        |pages|::ZeroedAllocation::Ready { storage as nz_own } -> {
+                            mutable nz_buf: |pages|::PageBuffer<f32> = move nz_own;
+                            let r3: bool8 = render_zebra_ht_alloc(
+                                vx,
+                                vy,
+                                vz,
+                                ti0,
+                                ti1,
+                                ti2,
+                                vn,
+                                tn,
+                                ht_cap,
+                                markers,
+                                rot_x,
+                                rot_y,
+                                rot_z,
+                                |pages|::as_mut_slice::<f32>(@mutable nx_buf),
+                                |pages|::as_mut_slice::<f32>(@mutable ny_buf),
+                                |pages|::as_mut_slice::<f32>(@mutable nz_buf),
+                                rgba_sl,
+                                z_sl,
+                                stats_out
+                            );
+                            |pages|::release_plain::<f32>(move nz_buf);
+                            r3
+                        }
+                    };
+                    |pages|::release_plain::<f32>(move ny_buf);
+                    r2
+                }
+            };
+            |pages|::release_plain::<f32>(move nx_buf);
+            r1
+        }
+    };
+    ok
+
+    machine render_zebra_ht_alloc(
+        vx: @[f32],
+        vy: @[f32],
+        vz: @[f32],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vn: u64,
+        tn: u64,
+        ht_cap: u64,
+        markers: @[|zdiag|::SomMarker],
+        rot_x: f64,
+        rot_y: f64,
+        rot_z: f64,
+        vnx: @mutable [f32],
+        vny: @mutable [f32],
+        vnz: @mutable [f32],
+        rgba_sl: @mutable [u8],
+        z_sl: @mutable [f32],
+        stats_out: @mutable |zdiag|::DiagStats
+    ) -> bool8
+        reaches |vm|::OsPageMemory
+    {
+        let ok: bool8 = match |pages|::allocate_zeroed::<u64>(ht_cap) {
+            |pages|::ZeroedAllocation::Failed -> false,
+            |pages|::ZeroedAllocation::Ready { storage as k_own } -> {
+                mutable k_buf: |pages|::PageBuffer<u64> = move k_own;
+                let r1: bool8 = match |pages|::allocate_zeroed::<u32>(ht_cap) {
+                    |pages|::ZeroedAllocation::Failed -> false,
+                    |pages|::ZeroedAllocation::Ready { storage as t0_own } -> {
+                        mutable t0_buf: |pages|::PageBuffer<u32> = move t0_own;
+                        let r2: bool8 = match |pages|::allocate_zeroed::<u32>(ht_cap) {
+                            |pages|::ZeroedAllocation::Failed -> false,
+                            |pages|::ZeroedAllocation::Ready { storage as t1_own } -> {
+                                mutable t1_buf: |pages|::PageBuffer<u32> = move t1_own;
+                                let r3: bool8 = match |pages|::allocate_zeroed::<u16>(ht_cap) {
+                                    |pages|::ZeroedAllocation::Failed -> false,
+                                    |pages|::ZeroedAllocation::Ready { storage as c_own } -> {
+                                        mutable c_buf: |pages|::PageBuffer<u16> = move c_own;
+                                        $stats_out = |zdiag|::render_2x2_diag_sheet_fast(
+                                            vx,
+                                            vy,
+                                            vz,
+                                            ti0,
+                                            ti1,
+                                            ti2,
+                                            vn,
+                                            tn,
+                                            markers,
+                                            rot_x,
+                                            rot_y,
+                                            rot_z,
+                                            |zdiag|::AUTO_SECTION_Y,
+                                            vnx,
+                                            vny,
+                                            vnz,
+                                            |pages|::as_mut_slice::<u64>(@mutable k_buf),
+                                            |pages|::as_mut_slice::<u32>(@mutable t0_buf),
+                                            |pages|::as_mut_slice::<u32>(@mutable t1_buf),
+                                            |pages|::as_mut_slice::<u16>(@mutable c_buf),
+                                            rgba_sl,
+                                            z_sl
+                                        );
+                                        |pages|::release_plain::<u16>(move c_buf);
+                                        true
+                                    }
+                                };
+                                |pages|::release_plain::<u32>(move t1_buf);
+                                r3
+                            }
+                        };
+                        |pages|::release_plain::<u32>(move t0_buf);
+                        r2
+                    }
+                };
+                |pages|::release_plain::<u64>(move k_buf);
+                r1
+            }
+        };
+        ok
+    }
+}
+
+machine render_rimcheck_fast_alloc(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vn: u64,
+    tn: u64,
+    targets: @[|rim|::RimTarget],
+    rgba_sl: @mutable [u8],
+    z_sl: @mutable [f32]
+) -> bool8
+    reaches |vm|::OsPageMemory
+{
+    let ht_cap: u64 = |dm|::edge_hash_cap_for_tris(tn);
+    let ok: bool8 = match |pages|::allocate_zeroed::<u64>(ht_cap) {
+        |pages|::ZeroedAllocation::Failed -> false,
+        |pages|::ZeroedAllocation::Ready { storage as k_own } -> {
+            mutable k_buf: |pages|::PageBuffer<u64> = move k_own;
+            let r1: bool8 = match |pages|::allocate_zeroed::<u32>(ht_cap) {
+                |pages|::ZeroedAllocation::Failed -> false,
+                |pages|::ZeroedAllocation::Ready { storage as t0_own } -> {
+                    mutable t0_buf: |pages|::PageBuffer<u32> = move t0_own;
+                    let r2: bool8 = match |pages|::allocate_zeroed::<u32>(ht_cap) {
+                        |pages|::ZeroedAllocation::Failed -> false,
+                        |pages|::ZeroedAllocation::Ready { storage as t1_own } -> {
+                            mutable t1_buf: |pages|::PageBuffer<u32> = move t1_own;
+                            let r3: bool8 = match |pages|::allocate_zeroed::<u16>(ht_cap) {
+                                |pages|::ZeroedAllocation::Failed -> false,
+                                |pages|::ZeroedAllocation::Ready { storage as c_own } -> {
+                                    mutable c_buf: |pages|::PageBuffer<u16> = move c_own;
+                                    _ = |rim|::render_rimcheck_sheet_fast(
+                                        vx,
+                                        vy,
+                                        vz,
+                                        ti0,
+                                        ti1,
+                                        ti2,
+                                        vn,
+                                        tn,
+                                        targets,
+                                        |pages|::as_mut_slice::<u64>(@mutable k_buf),
+                                        |pages|::as_mut_slice::<u32>(@mutable t0_buf),
+                                        |pages|::as_mut_slice::<u32>(@mutable t1_buf),
+                                        |pages|::as_mut_slice::<u16>(@mutable c_buf),
+                                        rgba_sl,
+                                        z_sl
+                                    );
+                                    |pages|::release_plain::<u16>(move c_buf);
+                                    true
+                                }
+                            };
+                            |pages|::release_plain::<u32>(move t1_buf);
+                            r3
+                        }
+                    };
+                    |pages|::release_plain::<u32>(move t0_buf);
+                    r2
+                }
+            };
+            |pages|::release_plain::<u64>(move k_buf);
+            r1
+        }
+    };
+    ok
+}
+
+public machine write_zebra_diag_png_f32(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u32,
+    tc: u32,
+    markers: @[|zdiag|::SomMarker],
+    rot_x: f64,
+    rot_y: f64,
+    rot_z: f64,
+    out_path: @[u8],
+    stats_out: @mutable |zdiag|::DiagStats
+) -> bool8
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let vn: u64 = min_u64(vc as u64, min_u64(vx.length, min_u64(vy.length, vz.length)));
+    let tn: u64 = min_u64(tc as u64, min_u64(ti0.length, min_u64(ti1.length, ti2.length)));
+    let ok: bool8 = match vn < 3u64 || tn == 0u64 || out_path.length == 0u64 {
+        true -> false,
+        false -> {
+            let rgba_bytes: u64 = (|zdiag|::DIAG_SHEET_W as u64) *| (|zdiag|::DIAG_SHEET_H as u64) *| 4u64;
+            let z_elems: u64 = (|zdiag|::DIAG_PANEL_SIZE as u64) *| (|zdiag|::DIAG_PANEL_SIZE as u64);
+            let png_cap: u64 = |png|::required_bytes(|zdiag|::DIAG_SHEET_W, |zdiag|::DIAG_SHEET_H);
+            match |pages|::allocate_zeroed::<u8>(rgba_bytes) {
+                |pages|::ZeroedAllocation::Failed -> false,
+                |pages|::ZeroedAllocation::Ready { storage as r_own } -> {
+                    mutable r_buf: |pages|::PageBuffer<u8> = move r_own;
+                    let res1: bool8 = match |pages|::allocate_zeroed::<f32>(z_elems) {
+                        |pages|::ZeroedAllocation::Failed -> false,
+                        |pages|::ZeroedAllocation::Ready { storage as z_own } -> {
+                            mutable z_buf: |pages|::PageBuffer<f32> = move z_own;
+                            let res2: bool8 = match |pages|::allocate_zeroed::<u8>(png_cap) {
+                                |pages|::ZeroedAllocation::Failed -> false,
+                                |pages|::ZeroedAllocation::Ready { storage as p_own } -> {
+                                    mutable p_buf: |pages|::PageBuffer<u8> = move p_own;
+                                    let rgba_sl: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable r_buf);
+                                    let z_sl: @mutable [f32] = |pages|::as_mut_slice::<f32>(@mutable z_buf);
+                                    let png_sl: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable p_buf);
+                                    let r_ok: bool8 = render_zebra_fast_alloc(
+                                        vx,
+                                        vy,
+                                        vz,
+                                        ti0,
+                                        ti1,
+                                        ti2,
+                                        vn,
+                                        tn,
+                                        markers,
+                                        rot_x,
+                                        rot_y,
+                                        rot_z,
+                                        rgba_sl,
+                                        z_sl,
+                                        stats_out
+                                    );
+                                    let nb: u64 = match r_ok {
+                                        true -> |png|::encode_rgba(rgba_sl, |zdiag|::DIAG_SHEET_W, |zdiag|::DIAG_SHEET_H, png_sl),
+                                        false -> 0u64
+                                    };
+                                    let safe_n: u64 = min_u64(nb, png_sl.length);
+                                    let wrote: bool8 = safe_n > 0u64 && (blocks? |cad|::write_file_bytes(out_path, @png_sl[..safe_n]));
+                                    |pages|::release_plain::<u8>(move p_buf);
+                                    wrote
+                                }
+                            };
+                            |pages|::release_plain::<f32>(move z_buf);
+                            res2
+                        }
+                    };
+                    |pages|::release_plain::<u8>(move r_buf);
+                    res1
+                }
+            }
+        }
+    };
+    ok
+}
+
+public machine write_rimcheck_png_f32(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u32,
+    tc: u32,
+    targets: @[|rim|::RimTarget],
+    out_path: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let vn: u64 = min_u64(vc as u64, min_u64(vx.length, min_u64(vy.length, vz.length)));
+    let tn: u64 = min_u64(tc as u64, min_u64(ti0.length, min_u64(ti1.length, ti2.length)));
+    let ok: bool8 = match vn < 3u64 || tn == 0u64 || out_path.length == 0u64 {
+        true -> false,
+        false -> {
+            let rgba_bytes: u64 = (|rim|::RIMCHECK_SHEET_W as u64) *| (|rim|::RIMCHECK_SHEET_H as u64) *| 4u64;
+            let z_elems: u64 = (|rim|::RIMCHECK_TILE_SIZE as u64) *| (|rim|::RIMCHECK_TILE_SIZE as u64);
+            let png_cap: u64 = |png|::required_bytes(|rim|::RIMCHECK_SHEET_W, |rim|::RIMCHECK_SHEET_H);
+            match |pages|::allocate_zeroed::<u8>(rgba_bytes) {
+                |pages|::ZeroedAllocation::Failed -> false,
+                |pages|::ZeroedAllocation::Ready { storage as r_own } -> {
+                    mutable r_buf: |pages|::PageBuffer<u8> = move r_own;
+                    let res1: bool8 = match |pages|::allocate_zeroed::<f32>(z_elems) {
+                        |pages|::ZeroedAllocation::Failed -> false,
+                        |pages|::ZeroedAllocation::Ready { storage as z_own } -> {
+                            mutable z_buf: |pages|::PageBuffer<f32> = move z_own;
+                            let res2: bool8 = match |pages|::allocate_zeroed::<u8>(png_cap) {
+                                |pages|::ZeroedAllocation::Failed -> false,
+                                |pages|::ZeroedAllocation::Ready { storage as p_own } -> {
+                                    mutable p_buf: |pages|::PageBuffer<u8> = move p_own;
+                                    let rgba_sl: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable r_buf);
+                                    let z_sl: @mutable [f32] = |pages|::as_mut_slice::<f32>(@mutable z_buf);
+                                    let png_sl: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable p_buf);
+                                    let r_ok: bool8 = render_rimcheck_fast_alloc(vx, vy, vz, ti0, ti1, ti2, vn, tn, targets, rgba_sl, z_sl);
+                                    let nb: u64 = match r_ok {
+                                        true -> |png|::encode_rgba(rgba_sl, |rim|::RIMCHECK_SHEET_W, |rim|::RIMCHECK_SHEET_H, png_sl),
+                                        false -> 0u64
+                                    };
+                                    let safe_n: u64 = min_u64(nb, png_sl.length);
+                                    let wrote: bool8 = safe_n > 0u64 && (blocks? |cad|::write_file_bytes(out_path, @png_sl[..safe_n]));
+                                    |pages|::release_plain::<u8>(move p_buf);
+                                    wrote
+                                }
+                            };
+                            |pages|::release_plain::<f32>(move z_buf);
+                            res2
+                        }
+                    };
+                    |pages|::release_plain::<u8>(move r_buf);
+                    res1
+                }
+            }
+        }
+    };
+    ok
+}
+
+// === Pure-Omega Crease-Split `FCAD` v1 `.omg` Asset Emitter ===
+
+public machine emit_fcad_omg_from_indexed(
+    vc: u32,
+    tc: u32,
+    crease_deg: f64,
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vf_off: @mutable [u32],
+    vf_idx: @mutable [u32],
+    fnx: @mutable [f32],
+    fny: @mutable [f32],
+    fnz: @mutable [f32],
+    farea: @mutable [f32],
+    src_label: @[u8],
+    fn_name: @[u8],
+    out_omg_path: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let done: bool8 = match out_omg_path.length == 0u64 || vc < 3u32 || tc == 0u32 {
+        true -> false,
+        false ->
+            match |pages|::allocate_zeroed::<FcadEmitWork>(1u64) {
+                |pages|::ZeroedAllocation::Failed -> false,
+                |pages|::ZeroedAllocation::Ready { storage as own_w } -> {
+                    mutable pg: |pages|::PageBuffer<FcadEmitWork> = move own_w;
+                    let sl: @mutable [FcadEmitWork] = |pages|::as_mut_slice::<FcadEmitWork>(@mutable pg);
+                    let ok: bool8 = match sl.length >= 1u64 {
+                        false -> false,
+                        true ->
+                            blocks? emit_fcad_work(
+                                vc,
+                                tc,
+                                crease_deg,
+                                vx,
+                                vy,
+                                vz,
+                                ti0,
+                                ti1,
+                                ti2,
+                                vf_off,
+                                vf_idx,
+                                fnx,
+                                fny,
+                                fnz,
+                                farea,
+                                src_label,
+                                fn_name,
+                                out_omg_path,
+                                @mutable sl[0u64]
+                            )
+                    };
+                    |pages|::release_plain::<FcadEmitWork>(move pg);
+                    ok
+                }
+            }
+    };
+    done
+
+    machine emit_fcad_work(
+        vc: u32,
+        tc: u32,
+        crease_deg: f64,
+        vx: @[f32],
+        vy: @[f32],
+        vz: @[f32],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vf_off: @mutable [u32],
+        vf_idx: @mutable [u32],
+        fnx: @mutable [f32],
+        fny: @mutable [f32],
+        fnz: @mutable [f32],
+        farea: @mutable [f32],
+        src_label: @[u8],
+        fn_name: @[u8],
+        out_omg_path: @[u8],
+        ow: @mutable FcadEmitWork
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    {
+        mutable cur: |core|::MeshCursor = |core|::empty_cursor();
+        let ok_e: bool8 = |ce|::emit_crease_split_loft(
+            vc,
+            tc,
+            crease_deg,
+            vx,
+            vy,
+            vz,
+            ti0,
+            ti1,
+            ti2,
+            vf_off,
+            vf_idx,
+            fnx,
+            fny,
+            fnz,
+            farea,
+            @mutable ow.lv[..],
+            @mutable ow.li[..],
+            @mutable cur
+        );
+        let ok: bool8 = match ok_e && cur.vcount >= 3u32 && cur.icount >= 3u32 && !cur.overflow {
+            false -> false,
+            true -> {
+                mutable wvc: u32 = 0u32;
+                let raw_len: u64 = |ca|::weld_and_encode_fcad_from_loft(
+                    @ow.lv[..],
+                    cur.vcount,
+                    @ow.li[..],
+                    cur.icount,
+                    10.0,
+                    @mutable ow.ht_keys[..],
+                    @mutable ow.ht_vals[..],
+                    FCAD_WHT - 1u64,
+                    @mutable ow.wv[..],
+                    @mutable ow.wi[..],
+                    @mutable ow.raw_fcad[..],
+                    @mutable wvc
+                );
+                let b64_len: u64 = match raw_len > 0u64 {
+                    true -> |ca|::encode_base64(@ow.raw_fcad[..], raw_len, @mutable ow.b64[..]),
+                    false -> 0u64
+                };
+                let hdr: |ca|::FcadHeader = match b64_len > 0u64 && b64_len <= ow.b64.length {
+                    true -> |ca|::parse_fcad_b64_header(@ow.b64[..b64_len]),
+                    false -> |ca|::FcadHeader { .. }
+                };
+                match hdr.valid && b64_len > 0u64 && b64_len <= ow.b64.length {
+                    false -> false,
+                    true -> {
+                        mutable w: |fmt|::BufWriter = |fmt|::bw_init();
+                        let fnn: @[u8] = match fn_name.length > 0u64 {
+                            true -> fn_name,
+                            false -> "asset_b64"
+                        };
+                        |fmt|::bw_bytes(
+                            @mutable w,
+                            @mutable ow.omg[..],
+                            "// Auto-compiled FCAD v1 CAD asset by `fabrica-headless factory-tournament`.\n// Source: "
+                        );
+                        |fmt|::bw_bytes(@mutable w, @mutable ow.omg[..], src_label);
+                        |fmt|::bw_bytes(@mutable w, @mutable ow.omg[..], "\n// Welded verts: ");
+                        |fmt|::bw_u32(@mutable w, @mutable ow.omg[..], wvc);
+                        |fmt|::bw_bytes(@mutable w, @mutable ow.omg[..], " | Triangles: ");
+                        |fmt|::bw_u32(@mutable w, @mutable ow.omg[..], hdr.tcount);
+                        |fmt|::bw_bytes(@mutable w, @mutable ow.omg[..], "\npublic machine ");
+                        |fmt|::bw_bytes(@mutable w, @mutable ow.omg[..], fnn);
+                        |fmt|::bw_bytes(@mutable w, @mutable ow.omg[..], "() -> @[u8]\n    reaches none\n{\n    \"");
+                        |fmt|::bw_bytes(@mutable w, @mutable ow.omg[..], @ow.b64[..b64_len]);
+                        |fmt|::bw_bytes(@mutable w, @mutable ow.omg[..], "\"\n}\n");
+                        let safe_p: u64 = min_u64(w.pos, ow.omg.length);
+                        blocks? |cad|::write_file_bytes(out_omg_path, @ow.omg[..safe_p])
+                    }
+                }
+            }
+        };
+        ok
+    }
+}
+
+// === Bidirectional `ref-diff` Wrapper (OS-page-backed) ===
+
+public machine compute_ref_diff_stl(
+    gen_stl: @[u8],
+    ref_stl: @[u8],
+    contract: @|con|::AcceptanceContract
+) -> |refd|::RefDiffReport
+    reaches |vm|::OsPageMemory
+{
+    mutable opts: |refd|::RefDiffOptions = |refd|::default_ref_diff_options();
+    match contract.max_med_mm > 0.0 {
+        true -> {
+            opts.tol_med_mm = contract.max_med_mm;
+        },
+        false -> {}
+    };
+    match contract.max_p95_mm > 0.0 {
+        true -> {
+            opts.tol_p95_mm = contract.max_p95_mm;
+        },
+        false -> {}
+    };
+    match contract.min_sil_iou > 0.0 {
+        true -> {
+            opts.tol_iou = contract.min_sil_iou;
+        },
+        false -> {}
+    };
+    let out_rep: |refd|::RefDiffReport = match |pages|::allocate_zeroed::<RefDiffBufs>(1u64) {
+        |pages|::ZeroedAllocation::Failed -> |refd|::RefDiffReport { .. },
+        |pages|::ZeroedAllocation::Ready { storage as own_b } -> {
+            mutable pg: |pages|::PageBuffer<RefDiffBufs> = move own_b;
+            let sl: @mutable [RefDiffBufs] = |pages|::as_mut_slice::<RefDiffBufs>(@mutable pg);
+            let rep: |refd|::RefDiffReport = match sl.length >= 1u64 {
+                false -> |refd|::RefDiffReport { .. },
+                true -> run_diff_bufs(gen_stl, ref_stl, @opts, @mutable sl[0u64])
+            };
+            |pages|::release_plain::<RefDiffBufs>(move pg);
+            rep
+        }
+    };
+    out_rep
+
+    machine run_diff_bufs(
+        gen_stl: @[u8],
+        ref_stl: @[u8],
+        opts: @|refd|::RefDiffOptions,
+        b: @mutable RefDiffBufs
+    ) -> |refd|::RefDiffReport
+        reaches none
+    {
+        |refd|::ref_diff_stl(
+            gen_stl,
+            ref_stl,
+            opts,
+            @mutable b.pa[..],
+            @mutable b.pb[..],
+            @mutable b.grid[..],
+            @mutable b.pt_next[..],
+            @mutable b.dists[..],
+            @mutable b.sil[..]
+        )
+    }
+}

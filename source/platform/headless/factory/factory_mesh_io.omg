@@ -1,0 +1,994 @@
+// Shared Pure-Omega Exact Binary STL Vertex Welding, Live-Mesh Compaction,
+// Binary STL Serializer, and Valid ISO 10303-21 STEP AP214 Writer (`factory/factory_mesh_io.omg`).
+use {omega}/language/core/float/float.omg as fbits;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use {fabrica_factory}/core/text_fmt.omg as fmt;
+use {geometry}/cad_ingest/crease_emit.omg as ce;
+use {geometry}/cad_ingest/scan_denoise.omg as sd;
+use {geometry}/loft/loft_core.omg as core;
+
+const MAX_STEP_VERTS: u32 = 4000u32;
+const MAX_STEP_FACES: u32 = 3200u32;
+
+machine min_u64(
+    a: u64,
+    b: u64
+) -> u64
+    ensures result <= a && result <= b
+    reaches none
+{
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine rd_u32_le(
+    b: @[u8],
+    off: u64
+) -> u32
+    reaches none
+{
+    transition b.length >= 4u64 && off <= b.length - 4u64 {
+        true -> (b[off] as u32) | ((b[off + 1u64] as u32) << 8u32) | ((b[off + 2u64] as u32) << 16u32) | ((b[off + 3u64] as u32) << 24u32),
+        false -> 0u32
+    }
+}
+
+machine rd_f32_le(
+    b: @[u8],
+    off: u64
+) -> f64
+    reaches none
+{
+    |floats|::F64::from_f32(|fbits|::from_bits(rd_u32_le(b, off)))
+}
+
+machine put_u32_le(
+    out: @mutable [u8],
+    off: u64,
+    v: u32
+)
+    reaches none
+{
+    match out.length >= 4u64 && off <= out.length - 4u64 {
+        true -> {
+            out[off] = (v & 255u32) as u8;
+            out[off + 1u64] = ((v >> 8u32) & 255u32) as u8;
+            out[off + 2u64] = ((v >> 16u32) & 255u32) as u8;
+            out[off + 3u64] = ((v >> 24u32) & 255u32) as u8;
+        },
+        false -> {}
+    };
+}
+
+machine put_f32_le(
+    out: @mutable [u8],
+    off: u64,
+    v: f64
+)
+    reaches none
+{
+    put_u32_le(out, off, |fbits|::to_bits(|floats|::F32::from_f64(v)));
+}
+
+machine round_i64(
+    v: f64
+) -> i64
+    reaches none
+{
+    let adj: f64 = match v >= 0.0 {
+        true -> v + 0.5,
+        false -> v - 0.5
+    };
+    let s: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(adj);
+    s as - |numeric_policy|::Saturating
+}
+
+machine xform_pt(
+    xf: |sd|::IngestTransform,
+    x0: f64,
+    y0: f64,
+    z0: f64
+) -> |core|::Vec3F
+    reaches none
+{
+    let sc: f64 = match xf.scale > 1.0e-9 {
+        true -> xf.scale,
+        false -> 1.0
+    };
+    let sx: f64 = x0 * sc;
+    let sy: f64 = y0 * sc;
+    let sz: f64 = z0 * sc;
+    transition xf.axis_mode {
+        1u32 -> |core|::v3(sx + xf.tx_mm, sz + xf.ty_mm, 0.0 - sy + xf.tz_mm),
+        2u32 -> |core|::v3(0.0 - sx + xf.tx_mm, sz + xf.ty_mm, sy + xf.tz_mm),
+        3u32 -> |core|::v3(0.0 - sy + xf.tx_mm, sz + xf.ty_mm, 0.0 - sx + xf.tz_mm),
+        4u32 -> |core|::v3(sy + xf.tx_mm, sz + xf.ty_mm, sx + xf.tz_mm),
+        _ -> |core|::v3(sx + xf.tx_mm, sy + xf.ty_mm, sz + xf.tz_mm)
+    }
+}
+
+machine weld_hash(
+    k: u64,
+    mask: u64
+) -> u64
+    reaches none
+{
+    let h1: u64 = (k ^ (k >> 30u64)) *% 0xbf58476d1ce4e5b9u64;
+    let h2: u64 = (h1 ^ (h1 >> 27u64)) *% 0x94d049bb133111ebu64;
+    (h2 ^ (h2 >> 31u64)) & mask
+}
+
+// Welds identical binary-STL vertices within 1e-4 mm (exact geometry preserved, zero decimation!).
+public machine weld_binary_stl_exact(
+    stl_bytes: @[u8],
+    xf: |sd|::IngestTransform,
+    ht_keys: @mutable [u64],
+    ht_vals: @mutable [u32],
+    vx_f64: @mutable [f64],
+    vy_f64: @mutable [f64],
+    vz_f64: @mutable [f64],
+    vx_f32: @mutable [f32],
+    vy_f32: @mutable [f32],
+    vz_f32: @mutable [f32],
+    ti0: @mutable [u32],
+    ti1: @mutable [u32],
+    ti2: @mutable [u32]
+) -> |sd|::IndexedCounts
+    reaches none
+{
+    let ok_in: bool8 = stl_bytes.length >= 84u64 && ht_keys.length >= 64u64 && ht_keys.length == ht_vals.length;
+    let raw_nt: u64 = match ok_in {
+        true -> rd_u32_le(stl_bytes, 80u64) as u64,
+        false -> 0u64
+    };
+    let avail_nt: u64 = match stl_bytes.length >= 84u64 {
+        true -> (stl_bytes.length - 84u64) / 50u64,
+        false -> 0u64
+    };
+    let nt: u64 = min_u64(raw_nt, avail_nt);
+    let vcap: u64 = min_u64(min_u64(vx_f64.length, min_u64(vy_f64.length, vz_f64.length)), min_u64(vx_f32.length, min_u64(vy_f32.length, vz_f32.length)));
+    let tcap: u64 = min_u64(ti0.length, min_u64(ti1.length, ti2.length));
+    mutable vc: u32 = 0u32;
+    mutable tc: u32 = 0u32;
+    mutable ov: bool8 = false;
+    match ok_in && nt > 0u64 && vcap >= 3u64 && tcap >= 1u64 {
+        true -> {
+            clear_ht(ht_keys, ht_vals, 0u64, ht_keys.length);
+            stream_tris(
+                stl_bytes,
+                xf,
+                ht_keys.length -| 1u64,
+                vcap,
+                tcap,
+                ht_keys,
+                ht_vals,
+                vx_f64,
+                vy_f64,
+                vz_f64,
+                vx_f32,
+                vy_f32,
+                vz_f32,
+                ti0,
+                ti1,
+                ti2,
+                @mutable vc,
+                @mutable tc,
+                @mutable ov,
+                0u64,
+                nt
+            );
+        },
+        false -> {}
+    };
+    |sd|::IndexedCounts { vcount: vc, tcount: tc, overflow: ov }
+
+    machine clear_ht(
+        keys: @mutable [u64],
+        vals: @mutable [u32],
+        i: u64,
+        n: u64
+    )
+        requires n <= keys.length && n <= vals.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n {
+            true -> {
+                keys[i] = 0u64;
+                vals[i] = |sd|::HASH_EMPTY;
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> clear_ht(keys, vals, i + 1u64, n)
+        }
+    }
+
+    machine insert_vert(
+        p: |core|::Vec3F,
+        mask: u64,
+        vcap: u64,
+        keys: @mutable [u64],
+        vals: @mutable [u32],
+        x6: @mutable [f64],
+        y6: @mutable [f64],
+        z6: @mutable [f64],
+        x3: @mutable [f32],
+        y3: @mutable [f32],
+        z3: @mutable [f32],
+        vc: @mutable u32,
+        ov: @mutable bool8
+    ) -> u32
+        requires vcap <= x6.length && vcap <= y6.length && vcap <= z6.length && vcap <= x3.length && vcap <= y3.length && vcap <= z3.length
+        requires keys.length == vals.length && keys.length >= 64u64
+        reaches none
+    {
+        let qx: u64 = ((round_i64(p.x * 10000.0) +% 0x100000) & 0x1fffff) as u64;
+        let qy: u64 = ((round_i64(p.y * 10000.0) +% 0x100000) & 0x1fffff) as u64;
+        let qz: u64 = ((round_i64(p.z * 10000.0) +% 0x100000) & 0x1fffff) as u64;
+        let key: u64 = qx | (qy << 21u64) | (qz << 42u64) | (1u64 << 63u64);
+        let s0: u64 = weld_hash(key, mask);
+        probe(p, key, mask, vcap, keys, vals, x6, y6, z6, x3, y3, z3, vc, ov, s0, 0u32)
+
+        machine probe(
+            p: |core|::Vec3F,
+            key: u64,
+            mask: u64,
+            vcap: u64,
+            keys: @mutable [u64],
+            vals: @mutable [u32],
+            x6: @mutable [f64],
+            y6: @mutable [f64],
+            z6: @mutable [f64],
+            x3: @mutable [f32],
+            y3: @mutable [f32],
+            z3: @mutable [f32],
+            vc: @mutable u32,
+            ov: @mutable bool8,
+            slot: u64,
+            step: u32
+        ) -> u32
+            requires vcap <= x6.length && vcap <= y6.length && vcap <= z6.length && vcap <= x3.length && vcap <= y3.length && vcap <= z3.length
+            requires keys.length == vals.length && keys.length >= 64u64 && step <= 128u32
+            terminates by 128u32 - step
+            reaches none
+        {
+            let ok_s: bool8 = slot < keys.length && step < 128u32;
+            let kcur: u64 = match ok_s {
+                true -> keys[slot],
+                false -> 0u64
+            };
+            let vcur: u32 = match ok_s {
+                true -> vals[slot],
+                false -> |sd|::HASH_EMPTY
+            };
+            let empty: bool8 = ok_s && kcur == 0u64;
+            let same: bool8 = ok_s && kcur == key && (vcur as u64) < vcap && |math|::abs_f64(x6[vcur as u64] - p.x) <= 2.0e-4 && |math|::abs_f64(y6[vcur as u64] - p.y) <= 2.0e-4
+                && |math|::abs_f64(z6[vcur as u64] - p.z) <= 2.0e-4;
+            let done_id: u32 = match {
+                same -> vcur,
+                empty -> {
+                    let cur_id: u32 = $vc;
+                    let cur_v: u64 = cur_id as u64;
+                    match cur_v < vcap {
+                        true -> {
+                            keys[slot] = key;
+                            vals[slot] = cur_id;
+                            x6[cur_v] = p.x;
+                            y6[cur_v] = p.y;
+                            z6[cur_v] = p.z;
+                            x3[cur_v] = |floats|::F32::from_f64(p.x);
+                            y3[cur_v] = |floats|::F32::from_f64(p.y);
+                            z3[cur_v] = |floats|::F32::from_f64(p.z);
+                            $vc = cur_id +| 1u32;
+                            cur_id
+                        },
+                        false -> {
+                            $ov = true;
+                            |sd|::HASH_EMPTY
+                        }
+                    }
+                },
+                !ok_s -> {
+                    $ov = true;
+                    |sd|::HASH_EMPTY
+                },
+                _ -> |sd|::HASH_EMPTY
+            };
+            transition same || empty || !ok_s {
+                true -> done_id,
+                false -> probe(p, key, mask, vcap, keys, vals, x6, y6, z6, x3, y3, z3, vc, ov, (slot +| 1u64) & mask, step + 1u32)
+            }
+        }
+    }
+
+    machine stream_tris(
+        b: @[u8],
+        xf: |sd|::IngestTransform,
+        mask: u64,
+        vcap: u64,
+        tcap: u64,
+        keys: @mutable [u64],
+        vals: @mutable [u32],
+        x6: @mutable [f64],
+        y6: @mutable [f64],
+        z6: @mutable [f64],
+        x3: @mutable [f32],
+        y3: @mutable [f32],
+        z3: @mutable [f32],
+        t0: @mutable [u32],
+        t1: @mutable [u32],
+        t2: @mutable [u32],
+        vc: @mutable u32,
+        tc: @mutable u32,
+        ov: @mutable bool8,
+        i: u64,
+        nt: u64
+    )
+        requires vcap <= x6.length && vcap <= y6.length && vcap <= z6.length && vcap <= x3.length && vcap <= y3.length && vcap <= z3.length
+        requires tcap <= t0.length && tcap <= t1.length && tcap <= t2.length && keys.length == vals.length && keys.length >= 64u64 && i <= nt
+        terminates by nt - i
+        reaches none
+    {
+        match i < nt {
+            true -> {
+                let off: u64 = 84u64 +| (i *| 50u64);
+                let p0: |core|::Vec3F = xform_pt(xf, rd_f32_le(b, off +| 12u64), rd_f32_le(b, off +| 16u64), rd_f32_le(b, off +| 20u64));
+                let p1: |core|::Vec3F = xform_pt(xf, rd_f32_le(b, off +| 24u64), rd_f32_le(b, off +| 28u64), rd_f32_le(b, off +| 32u64));
+                let p2: |core|::Vec3F = xform_pt(xf, rd_f32_le(b, off +| 36u64), rd_f32_le(b, off +| 40u64), rd_f32_le(b, off +| 44u64));
+                let i0: u32 = insert_vert(p0, mask, vcap, keys, vals, x6, y6, z6, x3, y3, z3, vc, ov);
+                let i1: u32 = insert_vert(p1, mask, vcap, keys, vals, x6, y6, z6, x3, y3, z3, vc, ov);
+                let i2: u32 = insert_vert(p2, mask, vcap, keys, vals, x6, y6, z6, x3, y3, z3, vc, ov);
+                let cur_tid: u32 = $tc;
+                let cur_t: u64 = cur_tid as u64;
+                match i0 != |sd|::HASH_EMPTY && i1 != |sd|::HASH_EMPTY && i2 != |sd|::HASH_EMPTY && i0 != i1 && i1 != i2 && i2 != i0 {
+                    true ->
+                        match cur_t < tcap {
+                            true -> {
+                                t0[cur_t] = i0;
+                                t1[cur_t] = i1;
+                                t2[cur_t] = i2;
+                                $tc = cur_tid +| 1u32;
+                            },
+                            false -> {
+                                $ov = true;
+                            }
+                        },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == nt {
+            true -> {},
+            false -> stream_tris(b, xf, mask, vcap, tcap, keys, vals, x6, y6, z6, x3, y3, z3, t0, t1, t2, vc, tc, ov, i + 1u64, nt)
+        }
+    }
+}
+
+// === Live-Triangle & Vertex Compactor (strips DEAD_TRI & orphan verts -> compact f32 + f64) ===
+
+public machine compact_live_mesh(
+    src_vc: u32,
+    src_tc: u32,
+    svx: @[f32],
+    svy: @[f32],
+    svz: @[f32],
+    st0: @[u32],
+    st1: @[u32],
+    st2: @[u32],
+    remap: @mutable [u32],
+    dvx6: @mutable [f64],
+    dvy6: @mutable [f64],
+    dvz6: @mutable [f64],
+    dvx3: @mutable [f32],
+    dvy3: @mutable [f32],
+    dvz3: @mutable [f32],
+    dt0: @mutable [u32],
+    dt1: @mutable [u32],
+    dt2: @mutable [u32]
+) -> |sd|::IndexedCounts
+    reaches none
+{
+    let svn: u64 = min_u64(src_vc as u64, min_u64(remap.length, min_u64(svx.length, min_u64(svy.length, svz.length))));
+    let stn: u64 = min_u64(src_tc as u64, min_u64(st0.length, min_u64(st1.length, st2.length)));
+    let dvcap: u64 = min_u64(min_u64(dvx6.length, min_u64(dvy6.length, dvz6.length)), min_u64(dvx3.length, min_u64(dvy3.length, dvz3.length)));
+    let dtcap: u64 = min_u64(dt0.length, min_u64(dt1.length, dt2.length));
+    init_rm(remap, svn, 0u64);
+    mutable vc: u32 = 0u32;
+    mutable tc: u32 = 0u32;
+    mutable ov: bool8 = false;
+    walk(
+        svn,
+        stn,
+        dvcap,
+        dtcap,
+        svx,
+        svy,
+        svz,
+        st0,
+        st1,
+        st2,
+        remap,
+        dvx6,
+        dvy6,
+        dvz6,
+        dvx3,
+        dvy3,
+        dvz3,
+        dt0,
+        dt1,
+        dt2,
+        @mutable vc,
+        @mutable tc,
+        @mutable ov,
+        0u64
+    );
+    |sd|::IndexedCounts { vcount: vc, tcount: tc, overflow: ov }
+
+    machine init_rm(
+        r: @mutable [u32],
+        n: u64,
+        i: u64
+    )
+        requires n <= r.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n {
+            true -> {
+                r[i] = |sd|::HASH_EMPTY;
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> init_rm(r, n, i + 1u64)
+        }
+    }
+
+    machine map_v(
+        v: u32,
+        svn: u64,
+        dvcap: u64,
+        svx: @[f32],
+        svy: @[f32],
+        svz: @[f32],
+        rm: @mutable [u32],
+        x6: @mutable [f64],
+        y6: @mutable [f64],
+        z6: @mutable [f64],
+        x3: @mutable [f32],
+        y3: @mutable [f32],
+        z3: @mutable [f32],
+        vc: @mutable u32,
+        ov: @mutable bool8
+    ) -> u32
+        requires svn <= rm.length && svn <= svx.length && svn <= svy.length && svn <= svz.length
+        requires dvcap <= x6.length && dvcap <= y6.length && dvcap <= z6.length && dvcap <= x3.length && dvcap <= y3.length && dvcap <= z3.length
+        reaches none
+    {
+        let vu: u64 = v as u64;
+        let out: u32 = match vu < svn {
+            false -> |sd|::HASH_EMPTY,
+            true -> {
+                let cur: u32 = rm[vu];
+                match cur != |sd|::HASH_EMPTY {
+                    true -> cur,
+                    false -> {
+                        let dst_id: u32 = $vc;
+                        let dst: u64 = dst_id as u64;
+                        match dst < dvcap {
+                            true -> {
+                                rm[vu] = dst_id;
+                                x3[dst] = svx[vu];
+                                y3[dst] = svy[vu];
+                                z3[dst] = svz[vu];
+                                x6[dst] = |floats|::F64::from_f32(svx[vu]);
+                                y6[dst] = |floats|::F64::from_f32(svy[vu]);
+                                z6[dst] = |floats|::F64::from_f32(svz[vu]);
+                                $vc = dst_id +| 1u32;
+                                dst_id
+                            },
+                            false -> {
+                                $ov = true;
+                                |sd|::HASH_EMPTY
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        out
+    }
+
+    machine walk(
+        svn: u64,
+        stn: u64,
+        dvcap: u64,
+        dtcap: u64,
+        svx: @[f32],
+        svy: @[f32],
+        svz: @[f32],
+        st0: @[u32],
+        st1: @[u32],
+        st2: @[u32],
+        rm: @mutable [u32],
+        x6: @mutable [f64],
+        y6: @mutable [f64],
+        z6: @mutable [f64],
+        x3: @mutable [f32],
+        y3: @mutable [f32],
+        z3: @mutable [f32],
+        dt0: @mutable [u32],
+        dt1: @mutable [u32],
+        dt2: @mutable [u32],
+        vc: @mutable u32,
+        tc: @mutable u32,
+        ov: @mutable bool8,
+        t: u64
+    )
+        requires svn <= rm.length && svn <= svx.length && svn <= svy.length && svn <= svz.length
+        requires stn <= st0.length && stn <= st1.length && stn <= st2.length
+        requires dvcap <= x6.length && dvcap <= y6.length && dvcap <= z6.length && dvcap <= x3.length && dvcap <= y3.length && dvcap <= z3.length
+        requires dtcap <= dt0.length && dtcap <= dt1.length && dtcap <= dt2.length && t <= stn
+        terminates by stn - t
+        reaches none
+    {
+        match t < stn && st0[t] != |ce|::DEAD_TRI {
+            true -> {
+                let a: u32 = st0[t];
+                let b: u32 = st1[t];
+                let c: u32 = st2[t];
+                match a != b && b != c && c != a && (a as u64) < svn && (b as u64) < svn && (c as u64) < svn {
+                    true -> {
+                        let na: u32 = map_v(a, svn, dvcap, svx, svy, svz, rm, x6, y6, z6, x3, y3, z3, vc, ov);
+                        let nb: u32 = map_v(b, svn, dvcap, svx, svy, svz, rm, x6, y6, z6, x3, y3, z3, vc, ov);
+                        let nc: u32 = map_v(c, svn, dvcap, svx, svy, svz, rm, x6, y6, z6, x3, y3, z3, vc, ov);
+                        let dt_id: u32 = $tc;
+                        let dt: u64 = dt_id as u64;
+                        match na != |sd|::HASH_EMPTY && nb != |sd|::HASH_EMPTY && nc != |sd|::HASH_EMPTY && dt < dtcap {
+                            true -> {
+                                dt0[dt] = na;
+                                dt1[dt] = nb;
+                                dt2[dt] = nc;
+                                $tc = dt_id +| 1u32;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition t == stn {
+            true -> {},
+            false -> walk(svn, stn, dvcap, dtcap, svx, svy, svz, st0, st1, st2, rm, x6, y6, z6, x3, y3, z3, dt0, dt1, dt2, vc, tc, ov, t + 1u64)
+        }
+    }
+}
+
+// === Binary STL Serializer from Indexed f64 Arrays ===
+
+public machine write_indexed_stl_f64(
+    vx: @[f64],
+    vy: @[f64],
+    vz: @[f64],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u32,
+    tc: u32,
+    hdr_txt: @[u8],
+    out: @mutable [u8]
+) -> u64
+    reaches none
+{
+    let vn: u64 = min_u64(vc as u64, min_u64(vx.length, min_u64(vy.length, vz.length)));
+    let tn: u64 = min_u64(tc as u64, min_u64(ti0.length, min_u64(ti1.length, ti2.length)));
+    let need: u64 = 84u64 +| (tn *| 50u64);
+    let ok: bool8 = vn >= 3u64 && tn > 0u64 && need <= out.length;
+    let written: u64 = match !ok {
+        true -> 0u64,
+        false -> {
+            write_hdr(hdr_txt, out, 0u64);
+            put_u32_le(out, 80u64, tn as u32);
+            emit_tris(vx, vy, vz, ti0, ti1, ti2, vn, tn, out, 0u64);
+            need
+        }
+    };
+    written
+
+    machine write_hdr(
+        txt: @[u8],
+        out: @mutable [u8],
+        i: u64
+    )
+        requires i <= 80u64
+        terminates by 80u64 - i
+        reaches none
+    {
+        match i < 80u64 && i < out.length {
+            true -> {
+                out[i] = match i < txt.length {
+                    true -> txt[i],
+                    false -> 32u8
+                };
+            },
+            false -> {}
+        };
+        transition i == 80u64 {
+            true -> {},
+            false -> write_hdr(txt, out, i + 1u64)
+        }
+    }
+
+    machine emit_tris(
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vn: u64,
+        tn: u64,
+        out: @mutable [u8],
+        t: u64
+    )
+        requires vn <= vx.length && vn <= vy.length && vn <= vz.length && tn <= ti0.length && tn <= ti1.length && tn <= ti2.length && t <= tn
+        terminates by tn - t
+        reaches none
+    {
+        match t < tn {
+            true -> {
+                let off: u64 = 84u64 +| (t *| 50u64);
+                let a: u64 = ti0[t] as u64;
+                let b: u64 = ti1[t] as u64;
+                let c: u64 = ti2[t] as u64;
+                let o48: u64 = off +| 48u64;
+                let o49: u64 = off +| 49u64;
+                match a < vn && b < vn && c < vn && o48 < out.length && o49 < out.length {
+                    true -> {
+                        let ax: f64 = vx[a];
+                        let ay: f64 = vy[a];
+                        let az: f64 = vz[a];
+                        let bx: f64 = vx[b];
+                        let by: f64 = vy[b];
+                        let bz: f64 = vz[b];
+                        let cx: f64 = vx[c];
+                        let cy: f64 = vy[c];
+                        let cz: f64 = vz[c];
+                        let e1x: f64 = bx - ax;
+                        let e1y: f64 = by -ay;
+                        let e1z: f64 = bz - az;
+                        let e2x: f64 = cx - ax;
+                        let e2y: f64 = cy - ay;
+                        let e2z: f64 = cz - az;
+                        let nx: f64 = e1y * e2z - e1z * e2y;
+                        let ny: f64 = e1z * e2x - e1x * e2z;
+                        let nz: f64 = e1x * e2y - e1y * e2x;
+                        let ln: f64 = |math|::sqrt_f64(nx * nx + ny * ny + nz * nz);
+                        let inv: f64 = match ln > 1.0e-12 {
+                            true -> 1.0 / ln,
+                            false -> 0.0
+                        };
+                        put_f32_le(out, off, nx * inv);
+                        put_f32_le(out, off +| 4u64, ny * inv);
+                        put_f32_le(out, off +| 8u64, nz * inv);
+                        put_f32_le(out, off +| 12u64, ax);
+                        put_f32_le(out, off +| 16u64, ay);
+                        put_f32_le(out, off +| 20u64, az);
+                        put_f32_le(out, off +| 24u64, bx);
+                        put_f32_le(out, off +| 28u64, by);
+                        put_f32_le(out, off +| 32u64, bz);
+                        put_f32_le(out, off +| 36u64, cx);
+                        put_f32_le(out, off +| 40u64, cy);
+                        put_f32_le(out, off +| 44u64, cz);
+                        out[o48] = 0u8;
+                        out[o49] = 0u8;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition t == tn {
+            true -> {},
+            false -> emit_tris(vx, vy, vz, ti0, ti1, ti2, vn, tn, out, t + 1u64)
+        }
+    }
+}
+
+// === Valid ISO 10303-21 STEP AP214 Writer for Arbitrary Indexed Meshes (< 16384 entity IDs) ===
+
+public machine write_indexed_step_ap214(
+    vx: @[f64],
+    vy: @[f64],
+    vz: @[f64],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u32,
+    tc: u32,
+    part_name: @[u8],
+    v_pt_ids: @mutable [u32],
+    face_ids: @mutable [u32],
+    out: @mutable [u8]
+) -> u64
+    reaches none
+{
+    let vn: u64 = min_u64(vc as u64, min_u64(v_pt_ids.length, min_u64(vx.length, min_u64(vy.length, vz.length))));
+    let tn: u64 = min_u64(tc as u64, min_u64(ti0.length, min_u64(ti1.length, ti2.length)));
+    let ok: bool8 = vn >= 3u64 && tn > 0u64 && face_ids.length >= 16u64 && out.length >= 2048u64;
+    let written: u64 = match !ok {
+        true -> 0u64,
+        false -> {
+            zero_u32(v_pt_ids, vn, 0u64);
+            let pn: @[u8] = match part_name.length > 0u64 {
+                true -> part_name,
+                false -> "FabricaPart"
+            };
+            mutable w: |fmt|::BufWriter = |fmt|::bw_init();
+            |fmt|::bw_bytes(@mutable w, out, "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Fabrica Factory STEP AP214 Faceted B-Rep'),'2;1');\nFILE_NAME('");
+            |fmt|::bw_bytes(@mutable w, out, pn);
+            |fmt|::bw_bytes(
+                @mutable w,
+                out,
+                "','2026-01-01T00:00:00',('Fabrica'),('Fabrica'),'Fabrica Factory','Fabrica','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n#1=APPLICATION_CONTEXT('automotive mechanical design');\n#2=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#1);\n#3=PRODUCT_CONTEXT('',#1,'mechanical');\n#4=PRODUCT('"
+            );
+            |fmt|::bw_bytes(@mutable w, out, pn);
+            |fmt|::bw_bytes(@mutable w, out, "','");
+            |fmt|::bw_bytes(@mutable w, out, pn);
+            |fmt|::bw_bytes(
+                @mutable w,
+                out,
+                "','',(#3));\n#5=PRODUCT_DEFINITION_FORMATION('','',#4);\n#6=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');\n#7=PRODUCT_DEFINITION('design','',#5,#6);\n#8=PRODUCT_DEFINITION_SHAPE('','',#7);\n#9=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\n#10=(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.));\n#11=(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT());\n#12=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-05),#9,'distance_accuracy_value','accuracy');\n#13=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#12)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#9,#10,#11)) REPRESENTATION_CONTEXT('Context #1','3D Context'));\n#14=CARTESIAN_POINT('',(0.,0.,0.));\n#15=DIRECTION('',(0.,0.,1.));\n#16=DIRECTION('',(1.,0.,0.));\n#17=AXIS2_PLACEMENT_3D('',#14,#15,#16);\n"
+            );
+            mutable next_id: u32 = 18u32;
+            mutable v_emitted: u32 = 0u32;
+            mutable f_emitted: u32 = 0u32;
+            let stride: u64 = match tn >(MAX_STEP_FACES as u64) {
+                true -> (tn +| (MAX_STEP_FACES as u64) -| 1u64) / (MAX_STEP_FACES as u64),
+                false -> 1u64
+            };
+            let max_f: u64 = min_u64(MAX_STEP_FACES as u64, face_ids.length);
+            emit_faces(
+                @mutable w,
+                out,
+                vx,
+                vy,
+                vz,
+                ti0,
+                ti1,
+                ti2,
+                vn,
+                tn,
+                stride,
+                max_f,
+                v_pt_ids,
+                face_ids,
+                @mutable next_id,
+                @mutable v_emitted,
+                @mutable f_emitted,
+                0u64
+            );
+            match f_emitted > 0u32 && !w.overflow {
+                true -> {
+                    let sh_id: u32 = alloc_id(@mutable w, out, @mutable next_id);
+                    |fmt|::bw_bytes(@mutable w, out, "=CLOSED_SHELL('',(");
+                    let f_lim: u64 = min_u64(f_emitted as u64, face_ids.length);
+                    emit_frefs(@mutable w, out, @face_ids[..], f_lim, 0u64);
+                    |fmt|::bw_bytes(@mutable w, out, "));\n");
+                    let fb_id: u32 = alloc_id(@mutable w, out, @mutable next_id);
+                    |fmt|::bw_bytes(@mutable w, out, "=FACETED_BREP('");
+                    |fmt|::bw_bytes(@mutable w, out, pn);
+                    |fmt|::bw_bytes(@mutable w, out, "',#");
+                    |fmt|::bw_u32(@mutable w, out, sh_id);
+                    |fmt|::bw_bytes(@mutable w, out, ");\n");
+                    let sr_id: u32 = alloc_id(@mutable w, out, @mutable next_id);
+                    |fmt|::bw_bytes(@mutable w, out, "=FACETED_BREP_SHAPE_REPRESENTATION('");
+                    |fmt|::bw_bytes(@mutable w, out, pn);
+                    |fmt|::bw_bytes(@mutable w, out, "',(#");
+                    |fmt|::bw_u32(@mutable w, out, fb_id);
+                    |fmt|::bw_bytes(@mutable w, out, ",#17),#13);\n");
+                    let _sdr: u32 = alloc_id(@mutable w, out, @mutable next_id);
+                    |fmt|::bw_bytes(@mutable w, out, "=SHAPE_DEFINITION_REPRESENTATION(#8,#");
+                    |fmt|::bw_u32(@mutable w, out, sr_id);
+                    |fmt|::bw_bytes(@mutable w, out, ");\nENDSEC;\nEND-ISO-10303-21;\n");
+                    match w.overflow {
+                        true -> 0u64,
+                        false -> min_u64(w.pos, out.length)
+                    }
+                },
+                false -> 0u64
+            }
+        }
+    };
+    written
+
+    machine zero_u32(
+        a: @mutable [u32],
+        n: u64,
+        i: u64
+    )
+        requires n <= a.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n {
+            true -> {
+                a[i] = 0u32;
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> zero_u32(a, n, i + 1u64)
+        }
+    }
+
+    machine alloc_id(
+        w: @mutable |fmt|::BufWriter,
+        out: @mutable [u8],
+        nid: @mutable u32
+    ) -> u32
+        reaches none
+    {
+        let id: u32 = $nid;
+        $nid = id +| 1u32;
+        |fmt|::bw_byte(w, out, 35u8);
+        |fmt|::bw_u32(w, out, id);
+        id
+    }
+
+    machine ensure_pt(
+        w: @mutable |fmt|::BufWriter,
+        out: @mutable [u8],
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        vn: u64,
+        v: u64,
+        v_pt_ids: @mutable [u32],
+        nid: @mutable u32,
+        vem: @mutable u32
+    ) -> u32
+        requires vn <= vx.length && vn <= vy.length && vn <= vz.length && vn <= v_pt_ids.length
+        reaches none
+    {
+        let res: u32 = match v < vn {
+            false -> 0u32,
+            true -> {
+                let cur: u32 = v_pt_ids[v];
+                match cur > 0u32 {
+                    true -> cur,
+                    false ->
+                        match ($vem) < MAX_STEP_VERTS && ($nid) < 16000u32 {
+                            true -> {
+                                let id: u32 = alloc_id(w, out, nid);
+                                |fmt|::bw_bytes(w, out, "=CARTESIAN_POINT('',(");
+                                |fmt|::bw_f64_4(w, out, vx[v]);
+                                |fmt|::bw_byte(w, out, 44u8);
+                                |fmt|::bw_f64_4(w, out, vy[v]);
+                                |fmt|::bw_byte(w, out, 44u8);
+                                |fmt|::bw_f64_4(w, out, vz[v]);
+                                |fmt|::bw_bytes(w, out, "));\n");
+                                v_pt_ids[v] = id;
+                                $vem = ($vem) +| 1u32;
+                                id
+                            },
+                            false -> 0u32
+                        }
+                }
+            }
+        };
+        res
+    }
+
+    machine emit_faces(
+        w: @mutable |fmt|::BufWriter,
+        out: @mutable [u8],
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vn: u64,
+        tn: u64,
+        stride: u64,
+        max_f: u64,
+        v_pt_ids: @mutable [u32],
+        face_ids: @mutable [u32],
+        nid: @mutable u32,
+        vem: @mutable u32,
+        fem: @mutable u32,
+        t: u64
+    )
+        requires vn <= vx.length && vn <= vy.length && vn <= vz.length && vn <= v_pt_ids.length
+        requires tn <= ti0.length && tn <= ti1.length && tn <= ti2.length && max_f <= face_ids.length && stride >= 1u64
+        terminates by tn -| t
+        reaches none
+    {
+        let act: bool8 = t < tn && (($fem) as u64) < max_f && ($nid) < 16000u32 && !w.overflow;
+        match act {
+            true -> {
+                let a: u64 = ti0[t] as u64;
+                let b: u64 = ti1[t] as u64;
+                let c: u64 = ti2[t] as u64;
+                match a < vn && b < vn && c < vn && a != b && b != c && c != a {
+                    true -> {
+                        let pa: u32 = ensure_pt(w, out, vx, vy, vz, vn, a, v_pt_ids, nid, vem);
+                        let pb: u32 = ensure_pt(w, out, vx, vy, vz, vn, b, v_pt_ids, nid, vem);
+                        let pc: u32 = ensure_pt(w, out, vx, vy, vz, vn, c, v_pt_ids, nid, vem);
+                        match pa > 0u32 && pb > 0u32 && pc > 0u32 && ($nid) +| 4u32 < 16000u32 {
+                            true -> {
+                                let lp: u32 = alloc_id(w, out, nid);
+                                |fmt|::bw_bytes(w, out, "=POLY_LOOP('',(#");
+                                |fmt|::bw_u32(w, out, pa);
+                                |fmt|::bw_bytes(w, out, ",#");
+                                |fmt|::bw_u32(w, out, pb);
+                                |fmt|::bw_bytes(w, out, ",#");
+                                |fmt|::bw_u32(w, out, pc);
+                                |fmt|::bw_bytes(w, out, "));\n");
+                                let bd: u32 = alloc_id(w, out, nid);
+                                |fmt|::bw_bytes(w, out, "=FACE_OUTER_BOUND('',#");
+                                |fmt|::bw_u32(w, out, lp);
+                                |fmt|::bw_bytes(w, out, ",.T.);\n");
+                                let fc: u32 = alloc_id(w, out, nid);
+                                |fmt|::bw_bytes(w, out, "=FACE('',(#");
+                                |fmt|::bw_u32(w, out, bd);
+                                |fmt|::bw_bytes(w, out, "));\n");
+                                let fi: u64 = ($fem) as u64;
+                                face_ids[fi] = fc;
+                                $fem = ($fem) +| 1u32;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        let nxt: u64 = t +| stride;
+        transition act && nxt > t && nxt < tn {
+            true -> emit_faces(w, out, vx, vy, vz, ti0, ti1, ti2, vn, tn, stride, max_f, v_pt_ids, face_ids, nid, vem, fem, nxt),
+            false -> {}
+        }
+    }
+
+    machine emit_frefs(
+        w: @mutable |fmt|::BufWriter,
+        out: @mutable [u8],
+        fids: @[u32],
+        n: u64,
+        i: u64
+    )
+        requires n <= fids.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n && !w.overflow {
+            true -> {
+                match i > 0u64 {
+                    true -> |fmt|::bw_byte(w, out, 44u8),
+                    false -> {}
+                };
+                |fmt|::bw_byte(w, out, 35u8);
+                |fmt|::bw_u32(w, out, fids[i]);
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> emit_frefs(w, out, fids, n, i + 1u64)
+        }
+    }
+}

@@ -1,0 +1,677 @@
+// Post-Export Binary STL & ISO 10303-21 STEP Byte Readback Gates
+// (`source/design/metrology/readback.omg`).
+//
+// Pure Omega (`reaches none`), zero heap allocation, `wasm32_freestanding`-compatible.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/float/float.omg as fbits;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use metrology/verdict.omg as vd;
+
+const HUGE_F64: f64 = 1.0e30;
+const STEP_MAX_ID: u32 = 16384u32;
+
+public data StlReadbackReport [copy] {
+    verdict: u8;
+    tri_count: u32;
+    non_finite_floats: u32;
+    signed_vol_mm3: f64;
+    vol_rel_err: f64;
+    min_x: f64;
+    min_y: f64;
+    min_z: f64;
+    max_x: f64;
+    max_y: f64;
+    max_z: f64;
+    size_match: bool8;
+    tris_match: bool8;
+    vol_match: bool8;
+    degrade_reason: u32;
+}
+
+public data StepReadbackReport [copy] {
+    verdict: u8;
+    has_iso_header: bool8;
+    has_header_sec: bool8;
+    has_data_sec: bool8;
+    has_iso_end: bool8;
+    has_manifold_solid_brep: bool8;
+    entity_count: u32;
+    solid_surface_count: u32;
+    ref_count: u32;
+    dangling_ref_count: u32;
+    first_dangling_id: u32;
+    syntax_errors: u32;
+    degrade_reason: u32;
+}
+
+// === Binary STL Readback ===
+
+machine read_u32_le(
+    bytes: @[u8],
+    off: u64
+) -> u32
+    reaches none
+{
+    let res: u32 = match bytes.length >= 4u64 && off <= bytes.length - 4u64 {
+        true -> (bytes[off] as u32) | ((bytes[off + 1u64] as u32) << 8u32) | ((bytes[off + 2u64] as u32) << 16u32) | ((bytes[off + 3u64] as u32) << 24u32),
+        false -> 0u32
+    };
+    res
+}
+
+machine read_f32_checked(
+    bytes: @[u8],
+    off: u64,
+    bad_cnt: @mutable u32
+) -> f64
+    reaches none
+{
+    let fv: f32 = |fbits|::from_bits(read_u32_le(bytes, off));
+    let res: f64 = match !|floats|::F32::is_finite(fv) {
+        true -> {
+            $bad_cnt = $bad_cnt +| 1u32;
+            0.0
+        },
+        false -> |floats|::F64::from_f32(fv)
+    };
+    res
+}
+
+public machine verify_stl_readback(
+    stl_bytes: @[u8],
+    expected_tris: u32,
+    expected_vol_mm3: f64,
+    vol_rel_tol: f64
+) -> StlReadbackReport
+    reaches none
+{
+    mutable rep: StlReadbackReport = StlReadbackReport {
+        verdict: |vd|::VERDICT_FAIL,
+        min_x: HUGE_F64,
+        min_y: HUGE_F64,
+        min_z: HUGE_F64,
+        max_x: 0.0 - HUGE_F64,
+        max_y: 0.0 - HUGE_F64,
+        max_z: 0.0 - HUGE_F64,
+        ..
+    };
+    let has_hdr: bool8 = stl_bytes.length >= 84u64;
+    let tc: u32 = match has_hdr {
+        true -> read_u32_le(stl_bytes, 80u64),
+        false -> 0u32
+    };
+    let exp_len: u64 = 84u64 +| ((tc as u64) *| 50u64);
+    let size_ok: bool8 = has_hdr && tc > 0u32 && stl_bytes.length == exp_len;
+    rep.tri_count = tc;
+    rep.size_match = size_ok;
+    rep.tris_match = tc > 0u32 && (expected_tris == 0u32 || tc == expected_tris);
+    match size_ok {
+        true -> {
+            mutable vol6: f64 = 0.0;
+            scan_facets(stl_bytes, tc as u64, 0u64, @mutable rep, @mutable vol6);
+            rep.signed_vol_mm3 = vol6 / 6.0;
+            let eff_tol: f64 = match vol_rel_tol > 0.0 {
+                true -> vol_rel_tol,
+                false -> 1.0e-3
+            };
+            let check_vol: bool8 = |math|::abs_f64(expected_vol_mm3) > 1.0e-12;
+            rep.vol_rel_err = match check_vol {
+                true -> |math|::abs_f64(rep.signed_vol_mm3 - expected_vol_mm3) / |math|::abs_f64(expected_vol_mm3),
+                false -> 0.0
+            };
+            rep.vol_match = !check_vol || (rep.vol_rel_err < eff_tol && |floats|::F64::is_finite(rep.signed_vol_mm3));
+            let ok: bool8 = rep.size_match && rep.tris_match && rep.non_finite_floats == 0u32 && rep.vol_match;
+            rep.verdict = |vd|::exact_verdict(ok);
+            match !ok {
+                true -> {
+                    rep.degrade_reason = |vd|::DEGRADE_READBACK_DRIFT;
+                },
+                false -> {}
+            };
+        },
+        false -> {
+            rep.min_x = 0.0;
+            rep.min_y = 0.0;
+            rep.min_z = 0.0;
+            rep.max_x = 0.0;
+            rep.max_y = 0.0;
+            rep.max_z = 0.0;
+            rep.degrade_reason = |vd|::DEGRADE_READBACK_DRIFT;
+        }
+    };
+    rep
+
+    machine scan_facets(
+        bytes: @[u8],
+        tc: u64,
+        t: u64,
+        rep: @mutable StlReadbackReport,
+        vol6: @mutable f64
+    )
+        terminates by tc -| t
+        reaches none
+    {
+        let act: bool8 = t < tc;
+        match act {
+            true -> {
+                let off: u64 = 84u64 +| (t *| 50u64);
+                _ = read_f32_checked(bytes, off, @mutable rep.non_finite_floats);
+                _ = read_f32_checked(bytes, off +| 4u64, @mutable rep.non_finite_floats);
+                _ = read_f32_checked(bytes, off +| 8u64, @mutable rep.non_finite_floats);
+                let x0: f64 = read_f32_checked(bytes, off +| 12u64, @mutable rep.non_finite_floats);
+                let y0: f64 = read_f32_checked(bytes, off +| 16u64, @mutable rep.non_finite_floats);
+                let z0: f64 = read_f32_checked(bytes, off +| 20u64, @mutable rep.non_finite_floats);
+                let x1: f64 = read_f32_checked(bytes, off +| 24u64, @mutable rep.non_finite_floats);
+                let y1: f64 = read_f32_checked(bytes, off +| 28u64, @mutable rep.non_finite_floats);
+                let z1: f64 = read_f32_checked(bytes, off +| 32u64, @mutable rep.non_finite_floats);
+                let x2: f64 = read_f32_checked(bytes, off +| 36u64, @mutable rep.non_finite_floats);
+                let y2: f64 = read_f32_checked(bytes, off +| 40u64, @mutable rep.non_finite_floats);
+                let z2: f64 = read_f32_checked(bytes, off +| 44u64, @mutable rep.non_finite_floats);
+                rep.min_x = |math|::min_f64(rep.min_x, |math|::min_f64(x0, |math|::min_f64(x1, x2)));
+                rep.max_x = |math|::max_f64(rep.max_x, |math|::max_f64(x0, |math|::max_f64(x1, x2)));
+                rep.min_y = |math|::min_f64(rep.min_y, |math|::min_f64(y0, |math|::min_f64(y1, y2)));
+                rep.max_y = |math|::max_f64(rep.max_y, |math|::max_f64(y0, |math|::max_f64(y1, y2)));
+                rep.min_z = |math|::min_f64(rep.min_z, |math|::min_f64(z0, |math|::min_f64(z1, z2)));
+                rep.max_z = |math|::max_f64(rep.max_z, |math|::max_f64(z0, |math|::max_f64(z1, z2)));
+                $vol6 = $vol6 + (x0 * (y1 * z2 - z1 * y2) + y0 * (z1 * x2 - x1 * z2) + z0 * (x1 * y2 - y1 * x2));
+            },
+            false -> {}
+        };
+        transition act {
+            true -> scan_facets(bytes, tc, t + 1u64, rep, vol6),
+            false -> {}
+        }
+    }
+}
+
+// === ISO 10303-21 STEP Readback ===
+
+machine clamp_pos(
+    p: u64,
+    lim: u64
+) -> u64
+    ensures result <= lim
+    reaches none
+{
+    transition p <= lim {
+        true -> p,
+        false -> lim
+    }
+}
+
+machine eq_lit(
+    s: @[u8],
+    pos: u64,
+    lit: @[u8]
+) -> bool8
+    reaches none
+{
+    pos <= s.length && s.length - pos >= lit.length && |slice|::bytes_equal(@s[pos..(pos + lit.length)], lit)
+}
+
+machine skip_step_ws(
+    s: @[u8],
+    pos0: u64
+) -> u64
+    requires pos0 <= s.length
+    ensures result <= s.length
+    reaches none
+{
+    walk(s, pos0)
+
+    machine skip_comment(
+        s: @[u8],
+        p: u64
+    ) -> u64
+        requires p <= s.length
+        ensures result <= s.length
+        terminates by s.length - p
+        reaches none
+    {
+        let has2: bool8 = s.length >= 2u64 && p <= s.length - 2u64;
+        let at_end: bool8 = has2 && s[p] == 42u8 && s[p + 1u64] == 47u8;
+        transition {
+            p >= s.length -> s.length,
+            at_end -> p + 2u64,
+            _ -> skip_comment(s, p + 1u64)
+        }
+    }
+
+    machine walk(
+        s: @[u8],
+        p: u64
+    ) -> u64
+        requires p <= s.length
+        ensures result <= s.length
+        terminates by s.length - p
+        reaches none
+    {
+        let is_ws: bool8 = p < s.length && (s[p] == 32u8 || s[p] == 9u8 || s[p] == 10u8 || s[p] == 13u8);
+        let has2: bool8 = s.length >= 2u64 && p <= s.length - 2u64;
+        let is_cm: bool8 = has2 && s[p] == 47u8 && s[p + 1u64] == 42u8;
+        let after_cm: u64 = match is_cm {
+            true -> skip_comment(s, p + 2u64),
+            false -> p
+        };
+        transition {
+            is_ws -> walk(s, p + 1u64),
+            is_cm && after_cm > p -> walk(s, after_cm),
+            _ -> p
+        }
+    }
+}
+
+machine parse_u32_digits(
+    s: @[u8],
+    pos0: u64,
+    end_out: @mutable u64,
+    ok_out: @mutable bool8
+) -> u32
+    requires pos0 <= s.length
+    reaches none
+{
+    $ok_out = false;
+    $end_out = pos0;
+    walk(s, pos0, 0u32, end_out, ok_out)
+
+    machine walk(
+        s: @[u8],
+        p: u64,
+        acc: u32,
+        end_out: @mutable u64,
+        ok_out: @mutable bool8
+    ) -> u32
+        requires p <= s.length
+        terminates by s.length - p
+        reaches none
+    {
+        let dig: bool8 = p < s.length && s[p] >= 48u8 && s[p] <= 57u8;
+        let na: u32 = match dig {
+            true -> {
+                $ok_out = true;
+                acc *| 10u32 +| ((s[p] -| 48u8) as u32)
+            },
+            false -> acc
+        };
+        $end_out = p;
+        transition dig {
+            true -> walk(s, p + 1u64, na, end_out, ok_out),
+            false -> acc
+        }
+    }
+}
+
+machine step_id_set(
+    bits: @mutable [u64],
+    id: u32
+)
+    reaches none
+{
+    let w: u64 = (id / 64u32) as u64;
+    let b: u64 = (id % 64u32) as u64;
+    match id > 0u32 && id < STEP_MAX_ID && w < bits.length {
+        true -> {
+            bits[w] = bits[w] | (1u64 << b);
+        },
+        false -> {}
+    };
+}
+
+machine step_id_has(
+    bits: @[u64],
+    id: u32
+) -> bool8
+    reaches none
+{
+    let w: u64 = (id / 64u32) as u64;
+    let b: u64 = (id % 64u32) as u64;
+    id > 0u32 && id < STEP_MAX_ID && w < bits.length && ((bits[w] >> b) & 1u64) != 0u64
+}
+
+machine scan_to_semi(
+    s: @[u8],
+    pos0: u64,
+    found_out: @mutable bool8
+) -> u64
+    requires pos0 <= s.length
+    ensures result <= s.length
+    reaches none
+{
+    $found_out = false;
+    walk(s, pos0, false, 0i32, found_out)
+
+    machine walk(
+        s: @[u8],
+        p: u64,
+        in_str: bool8,
+        depth: i32,
+        found_out: @mutable bool8
+    ) -> u64
+        requires p <= s.length
+        ensures result <= s.length
+        terminates by s.length - p
+        reaches none
+    {
+        let at_eof: bool8 = p >= s.length;
+        let c: u8 = match at_eof {
+            true -> 0u8,
+            false -> s[p]
+        };
+        let has2: bool8 = s.length >= 2u64 && p <= s.length - 2u64;
+        let is_cm: bool8 = !at_eof && !in_str && has2 && c == 47u8 && s[p + 1u64] == 42u8;
+        let after_cm: u64 = match is_cm {
+            true -> skip_step_ws(s, p),
+            false -> p
+        };
+        let next_str: bool8 = match !at_eof && c == 39u8 {
+            true -> !in_str,
+            false -> in_str
+        };
+        let next_d: i32 = match {
+            in_str || at_eof -> depth,
+            c == 40u8 -> depth +| 1,
+            c == 41u8 -> depth -| 1,
+            _ -> depth
+        };
+        let is_semi: bool8 = !at_eof && !in_str && c == 59u8;
+        match is_semi {
+            true -> {
+                $found_out = depth == 0;
+            },
+            false -> {}
+        };
+        transition {
+            at_eof -> s.length,
+            is_semi -> p + 1u64,
+            is_cm && after_cm > p -> walk(s, after_cm, in_str, depth, found_out),
+            _ -> walk(s, p + 1u64, next_str, next_d, found_out)
+        }
+    }
+}
+
+public machine verify_step_readback(
+    step_bytes: @[u8]
+) -> StepReadbackReport
+    reaches none
+{
+    mutable rep: StepReadbackReport = StepReadbackReport { verdict: |vd|::VERDICT_FAIL, .. };
+    let p0: u64 = skip_step_ws(step_bytes, 0u64);
+    rep.has_iso_header = eq_lit(step_bytes, p0, "ISO-10303-21;");
+    let p1: u64 = match rep.has_iso_header {
+        true -> skip_step_ws(step_bytes, clamp_pos(p0 +| 13u64, step_bytes.length)),
+        false -> step_bytes.length
+    };
+    rep.has_header_sec = eq_lit(step_bytes, p1, "HEADER;");
+    mutable hdr_end: u64 = step_bytes.length;
+    mutable hdr_ok: bool8 = false;
+    match rep.has_header_sec {
+        true -> {
+            hdr_end = find_endsec(step_bytes, clamp_pos(p1 +| 7u64, step_bytes.length), @mutable hdr_ok);
+        },
+        false -> {}
+    };
+    let p_data: u64 = match hdr_ok && hdr_end <= step_bytes.length {
+        true -> skip_step_ws(step_bytes, hdr_end),
+        false -> step_bytes.length
+    };
+    rep.has_data_sec = eq_lit(step_bytes, p_data, "DATA;");
+    let data_start: u64 = match rep.has_data_sec {
+        true -> clamp_pos(p_data +| 5u64, step_bytes.length),
+        false -> step_bytes.length
+    };
+    mutable data_closed: bool8 = false;
+    mutable id_bits: [u64; 256];
+    match rep.has_data_sec && data_start <= step_bytes.length {
+        true -> {
+            let data_end: u64 = pass1_defs(step_bytes, data_start, @mutable id_bits[..], @mutable rep, @mutable data_closed);
+            match data_closed && data_start <= data_end && data_end <= step_bytes.length {
+                true -> {
+                    pass2_refs(step_bytes, data_start, data_end, @id_bits[..], @mutable rep);
+                    let p_end: u64 = skip_step_ws(step_bytes, data_end);
+                    rep.has_iso_end = eq_lit(step_bytes, p_end, "END-ISO-10303-21;");
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    let ok: bool8 = rep.has_iso_header && rep.has_header_sec && hdr_ok && rep.has_data_sec && data_closed && rep.has_iso_end && rep.entity_count > 0u32
+        && rep.solid_surface_count >= 1u32 && rep.dangling_ref_count == 0u32 && rep.syntax_errors == 0u32;
+    rep.verdict = |vd|::exact_verdict(ok);
+    match !ok {
+        true -> {
+            rep.degrade_reason = |vd|::DEGRADE_READBACK_DRIFT;
+        },
+        false -> {}
+    };
+    rep
+
+    machine find_endsec(
+        s: @[u8],
+        pos0: u64,
+        ok_out: @mutable bool8
+    ) -> u64
+        requires pos0 <= s.length
+        ensures result <= s.length
+        terminates by s.length - pos0
+        reaches none
+    {
+        let p: u64 = skip_step_ws(s, pos0);
+        let hit: bool8 = eq_lit(s, p, "ENDSEC;");
+        mutable semi_ok: bool8 = false;
+        let nxt: u64 = match !hit && p < s.length {
+            true -> scan_to_semi(s, p, @mutable semi_ok),
+            false -> s.length
+        };
+        let fail_end: bool8 = !hit && (p >= s.length || !semi_ok || nxt <= pos0);
+        match {
+            hit -> {
+                $ok_out = true;
+            },
+            fail_end -> {
+                $ok_out = false;
+            },
+            _ -> {}
+        };
+        let hit_pos: u64 = clamp_pos(p +| 7u64, s.length);
+        transition {
+            hit -> hit_pos,
+            fail_end -> s.length,
+            _ -> find_endsec(s, nxt, ok_out)
+        }
+    }
+
+    machine pass1_defs(
+        s: @[u8],
+        pos0: u64,
+        bits: @mutable [u64],
+        rep: @mutable StepReadbackReport,
+        closed_out: @mutable bool8
+    ) -> u64
+        requires pos0 <= s.length
+        ensures result <= s.length
+        terminates by s.length - pos0
+        reaches none
+    {
+        let p: u64 = skip_step_ws(s, pos0);
+        let is_end: bool8 = eq_lit(s, p, "ENDSEC;");
+        let is_hash: bool8 = !is_end && p < s.length && s[p] == 35u8;
+        mutable id_end: u64 = p;
+        mutable id_ok: bool8 = false;
+        let eid: u32 = match is_hash {
+            true -> parse_u32_digits(s, p + 1u64, @mutable id_end, @mutable id_ok),
+            false -> 0u32
+        };
+        let peq: u64 = match is_hash && id_ok && id_end <= s.length {
+            true -> skip_step_ws(s, id_end),
+            false -> s.length
+        };
+        let has_eq: bool8 = is_hash && id_ok && peq < s.length && s[peq] == 61u8;
+        let ptype: u64 = match has_eq {
+            true -> skip_step_ws(s, peq + 1u64),
+            false -> s.length
+        };
+        mutable semi_ok: bool8 = false;
+        let stmt_end: u64 = match has_eq {
+            true -> scan_to_semi(s, ptype, @mutable semi_ok),
+            false -> s.length
+        };
+        match has_eq && semi_ok {
+            true -> {
+                step_id_set(bits, eid);
+                rep.entity_count = rep.entity_count +| 1u32;
+                let is_msb: bool8 = eq_lit(s, ptype, "MANIFOLD_SOLID_BREP");
+                let is_surf: bool8 = is_msb || eq_lit(s, ptype, "BREP_WITH_VOIDS") || eq_lit(s, ptype, "FACETED_BREP") || eq_lit(
+                    s,
+                    ptype,
+                    "SHELL_BASED_SURFACE_MODEL"
+                ) || eq_lit(s, ptype, "MANIFOLD_SURFACE_SHAPE_REPRESENTATION") || eq_lit(s, ptype, "CLOSED_SHELL") || eq_lit(s, ptype, "OPEN_SHELL")
+                    || eq_lit(s, ptype, "ADVANCED_FACE");
+                match is_msb {
+                    true -> {
+                        rep.has_manifold_solid_brep = true;
+                    },
+                    false -> {}
+                };
+                match is_surf {
+                    true -> {
+                        rep.solid_surface_count = rep.solid_surface_count +| 1u32;
+                    },
+                    false -> {}
+                };
+            },
+            false ->
+                match !is_end {
+                    true -> {
+                        rep.syntax_errors = rep.syntax_errors +| 1u32;
+                    },
+                    false -> {}
+                }
+        };
+        let cont_p1: bool8 = !is_end && has_eq && semi_ok && stmt_end > pos0;
+        match {
+            is_end -> {
+                $closed_out = true;
+            },
+            !cont_p1 -> {
+                $closed_out = false;
+            },
+            _ -> {}
+        };
+        let end_pos: u64 = clamp_pos(p +| 7u64, s.length);
+        transition {
+            is_end -> end_pos,
+            cont_p1 -> pass1_defs(s, stmt_end, bits, rep, closed_out),
+            _ -> s.length
+        }
+    }
+
+    machine pass2_refs(
+        s: @[u8],
+        pos0: u64,
+        limit: u64,
+        bits: @[u64],
+        rep: @mutable StepReadbackReport
+    )
+        requires pos0 <= limit && limit <= s.length
+        terminates by limit - pos0
+        reaches none
+    {
+        let p: u64 = skip_step_ws(s, pos0);
+        let stop: bool8 = p >= limit || eq_lit(s, p, "ENDSEC;");
+        let is_hash: bool8 = !stop && s[p] == 35u8;
+        mutable id_end: u64 = p;
+        mutable id_ok: bool8 = false;
+        match is_hash {
+            true -> {
+                _ = parse_u32_digits(s, p + 1u64, @mutable id_end, @mutable id_ok);
+            },
+            false -> {}
+        };
+        let peq: u64 = match is_hash && id_ok && id_end <= s.length {
+            true -> skip_step_ws(s, id_end),
+            false -> limit
+        };
+        let has_eq: bool8 = is_hash && id_ok && peq < limit && s[peq] == 61u8;
+        let next_pos: u64 = match has_eq {
+            true -> scan_rhs_refs(s, peq + 1u64, limit, false, bits, rep),
+            false -> limit
+        };
+        transition !stop && has_eq && next_pos > pos0 && next_pos <= limit {
+            true -> pass2_refs(s, next_pos, limit, bits, rep),
+            false -> {}
+        }
+
+        machine scan_rhs_refs(
+            s: @[u8],
+            p: u64,
+            limit: u64,
+            in_str: bool8,
+            bits: @[u64],
+            rep: @mutable StepReadbackReport
+        ) -> u64
+            requires p <= limit && limit <= s.length
+            ensures result <= limit
+            terminates by limit - p
+            reaches none
+        {
+            let at_lim: bool8 = p >= limit;
+            let c: u8 = match at_lim {
+                true -> 0u8,
+                false -> s[p]
+            };
+            let p1: u64 = match at_lim {
+                true -> limit,
+                false -> p + 1u64
+            };
+            let is_semi: bool8 = !at_lim && !in_str && c == 59u8;
+            let has2: bool8 = limit >= 2u64 && p <= limit - 2u64;
+            let is_cm: bool8 = !at_lim && !in_str && has2 && c == 47u8 && s[p + 1u64] == 42u8;
+            let is_ref: bool8 = !at_lim && !in_str && c == 35u8;
+            mutable rend: u64 = p1;
+            mutable rok: bool8 = false;
+            let rid: u32 = match is_ref {
+                true -> parse_u32_digits(s, p1, @mutable rend, @mutable rok),
+                false -> 0u32
+            };
+            match is_ref && rok {
+                true -> {
+                    rep.ref_count = rep.ref_count +| 1u32;
+                    match !step_id_has(bits, rid) {
+                        true -> {
+                            match rep.dangling_ref_count == 0u32 {
+                                true -> {
+                                    rep.first_dangling_id = rid;
+                                },
+                                false -> {}
+                            };
+                            rep.dangling_ref_count = rep.dangling_ref_count +| 1u32;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            let next_str: bool8 = match !at_lim && c == 39u8 {
+                true -> !in_str,
+                false -> in_str
+            };
+            let cm_next: u64 = match is_cm {
+                true -> clamp_pos(skip_step_ws(s, p), limit),
+                false -> p1
+            };
+            let ref_next: u64 = match rend <= limit && rend > p {
+                true -> rend,
+                false -> p1
+            };
+            transition {
+                at_lim -> limit,
+                is_semi -> p1,
+                is_cm && cm_next > p -> scan_rhs_refs(s, cm_next, limit, in_str, bits, rep),
+                is_ref && rok -> scan_rhs_refs(s, ref_next, limit, in_str, bits, rep),
+                _ -> scan_rhs_refs(s, p1, limit, next_str, bits, rep)
+            }
+        }
+    }
+}

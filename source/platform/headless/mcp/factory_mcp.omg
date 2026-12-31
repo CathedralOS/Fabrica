@@ -1,0 +1,1063 @@
+// Virtual Hardware Factory MCP Tools 5-7 (`mcp/factory_mcp.omg`):
+//   Tool 5: `check_contract` — SHA-256-locked AcceptanceContract validation (batch-all-errors,
+//           strict 3-valued PASS/FAIL/UNKNOWN, Fidelity/DegradeReason, Text-for-State report)
+//   Tool 6: `iterate`        — Fused 1-turn Checked Code Mode loop (expect + O(1) rollback +
+//           3-valued metrology + 2x2 Zebra/Naked/X-Ray PNG + 4x Rimcheck PNG + STL/STEP readback)
+//   Tool 7: `race_pipelines` — Pluggable 4-pipeline tournament ("The Validator Decides")
+//           returning ranked JSON + Markdown Tournament Scorecard declaring winner.
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/collections/slice.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {fabrica_design}/metrology/opening_gate.omg as og;
+use {fabrica_design}/metrology/stratified_probe.omg as sp;
+use {fabrica_design}/metrology/verdict.omg as vd;
+use {fabrica_factory}/core/contract.omg as con;
+use {fabrica_factory}/core/pipeline_iface.omg as pipe;
+use {fabrica_factory}/core/sha256.omg as sha;
+use {fabrica_factory}/core/text_fmt.omg as fmt;
+use {fabrica_factory}/pipelines/checked_script.omg as cs;
+use {fabrica_factory}/pipelines/contract_eval.omg as ceval;
+use {fabrica_factory}/pipelines/pipeline_dispatch.omg as disp;
+use {fabrica_manufacturing}/cad/step_ap214.omg as step;
+use {fabrica_rendering}/diagnostics/rimcheck.omg as rim;
+use {fabrica_rendering}/diagnostics/zebra_diag.omg as zdiag;
+use {geometry}/core/mesh.omg as gmesh;
+use {geometry}/mold/part_dsl.omg as dsl;
+use cli/commands_cad.omg as cad;
+use mcp/factory_io.omg as fio;
+use mcp/json.omg;
+use mcp/mcp_json.omg as mj;
+
+public data FactorySession = |fio|::FactorySession;
+
+public data FactoryReply [copy] {
+    len: u64;
+    is_error: bool8;
+}
+
+machine min_u64(
+    a: u64,
+    b: u64
+) -> u64
+    ensures result <= a && result <= b
+    reaches none
+{
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+public machine init_factory_session(
+    sess_dir: @[u8]
+) -> FactorySession
+    blocks?
+    terminates?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    blocks? |fio|::init_factory_session(sess_dir)
+}
+
+public machine check_session_arg(
+    sess: @FactorySession,
+    args: @[u8],
+    name_out: @mutable [u8],
+    name_len_out: @mutable u64,
+    err_out: @mutable [u8]
+) -> u64
+    ensures result <= err_out.length
+    reaches none
+{
+    mutable sid_buf: [u8; 128];
+    let sid_s: |mj|::JsonString = |mj|::get_string_field(args, "session_id", @mutable sid_buf[..]);
+    let slen: u64 = match sid_s.found {
+        true -> min_u64(sid_s.len, sid_buf.length),
+        false -> 0u64
+    };
+    |fio|::validate_session_id(sess, @sid_buf[..slen], name_out, name_len_out, err_out)
+}
+
+machine verdict_str(
+    v: u8
+) -> @[u8]
+    reaches none
+{
+    transition {
+        v == |vd|::VERDICT_PASS -> "PASS",
+        v == |vd|::VERDICT_FAIL -> "FAIL",
+        _ -> "UNKNOWN"
+    }
+}
+
+machine put_f64_json(
+    out: @mutable [u8],
+    w: @mutable |json|::Writer,
+    val: f64
+)
+    reaches none
+{
+    mutable tmp: [u8; 40];
+    mutable bw: |fmt|::BufWriter = |fmt|::bw_init();
+    |fmt|::bw_f64_4(@mutable bw, @mutable tmp[..], val);
+    let n: u64 = min_u64(bw.pos, tmp.length);
+    let ok: bool8 = !w.failed && w.used <= out.length && n <= out.length - w.used;
+    match ok {
+        true -> {
+            _ = |slice|::copy_bytes_range(@tmp[..n], out, 0u64, w.used, n);
+            w.used = w.used + n;
+        },
+        false -> {
+            w.failed = true;
+        }
+    };
+}
+
+machine kv_f64_json(
+    out: @mutable [u8],
+    w: @mutable |json|::Writer,
+    k: @[u8],
+    val: f64
+)
+    reaches none
+{
+    |json|::key(out, w, k);
+    put_f64_json(out, w, val);
+}
+
+// Parse and lock AcceptanceContract from `contract_text`, `contract_path`, or active session contract.
+// Returns 0 on success (writing locked contract into `con_out` and persisting `.fcon`),
+// or error byte length in `err_out`.
+machine load_and_lock_contract(
+    sess: @mutable FactorySession,
+    sess_name: @[u8],
+    args: @[u8],
+    allow_session_fallback: bool8,
+    con_out: @mutable |con|::AcceptanceContract,
+    err_out: @mutable [u8]
+) -> u64
+    ensures result <= err_out.length
+    blocks?
+    terminates?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable ctext_buf: [u8; 16384];
+    let ct_s: |mj|::JsonString = |mj|::get_string_field(args, "contract_text", @mutable ctext_buf[..]);
+    mutable cpath_buf: [u8; 1024];
+    let cp_s: |mj|::JsonString = |mj|::get_string_field(args, "contract_path", @mutable cpath_buf[..]);
+    let res: u64 = match {
+        ct_s.found && !ct_s.overflow && ct_s.len > 0u64 -> {
+            let pr: |con|::ContractParseResult = |con|::parse_contract_text(@ctext_buf[..min_u64(ct_s.len, ctext_buf.length)], con_out);
+            match pr.ok {
+                false -> format_parse_err(pr.error_line, err_out),
+                true -> {
+                    |con|::lock_contract(con_out);
+                    sess.contract = $con_out;
+                    sess.has_contract = true;
+                    _ = blocks? |fio|::persist_session_contract(sess, sess_name, con_out);
+                    0u64
+                }
+            }
+        },
+        cp_s.found && !cp_s.overflow && cp_s.len > 0u64 -> {
+            let rd: |cad|::FileReadResult = blocks? |cad|::read_file_bytes(@cpath_buf[..min_u64(cp_s.len, cpath_buf.length)], @mutable ctext_buf[..]);
+            match rd.ok {
+                false -> format_lit_err("ERR cannot read contract_path; fix: verify file exists and is readable", err_out),
+                true -> {
+                    let pr: |con|::ContractParseResult = |con|::parse_contract_text(@ctext_buf[..min_u64(rd.length, ctext_buf.length)], con_out);
+                    match pr.ok {
+                        false -> format_parse_err(pr.error_line, err_out),
+                        true -> {
+                            |con|::lock_contract(con_out);
+                            sess.contract = $con_out;
+                            sess.has_contract = true;
+                            _ = blocks? |fio|::persist_session_contract(sess, sess_name, con_out);
+                            0u64
+                        }
+                    }
+                }
+            }
+        },
+        allow_session_fallback && sess.has_contract -> {
+            $con_out = sess.contract;
+            match |con|::verify_contract_integrity(con_out) {
+                true -> 0u64,
+                false -> format_lit_err("ERR locked session contract failed SHA-256 integrity check", err_out)
+            }
+        },
+        _ -> format_lit_err("ERR missing contract_text or contract_path; fix: pass a valid .fcon contract", err_out)
+    };
+    res
+
+    machine format_lit_err(
+        msg: @[u8],
+        out: @mutable [u8]
+    ) -> u64
+        ensures result <= out.length
+        reaches none
+    {
+        mutable w: |fmt|::BufWriter = |fmt|::bw_init();
+        |fmt|::bw_bytes(@mutable w, out, msg);
+        min_u64(w.pos, out.length)
+    }
+
+    machine format_parse_err(
+        line: u32,
+        out: @mutable [u8]
+    ) -> u64
+        ensures result <= out.length
+        reaches none
+    {
+        mutable w: |fmt|::BufWriter = |fmt|::bw_init();
+        |fmt|::bw_bytes(@mutable w, out, "ERR contract parse failed at line ");
+        |fmt|::bw_u32(@mutable w, out, line);
+        min_u64(w.pos, out.length)
+    }
+}
+
+// Emit ALL validation failures at once (`loadpath` batch-all-errors pattern).
+machine emit_batch_errors(
+    w: @mutable |fmt|::BufWriter,
+    out: @mutable [u8],
+    contract: @|con|::AcceptanceContract,
+    ev: @|ceval|::ContractEvalResult
+)
+    reaches none
+{
+    let ff: u32 = ev.fail_flags;
+    |fmt|::bw_bytes(w, out, "BATCH_ERRORS:");
+    match ff == |ceval|::FAIL_NONE {
+        true -> {
+            |fmt|::bw_bytes(w, out, " NONE\n");
+        },
+        false -> {
+            |fmt|::bw_byte(w, out, 10u8);
+            emit_flag(w, out, (ff & |ceval|::FAIL_CONTRACT_INTEGRITY) != 0u32, "  - [FAIL] contract_integrity: SHA-256 plan_id unlocked or tampered\n");
+            emit_flag(w, out, (ff & |ceval|::FAIL_EMPTY_MESH) != 0u32, "  - [FAIL] empty_mesh: scene or STL has < 3 verts or 0 tris\n");
+            match (ff & |ceval|::FAIL_BBOX) != 0u32 {
+                true -> {
+                    |fmt|::bw_kv_f64(w, out, "  - [FAIL] bbox: got ", ev.bbox_w_mm);
+                    |fmt|::bw_kv_f64(w, out, "x", ev.bbox_d_mm);
+                    |fmt|::bw_kv_f64(w, out, "x", ev.bbox_h_mm);
+                    |fmt|::bw_kv_f64(w, out, " mm, target ", contract.target_w_mm);
+                    |fmt|::bw_kv_f64(w, out, "x", contract.target_d_mm);
+                    |fmt|::bw_kv_f64(w, out, "x", contract.target_h_mm);
+                    |fmt|::bw_kv_f64(w, out, " +/-", contract.bbox_tol_mm);
+                    |fmt|::bw_byte(w, out, 10u8);
+                },
+                false -> {}
+            };
+            match (ff & |ceval|::FAIL_MAX_TRIS) != 0u32 {
+                true -> {
+                    |fmt|::bw_kv_u32(w, out, "  - [FAIL] max_tris: got ", ev.candidate.tcount);
+                    |fmt|::bw_kv_u32(w, out, " > limit ", contract.max_tris);
+                    |fmt|::bw_byte(w, out, 10u8);
+                },
+                false -> {}
+            };
+            match (ff & |ceval|::FAIL_OPEN_EDGES) != 0u32 {
+                true -> {
+                    |fmt|::bw_kv_u32(w, out, "  - [FAIL] open_edges: ", ev.candidate.open_edges);
+                    |fmt|::bw_bytes(w, out, " boundary edges (must be 0)\n");
+                },
+                false -> {}
+            };
+            match (ff & |ceval|::FAIL_STRATIFIED_SURFACE) != 0u32 {
+                true -> {
+                    |fmt|::bw_kv_f64(w, out, "  - [FAIL] stratified_surface: max_err_mm=", ev.probe.max_err_mm);
+                    |fmt|::bw_kv_u32(w, out, " degen_tris=", ev.probe.degenerate_tris);
+                    |fmt|::bw_kv_u32(w, out, " non_finite=", ev.probe.non_finite_verts);
+                    |fmt|::bw_byte(w, out, 10u8);
+                },
+                false -> {}
+            };
+            emit_flag(w, out, (ff & |ceval|::FAIL_SURFACE_MED) != 0u32, "  - [FAIL] surface_med exceeds max_med_mm\n");
+            emit_flag(w, out, (ff & |ceval|::FAIL_SURFACE_P95) != 0u32, "  - [FAIL] surface_p95 exceeds max_p95_mm\n");
+            emit_flag(w, out, (ff & |ceval|::FAIL_SURFACE_SIL_IOU) != 0u32, "  - [FAIL] surface_sil_iou below min_sil_iou\n");
+            emit_opening_errs(w, out, contract, ev, min_u64(ev.opening_count as u64, 24u64), 0u64);
+            emit_groove_errs(w, out, contract, ev, min_u64(ev.groove_count as u64, 8u64), 0u64);
+            emit_flag(w, out, (ff & |ceval|::FAIL_STL_READBACK) != 0u32, "  - [FAIL] stl_readback: binary STL failed post-export byte readback\n");
+            emit_flag(w, out, (ff & |ceval|::FAIL_STEP_READBACK) != 0u32, "  - [FAIL] step_readback: STEP AP214 missing or failed readback\n");
+        }
+    };
+
+    machine emit_flag(
+        wr: @mutable |fmt|::BufWriter,
+        dst: @mutable [u8],
+        cond: bool8,
+        msg: @[u8]
+    )
+        reaches none
+    {
+        match cond {
+            true -> |fmt|::bw_bytes(wr, dst, msg),
+            false -> {}
+        };
+    }
+
+    machine emit_opening_errs(
+        wr: @mutable |fmt|::BufWriter,
+        dst: @mutable [u8],
+        con_in: @|con|::AcceptanceContract,
+        ev_in: @|ceval|::ContractEvalResult,
+        lim: u64,
+        i: u64
+    )
+        requires lim <= 24u64 && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                let cr: |og|::OpeningCheckResult = ev_in.openings[i];
+                match cr.verdict != |vd|::VERDICT_PASS {
+                    true -> {
+                        let op: |con|::ContractOpening = con_in.openings[i];
+                        let nl: u64 = min_u64(op.name_len as u64, 24u64);
+                        |fmt|::bw_bytes(wr, dst, "  - [FAIL] opening:");
+                        |fmt|::bw_bytes(wr, dst, @op.name[..nl]);
+                        |fmt|::bw_kv_f64(wr, dst, " iou=", cr.iou);
+                        |fmt|::bw_kv_f64(wr, dst, " haus=", cr.hausdorff_mm);
+                        |fmt|::bw_kv_f64(wr, dst, " clr=", cr.pin_clearance_mm);
+                        |fmt|::bw_byte(wr, dst, 10u8);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> emit_opening_errs(wr, dst, con_in, ev_in, lim, i + 1u64),
+            false -> {}
+        }
+    }
+
+    machine emit_groove_errs(
+        wr: @mutable |fmt|::BufWriter,
+        dst: @mutable [u8],
+        con_in: @|con|::AcceptanceContract,
+        ev_in: @|ceval|::ContractEvalResult,
+        lim: u64,
+        i: u64
+    )
+        requires lim <= 8u64 && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                let gr: |og|::GrooveCheckResult = ev_in.grooves[i];
+                match gr.verdict != |vd|::VERDICT_PASS {
+                    true -> {
+                        let gspec: |con|::ContractGroove = con_in.grooves[i];
+                        let nl: u64 = min_u64(gspec.name_len as u64, 24u64);
+                        |fmt|::bw_bytes(wr, dst, "  - [FAIL] groove:");
+                        |fmt|::bw_bytes(wr, dst, @gspec.name[..nl]);
+                        |fmt|::bw_kv_f64(wr, dst, " depth=", gr.measured_depth_mm);
+                        |fmt|::bw_byte(wr, dst, 10u8);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> emit_groove_errs(wr, dst, con_in, ev_in, lim, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+// === Tool 5: check_contract({ contract_text | contract_path, mesh_stl?, session_id? }) ===
+
+public machine tool_check_contract(
+    sess: @mutable FactorySession,
+    scene: @|dsl|::DslScene,
+    args: @[u8],
+    payload_buf: @mutable [u8],
+    text_out: @mutable [u8]
+) -> FactoryReply
+    blocks?
+    terminates?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable sname_buf: [u8; 64];
+    mutable sname_len: u64 = 0u64;
+    let sid_err: u64 = check_session_arg(sess, args, @mutable sname_buf[..], @mutable sname_len, text_out);
+    let reply: FactoryReply = match sid_err > 0u64 {
+        true -> FactoryReply { len: sid_err, is_error: true },
+        false -> {
+            let sname: @[u8] = @sname_buf[..min_u64(sname_len, sname_buf.length)];
+            mutable contract: |con|::AcceptanceContract = |con|::make_empty_contract();
+            let con_err: u64 = blocks? load_and_lock_contract(sess, sname, args, true, @mutable contract, text_out);
+            match con_err > 0u64 {
+                true -> FactoryReply { len: con_err, is_error: true },
+                false -> {
+                    mutable stl_path_buf: [u8; 1024];
+                    let stl_p: |mj|::JsonString = |mj|::get_string_field(args, "mesh_stl", @mutable stl_path_buf[..]);
+                    mutable vx: [f64; 512];
+                    mutable vy: [f64; 512];
+                    mutable vz: [f64; 512];
+                    mutable ti0: [u32; 1024];
+                    mutable ti1: [u32; 1024];
+                    mutable ti2: [u32; 1024];
+                    mutable vc: u32 = 0u32;
+                    mutable tc: u32 = 0u32;
+                    mutable stl_len: u64 = 0u64;
+                    mutable load_err: bool8 = false;
+                    match stl_p.found && !stl_p.overflow && stl_p.len > 0u64 {
+                        true -> {
+                            let rd: |cad|::FileReadResult = blocks? |cad|::read_file_bytes(
+                                @stl_path_buf[..min_u64(stl_p.len, stl_path_buf.length)],
+                                payload_buf
+                            );
+                            match rd.ok && rd.length >= 84u64 {
+                                true -> {
+                                    stl_len = min_u64(rd.length, payload_buf.length);
+                                    _ = |fio|::load_binary_stl_mesh_f64(
+                                        @payload_buf[..stl_len],
+                                        @mutable vx[..],
+                                        @mutable vy[..],
+                                        @mutable vz[..],
+                                        @mutable ti0[..],
+                                        @mutable ti1[..],
+                                        @mutable ti2[..],
+                                        @mutable vc,
+                                        @mutable tc
+                                    );
+                                },
+                                false -> {
+                                    load_err = true;
+                                }
+                            };
+                        },
+                        false -> {
+                            _ = |disp|::extract_dsl_scene_mesh_f64(
+                                scene,
+                                @mutable vx[..],
+                                @mutable vy[..],
+                                @mutable vz[..],
+                                @mutable ti0[..],
+                                @mutable ti1[..],
+                                @mutable ti2[..],
+                                @mutable vc,
+                                @mutable tc
+                            );
+                        }
+                    };
+                    match load_err {
+                        true -> {
+                            mutable ew: |fmt|::BufWriter = |fmt|::bw_init();
+                            |fmt|::bw_bytes(@mutable ew, text_out, "ERR cannot read mesh_stl file; fix: check STL path");
+                            FactoryReply { len: min_u64(ew.pos, text_out.length), is_error: true }
+                        },
+                        false -> {
+                            let fid0: u8 = match stl_len > 0u64 {
+                                true -> |con|::FIDELITY_DECIMATED_MESH,
+                                false -> |con|::FIDELITY_VERIFIED_SOLID
+                            };
+                            let cfg: |ceval|::ContractEvalConfig = |ceval|::default_eval_config(|pipe|::PIPE_CHECKED_SCRIPT, fid0, |con|::DEGRADE_NONE);
+                            let empty_b: [u8; 1] = [0u8];
+                            let ev: |ceval|::ContractEvalResult = |ceval|::evaluate_mesh_against_contract(
+                                @vx[..],
+                                @vy[..],
+                                @vz[..],
+                                @ti0[..],
+                                @ti1[..],
+                                @ti2[..],
+                                vc,
+                                tc,
+                                @vx[..0u64],
+                                @vy[..0u64],
+                                @vz[..0u64],
+                                @ti0[..0u64],
+                                @ti1[..0u64],
+                                @ti2[..0u64],
+                                0u32,
+                                0u32,
+                                @contract,
+                                @cfg,
+                                @payload_buf[..min_u64(stl_len, payload_buf.length)],
+                                @empty_b[..0u64]
+                            );
+                            mutable plan_hex: [u8; 64];
+                            _ = |sha|::format_hex(@contract.plan_id, @mutable plan_hex[..]);
+                            let ov: u8 = |vd|::summary_verdict(@ev.summary);
+                            mutable w: |fmt|::BufWriter = |fmt|::bw_init();
+                            |fmt|::bw_bytes(@mutable w, text_out, "VERDICT: ");
+                            |fmt|::bw_bytes(@mutable w, text_out, verdict_str(ov));
+                            |fmt|::bw_bytes(@mutable w, text_out, " | CAN_SHIP: ");
+                            |fmt|::bw_bool(@mutable w, text_out, |vd|::can_ship(@ev.summary));
+                            |fmt|::bw_kv_u32(@mutable w, text_out, " | PASS=", ev.summary.pass_count);
+                            |fmt|::bw_kv_u32(@mutable w, text_out, " FAIL=", ev.summary.fail_count);
+                            |fmt|::bw_kv_u32(@mutable w, text_out, " UNKNOWN_SAMPLED=", ev.summary.unknown_sampled_pass);
+                            |fmt|::bw_kv_u32(@mutable w, text_out, " UNKNOWN_UNVERIFIED=", ev.summary.unknown_unverified);
+                            |fmt|::bw_bytes(@mutable w, text_out, "\nBOOT_TOKEN: ");
+                            |fmt|::bw_bytes(@mutable w, text_out, @sess.boot_token[..]);
+                            |fmt|::bw_bytes(@mutable w, text_out, " | PLAN_ID: ");
+                            |fmt|::bw_bytes(@mutable w, text_out, @plan_hex[..]);
+                            |fmt|::bw_bytes(@mutable w, text_out, "\nFIDELITY: ");
+                            |fmt|::bw_bytes(@mutable w, text_out, |con|::fidelity_name(ev.candidate.fidelity));
+                            |fmt|::bw_bytes(@mutable w, text_out, " | DEGRADE: ");
+                            |fmt|::bw_bytes(@mutable w, text_out, |con|::degrade_reason_name(ev.candidate.degrade_reason));
+                            |fmt|::bw_byte(@mutable w, text_out, 10u8);
+                            emit_batch_errors(@mutable w, text_out, @contract, @ev);
+                            |fmt|::bw_bytes(@mutable w, text_out, "--- MODEL REPORT ---\n");
+                            let mi: |con|::ModelReportInput = |ceval|::eval_to_model_report_input(@ev);
+                            mutable mrep: [u8; 4096];
+                            let mrlen: u64 = |con|::format_model_report(@contract, @mi, @mutable mrep[..]);
+                            |fmt|::bw_bytes(@mutable w, text_out, @mrep[..mrlen]);
+                            FactoryReply {
+                                len: min_u64(w.pos, text_out.length),
+                                is_error: !ev.integrity_ok || ev.candidate.contract_fail_count > 0u32
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    reply
+}
+
+// === Tool 6: iterate({ code, contract_text?, diag_png?, rimcheck_png?, export_stl?, export_step?, session_id? }) ===
+
+public machine tool_iterate(
+    sess: @mutable FactorySession,
+    scene: @mutable |dsl|::DslScene,
+    args: @[u8],
+    payload_buf: @mutable [u8],
+    text_out: @mutable [u8]
+) -> FactoryReply
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable sname_buf: [u8; 64];
+    mutable sname_len: u64 = 0u64;
+    let sid_err: u64 = check_session_arg(sess, args, @mutable sname_buf[..], @mutable sname_len, text_out);
+    let reply: FactoryReply = match sid_err > 0u64 {
+        true -> FactoryReply { len: sid_err, is_error: true },
+        false -> {
+            let sname: @[u8] = @sname_buf[..min_u64(sname_len, sname_buf.length)];
+            mutable code_buf: [u8; 32768];
+            let code_s: |mj|::JsonString = |mj|::get_string_field(args, "code", @mutable code_buf[..]);
+            match !code_s.found || code_s.overflow || code_s.len == 0u64 {
+                true -> {
+                    mutable ew: |fmt|::BufWriter = |fmt|::bw_init();
+                    |fmt|::bw_bytes(@mutable ew, text_out, "ERR missing 'code' string; fix: pass {\"code\":\"p = box(20,20,4)\\nexpect wt=true\"}");
+                    FactoryReply { len: min_u64(ew.pos, text_out.length), is_error: true }
+                },
+                false -> {
+                    let code_slice: @[u8] = @code_buf[..min_u64(code_s.len, code_buf.length)];
+                    mutable srep: [u8; 4096];
+                    let cs_res: |cs|::CheckedScriptResult = |cs|::run_checked_script(scene, code_slice, @mutable srep[..]);
+
+                    // Parse optional contract_text (if provided).
+                    mutable has_contract_arg: bool8 = false;
+                    mutable contract: |con|::AcceptanceContract = |con|::make_empty_contract();
+                    mutable con_err_buf: [u8; 256];
+                    mutable con_err_len: u64 = 0u64;
+                    let ct_r: |mj|::JsonRange = |mj|::find_field(args, "contract_text");
+                    match ct_r.found {
+                        true -> {
+                            has_contract_arg = true;
+                            con_err_len = blocks? load_and_lock_contract(sess, sname, args, false, @mutable contract, @mutable con_err_buf[..]);
+                        },
+                        false ->
+                            match sess.has_contract {
+                                true -> {
+                                    contract = sess.contract;
+                                },
+                                false -> {}
+                            }
+                    };
+
+                    // Extract scene mesh on success.
+                    mutable vx: [f64; 512];
+                    mutable vy: [f64; 512];
+                    mutable vz: [f64; 512];
+                    mutable ti0: [u32; 1024];
+                    mutable ti1: [u32; 1024];
+                    mutable ti2: [u32; 1024];
+                    mutable vc: u32 = 0u32;
+                    mutable tc: u32 = 0u32;
+                    let has_mesh: bool8 = cs_res.ok && |disp|::extract_dsl_scene_mesh_f64(
+                        scene,
+                        @mutable vx[..],
+                        @mutable vy[..],
+                        @mutable vz[..],
+                        @mutable ti0[..],
+                        @mutable ti1[..],
+                        @mutable ti2[..],
+                        @mutable vc,
+                        @mutable tc
+                    );
+
+                    // Persist recipe when script succeeded.
+                    mutable plan_hex: [u8; 64];
+                    mutable plan_hex_len: u64 = 0u64;
+                    match (has_contract_arg && con_err_len == 0u64) || (!has_contract_arg && sess.has_contract) {
+                        true -> {
+                            plan_hex_len = |sha|::format_hex(@contract.plan_id, @mutable plan_hex[..]);
+                        },
+                        false -> {}
+                    };
+                    mutable rpath_buf: [u8; 256];
+                    mutable rpath_len: u64 = 0u64;
+                    match cs_res.ok {
+                        true -> {
+                            rpath_len = blocks? |fio|::persist_session_recipe(
+                                sess,
+                                sname,
+                                code_slice,
+                                @plan_hex[..min_u64(plan_hex_len, plan_hex.length)],
+                                @mutable rpath_buf[..]
+                            );
+                        },
+                        false -> {}
+                    };
+
+                    // Optional STL / STEP export + mandatory post-export byte readback BEFORE writing.
+                    mutable stl_path_buf: [u8; 1024];
+                    let stl_s: |mj|::JsonString = |mj|::get_string_field(args, "export_stl", @mutable stl_path_buf[..]);
+                    mutable step_path_buf: [u8; 1024];
+                    let step_s: |mj|::JsonString = |mj|::get_string_field(args, "export_step", @mutable step_path_buf[..]);
+                    let want_stl: bool8 = cs_res.ok && has_mesh && stl_s.found && !stl_s.overflow && stl_s.len > 0u64;
+                    let want_step: bool8 = cs_res.ok && has_mesh && step_s.found && !step_s.overflow && step_s.len > 0u64;
+
+                    mutable merged_tm: |gmesh|::TriMesh = |gmesh|::empty_mesh();
+                    let tm_ok: bool8 = match want_stl || want_step {
+                        true -> |fio|::build_scene_trimesh(scene, @mutable merged_tm),
+                        false -> false
+                    };
+                    let half_cap: u64 = payload_buf.length / 2u64;
+                    mutable stl_bytes_len: u64 = 0u64;
+                    mutable stl_rb: |sp|::StlReadbackReport = |sp|::StlReadbackReport { verdict: |vd|::VERDICT_UNKNOWN, .. };
+                    mutable stl_wrote: bool8 = false;
+                    match want_stl && tm_ok {
+                        true -> {
+                            let wn: u64 = |fio|::emit_stl_from_trimesh_buf(@merged_tm, @mutable payload_buf[..half_cap]);
+                            stl_bytes_len = min_u64(wn, half_cap);
+                            stl_rb = |sp|::verify_stl_readback(@payload_buf[..stl_bytes_len], merged_tm.tcount, cs_res.final_vol_mm3, 1.0e-3);
+                            match stl_rb.verdict == |vd|::VERDICT_PASS {
+                                true -> {
+                                    stl_wrote = blocks? |cad|::write_file_bytes(
+                                        @stl_path_buf[..min_u64(stl_s.len, stl_path_buf.length)],
+                                        @payload_buf[..stl_bytes_len]
+                                    );
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+
+                    mutable step_bytes_len: u64 = 0u64;
+                    mutable step_rb: |sp|::StepReadbackReport = |sp|::StepReadbackReport { verdict: |vd|::VERDICT_UNKNOWN, .. };
+                    mutable step_wrote: bool8 = false;
+                    match want_step && tm_ok {
+                        true -> {
+                            let wn: u64 = |step|::write_trimesh_step_ap214(@merged_tm, "FabricaPart", @mutable payload_buf[half_cap..]);
+                            step_bytes_len = min_u64(wn, payload_buf.length - half_cap);
+                            step_rb = |sp|::verify_step_readback(@payload_buf[half_cap..(half_cap + step_bytes_len)]);
+                            match step_rb.verdict == |vd|::VERDICT_PASS {
+                                true -> {
+                                    step_wrote = blocks? |cad|::write_file_bytes(
+                                        @step_path_buf[..min_u64(step_s.len, step_path_buf.length)],
+                                        @payload_buf[half_cap..(half_cap + step_bytes_len)]
+                                    );
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+
+                    // Optional 3-valued contract evaluation.
+                    mutable eval_ran: bool8 = false;
+                    mutable ev: |ceval|::ContractEvalResult = |ceval|::ContractEvalResult { .. };
+                    match cs_res.ok && has_mesh && has_contract_arg && con_err_len == 0u64 {
+                        true -> {
+                            let cfg: |ceval|::ContractEvalConfig = |ceval|::default_eval_config(
+                                |pipe|::PIPE_CHECKED_SCRIPT,
+                                cs_res.fidelity,
+                                cs_res.degrade_reason
+                            );
+                            let safe_stl_b: u64 = min_u64(stl_bytes_len, half_cap);
+                            let safe_step_b: u64 = min_u64(step_bytes_len, payload_buf.length - half_cap);
+                            ev = |ceval|::evaluate_mesh_against_contract(
+                                @vx[..],
+                                @vy[..],
+                                @vz[..],
+                                @ti0[..],
+                                @ti1[..],
+                                @ti2[..],
+                                vc,
+                                tc,
+                                @vx[..0u64],
+                                @vy[..0u64],
+                                @vz[..0u64],
+                                @ti0[..0u64],
+                                @ti1[..0u64],
+                                @ti2[..0u64],
+                                0u32,
+                                0u32,
+                                @contract,
+                                @cfg,
+                                @payload_buf[..safe_stl_b],
+                                @payload_buf[half_cap..(half_cap + safe_step_b)]
+                            );
+                            eval_ran = true;
+                        },
+                        false -> {}
+                    };
+
+                    // Optional 2x2 diagnostic PNG (`zebra_diag`).
+                    mutable diag_path_buf: [u8; 1024];
+                    let diag_s: |mj|::JsonString = |mj|::get_string_field(args, "diag_png", @mutable diag_path_buf[..]);
+                    mutable diag_wrote: bool8 = false;
+                    mutable diag_bytes: u64 = 0u64;
+                    mutable dstats: |zdiag|::DiagStats = |zdiag|::DiagStats { .. };
+                    match cs_res.ok && has_mesh && diag_s.found && !diag_s.overflow && diag_s.len > 0u64 {
+                        true -> {
+                            mutable markers: [|zdiag|::SomMarker; 24];
+                            let mc: u64 = |fio|::fill_som_markers(@contract, @mutable markers[..]);
+                            diag_wrote = blocks? |fio|::render_diag_sheet_png(
+                                @vx[..],
+                                @vy[..],
+                                @vz[..],
+                                @ti0[..],
+                                @ti1[..],
+                                @ti2[..],
+                                vc,
+                                tc,
+                                @markers[..mc],
+                                @diag_path_buf[..min_u64(diag_s.len, diag_path_buf.length)],
+                                @mutable dstats,
+                                @mutable diag_bytes
+                            );
+                        },
+                        false -> {}
+                    };
+
+                    // Optional 4x rimcheck PNG (`rimcheck`), when openings exist in contract.
+                    mutable rim_path_buf: [u8; 1024];
+                    let rim_s: |mj|::JsonString = |mj|::get_string_field(args, "rimcheck_png", @mutable rim_path_buf[..]);
+                    mutable rim_wrote: bool8 = false;
+                    mutable rim_bytes: u64 = 0u64;
+                    mutable rim_tiles: u32 = 0u32;
+                    match cs_res.ok && has_mesh && rim_s.found && !rim_s.overflow && rim_s.len > 0u64 && contract.opening_count > 0u32 {
+                        true -> {
+                            mutable rtgts: [|rim|::RimTarget; 8];
+                            let rc: u64 = |fio|::fill_rim_targets(@contract, eval_ran, @ev, @mutable rtgts[..]);
+                            rim_wrote = blocks? |fio|::render_rimcheck_sheet_png(
+                                @vx[..],
+                                @vy[..],
+                                @vz[..],
+                                @ti0[..],
+                                @ti1[..],
+                                @ti2[..],
+                                vc,
+                                tc,
+                                @rtgts[..rc],
+                                @rim_path_buf[..min_u64(rim_s.len, rim_path_buf.length)],
+                                @mutable rim_tiles,
+                                @mutable rim_bytes
+                            );
+                        },
+                        false -> {}
+                    };
+
+                    // Emit ONE compact delta-only JSON summary.
+                    mutable jw: |json|::Writer = |json|::new_writer();
+                    |json|::open_object(text_out, @mutable jw);
+                    |json|::kv_bool(text_out, @mutable jw, "ok", cs_res.ok);
+                    |json|::comma(text_out, @mutable jw);
+                    |json|::kv_bool(text_out, @mutable jw, "rolled_back", cs_res.rolled_back);
+                    |json|::comma(text_out, @mutable jw);
+                    |json|::kv_str(text_out, @mutable jw, "boot_token", @sess.boot_token[..]);
+                    |json|::comma(text_out, @mutable jw);
+                    mutable full_sid: [u8; 80];
+                    mutable sw: |fmt|::BufWriter = |fmt|::bw_init();
+                    |fmt|::bw_bytes(@mutable sw, @mutable full_sid[..], @sess.boot_token[..]);
+                    |fmt|::bw_byte(@mutable sw, @mutable full_sid[..], 58u8);
+                    |fmt|::bw_bytes(@mutable sw, @mutable full_sid[..], sname);
+                    |json|::kv_str(text_out, @mutable jw, "session_id", @full_sid[..min_u64(sw.pos, full_sid.length)]);
+                    |json|::comma(text_out, @mutable jw);
+                    |json|::kv_uint(text_out, @mutable jw, "steps_run", cs_res.steps_run as u64);
+                    |json|::comma(text_out, @mutable jw);
+                    |json|::kv_uint(text_out, @mutable jw, "expects_passed", cs_res.expects_passed as u64);
+                    |json|::comma(text_out, @mutable jw);
+                    |json|::kv_uint(text_out, @mutable jw, "expects_failed", cs_res.expects_failed as u64);
+                    |json|::comma(text_out, @mutable jw);
+                    |json|::kv_uint(text_out, @mutable jw, "failed_line", cs_res.failed_line as u64);
+                    |json|::comma(text_out, @mutable jw);
+                    kv_f64_json(text_out, @mutable jw, "delta_vol_mm3", cs_res.delta_vol_mm3);
+                    |json|::comma(text_out, @mutable jw);
+                    kv_f64_json(text_out, @mutable jw, "final_vol_mm3", cs_res.final_vol_mm3);
+                    |json|::comma(text_out, @mutable jw);
+                    |json|::kv_uint(text_out, @mutable jw, "verts", cs_res.final_verts as u64);
+                    |json|::comma(text_out, @mutable jw);
+                    |json|::kv_uint(text_out, @mutable jw, "tris", cs_res.final_tris as u64);
+                    |json|::comma(text_out, @mutable jw);
+                    |json|::kv_uint(text_out, @mutable jw, "open_edges", cs_res.final_open_edges as u64);
+                    |json|::comma(text_out, @mutable jw);
+                    |json|::kv_str(text_out, @mutable jw, "fidelity", |con|::fidelity_name(cs_res.fidelity));
+                    |json|::comma(text_out, @mutable jw);
+                    |json|::kv_str(text_out, @mutable jw, "degrade", |con|::degrade_reason_name(cs_res.degrade_reason));
+                    |json|::comma(text_out, @mutable jw);
+                    |json|::kv_str(text_out, @mutable jw, "step_log", @srep[..min_u64(cs_res.report_len, srep.length)]);
+                    match rpath_len > 0u64 {
+                        true -> {
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_str(text_out, @mutable jw, "recipe_path", @rpath_buf[..min_u64(rpath_len, rpath_buf.length)]);
+                        },
+                        false -> {}
+                    };
+                    match eval_ran {
+                        true -> {
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_str(text_out, @mutable jw, "contract_verdict", verdict_str(|vd|::summary_verdict(@ev.summary)));
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_bool(text_out, @mutable jw, "can_ship", |vd|::can_ship(@ev.summary));
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_str(text_out, @mutable jw, "plan_id", @plan_hex[..min_u64(plan_hex_len, plan_hex.length)]);
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_uint(text_out, @mutable jw, "contract_pass", ev.summary.pass_count as u64);
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_uint(text_out, @mutable jw, "contract_fail", ev.summary.fail_count as u64);
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_uint(
+                                text_out,
+                                @mutable jw,
+                                "contract_unknown",
+                                (ev.summary.unknown_sampled_pass +| ev.summary.unknown_unverified) as u64
+                            );
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_uint(text_out, @mutable jw, "fail_flags", ev.fail_flags as u64);
+                        },
+                        false ->
+                            match con_err_len > 0u64 {
+                                true -> {
+                                    |json|::comma(text_out, @mutable jw);
+                                    |json|::kv_str(text_out, @mutable jw, "contract_error", @con_err_buf[..min_u64(con_err_len, con_err_buf.length)]);
+                                },
+                                false -> {}
+                            }
+                    };
+                    match diag_s.found && diag_s.len > 0u64 {
+                        true -> {
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_str(text_out, @mutable jw, "diag_png", @diag_path_buf[..min_u64(diag_s.len, diag_path_buf.length)]);
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_bool(text_out, @mutable jw, "diag_ok", diag_wrote);
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_uint(text_out, @mutable jw, "diag_bytes", diag_bytes);
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_uint(text_out, @mutable jw, "diag_naked_edges", dstats.naked_edges as u64);
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_uint(text_out, @mutable jw, "diag_crease_edges", dstats.crease_edges as u64);
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_bool(text_out, @mutable jw, "diag_zebra", dstats.zebra_rendered);
+                        },
+                        false -> {}
+                    };
+                    match rim_s.found && rim_s.len > 0u64 {
+                        true -> {
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_str(text_out, @mutable jw, "rimcheck_png", @rim_path_buf[..min_u64(rim_s.len, rim_path_buf.length)]);
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_bool(text_out, @mutable jw, "rimcheck_ok", rim_wrote);
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_uint(text_out, @mutable jw, "rimcheck_tiles", rim_tiles as u64);
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_uint(text_out, @mutable jw, "rimcheck_bytes", rim_bytes);
+                        },
+                        false -> {}
+                    };
+                    match want_stl {
+                        true -> {
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_str(text_out, @mutable jw, "export_stl", @stl_path_buf[..min_u64(stl_s.len, stl_path_buf.length)]);
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_str(text_out, @mutable jw, "stl_readback", verdict_str(stl_rb.verdict));
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_bool(text_out, @mutable jw, "stl_written", stl_wrote);
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_uint(text_out, @mutable jw, "stl_bytes", stl_bytes_len);
+                        },
+                        false -> {}
+                    };
+                    match want_step {
+                        true -> {
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_str(text_out, @mutable jw, "export_step", @step_path_buf[..min_u64(step_s.len, step_path_buf.length)]);
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_str(text_out, @mutable jw, "step_readback", verdict_str(step_rb.verdict));
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_bool(text_out, @mutable jw, "step_written", step_wrote);
+                            |json|::comma(text_out, @mutable jw);
+                            |json|::kv_uint(text_out, @mutable jw, "step_bytes", step_bytes_len);
+                        },
+                        false -> {}
+                    };
+                    |json|::close_object(text_out, @mutable jw);
+
+                    let had_err: bool8 = !cs_res.ok || con_err_len > 0u64 || (eval_ran && ev.candidate.contract_fail_count > 0u32) || (want_stl && !stl_wrote)
+                        || (want_step && !step_wrote);
+                    FactoryReply { len: min_u64(jw.used, text_out.length), is_error: had_err }
+                }
+            }
+        }
+    };
+    reply
+}
+
+// === Tool 7: race_pipelines({ contract_text, pipelines?, code?, session_id? }) ===
+
+public machine tool_race_pipelines(
+    sess: @mutable FactorySession,
+    scene: @mutable |dsl|::DslScene,
+    args: @[u8],
+    text_out: @mutable [u8]
+) -> FactoryReply
+    blocks?
+    terminates?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable sname_buf: [u8; 64];
+    mutable sname_len: u64 = 0u64;
+    let sid_err: u64 = check_session_arg(sess, args, @mutable sname_buf[..], @mutable sname_len, text_out);
+    let reply: FactoryReply = match sid_err > 0u64 {
+        true -> FactoryReply { len: sid_err, is_error: true },
+        false -> {
+            let sname: @[u8] = @sname_buf[..min_u64(sname_len, sname_buf.length)];
+            mutable contract: |con|::AcceptanceContract = |con|::make_empty_contract();
+            let con_err: u64 = blocks? load_and_lock_contract(sess, sname, args, true, @mutable contract, text_out);
+            match con_err > 0u64 {
+                true -> FactoryReply { len: con_err, is_error: true },
+                false -> {
+                    mutable pspec_buf: [u8; 128];
+                    let pspec_s: |mj|::JsonString = |mj|::get_string_field(args, "pipelines", @mutable pspec_buf[..]);
+                    let pslen: u64 = match pspec_s.found {
+                        true -> min_u64(pspec_s.len, pspec_buf.length),
+                        false -> 0u64
+                    };
+                    let pmask: u8 = |fio|::parse_pipeline_mask(@pspec_buf[..pslen]);
+
+                    mutable code_buf: [u8; 32768];
+                    let code_s: |mj|::JsonString = |mj|::get_string_field(args, "code", @mutable code_buf[..]);
+                    let clen: u64 = match code_s.found && !code_s.overflow {
+                        true -> min_u64(code_s.len, code_buf.length),
+                        false -> 0u64
+                    };
+                    let code_slice: @[u8] = @code_buf[..clen];
+
+                    mutable vx: [f64; 512];
+                    mutable vy: [f64; 512];
+                    mutable vz: [f64; 512];
+                    mutable ti0: [u32; 1024];
+                    mutable ti1: [u32; 1024];
+                    mutable ti2: [u32; 1024];
+                    mutable vc: u32 = 0u32;
+                    mutable tc: u32 = 0u32;
+                    let has_live: bool8 = |disp|::extract_dsl_scene_mesh_f64(
+                        scene,
+                        @mutable vx[..],
+                        @mutable vy[..],
+                        @mutable vz[..],
+                        @mutable ti0[..],
+                        @mutable ti1[..],
+                        @mutable ti2[..],
+                        @mutable vc,
+                        @mutable tc
+                    );
+
+                    // If live scene is empty and `code` is given, seed mesh from `code` in a temporary checkpoint
+                    // so Pipelines A/B/C can also compete head-to-head against Pipeline D.
+                    match !has_live && clen > 0u64 && scene.cp_depth < 3u32 {
+                        true -> {
+                            _ = |dsl|::eval_script(scene, "checkpoint\n");
+                            mutable seed_rep: [u8; 512];
+                            let sr: |cs|::CheckedScriptResult = |cs|::run_checked_script(scene, code_slice, @mutable seed_rep[..]);
+                            match sr.ok {
+                                true -> {
+                                    _ = |disp|::extract_dsl_scene_mesh_f64(
+                                        scene,
+                                        @mutable vx[..],
+                                        @mutable vy[..],
+                                        @mutable vz[..],
+                                        @mutable ti0[..],
+                                        @mutable ti1[..],
+                                        @mutable ti2[..],
+                                        @mutable vc,
+                                        @mutable tc
+                                    );
+                                },
+                                false -> {}
+                            };
+                            _ = |dsl|::eval_script(scene, "rollback\n");
+                        },
+                        false -> {}
+                    };
+
+                    let dreq: |disp|::DispatchRequest = |disp|::default_dispatch_request(pmask);
+                    let empty_b: [u8; 1] = [0u8];
+                    mutable script_rep: [u8; 2048];
+                    let tres: |disp|::DispatchResult = |disp|::run_pipeline_tournament(
+                        @vx[..],
+                        @vy[..],
+                        @vz[..],
+                        @ti0[..],
+                        @ti1[..],
+                        @ti2[..],
+                        vc,
+                        tc,
+                        @empty_b[..0u64],
+                        @empty_b[..0u64],
+                        scene,
+                        code_slice,
+                        @mutable script_rep[..],
+                        @contract,
+                        @dreq
+                    );
+
+                    mutable plan_hex: [u8; 64];
+                    _ = |sha|::format_hex(@contract.plan_id, @mutable plan_hex[..]);
+                    match clen > 0u64 && tres.checked_script_res.ok {
+                        true -> {
+                            mutable rp: [u8; 256];
+                            _ = blocks? |fio|::persist_session_recipe(sess, sname, code_slice, @plan_hex[..], @mutable rp[..]);
+                        },
+                        false -> {}
+                    };
+
+                    mutable jbuf: [u8; 4096];
+                    let jlen: u64 = |pipe|::format_tournament_json(@tres.candidates[..], tres.candidate_count, @tres.decision, @mutable jbuf[..]);
+                    mutable mbuf: [u8; 4096];
+                    let mlen: u64 = |pipe|::format_tournament_markdown(@tres.candidates[..], tres.candidate_count, @tres.decision, @mutable mbuf[..]);
+
+                    mutable w: |fmt|::BufWriter = |fmt|::bw_init();
+                    |fmt|::bw_bytes(@mutable w, text_out, "BOOT_TOKEN: ");
+                    |fmt|::bw_bytes(@mutable w, text_out, @sess.boot_token[..]);
+                    |fmt|::bw_bytes(@mutable w, text_out, " | PLAN_ID: ");
+                    |fmt|::bw_bytes(@mutable w, text_out, @plan_hex[..]);
+                    |fmt|::bw_bytes(@mutable w, text_out, "\nWINNER: ");
+                    match tres.decision.winner_idx >= 0 {
+                        true -> |fmt|::bw_bytes(@mutable w, text_out, |pipe|::pipeline_name_bytes(tres.decision.winner_pipeline_id)),
+                        false -> |fmt|::bw_bytes(@mutable w, text_out, "NONE")
+                    };
+                    |fmt|::bw_bytes(@mutable w, text_out, "\nJSON:\n");
+                    |fmt|::bw_bytes(@mutable w, text_out, @jbuf[..jlen]);
+                    |fmt|::bw_bytes(@mutable w, text_out, "\n");
+                    |fmt|::bw_bytes(@mutable w, text_out, @mbuf[..mlen]);
+                    FactoryReply {
+                        len: min_u64(w.pos, text_out.length),
+                        is_error: tres.decision.winner_idx < 0
+                    }
+                }
+            }
+        }
+    };
+    reply
+}

@@ -1,0 +1,900 @@
+// Unified Contract Evaluation Bridge (`pipelines/contract_eval.omg`).
+// Connects `AcceptanceContract` (SHA-256 tamper-verified), per-opening slice gate,
+// void-first groove gate, 5-stratum strict 3-valued surface audit, and STL/STEP readback
+// into `PipelineCandidateResult` + `MetrologySummary` + explicit failing-clause flags.
+// Pure Omega (`reaches none`), zero heap allocation, `wasm32_freestanding`-compatible.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {fabrica_design}/metrology/verdict.omg as vd;
+use {fabrica_design}/metrology/opening_gate.omg as og;
+use {fabrica_design}/metrology/stratified_probe.omg as sp;
+use core/contract.omg as con;
+use core/pipeline_iface.omg as pipe;
+use core/text_fmt.omg as fmt;
+
+const HUGE_F64: f64 = 1.0e30;
+
+// Explicit failing-clause bitmask flags.
+public const FAIL_NONE: u32 = 0u32;
+public const FAIL_CONTRACT_INTEGRITY: u32 = 1u32;
+public const FAIL_EMPTY_MESH: u32 = 2u32;
+public const FAIL_BBOX: u32 = 4u32;
+public const FAIL_MAX_TRIS: u32 = 8u32;
+public const FAIL_OPEN_EDGES: u32 = 16u32;
+public const FAIL_STRATIFIED_SURFACE: u32 = 32u32;
+public const FAIL_SURFACE_MED: u32 = 64u32;
+public const FAIL_SURFACE_P95: u32 = 128u32;
+public const FAIL_SURFACE_SIL_IOU: u32 = 256u32;
+public const FAIL_OPENING: u32 = 512u32;
+public const FAIL_GROOVE: u32 = 1024u32;
+public const FAIL_STL_READBACK: u32 = 2048u32;
+public const FAIL_STEP_READBACK: u32 = 4096u32;
+
+// Additional factory-level metrology clause codes.
+public const CLAUSE_CONTRACT_INTEGRITY: u32 = 4001u32;
+public const CLAUSE_BBOX: u32 = 4002u32;
+public const CLAUSE_MAX_TRIS: u32 = 4003u32;
+public const CLAUSE_OPEN_EDGES: u32 = 4004u32;
+public const CLAUSE_SURFACE_MED: u32 = 4005u32;
+public const CLAUSE_SURFACE_P95: u32 = 4006u32;
+public const CLAUSE_SURFACE_SIL_IOU: u32 = 4007u32;
+
+public data ContractEvalConfig [copy] {
+    pipeline_id: u8;
+    fidelity: u8;
+    degrade_reason: u8;
+    has_ref_metrics: bool8;
+    med_mm: f64;
+    p95_mm: f64;
+    min_sil_iou: f64;
+    require_closed_mesh: bool8;
+    probe_tol_mm: f64;
+    max_probes: u32;
+    opening_scan_half_span_mm: f64;
+    opening_scan_slices: u32;
+    stl_vol_rel_tol: f64;
+}
+
+public data ContractEvalResult [copy] {
+    integrity_ok: bool8;
+    fail_flags: u32;
+    candidate: |pipe|::PipelineCandidateResult;
+    summary: |vd|::MetrologySummary;
+    openings: [|og|::OpeningCheckResult; 24];
+    opening_count: u32;
+    grooves: [|og|::GrooveCheckResult; 8];
+    groove_count: u32;
+    probe: |sp|::StratifiedProbeReport;
+    stl_readback: |sp|::StlReadbackReport;
+    stl_checked: bool8;
+    step_readback: |sp|::StepReadbackReport;
+    step_checked: bool8;
+    bbox_w_mm: f64;
+    bbox_d_mm: f64;
+    bbox_h_mm: f64;
+    volume_mm3: f64;
+}
+
+public machine default_eval_config(
+    pipeline_id: u8,
+    fidelity: u8,
+    degrade_reason: u8
+) -> ContractEvalConfig
+    reaches none
+{
+    ContractEvalConfig {
+        pipeline_id: pipeline_id,
+        fidelity: fidelity,
+        degrade_reason: degrade_reason,
+        has_ref_metrics: false,
+        med_mm: 0.0,
+        p95_mm: 0.0,
+        min_sil_iou: 1.0,
+        require_closed_mesh: true,
+        probe_tol_mm: 0.25,
+        max_probes: 100u32,
+        opening_scan_half_span_mm: 1.6,
+        opening_scan_slices: 7u32,
+        stl_vol_rel_tol: 1.0e-3
+    }
+}
+
+machine clamp_u64(
+    v: u64,
+    lim: u64
+) -> u64
+    ensures result <= lim
+    reaches none
+{
+    transition v <= lim {
+        true -> v,
+        false -> lim
+    }
+}
+
+machine abs_f64(
+    x: f64
+) -> f64
+    reaches none
+{
+    transition x < 0.0 {
+        true -> 0.0 - x,
+        false -> x
+    }
+}
+
+machine load_be_u64(
+    bytes: @[u8; 32],
+    off: u64
+) -> u64
+    requires off <= 24u64
+    reaches none
+{
+    ((bytes[off] as u64) << 56u64) | ((bytes[off + 1u64] as u64) << 48u64) | ((bytes[off + 2u64] as u64) << 40u64) | ((bytes[off + 3u64] as u64) << 32u64) | ((bytes[off + 4u64] as u64) << 24u64) | ((bytes[off + 5u64] as u64) << 16u64) | ((bytes[off + 6u64] as u64) << 8u64) | (bytes[off + 7u64] as u64)
+}
+
+machine map_factory_fid_to_vd(
+    f: u8
+) -> u8
+    reaches none
+{
+    transition {
+        f >= |con|::FIDELITY_ANALYTIC_BREP -> |vd|::FID_EXACT_ANALYTIC,
+        f == |con|::FIDELITY_HYBRID_SKIN -> |vd|::FID_HYBRID_PATCH_BREP,
+        f == |con|::FIDELITY_DECIMATED_MESH -> |vd|::FID_FEATURE_PRESERVING_MESH,
+        _ -> |vd|::FID_DEGRADED
+    }
+}
+
+machine compute_bbox_and_vol(
+    vx: @[f64],
+    vy: @[f64],
+    vz: @[f64],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u32,
+    tc: u32,
+    bw: @mutable f64,
+    bd: @mutable f64,
+    bh: @mutable f64,
+    vol_out: @mutable f64
+)
+    reaches none
+{
+    let vn: u64 = |math|::min_u64(vc as u64, |math|::min_u64(vx.length, |math|::min_u64(vy.length, vz.length)));
+    let tn: u64 = |math|::min_u64(tc as u64, |math|::min_u64(ti0.length, |math|::min_u64(ti1.length, ti2.length)));
+    mutable bb: [f64; 6] = [
+        HUGE_F64,
+        0.0 - HUGE_F64,
+        HUGE_F64,
+        0.0 - HUGE_F64,
+        HUGE_F64,
+        0.0 - HUGE_F64
+    ];
+    scan_v(vx, vy, vz, vn, 0u64, @mutable bb[..]);
+    match vn > 0u64 {
+        true -> {
+            $bw = bb[1] - bb[0];
+            $bd = bb[3] - bb[2];
+            $bh = bb[5] - bb[4];
+        },
+        false -> {
+            $bw = 0.0;
+            $bd = 0.0;
+            $bh = 0.0;
+        }
+    };
+    let vol6: f64 = scan_vol(vx, vy, vz, ti0, ti1, ti2, vn, tn, 0u64, 0.0);
+    $vol_out = vol6 / 6.0;
+
+    machine scan_v(
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        vn: u64,
+        i: u64,
+        bb: @mutable [f64]
+    )
+        requires vn <= vx.length && vn <= vy.length && vn <= vz.length && i <= vn && bb.length >= 6u64
+        terminates by vn - i
+        reaches none
+    {
+        match i < vn {
+            true -> {
+                bb[0] = |math|::min_f64(bb[0], vx[i]);
+                bb[1] = |math|::max_f64(bb[1], vx[i]);
+                bb[2] = |math|::min_f64(bb[2], vy[i]);
+                bb[3] = |math|::max_f64(bb[3], vy[i]);
+                bb[4] = |math|::min_f64(bb[4], vz[i]);
+                bb[5] = |math|::max_f64(bb[5], vz[i]);
+            },
+            false -> {}
+        };
+        transition i < vn {
+            true -> scan_v(vx, vy, vz, vn, i + 1u64, bb),
+            false -> {}
+        }
+    }
+
+    machine scan_vol(
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vn: u64,
+        tn: u64,
+        t: u64,
+        acc: f64
+    ) -> f64
+        requires vn <= vx.length && vn <= vy.length && vn <= vz.length
+        requires tn <= ti0.length && tn <= ti1.length && tn <= ti2.length && t <= tn
+        terminates by tn - t
+        reaches none
+    {
+        let na: f64 = match t < tn {
+            true -> {
+                let i0: u64 = ti0[t] as u64;
+                let i1: u64 = ti1[t] as u64;
+                let i2: u64 = ti2[t] as u64;
+                match i0 < vn && i1 < vn && i2 < vn {
+                    true -> {
+                        let x0: f64 = vx[i0];
+                        let y0: f64 = vy[i0];
+                        let z0: f64 = vz[i0];
+                        let x1: f64 = vx[i1];
+                        let y1: f64 = vy[i1];
+                        let z1: f64 = vz[i1];
+                        let x2: f64 = vx[i2];
+                        let y2: f64 = vy[i2];
+                        let z2: f64 = vz[i2];
+                        acc + (x0 * (y1 * z2 - z1 * y2) + y0 * (z1 * x2 - x1 * z2) + z0 * (x1 * y2 - y1 * x2))
+                    },
+                    false -> acc
+                }
+            },
+            false -> acc
+        };
+        transition t < tn {
+            true -> scan_vol(vx, vy, vz, ti0, ti1, ti2, vn, tn, t + 1u64, na),
+            false -> acc
+        }
+    }
+}
+
+machine record_degrade(
+    cur: @mutable u8,
+    reason: u8
+)
+    reaches none
+{
+    match $cur == |con|::DEGRADE_NONE {
+        true -> {
+            $cur = reason;
+        },
+        false -> {}
+    };
+}
+
+// Evaluate a candidate triangle mesh (plus optional reference mesh and optional STL/STEP bytes)
+// against a SHA-256-locked `AcceptanceContract`.
+public machine evaluate_mesh_against_contract(
+    vx: @[f64],
+    vy: @[f64],
+    vz: @[f64],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u32,
+    tc: u32,
+    rvx: @[f64],
+    rvy: @[f64],
+    rvz: @[f64],
+    rti0: @[u32],
+    rti1: @[u32],
+    rti2: @[u32],
+    rvc: u32,
+    rtc: u32,
+    contract: @|con|::AcceptanceContract,
+    cfg: @ContractEvalConfig,
+    stl_bytes: @[u8],
+    step_bytes: @[u8]
+) -> ContractEvalResult
+    reaches none
+{
+    let plan_hi: u64 = load_be_u64(@contract.plan_id.bytes, 0u64);
+    let plan_lo: u64 = load_be_u64(@contract.plan_id.bytes, 8u64);
+    mutable out: ContractEvalResult = ContractEvalResult {
+        integrity_ok: false,
+        fail_flags: FAIL_NONE,
+        candidate: |pipe|::make_empty_candidate(cfg.pipeline_id),
+        summary: |vd|::summary_init(plan_hi, plan_lo, map_factory_fid_to_vd(cfg.fidelity)),
+        ..
+    };
+
+    // 1. Mandatory SHA-256 contract integrity verification — immediately fail if unlocked or tampered!
+    let intact: bool8 = |con|::verify_contract_integrity(contract);
+    out.integrity_ok = intact;
+    let res_final: ContractEvalResult = match !intact {
+        true -> {
+            out.fail_flags = FAIL_CONTRACT_INTEGRITY;
+            let cl_int: |vd|::ClauseResult = |vd|::exact_clause(false, 0.0, 1.0, CLAUSE_CONTRACT_INTEGRITY);
+            |vd|::summary_add_clause(@mutable out.summary, @cl_int);
+            |vd|::summary_degrade(@mutable out.summary, |vd|::DEGRADE_READBACK_DRIFT, |vd|::FID_DEGRADED);
+            out.candidate.ran_ok = false;
+            out.candidate.fidelity = |con|::FIDELITY_NONE;
+            out.candidate.degrade_reason = |con|::DEGRADE_PIPELINE_ERROR;
+            out.candidate.contract_fail_count = out.summary.fail_count;
+            out.candidate.contract_pass_count = out.summary.pass_count;
+            out.candidate.contract_unknown_count = 0u32;
+            out.candidate.score_f64 = 0.0;
+            out
+        },
+        false -> run_full_eval(vx, vy, vz, ti0, ti1, ti2, vc, tc, rvx, rvy, rvz, rti0, rti1, rti2, rvc, rtc, contract, cfg, stl_bytes, step_bytes, out)
+    };
+    res_final
+
+    machine run_full_eval(
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vc: u32,
+        tc: u32,
+        rvx: @[f64],
+        rvy: @[f64],
+        rvz: @[f64],
+        rti0: @[u32],
+        rti1: @[u32],
+        rti2: @[u32],
+        rvc: u32,
+        rtc: u32,
+        con_in: @|con|::AcceptanceContract,
+        cfg_in: @ContractEvalConfig,
+        stl_b: @[u8],
+        step_b: @[u8],
+        res_in: ContractEvalResult
+    ) -> ContractEvalResult
+        reaches none
+    {
+        mutable res: ContractEvalResult = res_in;
+        let cl_int_ok: |vd|::ClauseResult = |vd|::exact_clause(true, 1.0, 1.0, CLAUSE_CONTRACT_INTEGRITY);
+        |vd|::summary_add_clause(@mutable res.summary, @cl_int_ok);
+
+        let mesh_valid: bool8 = vc >= 3u32 && tc > 0u32 && (vc as u64) <= vx.length && (vc as u64) <= vy.length && (vc as u64) <= vz.length && (tc as u64) <= ti0.length
+            && (tc as u64) <= ti1.length && (tc as u64) <= ti2.length;
+        mutable eff_degrade: u8 = cfg_in.degrade_reason;
+        res.candidate.vcount = vc;
+        res.candidate.tcount = tc;
+        res.candidate.fidelity = cfg_in.fidelity;
+
+        match !mesh_valid {
+            true -> {
+                res.fail_flags = res.fail_flags | FAIL_EMPTY_MESH;
+                let cl_em: |vd|::ClauseResult = |vd|::exact_clause(false, 0.0, 1.0, |vd|::CLAUSE_NONE);
+                |vd|::summary_add_clause(@mutable res.summary, @cl_em);
+                res.candidate.ran_ok = false;
+                record_degrade(@mutable eff_degrade, |con|::DEGRADE_PIPELINE_ERROR);
+            },
+            false -> {
+                res.candidate.ran_ok = true;
+                compute_bbox_and_vol(
+                    vx,
+                    vy,
+                    vz,
+                    ti0,
+                    ti1,
+                    ti2,
+                    vc,
+                    tc,
+                    @mutable res.bbox_w_mm,
+                    @mutable res.bbox_d_mm,
+                    @mutable res.bbox_h_mm,
+                    @mutable res.volume_mm3
+                );
+
+                // 2. Bounding box check against target_w/d/h +/- bbox_tol_mm.
+                let has_bbox_tgt: bool8 = (con_in.target_w_mm > 0.0 || con_in.target_d_mm > 0.0 || con_in.target_h_mm > 0.0) && con_in.bbox_tol_mm > 0.0;
+                match has_bbox_tgt {
+                    true -> {
+                        let ew: f64 = abs_f64(res.bbox_w_mm - con_in.target_w_mm);
+                        let ed: f64 = abs_f64(res.bbox_d_mm - con_in.target_d_mm);
+                        let eh: f64 = abs_f64(res.bbox_h_mm - con_in.target_h_mm);
+                        let max_e: f64 = |math|::max_f64(ew, |math|::max_f64(ed, eh));
+                        let bb_ok: bool8 = max_e <= con_in.bbox_tol_mm;
+                        let cl_bb: |vd|::ClauseResult = |vd|::exact_clause(bb_ok, max_e, con_in.bbox_tol_mm, CLAUSE_BBOX);
+                        |vd|::summary_add_clause(@mutable res.summary, @cl_bb);
+                        match !bb_ok {
+                            true -> {
+                                res.fail_flags = res.fail_flags | FAIL_BBOX;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+
+                // 3. Triangle budget check (<= max_tris).
+                match con_in.max_tris > 0u32 {
+                    true -> {
+                        let tri_ok: bool8 = tc <= con_in.max_tris;
+                        let cl_tr: |vd|::ClauseResult = |vd|::exact_clause(
+                            tri_ok,
+                            |floats|::F64::from_u32(tc),
+                            |floats|::F64::from_u32(con_in.max_tris),
+                            CLAUSE_MAX_TRIS
+                        );
+                        |vd|::summary_add_clause(@mutable res.summary, @cl_tr);
+                        match !tri_ok {
+                            true -> {
+                                res.fail_flags = res.fail_flags | FAIL_MAX_TRIS;
+                                record_degrade(@mutable eff_degrade, |con|::DEGRADE_TRI_BUDGET);
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+
+                // 4. Stratified 5-stratum surface audit (strict 3-valued UNKNOWN+sampled_pass or FAIL).
+                let ptol: f64 = match cfg_in.probe_tol_mm > 0.0 {
+                    true -> cfg_in.probe_tol_mm,
+                    false ->
+                        match con_in.max_p95_mm > 0.0 {
+                            true -> con_in.max_p95_mm,
+                            false -> 0.25
+                        }
+                };
+                let mprobes: u32 = match cfg_in.max_probes > 0u32 {
+                    true -> cfg_in.max_probes,
+                    false -> 100u32
+                };
+                res.probe = |sp|::stratified_surface_audit(
+                    vx,
+                    vy,
+                    vz,
+                    ti0,
+                    ti1,
+                    ti2,
+                    vc,
+                    tc,
+                    rvx,
+                    rvy,
+                    rvz,
+                    rti0,
+                    rti1,
+                    rti2,
+                    rvc,
+                    rtc,
+                    ptol,
+                    mprobes,
+                    cfg_in.require_closed_mesh
+                );
+                res.candidate.open_edges = res.probe.open_boundary_edges;
+                let cl_sp: |vd|::ClauseResult = |sp|::stratified_to_clause(@res.probe, ptol);
+                |vd|::summary_add_clause(@mutable res.summary, @cl_sp);
+                match !res.probe.sampled_pass {
+                    true -> {
+                        res.fail_flags = res.fail_flags | FAIL_STRATIFIED_SURFACE;
+                    },
+                    false -> {}
+                };
+                match cfg_in.require_closed_mesh {
+                    true -> {
+                        let oe_ok: bool8 = res.probe.open_boundary_edges == 0u32;
+                        let cl_oe: |vd|::ClauseResult = |vd|::exact_clause(
+                            oe_ok,
+                            |floats|::F64::from_u32(res.probe.open_boundary_edges),
+                            0.0,
+                            CLAUSE_OPEN_EDGES
+                        );
+                        |vd|::summary_add_clause(@mutable res.summary, @cl_oe);
+                        match !oe_ok {
+                            true -> {
+                                res.fail_flags = res.fail_flags | FAIL_OPEN_EDGES;
+                                record_degrade(@mutable eff_degrade, |con|::DEGRADE_NON_MANIFOLD);
+                                |vd|::summary_degrade(@mutable res.summary, |vd|::DEGRADE_OPEN_BOUNDARY, |vd|::FID_DEGRADED);
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+
+                // 5. Optional reference surface metrics (med, p95, min_sil_iou).
+                match cfg_in.has_ref_metrics {
+                    true -> {
+                        res.candidate.med_mm = cfg_in.med_mm;
+                        res.candidate.p95_mm = cfg_in.p95_mm;
+                        res.candidate.min_sil_iou = cfg_in.min_sil_iou;
+                        match con_in.max_med_mm > 0.0 {
+                            true -> {
+                                let ok_m: bool8 = cfg_in.med_mm <= con_in.max_med_mm;
+                                let cl_m: |vd|::ClauseResult = |vd|::sampled_clause(ok_m, cfg_in.med_mm, con_in.max_med_mm, CLAUSE_SURFACE_MED);
+                                |vd|::summary_add_clause(@mutable res.summary, @cl_m);
+                                match !ok_m {
+                                    true -> {
+                                        res.fail_flags = res.fail_flags | FAIL_SURFACE_MED;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                        match con_in.max_p95_mm > 0.0 {
+                            true -> {
+                                let ok_p: bool8 = cfg_in.p95_mm <= con_in.max_p95_mm;
+                                let cl_p: |vd|::ClauseResult = |vd|::sampled_clause(ok_p, cfg_in.p95_mm, con_in.max_p95_mm, CLAUSE_SURFACE_P95);
+                                |vd|::summary_add_clause(@mutable res.summary, @cl_p);
+                                match !ok_p {
+                                    true -> {
+                                        res.fail_flags = res.fail_flags | FAIL_SURFACE_P95;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                        match con_in.min_sil_iou > 0.0 {
+                            true -> {
+                                let ok_s: bool8 = cfg_in.min_sil_iou >= con_in.min_sil_iou;
+                                let cl_s: |vd|::ClauseResult = |vd|::sampled_clause(ok_s, cfg_in.min_sil_iou, con_in.min_sil_iou, CLAUSE_SURFACE_SIL_IOU);
+                                |vd|::summary_add_clause(@mutable res.summary, @cl_s);
+                                match !ok_s {
+                                    true -> {
+                                        res.fail_flags = res.fail_flags | FAIL_SURFACE_SIL_IOU;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {
+                        res.candidate.med_mm = res.probe.mean_err_mm;
+                        res.candidate.p95_mm = res.probe.max_err_mm;
+                        res.candidate.min_sil_iou = 1.0;
+                    }
+                };
+
+                // 6. Per-opening slice gate on EVERY ContractOpening.
+                let oc: u32 = match con_in.opening_count <= 24u32 {
+                    true -> con_in.opening_count,
+                    false -> 24u32
+                };
+                res.opening_count = oc;
+                res.candidate.min_opening_iou = match oc > 0u32 {
+                    true -> 1.0,
+                    false -> 1.0
+                };
+                res.candidate.max_opening_hausdorff_mm = 0.0;
+                res.candidate.min_pin_clearance_mm = match oc > 0u32 {
+                    true -> HUGE_F64,
+                    false -> 0.0
+                };
+                eval_openings(vx, vy, vz, ti0, ti1, ti2, vc, tc, con_in, cfg_in, oc, 0u32, @mutable res, @mutable eff_degrade);
+                match oc > 0u32 && res.candidate.min_pin_clearance_mm >= HUGE_F64 * 0.5 {
+                    true -> {
+                        res.candidate.min_pin_clearance_mm = 0.0;
+                    },
+                    false -> {}
+                };
+
+                // 7. Void-first groove gate on EVERY ContractGroove.
+                let gc: u32 = match con_in.groove_count <= 8u32 {
+                    true -> con_in.groove_count,
+                    false -> 8u32
+                };
+                res.groove_count = gc;
+                res.candidate.grooves_total = gc;
+                res.candidate.grooves_passed = 0u32;
+                eval_grooves(vx, vy, vz, ti0, ti1, ti2, vc, tc, con_in, gc, 0u32, @mutable res, @mutable eff_degrade);
+
+                // 8. Binary STL readback verification (when STL bytes provided).
+                match stl_b.length > 0u64 {
+                    true -> {
+                        res.stl_checked = true;
+                        let svtol: f64 = match cfg_in.stl_vol_rel_tol > 0.0 {
+                            true -> cfg_in.stl_vol_rel_tol,
+                            false -> 1.0e-3
+                        };
+                        res.stl_readback = |sp|::verify_stl_readback(stl_b, tc, res.volume_mm3, svtol);
+                        let stl_ok: bool8 = res.stl_readback.verdict == |vd|::VERDICT_PASS;
+                        res.candidate.stl_readback_pass = stl_ok;
+                        let cl_stl: |vd|::ClauseResult = |vd|::exact_clause(stl_ok, res.stl_readback.vol_rel_err, svtol, |vd|::CLAUSE_STL_READBACK);
+                        |vd|::summary_add_clause(@mutable res.summary, @cl_stl);
+                        match !stl_ok {
+                            true -> {
+                                res.fail_flags = res.fail_flags | FAIL_STL_READBACK;
+                                record_degrade(@mutable eff_degrade, |con|::DEGRADE_READBACK_FAIL);
+                                |vd|::summary_degrade(@mutable res.summary, |vd|::DEGRADE_READBACK_DRIFT, |vd|::FID_DEGRADED);
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+
+                // 9. ISO 10303-21 STEP readback verification (when STEP bytes provided or required by contract).
+                match {
+                    step_b.length > 0u64 -> {
+                        res.step_checked = true;
+                        res.step_readback = |sp|::verify_step_readback(step_b);
+                        let step_ok: bool8 = res.step_readback.verdict == |vd|::VERDICT_PASS;
+                        res.candidate.step_readback_pass = step_ok;
+                        let cl_step: |vd|::ClauseResult = |vd|::exact_clause(
+                            step_ok,
+                            |floats|::F64::from_u32(res.step_readback.dangling_ref_count),
+                            0.0,
+                            |vd|::CLAUSE_STEP_READBACK
+                        );
+                        |vd|::summary_add_clause(@mutable res.summary, @cl_step);
+                        match !step_ok {
+                            true -> {
+                                res.fail_flags = res.fail_flags | FAIL_STEP_READBACK;
+                                record_degrade(@mutable eff_degrade, |con|::DEGRADE_READBACK_FAIL);
+                                |vd|::summary_degrade(@mutable res.summary, |vd|::DEGRADE_READBACK_DRIFT, |vd|::FID_DEGRADED);
+                            },
+                            false -> {}
+                        };
+                    },
+                    con_in.require_step_readback -> {
+                        res.step_checked = true;
+                        res.candidate.step_readback_pass = false;
+                        res.fail_flags = res.fail_flags | FAIL_STEP_READBACK;
+                        let cl_step_miss: |vd|::ClauseResult = |vd|::exact_clause(false, 0.0, 1.0, |vd|::CLAUSE_STEP_READBACK);
+                        |vd|::summary_add_clause(@mutable res.summary, @cl_step_miss);
+                        record_degrade(@mutable eff_degrade, |con|::DEGRADE_READBACK_FAIL);
+                    },
+                    _ -> {}
+                };
+            }
+        };
+
+        res.candidate.degrade_reason = eff_degrade;
+        res.candidate.contract_pass_count = res.summary.pass_count;
+        res.candidate.contract_fail_count = res.summary.fail_count;
+        res.candidate.contract_unknown_count = res.summary.unknown_sampled_pass +| res.summary.unknown_unverified;
+        let raw_score: f64 = 100.0 - 20.0 * |math|::min_f64(res.candidate.max_opening_hausdorff_mm, 5.0) - 10.0 * |math|::min_f64(res.candidate.p95_mm, 5.0) - 25.0 * |floats|::F64::from_u32(res.candidate.contract_fail_count);
+        res.candidate.score_f64 = |math|::max_f64(0.0, raw_score);
+        res
+    }
+
+    machine eval_openings(
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vc: u32,
+        tc: u32,
+        con_in: @|con|::AcceptanceContract,
+        cfg_in: @ContractEvalConfig,
+        lim: u32,
+        i: u32,
+        res: @mutable ContractEvalResult,
+        deg: @mutable u8
+    )
+        requires lim <= 24u32 && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                let op: |con|::ContractOpening = con_in.openings[i as u64];
+                let hspan: f64 = match cfg_in.opening_scan_half_span_mm > 0.0 {
+                    true -> cfg_in.opening_scan_half_span_mm,
+                    false -> 1.6
+                };
+                let nslices: u32 = match cfg_in.opening_scan_slices > 0u32 {
+                    true -> cfg_in.opening_scan_slices,
+                    false -> 7u32
+                };
+                let tgt: |og|::OpeningTarget = |og|::OpeningTarget {
+                    cx: op.cx,
+                    cy: op.cy,
+                    cz: op.cz,
+                    nx: op.nx,
+                    ny: op.ny,
+                    nz: op.nz,
+                    target_radius_mm: op.target_radius_mm,
+                    pin_diameter_mm: op.pin_diameter_mm,
+                    min_iou: op.min_iou,
+                    max_hausdorff_mm: op.max_hausdorff_mm,
+                    min_pin_clearance_mm: op.min_pin_clearance_mm,
+                    slice_offset_mm: 0.0,
+                    scan_half_span_mm: hspan,
+                    scan_slices: nslices,
+                    is_slot: op.is_slot,
+                    slot_len_mm: op.slot_len_mm
+                };
+                let cr: |og|::OpeningCheckResult = |og|::evaluate_opening_slice(vx, vy, vz, ti0, ti1, ti2, vc, tc, @tgt);
+                res.openings[i as u64] = cr;
+                res.candidate.min_opening_iou = |math|::min_f64(res.candidate.min_opening_iou, cr.iou);
+                match cr.loop_found {
+                    true -> {
+                        res.candidate.max_opening_hausdorff_mm = |math|::max_f64(res.candidate.max_opening_hausdorff_mm, cr.hausdorff_mm);
+                        res.candidate.min_pin_clearance_mm = |math|::min_f64(res.candidate.min_pin_clearance_mm, cr.pin_clearance_mm);
+                    },
+                    false -> {
+                        res.candidate.max_opening_hausdorff_mm = |math|::max_f64(res.candidate.max_opening_hausdorff_mm, 99.0);
+                        res.candidate.min_pin_clearance_mm = |math|::min_f64(res.candidate.min_pin_clearance_mm, -99.0);
+                    }
+                };
+                let pass: bool8 = cr.verdict == |vd|::VERDICT_PASS;
+                let cl_op: |vd|::ClauseResult = |vd|::exact_clause(pass, cr.hausdorff_mm, op.max_hausdorff_mm, |vd|::CLAUSE_OPENING_HAUSDORFF);
+                |vd|::summary_add_clause(@mutable res.summary, @cl_op);
+                match !pass {
+                    true -> {
+                        res.fail_flags = res.fail_flags | FAIL_OPENING;
+                        record_degrade(deg, |con|::DEGRADE_OPENING_DRIFT);
+                        match cr.loop_found && op.pin_diameter_mm > 0.0 && cr.pin_clearance_mm < op.min_pin_clearance_mm {
+                            true -> |vd|::summary_degrade(@mutable res.summary, |vd|::DEGRADE_CHORD_PINCH, |vd|::FID_DEGRADED),
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> eval_openings(vx, vy, vz, ti0, ti1, ti2, vc, tc, con_in, cfg_in, lim, i + 1u32, res, deg),
+            false -> {}
+        }
+    }
+
+    machine eval_grooves(
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vc: u32,
+        tc: u32,
+        con_in: @|con|::AcceptanceContract,
+        lim: u32,
+        i: u32,
+        res: @mutable ContractEvalResult,
+        deg: @mutable u8
+    )
+        requires lim <= 8u32 && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                let gr: |con|::ContractGroove = con_in.grooves[i as u64];
+                let gtgt: |og|::GrooveTarget = |og|::GrooveTarget {
+                    cx: gr.cx,
+                    cy: gr.cy,
+                    cz: gr.cz,
+                    nx: gr.nx,
+                    ny: gr.ny,
+                    nz: gr.nz,
+                    r_inner: gr.r_inner_mm,
+                    r_outer: gr.r_outer_mm,
+                    wx: 0.0,
+                    wz: 0.0,
+                    expected_min_depth_mm: gr.min_depth_mm,
+                    expected_max_depth_mm: gr.max_depth_mm,
+                    probe_half_span_mm: 5.0
+                };
+                let gres: |og|::GrooveCheckResult = |og|::evaluate_groove_depth(vx, vy, vz, ti0, ti1, ti2, vc, tc, @gtgt);
+                res.grooves[i as u64] = gres;
+                let pass: bool8 = gres.verdict == |vd|::VERDICT_PASS;
+                let cl_gr: |vd|::ClauseResult = |vd|::exact_clause(pass, gres.measured_depth_mm, gr.min_depth_mm, |vd|::CLAUSE_GROOVE_DEPTH);
+                |vd|::summary_add_clause(@mutable res.summary, @cl_gr);
+                match pass {
+                    true -> {
+                        res.candidate.grooves_passed = res.candidate.grooves_passed +| 1u32;
+                    },
+                    false -> {
+                        res.fail_flags = res.fail_flags | FAIL_GROOVE;
+                        record_degrade(deg, |con|::DEGRADE_GROOVE_MISS);
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> eval_grooves(vx, vy, vz, ti0, ti1, ti2, vc, tc, con_in, lim, i + 1u32, res, deg),
+            false -> {}
+        }
+    }
+}
+
+// Convert a `ContractEvalResult` into `ModelReportInput` for Text-for-State reporting.
+public machine eval_to_model_report_input(
+    ev: @ContractEvalResult
+) -> |con|::ModelReportInput
+    reaches none
+{
+    mutable mi: |con|::ModelReportInput = |con|::ModelReportInput {
+        fidelity: ev.candidate.fidelity,
+        degrade_reason: ev.candidate.degrade_reason,
+        vcount: ev.candidate.vcount,
+        tcount: ev.candidate.tcount,
+        open_edges: ev.candidate.open_edges,
+        volume_mm3: ev.volume_mm3,
+        bbox_w_mm: ev.bbox_w_mm,
+        bbox_d_mm: ev.bbox_d_mm,
+        bbox_h_mm: ev.bbox_h_mm,
+        med_mm: ev.candidate.med_mm,
+        p95_mm: ev.candidate.p95_mm,
+        sil_iou: ev.candidate.min_sil_iou,
+        opening_meas_count: ev.opening_count,
+        groove_meas_count: ev.groove_count,
+        stl_readback_ok: ev.candidate.stl_readback_pass,
+        step_readback_ok: ev.candidate.step_readback_pass,
+        three_mf_readback_ok: false,
+        ..
+    };
+    mi.pipeline_name_len = |fmt|::copy_fixed_32(|pipe|::pipeline_name_bytes(ev.candidate.pipeline_id), @mutable mi.pipeline_name);
+    let oc: u64 = clamp_u64(ev.opening_count as u64, 24u64);
+    copy_op(ev, @mutable mi, oc, 0u64);
+    let gc: u64 = clamp_u64(ev.groove_count as u64, 8u64);
+    copy_gr(ev, @mutable mi, gc, 0u64);
+    mi
+
+    machine copy_op(
+        e: @ContractEvalResult,
+        dst: @mutable |con|::ModelReportInput,
+        lim: u64,
+        i: u64
+    )
+        requires lim <= 24u64 && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                let cr: |og|::OpeningCheckResult = e.openings[i];
+                dst.opening_meas[i] = |con|::OpeningMeasurement {
+                    iou: cr.iou,
+                    hausdorff_mm: cr.hausdorff_mm,
+                    pin_clearance_mm: cr.pin_clearance_mm,
+                    measured_radius_mm: cr.fit_radius_mm,
+                    measured: cr.loop_found
+                };
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> copy_op(e, dst, lim, i + 1u64),
+            false -> {}
+        }
+    }
+
+    machine copy_gr(
+        e: @ContractEvalResult,
+        dst: @mutable |con|::ModelReportInput,
+        lim: u64,
+        i: u64
+    )
+        requires lim <= 8u64 && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                let gr: |og|::GrooveCheckResult = e.grooves[i];
+                dst.groove_meas[i] = |con|::GrooveMeasurement {
+                    depth_mm: gr.measured_depth_mm,
+                    measured: gr.groove_hits > 0u32
+                };
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> copy_gr(e, dst, lim, i + 1u64),
+            false -> {}
+        }
+    }
+}
