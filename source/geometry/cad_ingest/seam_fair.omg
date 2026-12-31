@@ -1,0 +1,708 @@
+// Anti-Sliver Triangle Quality Guard & 1D Open Parting-Seam Curve Fairing (`cad_ingest/seam_fair.omg`).
+// Prevents FA-QEM from leaving needle/sliver triangles adjacent to locked boundary rims and smooths
+// wavy laser-trimmed open parting loops into clean mold lines (plus optional planar parting-lip snapping
+// and 1-ring tangential relaxation adjacent to open seams) while leaving vouched bore rims untouched.
+// Pure Omega (`reaches none`), zero heap allocation, `wasm32_freestanding`-compatible.
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use loft/loft_core.omg as core;
+use cad_ingest/crease_emit.omg as ce;
+use cad_ingest/fa_qem.omg as faq;
+
+public data SeamFairReport [copy] {
+    boundary_verts: u32;
+    faired_verts: u32;
+    snapped_verts: u32;
+    relaxed_ring_verts: u32;
+    max_move_mm: f64;
+}
+
+// Check whether point `p` lies near any vouched/contract bore rim so parting-seam fairing skips it.
+machine near_any_bore(
+    p: |core|::Vec3F,
+    holes: @|faq|::VouchedHoleList,
+    n: u64,
+    i: u64
+) -> bool8
+    requires n <= |faq|::MAX_VOUCHED_HOLES && i <= n
+    terminates by n - i
+    reaches none
+{
+    let hit: bool8 = match i < n && i < |faq|::MAX_VOUCHED_HOLES {
+        false -> false,
+        true -> {
+            let h: |faq|::VouchedHole = holes.holes[i];
+            let dx: f64 = p.x - h.cx;
+            let dy: f64 = p.y - h.cy;
+            let dz: f64 = p.z - h.cz;
+            let ax: f64 = dx * h.nx + dy * h.ny + dz * h.nz;
+            let rx: f64 = dx - ax * h.nx;
+            let ry: f64 = dy - ax * h.ny;
+            let rz: f64 = dz - ax * h.nz;
+            let rr: f64 = |math|::sqrt_f64(rx * rx + ry * ry + rz * rz);
+            let dr: f64 = |math|::min_f64(|core|::abs_f64(rr - h.radius_mm), |core|::abs_f64(rr - h.vouched_radius_mm));
+            dr <= 1.25 && ax >= -5.0 && ax <= 2.5
+        }
+    };
+    transition hit || i == n {
+        true -> hit,
+        false -> near_any_bore(p, holes, n, i + 1u64)
+    }
+}
+
+// 1D Taubin curve fairing + optional constant-Y planar lip snapping on non-bore open parting seams,
+// followed by 2 tangential 1-ring relaxation passes on vertices adjacent to open seams to eliminate
+// grazing-angle shading ripples without eroding geometry.
+// Scratch arrays supplied by caller (`e_keys/e_f0/e_f1`, `bd_prev/bd_next`, `bd_deg`, `sx/sy/sz`, `cnt_v`).
+public machine fair_open_parting_seams(
+    vc: u32,
+    tc: u32,
+    vx: @mutable [f32],
+    vy: @mutable [f32],
+    vz: @mutable [f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    holes: @|faq|::VouchedHoleList,
+    e_keys: @mutable [u64],
+    e_f0: @mutable [u32],
+    e_f1: @mutable [u32],
+    bd_prev: @mutable [u32],
+    bd_next: @mutable [u32],
+    bd_mark: @mutable [u8],
+    sx: @mutable [f64],
+    sy: @mutable [f64],
+    sz: @mutable [f64],
+    cnt_v: @mutable [u32],
+    iters: u32,
+    max_disp_mm: f64,
+    snap_y_en: bool8,
+    snap_y_mm: f64,
+    snap_tol_mm: f64
+) -> SeamFairReport
+    reaches none
+{
+    let vn: u64 = |math|::min_u64(
+        vc as u64,
+        |math|::min_u64(
+            vx.length,
+            |math|::min_u64(
+                vy.length,
+                |math|::min_u64(
+                    vz.length,
+                    |math|::min_u64(
+                        bd_prev.length,
+                        |math|::min_u64(
+                            bd_next.length,
+                            |math|::min_u64(bd_mark.length, |math|::min_u64(sx.length, |math|::min_u64(sy.length, |math|::min_u64(sz.length, cnt_v.length))))
+                        )
+                    )
+                )
+            )
+        )
+    );
+    let tn: u64 = |math|::min_u64(tc as u64, |math|::min_u64(ti0.length, |math|::min_u64(ti1.length, ti2.length)));
+    mutable rep: SeamFairReport = SeamFairReport { .. };
+    let ok: bool8 = vn >= 3u64 && tn >= 1u64 && e_keys.length >= 64u64 && e_keys.length == e_f0.length && e_keys.length == e_f1.length;
+    match ok {
+        true -> {
+            mutable nm: u32 = 0u32;
+            |faq|::build_edge_table(tn, ti0, ti1, ti2, e_keys, e_f0, e_f1, @mutable nm);
+            init_bd(vn, bd_prev, bd_next, bd_mark, cnt_v, 0u64);
+            scan_open_edges(vn, e_keys, e_f1, bd_prev, bd_next, cnt_v, 0u64);
+            let nh: u64 = |math|::min_u64(holes.count as u64, |faq|::MAX_VOUCHED_HOLES);
+            classify_bd(vn, vx, vy, vz, holes, nh, cnt_v, bd_mark, @mutable rep, 0u64);
+            let nit: u32 = match iters > 24u32 {
+                true -> 24u32,
+                false -> iters
+            };
+            let cap_d: f64 = |core|::clamp_range(max_disp_mm, 0.05, 1.5);
+            taubin_rounds(vn, vx, vy, vz, bd_prev, bd_next, bd_mark, sx, sy, sz, cap_d, @mutable rep, 0u32, nit);
+            match snap_y_en && snap_tol_mm > 1.0e-4 {
+                true -> snap_seam_y(vn, vy, bd_mark, snap_y_mm, snap_tol_mm, @mutable rep, 0u64),
+                false -> {}
+            };
+            // Mark interior 1-ring neighbors adjacent to faired boundary vertices (mark = 4) and relax tangentially.
+            mark_adj_ring(vn, tn, ti0, ti1, ti2, bd_mark, 0u64);
+            relax_ring_rounds(vn, tn, vx, vy, vz, ti0, ti1, ti2, bd_mark, sx, sy, sz, cnt_v, @mutable rep, 0u32, 2u32);
+        },
+        false -> {}
+    };
+    rep
+
+    machine init_bd(
+        vn: u64,
+        bp: @mutable [u32],
+        bn: @mutable [u32],
+        bm: @mutable [u8],
+        deg: @mutable [u32],
+        i: u64
+    )
+        requires vn <= bp.length && vn <= bn.length && vn <= bm.length && vn <= deg.length && i <= vn
+        terminates by vn - i
+        reaches none
+    {
+        match i < vn {
+            true -> {
+                bp[i] = |ce|::DEAD_TRI;
+                bn[i] = |ce|::DEAD_TRI;
+                bm[i] = 0u8;
+                deg[i] = 0u32;
+            },
+            false -> {}
+        };
+        transition i == vn {
+            true -> {},
+            false -> init_bd(vn, bp, bn, bm, deg, i + 1u64)
+        }
+    }
+
+    machine add_bd_link(
+        u: u64,
+        v: u32,
+        vn: u64,
+        bp: @mutable [u32],
+        bn: @mutable [u32],
+        deg: @mutable [u32]
+    )
+        requires vn <= bp.length && vn <= bn.length && vn <= deg.length
+        reaches none
+    {
+        match u < vn {
+            true -> {
+                let d: u32 = deg[u];
+                match d {
+                    0u32 -> {
+                        bp[u] = v;
+                    },
+                    1u32 -> {
+                        bn[u] = v;
+                    },
+                    _ -> {}
+                };
+                deg[u] = d +| 1u32;
+            },
+            false -> {}
+        };
+    }
+
+    machine scan_open_edges(
+        vn: u64,
+        ek: @[u64],
+        f1: @[u32],
+        bp: @mutable [u32],
+        bn: @mutable [u32],
+        deg: @mutable [u32],
+        s: u64
+    )
+        requires ek.length == f1.length && vn <= bp.length && vn <= bn.length && vn <= deg.length && s <= ek.length
+        terminates by ek.length - s
+        reaches none
+    {
+        match s < ek.length && ek[s] != 0u64 && f1[s] == |ce|::DEAD_TRI {
+            true -> {
+                let u: u64 = (ek[s] >> 32u64) & 0x7fffffffu64;
+                let v: u64 = (ek[s] >> 1u64) & 0x7fffffffu64;
+                match u < vn && v < vn {
+                    true -> {
+                        add_bd_link(u, v as u32, vn, bp, bn, deg);
+                        add_bd_link(v, u as u32, vn, bp, bn, deg);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition s == ek.length {
+            true -> {},
+            false -> scan_open_edges(vn, ek, f1, bp, bn, deg, s + 1u64)
+        }
+    }
+
+    // mark: 1 = open boundary locked (bore or non-manifold), 2 = open boundary fairable seam
+    machine classify_bd(
+        vn: u64,
+        vx: @[f32],
+        vy: @[f32],
+        vz: @[f32],
+        holes: @|faq|::VouchedHoleList,
+        nh: u64,
+        deg: @[u32],
+        bm: @mutable [u8],
+        rep: @mutable SeamFairReport,
+        i: u64
+    )
+        requires vn <= vx.length && vn <= vy.length && vn <= vz.length && vn <= deg.length && vn <= bm.length
+        requires nh <= |faq|::MAX_VOUCHED_HOLES && i <= vn
+        terminates by vn - i
+        reaches none
+    {
+        match i < vn && deg[i] > 0u32 {
+            true -> {
+                rep.boundary_verts = rep.boundary_verts +| 1u32;
+                let p: |core|::Vec3F = |faq|::v_pt(vx, vy, vz, i);
+                let is_bore: bool8 = near_any_bore(p, holes, nh, 0u64);
+                match deg[i] == 2u32 && !is_bore {
+                    true -> {
+                        bm[i] = 2u8;
+                        rep.faired_verts = rep.faired_verts +| 1u32;
+                    },
+                    false -> {
+                        bm[i] = 1u8;
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition i == vn {
+            true -> {},
+            false -> classify_bd(vn, vx, vy, vz, holes, nh, deg, bm, rep, i + 1u64)
+        }
+    }
+
+    // Preserve sharp corners along open boundary (e.g. 90-deg port corners): only fair when turning angle < 42 deg.
+    machine taubin_step(
+        vn: u64,
+        vx: @mutable [f32],
+        vy: @mutable [f32],
+        vz: @mutable [f32],
+        bp: @[u32],
+        bn: @[u32],
+        bm: @[u8],
+        sx: @mutable [f64],
+        sy: @mutable [f64],
+        sz: @mutable [f64],
+        w: f64,
+        cap_d: f64,
+        rep: @mutable SeamFairReport
+    )
+        requires vn <= vx.length && vn <= vy.length && vn <= vz.length && vn <= bp.length && vn <= bn.length
+        requires vn <= bm.length && vn <= sx.length && vn <= sy.length && vn <= sz.length
+        reaches none
+    {
+        eval_lp(vn, vx, vy, vz, bp, bn, bm, sx, sy, sz, w, cap_d, 0u64);
+        apply_lp(vn, vx, vy, vz, bm, sx, sy, sz, rep, 0u64);
+
+        machine eval_lp(
+            vn: u64,
+            vx: @[f32],
+            vy: @[f32],
+            vz: @[f32],
+            bp: @[u32],
+            bn: @[u32],
+            bm: @[u8],
+            sx: @mutable [f64],
+            sy: @mutable [f64],
+            sz: @mutable [f64],
+            w: f64,
+            cap_d: f64,
+            i: u64
+        )
+            requires vn <= vx.length && vn <= vy.length && vn <= vz.length && vn <= bp.length && vn <= bn.length
+            requires vn <= bm.length && vn <= sx.length && vn <= sy.length && vn <= sz.length && i <= vn
+            terminates by vn - i
+            reaches none
+        {
+            match i < vn && bm[i] == 2u8 {
+                true -> {
+                    let ip: u64 = bp[i] as u64;
+                    let inx: u64 = bn[i] as u64;
+                    let p: |core|::Vec3F = |faq|::v_pt(vx, vy, vz, i);
+                    match ip < vn && inx < vn {
+                        true -> {
+                            let pp: |core|::Vec3F = |faq|::v_pt(vx, vy, vz, ip);
+                            let pn: |core|::Vec3F = |faq|::v_pt(vx, vy, vz, inx);
+                            let e1: |core|::Vec3F = |core|::v3_norm(|core|::v3_sub(p, pp));
+                            let e2: |core|::Vec3F = |core|::v3_norm(|core|::v3_sub(pn, p));
+                            let dp: f64 = |core|::v3_dot(e1, e2);
+                            // Skip sharp architectural corners (> 42 deg turn) so rectangular cutouts stay crisp!
+                            match dp > 0.74 {
+                                true -> {
+                                    let mx: f64 = 0.5 * (pp.x + pn.x) - p.x;
+                                    let my: f64 = 0.5 * (pp.y + pn.y) - p.y;
+                                    let mz: f64 = 0.5 * (pp.z + pn.z) - p.z;
+                                    let dx: f64 = w * mx;
+                                    let dy: f64 = w * my;
+                                    let dz: f64 = w * mz;
+                                    let dl: f64 = |math|::sqrt_f64(dx * dx + dy * dy + dz * dz);
+                                    let sc: f64 = match dl > cap_d {
+                                        true -> cap_d / dl,
+                                        false -> 1.0
+                                    };
+                                    sx[i] = p.x + dx * sc;
+                                    sy[i] = p.y + dy * sc;
+                                    sz[i] = p.z + dz * sc;
+                                },
+                                false -> {
+                                    sx[i] = p.x;
+                                    sy[i] = p.y;
+                                    sz[i] = p.z;
+                                }
+                            };
+                        },
+                        false -> {
+                            sx[i] = p.x;
+                            sy[i] = p.y;
+                            sz[i] = p.z;
+                        }
+                    };
+                },
+                false -> {}
+            };
+            transition i == vn {
+                true -> {},
+                false -> eval_lp(vn, vx, vy, vz, bp, bn, bm, sx, sy, sz, w, cap_d, i + 1u64)
+            }
+        }
+
+        machine apply_lp(
+            vn: u64,
+            vx: @mutable [f32],
+            vy: @mutable [f32],
+            vz: @mutable [f32],
+            bm: @[u8],
+            sx: @[f64],
+            sy: @[f64],
+            sz: @[f64],
+            rep: @mutable SeamFairReport,
+            i: u64
+        )
+            requires vn <= vx.length && vn <= vy.length && vn <= vz.length && vn <= bm.length
+            requires vn <= sx.length && vn <= sy.length && vn <= sz.length && i <= vn
+            terminates by vn - i
+            reaches none
+        {
+            match i < vn && bm[i] == 2u8 {
+                true -> {
+                    let dx: f64 = sx[i] - |core|::f64_of(vx[i]);
+                    let dy: f64 = sy[i] - |core|::f64_of(vy[i]);
+                    let dz: f64 = sz[i] - |core|::f64_of(vz[i]);
+                    let d: f64 = |math|::sqrt_f64(dx * dx + dy * dy + dz * dz);
+                    rep.max_move_mm = |math|::max_f64(rep.max_move_mm, d);
+                    vx[i] = |core|::f32_of(sx[i]);
+                    vy[i] = |core|::f32_of(sy[i]);
+                    vz[i] = |core|::f32_of(sz[i]);
+                },
+                false -> {}
+            };
+            transition i == vn {
+                true -> {},
+                false -> apply_lp(vn, vx, vy, vz, bm, sx, sy, sz, rep, i + 1u64)
+            }
+        }
+    }
+
+    machine taubin_rounds(
+        vn: u64,
+        vx: @mutable [f32],
+        vy: @mutable [f32],
+        vz: @mutable [f32],
+        bp: @[u32],
+        bn: @[u32],
+        bm: @[u8],
+        sx: @mutable [f64],
+        sy: @mutable [f64],
+        sz: @mutable [f64],
+        cap_d: f64,
+        rep: @mutable SeamFairReport,
+        r: u32,
+        nit: u32
+    )
+        requires vn <= vx.length && vn <= vy.length && vn <= vz.length && vn <= bp.length && vn <= bn.length
+        requires vn <= bm.length && vn <= sx.length && vn <= sy.length && vn <= sz.length && r <= nit
+        terminates by nit - r
+        reaches none
+    {
+        match r < nit {
+            true -> {
+                taubin_step(vn, vx, vy, vz, bp, bn, bm, sx, sy, sz, 0.50, cap_d, rep);
+                taubin_step(vn, vx, vy, vz, bp, bn, bm, sx, sy, sz, -0.52, cap_d, rep);
+            },
+            false -> {}
+        };
+        transition r == nit {
+            true -> {},
+            false -> taubin_rounds(vn, vx, vy, vz, bp, bn, bm, sx, sy, sz, cap_d, rep, r + 1u32, nit)
+        }
+    }
+
+    machine snap_seam_y(
+        vn: u64,
+        vy: @mutable [f32],
+        bm: @[u8],
+        y_tgt: f64,
+        tol: f64,
+        rep: @mutable SeamFairReport,
+        i: u64
+    )
+        requires vn <= vy.length && vn <= bm.length && i <= vn
+        terminates by vn - i
+        reaches none
+    {
+        match i < vn && bm[i] == 2u8 {
+            true -> {
+                let y0: f64 = |core|::f64_of(vy[i]);
+                let dy: f64 = |core|::abs_f64(y0 - y_tgt);
+                match dy <= tol {
+                    true -> {
+                        vy[i] = |core|::f32_of(y_tgt);
+                        rep.snapped_verts = rep.snapped_verts +| 1u32;
+                        rep.max_move_mm = |math|::max_f64(rep.max_move_mm, dy);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == vn {
+            true -> {},
+            false -> snap_seam_y(vn, vy, bm, y_tgt, tol, rep, i + 1u64)
+        }
+    }
+
+    machine mark_adj_ring(
+        vn: u64,
+        tn: u64,
+        t0: @[u32],
+        t1: @[u32],
+        t2: @[u32],
+        bm: @mutable [u8],
+        t: u64
+    )
+        requires tn <= t0.length && tn <= t1.length && tn <= t2.length && vn <= bm.length && t <= tn
+        terminates by tn - t
+        reaches none
+    {
+        match t < tn && t0[t] != |ce|::DEAD_TRI {
+            true -> {
+                let a: u64 = t0[t] as u64;
+                let b: u64 = t1[t] as u64;
+                let c: u64 = t2[t] as u64;
+                match a < vn && b < vn && c < vn {
+                    true -> {
+                        let has_b: bool8 = bm[a] == 2u8 || bm[b] == 2u8 || bm[c] == 2u8;
+                        match has_b {
+                            true -> {
+                                match bm[a] == 0u8 {
+                                    true -> {
+                                        bm[a] = 4u8;
+                                    },
+                                    false -> {}
+                                };
+                                match bm[b] == 0u8 {
+                                    true -> {
+                                        bm[b] = 4u8;
+                                    },
+                                    false -> {}
+                                };
+                                match bm[c] == 0u8 {
+                                    true -> {
+                                        bm[c] = 4u8;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition t == tn {
+            true -> {},
+            false -> mark_adj_ring(vn, tn, t0, t1, t2, bm, t + 1u64)
+        }
+    }
+
+    // Gentle tangential umbrella relaxation on 1-ring interior vertices next to parting seams
+    // (projects Laplacian step onto vertex tangent plane so surface curvature stays intact!).
+    machine relax_ring_rounds(
+        vn: u64,
+        tn: u64,
+        vx: @mutable [f32],
+        vy: @mutable [f32],
+        vz: @mutable [f32],
+        t0: @[u32],
+        t1: @[u32],
+        t2: @[u32],
+        bm: @[u8],
+        sx: @mutable [f64],
+        sy: @mutable [f64],
+        sz: @mutable [f64],
+        cnt: @mutable [u32],
+        rep: @mutable SeamFairReport,
+        r: u32,
+        nr: u32
+    )
+        requires vn <= vx.length && vn <= vy.length && vn <= vz.length && vn <= bm.length
+        requires vn <= sx.length && vn <= sy.length && vn <= sz.length && vn <= cnt.length
+        requires tn <= t0.length && tn <= t1.length && tn <= t2.length && r <= nr
+        terminates by nr - r
+        reaches none
+    {
+        match r < nr {
+            true -> {
+                zero_acc(vn, sx, sy, sz, cnt, 0u64);
+                accum_nb(vn, tn, vx, vy, vz, t0, t1, t2, bm, sx, sy, sz, cnt, 0u64);
+                apply_rel(vn, vx, vy, vz, bm, sx, sy, sz, cnt, r == 0u32, rep, 0u64);
+            },
+            false -> {}
+        };
+        transition r == nr {
+            true -> {},
+            false -> relax_ring_rounds(vn, tn, vx, vy, vz, t0, t1, t2, bm, sx, sy, sz, cnt, rep, r + 1u32, nr)
+        }
+
+        machine zero_acc(
+            vn: u64,
+            sx: @mutable [f64],
+            sy: @mutable [f64],
+            sz: @mutable [f64],
+            cnt: @mutable [u32],
+            i: u64
+        )
+            requires vn <= sx.length && vn <= sy.length && vn <= sz.length && vn <= cnt.length && i <= vn
+            terminates by vn - i
+            reaches none
+        {
+            match i < vn {
+                true -> {
+                    sx[i] = 0.0;
+                    sy[i] = 0.0;
+                    sz[i] = 0.0;
+                    cnt[i] = 0u32;
+                },
+                false -> {}
+            };
+            transition i == vn {
+                true -> {},
+                false -> zero_acc(vn, sx, sy, sz, cnt, i + 1u64)
+            }
+        }
+
+        machine add_nb(
+            u: u64,
+            p: |core|::Vec3F,
+            vn: u64,
+            bm: @[u8],
+            sx: @mutable [f64],
+            sy: @mutable [f64],
+            sz: @mutable [f64],
+            cnt: @mutable [u32]
+        )
+            requires vn <= bm.length && vn <= sx.length && vn <= sy.length && vn <= sz.length && vn <= cnt.length
+            reaches none
+        {
+            match u < vn && bm[u] == 4u8 {
+                true -> {
+                    sx[u] = sx[u] + p.x;
+                    sy[u] = sy[u] + p.y;
+                    sz[u] = sz[u] + p.z;
+                    cnt[u] = cnt[u] +| 1u32;
+                },
+                false -> {}
+            };
+        }
+
+        machine accum_nb(
+            vn: u64,
+            tn: u64,
+            vx: @[f32],
+            vy: @[f32],
+            vz: @[f32],
+            t0: @[u32],
+            t1: @[u32],
+            t2: @[u32],
+            bm: @[u8],
+            sx: @mutable [f64],
+            sy: @mutable [f64],
+            sz: @mutable [f64],
+            cnt: @mutable [u32],
+            t: u64
+        )
+            requires vn <= vx.length && vn <= vy.length && vn <= vz.length && vn <= bm.length
+            requires vn <= sx.length && vn <= sy.length && vn <= sz.length && vn <= cnt.length
+            requires tn <= t0.length && tn <= t1.length && tn <= t2.length && t <= tn
+            terminates by tn - t
+            reaches none
+        {
+            match t < tn && t0[t] != |ce|::DEAD_TRI {
+                true -> {
+                    let a: u64 = t0[t] as u64;
+                    let b: u64 = t1[t] as u64;
+                    let c: u64 = t2[t] as u64;
+                    match a < vn && b < vn && c < vn {
+                        true -> {
+                            let pa: |core|::Vec3F = |faq|::v_pt(vx, vy, vz, a);
+                            let pb: |core|::Vec3F = |faq|::v_pt(vx, vy, vz, b);
+                            let pc: |core|::Vec3F = |faq|::v_pt(vx, vy, vz, c);
+                            add_nb(a, pb, vn, bm, sx, sy, sz, cnt);
+                            add_nb(a, pc, vn, bm, sx, sy, sz, cnt);
+                            add_nb(b, pa, vn, bm, sx, sy, sz, cnt);
+                            add_nb(b, pc, vn, bm, sx, sy, sz, cnt);
+                            add_nb(c, pa, vn, bm, sx, sy, sz, cnt);
+                            add_nb(c, pb, vn, bm, sx, sy, sz, cnt);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition t == tn {
+                true -> {},
+                false -> accum_nb(vn, tn, vx, vy, vz, t0, t1, t2, bm, sx, sy, sz, cnt, t + 1u64)
+            }
+        }
+
+        machine apply_rel(
+            vn: u64,
+            vx: @mutable [f32],
+            vy: @mutable [f32],
+            vz: @mutable [f32],
+            bm: @[u8],
+            sx: @[f64],
+            sy: @[f64],
+            sz: @[f64],
+            cnt: @[u32],
+            first: bool8,
+            rep: @mutable SeamFairReport,
+            i: u64
+        )
+            requires vn <= vx.length && vn <= vy.length && vn <= vz.length && vn <= bm.length
+            requires vn <= sx.length && vn <= sy.length && vn <= sz.length && vn <= cnt.length && i <= vn
+            terminates by vn - i
+            reaches none
+        {
+            match i < vn && bm[i] == 4u8 && cnt[i] >= 3u32 {
+                true -> {
+                    let inv: f64 = 1.0 / |floats|::F64::from_u64(cnt[i] as u64);
+                    let p: |core|::Vec3F = |faq|::v_pt(vx, vy, vz, i);
+                    let dx: f64 = (sx[i] * inv - p.x) * 0.25;
+                    let dy: f64 = (sy[i] * inv - p.y) * 0.25;
+                    let dz: f64 = (sz[i] * inv - p.z) * 0.25;
+                    let dl: f64 = |math|::sqrt_f64(dx * dx + dy * dy + dz * dz);
+                    let sc: f64 = match dl > 0.22 {
+                        true -> 0.22 / dl,
+                        false -> 1.0
+                    };
+                    vx[i] = |core|::f32_of(p.x + dx * sc);
+                    vy[i] = |core|::f32_of(p.y + dy * sc);
+                    vz[i] = |core|::f32_of(p.z + dz * sc);
+                    match first {
+                        true -> {
+                            rep.relaxed_ring_verts = rep.relaxed_ring_verts +| 1u32;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition i == vn {
+                true -> {},
+                false -> apply_rel(vn, vx, vy, vz, bm, sx, sy, sz, cnt, first, rep, i + 1u64)
+            }
+        }
+    }
+}
