@@ -1,0 +1,919 @@
+// Scan-to-Class-A Mold-Pull STL Rasterizer & Outer Silhouette SDF (`cad_ingest/skin/skin_raster.omg`).
+//
+// Streams all triangles of a binary `.stl` scan onto a 2D mold-pull `(X, Z)` heightfield
+// (`y_max`, `y_min`, `occ`), applies optional X-mirror symmetry, outside flood-fill, and
+// 8-pass Chamfer+Gaussian smooth C2 outer silhouette SDF (`sdf_out`).
+// Pure Omega (`reaches none`), zero heap allocation.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use loft/loft_core.omg as core;
+use cad_ingest/skin/skin_cuts.omg as sc;
+
+public machine rasterize_stl_to_skin_grid(
+    stl_bytes: @[u8],
+    cfg: |sc|::SkinConfig,
+    y_max: @mutable [f32],
+    y_min: @mutable [f32],
+    y_skin: @mutable [f32],
+    y_seam: @mutable [f32],
+    y_tmp: @mutable [f32],
+    sdf_out: @mutable [f32],
+    occ: @mutable [u8],
+    outside: @mutable [u8],
+    mask_imp: @mutable [u8]
+) -> |sc|::GridSpec
+    reaches none
+{
+    let has_stl: bool8 = stl_bytes.length >= 84u64;
+    let raw_tc: u64 = match has_stl {
+        true -> |math|::min_u64(|sc|::read_u32_le(stl_bytes, 80u64) as u64, (stl_bytes.length - 84u64) / 50u64),
+        false -> 0u64
+    };
+    let step_mm: f64 = |math|::max_f64(cfg.step_mm, 0.35);
+
+    mutable b_x0: f64 = 1.0e12;
+    mutable b_x1: f64 = -1.0e12;
+    mutable b_z0: f64 = 1.0e12;
+    mutable b_z1: f64 = -1.0e12;
+    scan_bbox(stl_bytes, raw_tc, cfg, @mutable b_x0, @mutable b_x1, @mutable b_z0, @mutable b_z1, 0u64);
+
+    let pad_mm: f64 = step_mm * 6.0;
+    let max_ax: f64 = |math|::max_f64(|core|::abs_f64(b_x0), |core|::abs_f64(b_x1));
+    let x0_raw: f64 = match cfg.sym_x {
+        true -> 0.0 - max_ax - pad_mm,
+        false -> b_x0 - pad_mm
+    };
+    let x1_raw: f64 = match cfg.sym_x {
+        true -> max_ax + pad_mm,
+        false -> b_x1 + pad_mm
+    };
+    let z0: f64 = b_z0 - pad_mm;
+    let z1: f64 = b_z1 + pad_mm;
+    let nx0: u64 = |math|::min_u64(|math|::max_u64(|sc|::u32_sat((x1_raw - x0_raw) / step_mm + 2.0) as u64, 16u64), 360u64);
+    let nx: u64 = match cfg.sym_x && (nx0 % 2u64 == 0u64) && nx0 < 360u64 {
+        true -> nx0 + 1u64,
+        false -> nx0
+    };
+    let nz: u64 = |math|::min_u64(|math|::max_u64(|sc|::u32_sat((z1 - z0) / step_mm + 2.0) as u64, 16u64), 300u64);
+    let x0: f64 = match cfg.sym_x {
+        true -> 0.0 - 0.5 * |floats|::F64::from_u64(nx - 1u64) * step_mm,
+        false -> x0_raw
+    };
+    let nc: u64 = nx *| nz;
+    let ok: bool8 = raw_tc > 0u64 && b_x1 > b_x0 + 1.0 && b_z1 > b_z0 + 1.0 && nc <= 108000u64 && nc <= y_max.length && nc <= y_min.length && nc <= y_skin.length
+        && nc <= y_seam.length && nc <= y_tmp.length && nc <= sdf_out.length && nc <= occ.length && nc <= outside.length && nc <= mask_imp.length;
+
+    match ok {
+        true -> {
+            init_g(nc, y_max, y_min, y_skin, y_seam, sdf_out, occ, outside, mask_imp, 0u64);
+            raster_tris(stl_bytes, raw_tc, cfg, x0, z0, step_mm, nx, nz, y_max, y_min, occ, 0u64);
+            extract_ss(nc, cfg.pull_dir, cfg.use_fixed_seam, cfg.fixed_seam_y, y_max, y_min, y_skin, y_seam, occ, 0u64);
+            match cfg.sym_x {
+                true -> sym_x_pass(nx, nz, y_skin, y_seam, occ, 0u64),
+                false -> {}
+            };
+            flood_out(nx, nz, nc, occ, outside);
+            build_sdf(nx, nz, nc, step_mm, outside, sdf_out, y_tmp);
+        },
+        false -> {}
+    };
+
+    |sc|::GridSpec {
+        nx: nx,
+        nz: nz,
+        x0: x0,
+        z0: z0,
+        step_mm: step_mm,
+        raw_tris: raw_tc,
+        valid: ok
+    }
+
+    machine xform_v(
+        b: @[u8],
+        o: u64,
+        cfg: |sc|::SkinConfig
+    ) -> |core|::Vec3F
+        reaches none
+    {
+        let sc: f64 = match cfg.scale > 1.0e-9 {
+            true -> cfg.scale,
+            false -> 1.0
+        };
+        let sx: f64 = |sc|::read_f32_le(b, o) * sc;
+        let sy: f64 = |sc|::read_f32_le(b, o +| 4u64) * sc;
+        let sz: f64 = |sc|::read_f32_le(b, o +| 8u64) * sc;
+        let out: |core|::Vec3F = match cfg.axis_mode {
+            1u32 -> |core|::v3(sx + cfg.tx_mm, sz + cfg.ty_mm, 0.0 - sy + cfg.tz_mm),
+            2u32 -> |core|::v3(0.0 - sx + cfg.tx_mm, sz + cfg.ty_mm, sy + cfg.tz_mm),
+            3u32 -> |core|::v3(0.0 - sy + cfg.tx_mm, sz + cfg.ty_mm, 0.0 - sx + cfg.tz_mm),
+            4u32 -> |core|::v3(sy + cfg.tx_mm, sz + cfg.ty_mm, sx + cfg.tz_mm),
+            _ -> |core|::v3(sx + cfg.tx_mm, sy + cfg.ty_mm, sz + cfg.tz_mm)
+        };
+        out
+    }
+
+    machine scan_bbox(
+        b: @[u8],
+        tc: u64,
+        cfg: |sc|::SkinConfig,
+        x0: @mutable f64,
+        x1: @mutable f64,
+        z0: @mutable f64,
+        z1: @mutable f64,
+        t: u64
+    )
+        requires t <= tc
+        terminates by tc - t
+        reaches none
+    {
+        let off: u64 = 84u64 +| t *| 50u64;
+        match t < tc && off +| 50u64 <= b.length {
+            true -> {
+                let p0: |core|::Vec3F = xform_v(b, off +| 12u64, cfg);
+                let p1: |core|::Vec3F = xform_v(b, off +| 24u64, cfg);
+                let p2: |core|::Vec3F = xform_v(b, off +| 36u64, cfg);
+                let cy: f64 = (p0.y + p1.y + p2.y) * 0.3333333333333333;
+                match cy >= cfg.clip_y_min && cy <= cfg.clip_y_max {
+                    true -> {
+                        $x0 = |math|::min_f64($x0, |math|::min_f64(p0.x, |math|::min_f64(p1.x, p2.x)));
+                        $x1 = |math|::max_f64($x1, |math|::max_f64(p0.x, |math|::max_f64(p1.x, p2.x)));
+                        $z0 = |math|::min_f64($z0, |math|::min_f64(p0.z, |math|::min_f64(p1.z, p2.z)));
+                        $z1 = |math|::max_f64($z1, |math|::max_f64(p0.z, |math|::max_f64(p1.z, p2.z)));
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition t == tc {
+            true -> {},
+            false -> scan_bbox(b, tc, cfg, x0, x1, z0, z1, t + 1u64)
+        }
+    }
+
+    machine init_g(
+        n: u64,
+        ymx: @mutable [f32],
+        ymn: @mutable [f32],
+        ys: @mutable [f32],
+        yse: @mutable [f32],
+        sdf: @mutable [f32],
+        occ: @mutable [u8],
+        om: @mutable [u8],
+        imp: @mutable [u8],
+        i: u64
+    )
+        requires n <= ymx.length
+            && n <= ymn.length
+            && n <= ys.length
+            && n <= yse.length
+            && n <= sdf.length
+            && n <= occ.length
+            && n <= om.length
+            && n <= imp.length
+            && i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n {
+            true -> {
+                ymx[i] = -1.0e9f32;
+                ymn[i] = 1.0e9f32;
+                ys[i] = 0.0f32;
+                yse[i] = 0.0f32;
+                sdf[i] = 0.0f32;
+                occ[i] = 0u8;
+                om[i] = 0u8;
+                imp[i] = 0u8;
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> init_g(n, ymx, ymn, ys, yse, sdf, occ, om, imp, i + 1u64)
+        }
+    }
+
+    machine raster_tris(
+        b: @[u8],
+        tc: u64,
+        cfg: |sc|::SkinConfig,
+        x0: f64,
+        z0: f64,
+        st: f64,
+        nx: u64,
+        nz: u64,
+        ymx: @mutable [f32],
+        ymn: @mutable [f32],
+        occ: @mutable [u8],
+        t: u64
+    )
+        requires t <= tc
+        terminates by tc - t
+        reaches none
+    {
+        let off: u64 = 84u64 +| t *| 50u64;
+        match t < tc && off +| 50u64 <= b.length {
+            true -> {
+                let p0: |core|::Vec3F = xform_v(b, off +| 12u64, cfg);
+                let p1: |core|::Vec3F = xform_v(b, off +| 24u64, cfg);
+                let p2: |core|::Vec3F = xform_v(b, off +| 36u64, cfg);
+                let cy: f64 = (p0.y + p1.y + p2.y) * 0.3333333333333333;
+                let det: f64 = (p1.z - p2.z) * (p0.x - p2.x) + (p2.x - p1.x) * (p0.z - p2.z);
+                match cy >= cfg.clip_y_min && cy <= cfg.clip_y_max && |core|::abs_f64(det) > 1.0e-7 {
+                    true -> {
+                        let inv_s: f64 = 1.0 / st;
+                        let ix0: u64 = |sc|::u32_sat(|math|::max_f64(0.0, (|math|::min_f64(p0.x, |math|::min_f64(p1.x, p2.x)) - x0) * inv_s - 0.1)) as u64;
+                        let ix1: u64 = |math|::min_u64(
+                            nx -| 1u64,
+                            |sc|::u32_sat(|math|::max_f64(0.0, (|math|::max_f64(p0.x, |math|::max_f64(p1.x, p2.x)) - x0) * inv_s + 1.1)) as u64
+                        );
+                        let iz0: u64 = |sc|::u32_sat(|math|::max_f64(0.0, (|math|::min_f64(p0.z, |math|::min_f64(p1.z, p2.z)) - z0) * inv_s - 0.1)) as u64;
+                        let iz1: u64 = |math|::min_u64(
+                            nz -| 1u64,
+                            |sc|::u32_sat(|math|::max_f64(0.0, (|math|::max_f64(p0.z, |math|::max_f64(p1.z, p2.z)) - z0) * inv_s + 1.1)) as u64
+                        );
+                        match ix0 <= ix1 && iz0 <= iz1 {
+                            true -> rz(p0, p1, p2, 1.0 / det, x0, z0, st, nx, ix0, ix1, iz0, iz1, ymx, ymn, occ),
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition t == tc {
+            true -> {},
+            false -> raster_tris(b, tc, cfg, x0, z0, st, nx, nz, ymx, ymn, occ, t + 1u64)
+        }
+
+        machine rz(
+            p0: |core|::Vec3F,
+            p1: |core|::Vec3F,
+            p2: |core|::Vec3F,
+            inv_d: f64,
+            x0: f64,
+            z0: f64,
+            st: f64,
+            nx: u64,
+            ix0: u64,
+            ix1: u64,
+            iz: u64,
+            iz1: u64,
+            ymx: @mutable [f32],
+            ymn: @mutable [f32],
+            occ: @mutable [u8]
+        )
+            requires ix0 <= ix1 && iz <= iz1
+            terminates by iz1 - iz
+            reaches none
+        {
+            rx(p0, p1, p2, inv_d, x0, z0 + |floats|::F64::from_u64(iz) * st, st, nx, iz, ix0, ix1, ymx, ymn, occ);
+            transition iz == iz1 {
+                true -> {},
+                false -> rz(p0, p1, p2, inv_d, x0, z0, st, nx, ix0, ix1, iz + 1u64, iz1, ymx, ymn, occ)
+            }
+
+            machine rx(
+                p0: |core|::Vec3F,
+                p1: |core|::Vec3F,
+                p2: |core|::Vec3F,
+                inv_d: f64,
+                x0: f64,
+                gz: f64,
+                st: f64,
+                nx: u64,
+                iz: u64,
+                ix: u64,
+                ix1: u64,
+                ymx: @mutable [f32],
+                ymn: @mutable [f32],
+                occ: @mutable [u8]
+            )
+                requires ix <= ix1
+                terminates by ix1 - ix
+                reaches none
+            {
+                let gx: f64 = x0 + |floats|::F64::from_u64(ix) * st;
+                let w0: f64 = ((p1.z - p2.z) * (gx - p2.x) + (p2.x - p1.x) * (gz - p2.z)) * inv_d;
+                let w1: f64 = ((p2.z - p0.z) * (gx - p2.x) + (p0.x - p2.x) * (gz - p2.z)) * inv_d;
+                let w2: f64 = 1.0 - w0 - w1;
+                match w0 >= -0.02 && w1 >= -0.02 && w2 >= -0.02 {
+                    true -> {
+                        let y: f32 = |core|::f32_of(w0 * p0.y + w1 * p1.y + w2 * p2.y);
+                        let id: u64 = iz *| nx +| ix;
+                        match id < ymx.length && id < ymn.length && id < occ.length {
+                            true -> {
+                                match y > ymx[id] {
+                                    true -> {
+                                        ymx[id] = y;
+                                    },
+                                    false -> {}
+                                };
+                                match y < ymn[id] {
+                                    true -> {
+                                        ymn[id] = y;
+                                    },
+                                    false -> {}
+                                };
+                                occ[id] = 1u8;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                transition ix == ix1 {
+                    true -> {},
+                    false -> rx(p0, p1, p2, inv_d, x0, gz, st, nx, iz, ix + 1u64, ix1, ymx, ymn, occ)
+                }
+            }
+        }
+    }
+
+    machine extract_ss(
+        n: u64,
+        pdir: f64,
+        fs: bool8,
+        fy: f64,
+        ymx: @[f32],
+        ymn: @[f32],
+        ys: @mutable [f32],
+        yse: @mutable [f32],
+        occ: @[u8],
+        i: u64
+    )
+        requires n <= ymx.length && n <= ymn.length && n <= ys.length && n <= yse.length && n <= occ.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n && occ[i] != 0u8 {
+            true ->
+                match pdir > 0.0 {
+                    true -> {
+                        ys[i] = ymx[i];
+                        yse[i] = match fs {
+                            true -> |core|::f32_of(fy),
+                            false -> ymn[i]
+                        };
+                    },
+                    false -> {
+                        ys[i] = ymn[i];
+                        yse[i] = match fs {
+                            true -> |core|::f32_of(fy),
+                            false -> ymx[i]
+                        };
+                    }
+                },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> extract_ss(n, pdir, fs, fy, ymx, ymn, ys, yse, occ, i + 1u64)
+        }
+    }
+
+    machine sym_x_pass(
+        nx: u64,
+        nz: u64,
+        ys: @mutable [f32],
+        yse: @mutable [f32],
+        occ: @mutable [u8],
+        iz: u64
+    )
+        requires iz <= nz
+        terminates by nz - iz
+        reaches none
+    {
+        match iz < nz {
+            true -> row(nx, iz, ys, yse, occ, 0u64, nx / 2u64),
+            false -> {}
+        };
+        transition iz == nz {
+            true -> {},
+            false -> sym_x_pass(nx, nz, ys, yse, occ, iz + 1u64)
+        }
+
+        machine row(
+            nx: u64,
+            iz: u64,
+            ys: @mutable [f32],
+            yse: @mutable [f32],
+            occ: @mutable [u8],
+            ix: u64,
+            half: u64
+        )
+            requires ix <= half
+            terminates by half - ix
+            reaches none
+        {
+            match ix < half && nx > ix {
+                true -> {
+                    let a: u64 = iz *| nx +| ix;
+                    let b: u64 = iz *| nx +| (nx - 1u64 - ix);
+                    match a < ys.length && b < ys.length && a < yse.length && b < yse.length && a < occ.length && b < occ.length {
+                        true -> {
+                            let oa: bool8 = occ[a] != 0u8;
+                            let ob: bool8 = occ[b] != 0u8;
+                            match {
+                                oa && ob -> {
+                                    match |core|::abs_f64(|core|::f64_of(ys[a]) - |core|::f64_of(ys[b])) < 2.0 {
+                                        true -> {
+                                            let av: f32 = |core|::f32_of(0.5 * (|core|::f64_of(ys[a]) + |core|::f64_of(ys[b])));
+                                            ys[a] = av;
+                                            ys[b] = av;
+                                        },
+                                        false -> {}
+                                    };
+                                    match |core|::abs_f64(|core|::f64_of(yse[a]) - |core|::f64_of(yse[b])) < 2.0 {
+                                        true -> {
+                                            let av: f32 = |core|::f32_of(0.5 * (|core|::f64_of(yse[a]) + |core|::f64_of(yse[b])));
+                                            yse[a] = av;
+                                            yse[b] = av;
+                                        },
+                                        false -> {}
+                                    };
+                                },
+                                oa && !ob -> {
+                                    ys[b] = ys[a];
+                                    yse[b] = yse[a];
+                                    occ[b] = 1u8;
+                                },
+                                !oa && ob -> {
+                                    ys[a] = ys[b];
+                                    yse[a] = yse[b];
+                                    occ[a] = 1u8;
+                                },
+                                _ -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition ix == half {
+                true -> {},
+                false -> row(nx, iz, ys, yse, occ, ix + 1u64, half)
+            }
+        }
+    }
+
+    machine flood_out(
+        nx: u64,
+        nz: u64,
+        nc: u64,
+        occ: @[u8],
+        om: @mutable [u8]
+    )
+        requires nx >= 2u64 && nz >= 2u64 && nc == nx *| nz && nc <= occ.length && nc <= om.length
+        reaches none
+    {
+        seed(nx, nz, nc, occ, om, 0u64);
+        swp(nx, nz, nx - 1u64, nz - 1u64, occ, om, 0u32);
+
+        machine seed(
+            nx: u64,
+            nz: u64,
+            nc: u64,
+            occ: @[u8],
+            om: @mutable [u8],
+            k: u64
+        )
+            requires nx >= 2u64 && nz >= 2u64 && nc <= occ.length && nc <= om.length && k <= nc
+            terminates by nc - k
+            reaches none
+        {
+            match k < nc {
+                true -> {
+                    let iz: u64 = k / nx;
+                    let ix: u64 = k % nx;
+                    match (ix == 0u64 || ix +| 1u64 == nx || iz == 0u64 || iz +| 1u64 == nz) && occ[k] == 0u8 {
+                        true -> {
+                            om[k] = 1u8;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition k == nc {
+                true -> {},
+                false -> seed(nx, nz, nc, occ, om, k + 1u64)
+            }
+        }
+
+        machine swp(
+            nx: u64,
+            nz: u64,
+            nx1: u64,
+            nz1: u64,
+            occ: @[u8],
+            om: @mutable [u8],
+            it: u32
+        )
+            requires nx >= 2u64 && nz >= 2u64 && nx1 == nx - 1u64 && nz1 == nz - 1u64 && it <= 12u32
+            terminates by 12u32 - it
+            reaches none
+        {
+            mutable chg: bool8 = false;
+            match it < 12u32 {
+                true -> {
+                    fz(nx, nx1, nz1, occ, om, @mutable chg, 1u64);
+                    bz(nx, nx1, occ, om, @mutable chg, nz1 - 1u64);
+                },
+                false -> {}
+            };
+            transition it == 12u32 || !chg {
+                true -> {},
+                false -> swp(nx, nz, nx1, nz1, occ, om, it + 1u32)
+            }
+
+            machine fz(
+                nx: u64,
+                nx1: u64,
+                nz1: u64,
+                occ: @[u8],
+                om: @mutable [u8],
+                chg: @mutable bool8,
+                iz: u64
+            )
+                requires nx1 >= 1u64 && iz <= nz1
+                terminates by nz1 - iz
+                reaches none
+            {
+                match iz < nz1 {
+                    true -> fx(nx, nx1, iz, occ, om, chg, 1u64),
+                    false -> {}
+                };
+                transition iz == nz1 {
+                    true -> {},
+                    false -> fz(nx, nx1, nz1, occ, om, chg, iz + 1u64)
+                }
+
+                machine fx(
+                    nx: u64,
+                    nx1: u64,
+                    iz: u64,
+                    occ: @[u8],
+                    om: @mutable [u8],
+                    chg: @mutable bool8,
+                    ix: u64
+                )
+                    requires ix <= nx1
+                    terminates by nx1 - ix
+                    reaches none
+                {
+                    match ix < nx1 {
+                        true -> {
+                            let id: u64 = iz *| nx +| ix;
+                            let im1: u64 = id -| 1u64;
+                            let inm: u64 = id -| nx;
+                            match id < occ.length && id < om.length && im1 < om.length && inm < om.length && occ[id] == 0u8 && om[id] == 0u8 && (om[im1] != 0u8
+                                    || om[inm] != 0u8) {
+                                true -> {
+                                    om[id] = 1u8;
+                                    $chg = true;
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                    transition ix == nx1 {
+                        true -> {},
+                        false -> fx(nx, nx1, iz, occ, om, chg, ix + 1u64)
+                    }
+                }
+            }
+
+            machine bz(
+                nx: u64,
+                nx1: u64,
+                occ: @[u8],
+                om: @mutable [u8],
+                chg: @mutable bool8,
+                iz: u64
+            )
+                requires nx1 >= 1u64
+                terminates by iz
+                reaches none
+            {
+                match iz > 0u64 {
+                    true -> bx(nx, iz, occ, om, chg, nx1 - 1u64),
+                    false -> {}
+                };
+                transition iz == 0u64 {
+                    true -> {},
+                    false -> bz(nx, nx1, occ, om, chg, iz - 1u64)
+                }
+
+                machine bx(
+                    nx: u64,
+                    iz: u64,
+                    occ: @[u8],
+                    om: @mutable [u8],
+                    chg: @mutable bool8,
+                    ix: u64
+                )
+                    terminates by ix
+                    reaches none
+                {
+                    match ix > 0u64 {
+                        true -> {
+                            let id: u64 = iz *| nx +| ix;
+                            let ip1: u64 = id +| 1u64;
+                            let inp: u64 = id +| nx;
+                            match id < occ.length && id < om.length && ip1 < om.length && inp < om.length && occ[id] == 0u8 && om[id] == 0u8 && (om[ip1] != 0u8
+                                    || om[inp] != 0u8) {
+                                true -> {
+                                    om[id] = 1u8;
+                                    $chg = true;
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                    transition ix == 0u64 {
+                        true -> {},
+                        false -> bx(nx, iz, occ, om, chg, ix - 1u64)
+                    }
+                }
+            }
+        }
+    }
+
+    machine build_sdf(
+        nx: u64,
+        nz: u64,
+        nc: u64,
+        st: f64,
+        om: @[u8],
+        sdf: @mutable [f32],
+        tmp: @mutable [f32]
+    )
+        requires nx >= 2u64 && nz >= 2u64 && nc == nx *| nz && nc <= om.length && nc <= sdf.length && nc <= tmp.length
+        reaches none
+    {
+        init_s(nx, nz, nc, st, om, sdf, 0u64);
+        cfz(nx, nx - 1u64, nz - 1u64, st, sdf, 1u64);
+        cbz(nx, nx - 1u64, st, sdf, nz - 2u64);
+        sm_s(nx, nz, nc, sdf, tmp, 0u32, 8u32);
+
+        machine init_s(
+            nx: u64,
+            nz: u64,
+            nc: u64,
+            st: f64,
+            om: @[u8],
+            sdf: @mutable [f32],
+            k: u64
+        )
+            requires nx >= 2u64 && nz >= 2u64 && nc == nx *| nz && nc <= om.length && nc <= sdf.length && k <= nc
+            terminates by nc - k
+            reaches none
+        {
+            match k < nc {
+                true -> {
+                    let iz: u64 = k / nx;
+                    let ix: u64 = k % nx;
+                    let o: u8 = om[k];
+                    let km1: u64 = k -| 1u64;
+                    let kp1: u64 = k +| 1u64;
+                    let knm: u64 = k -| nx;
+                    let knp: u64 = k +| nx;
+                    let is_e: bool8 = ix > 0u64 && ix +| 1u64 < nx && iz > 0u64 && iz +| 1u64 < nz && km1 < om.length && kp1 < om.length && knm < om.length
+                        && knp < om.length && (om[km1] != o || om[kp1] != o || om[knm] != o || om[knp] != o);
+                    let m: f64 = match is_e {
+                        true -> 0.5 * st,
+                        false -> 80.0
+                    };
+                    sdf[k] = |core|::f32_of(
+                        match o != 0u8 {
+                            true -> m,
+                            false -> 0.0 - m
+                        }
+                    );
+                },
+                false -> {}
+            };
+            transition k == nc {
+                true -> {},
+                false -> init_s(nx, nz, nc, st, om, sdf, k + 1u64)
+            }
+        }
+
+        machine rlx(
+            cur: f64,
+            nb: f64,
+            d: f64
+        ) -> f64
+            reaches none
+        {
+            let ca: f64 = |core|::abs_f64(cur);
+            let na: f64 = |core|::abs_f64(nb) + d;
+            let best: f64 = match (cur >= 0.0) == (nb >= 0.0) && na < ca {
+                true -> na,
+                false -> ca
+            };
+            transition cur >= 0.0 {
+                true -> best,
+                false -> 0.0 - best
+            }
+        }
+
+        machine cfz(
+            nx: u64,
+            nx1: u64,
+            nz1: u64,
+            st: f64,
+            sdf: @mutable [f32],
+            iz: u64
+        )
+            requires nx1 >= 1u64 && iz <= nz1
+            terminates by nz1 - iz
+            reaches none
+        {
+            match iz < nz1 {
+                true -> cfx(nx, nx1, iz, st, st * 1.41421356, sdf, 1u64),
+                false -> {}
+            };
+            transition iz == nz1 {
+                true -> {},
+                false -> cfz(nx, nx1, nz1, st, sdf, iz + 1u64)
+            }
+
+            machine cfx(
+                nx: u64,
+                nx1: u64,
+                iz: u64,
+                s1: f64,
+                s2: f64,
+                sdf: @mutable [f32],
+                ix: u64
+            )
+                requires ix <= nx1
+                terminates by nx1 - ix
+                reaches none
+            {
+                match ix < nx1 {
+                    true -> {
+                        let id: u64 = iz *| nx +| ix;
+                        let i0: u64 = id -| 1u64;
+                        let i1: u64 = id -| nx;
+                        let i2: u64 = i1 -| 1u64;
+                        let i3: u64 = i1 +| 1u64;
+                        match id < sdf.length && i0 < sdf.length && i1 < sdf.length && i2 < sdf.length && i3 < sdf.length {
+                            true -> {
+                                mutable v: f64 = |core|::f64_of(sdf[id]);
+                                v = rlx(v, |core|::f64_of(sdf[i0]), s1);
+                                v = rlx(v, |core|::f64_of(sdf[i1]), s1);
+                                v = rlx(v, |core|::f64_of(sdf[i2]), s2);
+                                v = rlx(v, |core|::f64_of(sdf[i3]), s2);
+                                sdf[id] = |core|::f32_of(v);
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                transition ix == nx1 {
+                    true -> {},
+                    false -> cfx(nx, nx1, iz, s1, s2, sdf, ix + 1u64)
+                }
+            }
+        }
+
+        machine cbz(
+            nx: u64,
+            nx1: u64,
+            st: f64,
+            sdf: @mutable [f32],
+            iz: u64
+        )
+            requires nx1 >= 1u64
+            terminates by iz
+            reaches none
+        {
+            match iz > 0u64 {
+                true -> cbx(nx, iz, st, st * 1.41421356, sdf, nx1 - 1u64),
+                false -> {}
+            };
+            transition iz == 0u64 {
+                true -> {},
+                false -> cbz(nx, nx1, st, sdf, iz - 1u64)
+            }
+
+            machine cbx(
+                nx: u64,
+                iz: u64,
+                s1: f64,
+                s2: f64,
+                sdf: @mutable [f32],
+                ix: u64
+            )
+                terminates by ix
+                reaches none
+            {
+                match ix > 0u64 {
+                    true -> {
+                        let id: u64 = iz *| nx +| ix;
+                        let i0: u64 = id +| 1u64;
+                        let i1: u64 = id +| nx;
+                        let i2: u64 = i1 +| 1u64;
+                        let i3: u64 = i1 -| 1u64;
+                        match id < sdf.length && i0 < sdf.length && i1 < sdf.length && i2 < sdf.length && i3 < sdf.length {
+                            true -> {
+                                mutable v: f64 = |core|::f64_of(sdf[id]);
+                                v = rlx(v, |core|::f64_of(sdf[i0]), s1);
+                                v = rlx(v, |core|::f64_of(sdf[i1]), s1);
+                                v = rlx(v, |core|::f64_of(sdf[i2]), s2);
+                                v = rlx(v, |core|::f64_of(sdf[i3]), s2);
+                                sdf[id] = |core|::f32_of(v);
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                transition ix == 0u64 {
+                    true -> {},
+                    false -> cbx(nx, iz, s1, s2, sdf, ix - 1u64)
+                }
+            }
+        }
+
+        machine sm_s(
+            nx: u64,
+            nz: u64,
+            nc: u64,
+            sdf: @mutable [f32],
+            tmp: @mutable [f32],
+            it: u32,
+            mx: u32
+        )
+            requires nx >= 2u64 && nz >= 2u64 && nc == nx *| nz && nc <= sdf.length && nc <= tmp.length && it <= mx
+            terminates by mx - it
+            reaches none
+        {
+            match it < mx {
+                true -> {
+                    bl(nx, nz, nc, sdf, tmp, 0u64);
+                    |sc|::copy_f32(tmp, sdf, nc, 0u64);
+                },
+                false -> {}
+            };
+            transition it == mx {
+                true -> {},
+                false -> sm_s(nx, nz, nc, sdf, tmp, it + 1u32, mx)
+            }
+
+            machine bl(
+                nx: u64,
+                nz: u64,
+                nc: u64,
+                src: @[f32],
+                dst: @mutable [f32],
+                k: u64
+            )
+                requires nx >= 2u64 && nz >= 2u64 && nc == nx *| nz && nc <= src.length && nc <= dst.length && k <= nc
+                terminates by nc - k
+                reaches none
+            {
+                match k < nc {
+                    true -> {
+                        let iz: u64 = k / nx;
+                        let ix: u64 = k % nx;
+                        let km1: u64 = k -| 1u64;
+                        let kp1: u64 = k +| 1u64;
+                        let knm: u64 = k -| nx;
+                        let knp: u64 = k +| nx;
+                        let d0: u64 = knm -| 1u64;
+                        let d1: u64 = knm +| 1u64;
+                        let d2: u64 = knp -| 1u64;
+                        let d3: u64 = knp +| 1u64;
+                        match ix > 0u64 && ix +| 1u64 < nx && iz > 0u64 && iz +| 1u64 < nz && d3 < src.length && d2 < src.length && d1 < src.length
+                                && d0 < src.length && km1 < src.length && kp1 < src.length && knm < src.length && knp < src.length {
+                            true -> {
+                                let c: f64 = |core|::f64_of(src[k]) * 4.0;
+                                let s: f64 = (|core|::f64_of(src[km1]) + |core|::f64_of(src[kp1]) + |core|::f64_of(src[knm]) + |core|::f64_of(src[knp])) * 2.0;
+                                let d: f64 = |core|::f64_of(src[d0]) + |core|::f64_of(src[d1]) + |core|::f64_of(src[d2]) + |core|::f64_of(src[d3]);
+                                dst[k] = |core|::f32_of((c + s + d) * 0.0625);
+                            },
+                            false -> {
+                                dst[k] = src[k];
+                            }
+                        };
+                    },
+                    false -> {}
+                };
+                transition k == nc {
+                    true -> {},
+                    false -> bl(nx, nz, nc, src, dst, k + 1u64)
+                }
+            }
+        }
+    }
+}

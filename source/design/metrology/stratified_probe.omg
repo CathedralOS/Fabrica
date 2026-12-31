@@ -1,0 +1,1025 @@
+// 5-Stratum Interleaved Surface Probing & Post-Export Readback Entry Point
+// (`source/design/metrology/stratified_probe.omg`).
+//
+// Pure Omega (`reaches none`), zero heap allocation, `wasm32_freestanding`-compatible.
+// Implements:
+//   1. `stratified_surface_audit` (`alphadl` 5-stratum sampling):
+//      - Stratum 0: Crease edges (`dihedral > 35 deg`)
+//      - Stratum 1: Open boundary edges (`incident == 1`)
+//      - Stratum 2: High-curvature vertices (`normal spread > 20 deg`)
+//      - Stratum 3: Interior area-weighted Halton samples (candidate -> ref)
+//      - Stratum 4: Reverse ref interior Halton samples (ref -> candidate)
+//      - Enforces strict 3-valued discipline (`VERDICT_UNKNOWN` + `sampled_pass`,
+//        or `VERDICT_FAIL` — NEVER `VERDICT_PASS`).
+//   2. `verify_stl_readback` & `verify_step_readback` (forwarded from `readback.omg`).
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use metrology/verdict.omg as vd;
+use metrology/readback.omg as rb;
+
+const HUGE_F64: f64 = 1.0e30;
+const COS_35_DEG: f64 = 0.8191520442889918;
+const COS_20_DEG: f64 = 0.9396926207859084;
+const EDGE_MAX_PROBE: u64 = 64u64;
+
+public const STRATUM_CREASE: u64 = 0u64;
+public const STRATUM_OPEN_BOUNDARY: u64 = 1u64;
+public const STRATUM_HIGH_CURV: u64 = 2u64;
+public const STRATUM_INTERIOR_FWD: u64 = 3u64;
+public const STRATUM_INTERIOR_REV: u64 = 4u64;
+
+public data StlReadbackReport = |rb|::StlReadbackReport;
+public data StepReadbackReport = |rb|::StepReadbackReport;
+
+public data StratifiedProbeReport [copy] {
+    verdict: u8;
+    sampled_pass: bool8;
+    probes_evaluated: u32;
+    stratum_counts: [u32; 5];
+    stratum_max_err_mm: [f64; 5];
+    crease_edge_count: u32;
+    open_boundary_edges: u32;
+    non_manifold_edges: u32;
+    high_curv_verts: u32;
+    degenerate_tris: u32;
+    non_finite_verts: u32;
+    max_err_mm: f64;
+    mean_err_mm: f64;
+    degrade_reason: u32;
+}
+
+data Pt3 [copy] {
+    x: f64;
+    y: f64;
+    z: f64;
+}
+
+data ProbeEdgeSlot [copy] {
+    lo: u32;
+    hi: u32;
+    cnt: u16;
+    is_crease: u8;
+    pad: u8;
+    nx: f32;
+    ny: f32;
+    nz: f32;
+    mx: f32;
+    my: f32;
+    mz: f32;
+}
+
+data VertNormalRef [copy] {
+    seen: u8;
+    high_curv: u8;
+    pad: u16;
+    nx: f32;
+    ny: f32;
+    nz: f32;
+}
+
+public machine verify_stl_readback(
+    stl_bytes: @[u8],
+    expected_tris: u32,
+    expected_vol_mm3: f64,
+    vol_rel_tol: f64
+) -> StlReadbackReport
+    reaches none
+{
+    |rb|::verify_stl_readback(stl_bytes, expected_tris, expected_vol_mm3, vol_rel_tol)
+}
+
+public machine verify_step_readback(
+    step_bytes: @[u8]
+) -> StepReadbackReport
+    reaches none
+{
+    |rb|::verify_step_readback(step_bytes)
+}
+
+machine halton_f64(
+    index_in: u32,
+    base: u32
+) -> f64
+    requires base >= 2u32
+    reaches none
+{
+    let inv_b: f64 = 1.0 / |floats|::F64::from_u32(base);
+    step(index_in +| 1u32, base, inv_b, inv_b, 0.0)
+
+    machine step(
+        idx: u32,
+        base: u32,
+        inv_b: f64,
+        f: f64,
+        acc: f64
+    ) -> f64
+        requires base >= 2u32
+        terminates by idx
+        reaches none
+    {
+        let na: f64 = match idx > 0u32 {
+            true -> acc + f * |floats|::F64::from_u32(idx % base),
+            false -> acc
+        };
+        transition idx > 0u32 {
+            true -> step(idx / base, base, inv_b, f * inv_b, na),
+            false -> acc
+        }
+    }
+}
+
+machine clamp01(
+    v: f64
+) -> f64
+    reaches none
+{
+    transition {
+        v < 0.0 -> 0.0,
+        v > 1.0 -> 1.0,
+        _ -> v
+    }
+}
+
+// Exact Ericson Voronoi-region squared distance from point P to triangle (A, B, C).
+machine pt_tri_dist2(
+    p: Pt3,
+    a: Pt3,
+    b: Pt3,
+    c: Pt3
+) -> f64
+    reaches none
+{
+    let abx: f64 = b.x - a.x;
+    let aby: f64 = b.y - a.y;
+    let abz: f64 = b.z - a.z;
+    let acx: f64 = c.x - a.x;
+    let acy: f64 = c.y - a.y;
+    let acz: f64 = c.z - a.z;
+    let d1: f64 = abx * (p.x - a.x) + aby * (p.y - a.y) + abz * (p.z - a.z);
+    let d2: f64 = acx * (p.x - a.x) + acy * (p.y - a.y) + acz * (p.z - a.z);
+    let d3: f64 = abx * (p.x - b.x) + aby * (p.y - b.y) + abz * (p.z - b.z);
+    let d4: f64 = acx * (p.x - b.x) + acy * (p.y - b.y) + acz * (p.z - b.z);
+    let d5: f64 = abx * (p.x - c.x) + aby * (p.y - c.y) + abz * (p.z - c.z);
+    let d6: f64 = acx * (p.x - c.x) + acy * (p.y - c.y) + acz * (p.z - c.z);
+    let vc: f64 = d1 * d4 - d3 * d2;
+    let vb: f64 = d5 * d2 - d1 * d6;
+    let va: f64 = d3 * d6 - d5 * d4;
+    let q: Pt3 = match {
+        d1 <= 0.0 && d2 <= 0.0 -> a,
+        d3 >= 0.0 && d4 <= d3 -> b,
+        vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 -> {
+            let v: f64 = d1 / (d1 - d3);
+            Pt3 { x: a.x + v * abx, y: a.y + v * aby, z: a.z + v * abz }
+        },
+        d6 >= 0.0 && d5 <= d6 -> c,
+        vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 -> {
+            let w: f64 = d2 / (d2 - d6);
+            Pt3 { x: a.x + w * acx, y: a.y + w * acy, z: a.z + w * acz }
+        },
+        va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 -> {
+            let w: f64 = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+            Pt3 {
+                x: b.x + w * (c.x - b.x),
+                y: b.y + w * (c.y - b.y),
+                z: b.z + w * (c.z - b.z)
+            }
+        },
+        _ -> {
+            let den: f64 = va + vb + vc;
+            let inv: f64 = match |math|::abs_f64(den) > 1.0e-18 {
+                true -> 1.0 / den,
+                false -> 0.0
+            };
+            let v: f64 = clamp01(vb * inv);
+            let w: f64 = clamp01(vc * inv);
+            Pt3 {
+                x: a.x + v * abx + w * acx,
+                y: a.y + v * aby + w * acy,
+                z: a.z + v * abz + w * acz
+            }
+        }
+    };
+    let dx: f64 = p.x - q.x;
+    let dy: f64 = p.y - q.y;
+    let dz: f64 = p.z - q.z;
+    dx * dx + dy * dy + dz * dz
+}
+
+machine min_pt_mesh_dist(
+    p: Pt3,
+    vx: @[f64],
+    vy: @[f64],
+    vz: @[f64],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u32,
+    tc: u32
+) -> f64
+    reaches none
+{
+    let d2: f64 = walk(p, vx, vy, vz, ti0, ti1, ti2, vc, tc, 0u32, HUGE_F64);
+    let res: f64 = match d2 < HUGE_F64 {
+        true -> |math|::sqrt_f64(|math|::max_f64(0.0, d2)),
+        false -> HUGE_F64
+    };
+    res
+
+    machine walk(
+        p: Pt3,
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vc: u32,
+        tc: u32,
+        t: u32,
+        best2: f64
+    ) -> f64
+        terminates by tc -| t
+        reaches none
+    {
+        let act: bool8 = t < tc && (t as u64) < ti0.length && (t as u64) < ti1.length && (t as u64) < ti2.length;
+        let nb: f64 = match act {
+            true -> {
+                let i0: u64 = ti0[t as u64] as u64;
+                let i1: u64 = ti1[t as u64] as u64;
+                let i2: u64 = ti2[t as u64] as u64;
+                let vl: u64 = vc as u64;
+                let ok: bool8 = i0 < vl && i1 < vl && i2 < vl && i0 < vx.length && i1 < vx.length && i2 < vx.length && i0 < vy.length && i1 < vy.length
+                    && i2 < vy.length && i0 < vz.length && i1 < vz.length && i2 < vz.length;
+                match ok {
+                    true ->
+                        |math|::min_f64(
+                            best2,
+                            pt_tri_dist2(
+                                p,
+                                Pt3 { x: vx[i0], y: vy[i0], z: vz[i0] },
+                                Pt3 { x: vx[i1], y: vy[i1], z: vz[i1] },
+                                Pt3 { x: vx[i2], y: vy[i2], z: vz[i2] }
+                            )
+                        ),
+                    false -> best2
+                }
+            },
+            false -> best2
+        };
+        transition act {
+            true -> walk(p, vx, vy, vz, ti0, ti1, ti2, vc, tc, t + 1u32, nb),
+            false -> best2
+        }
+    }
+}
+
+machine tri_area_at(
+    vx: @[f64],
+    vy: @[f64],
+    vz: @[f64],
+    i0: u64,
+    i1: u64,
+    i2: u64
+) -> f64
+    requires i0 < vx.length
+        && i1 < vx.length
+        && i2 < vx.length
+        && i0 < vy.length
+        && i1 < vy.length
+        && i2 < vy.length
+        && i0 < vz.length
+        && i1 < vz.length
+        && i2 < vz.length
+    reaches none
+{
+    let e1x: f64 = vx[i1] - vx[i0];
+    let e1y: f64 = vy[i1] - vy[i0];
+    let e1z: f64 = vz[i1] - vz[i0];
+    let e2x: f64 = vx[i2] - vx[i0];
+    let e2y: f64 = vy[i2] - vy[i0];
+    let e2z: f64 = vz[i2] - vz[i0];
+    let cx: f64 = e1y * e2z - e1z * e2y;
+    let cy: f64 = e1z * e2x - e1x * e2z;
+    let cz: f64 = e1x * e2y - e1y * e2x;
+    0.5 * |math|::sqrt_f64(cx * cx + cy * cy + cz * cz)
+}
+
+machine total_mesh_area(
+    vx: @[f64],
+    vy: @[f64],
+    vz: @[f64],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u32,
+    tc: u32
+) -> f64
+    reaches none
+{
+    walk(vx, vy, vz, ti0, ti1, ti2, vc, tc, 0u32, 0.0)
+
+    machine walk(
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vc: u32,
+        tc: u32,
+        t: u32,
+        acc: f64
+    ) -> f64
+        terminates by tc -| t
+        reaches none
+    {
+        let act: bool8 = t < tc && (t as u64) < ti0.length && (t as u64) < ti1.length && (t as u64) < ti2.length;
+        let na: f64 = match act {
+            true -> {
+                let i0: u64 = ti0[t as u64] as u64;
+                let i1: u64 = ti1[t as u64] as u64;
+                let i2: u64 = ti2[t as u64] as u64;
+                let vl: u64 = vc as u64;
+                let ok: bool8 = i0 < vl && i1 < vl && i2 < vl && i0 < vx.length && i1 < vx.length && i2 < vx.length && i0 < vy.length && i1 < vy.length
+                    && i2 < vy.length && i0 < vz.length && i1 < vz.length && i2 < vz.length;
+                match ok {
+                    true -> acc + tri_area_at(vx, vy, vz, i0, i1, i2),
+                    false -> acc
+                }
+            },
+            false -> acc
+        };
+        transition act {
+            true -> walk(vx, vy, vz, ti0, ti1, ti2, vc, tc, t + 1u32, na),
+            false -> acc
+        }
+    }
+}
+
+machine sample_area_halton(
+    vx: @[f64],
+    vy: @[f64],
+    vz: @[f64],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u32,
+    tc: u32,
+    tot_area: f64,
+    k: u32,
+    ok_out: @mutable bool8
+) -> Pt3
+    reaches none
+{
+    let r1: f64 = halton_f64(k, 2u32);
+    let r2: f64 = halton_f64(k, 3u32);
+    let sr1: f64 = |math|::sqrt_f64(clamp01(r1));
+    let w: [f64; 4] = [
+        halton_f64(k, 5u32) * tot_area,
+        1.0 - sr1,
+        sr1 * (1.0 - r2),
+        sr1 * r2
+    ];
+    pick(vx, vy, vz, ti0, ti1, ti2, vc, tc, @w[..], 0u32, 0.0, ok_out)
+
+    machine pick(
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vc: u32,
+        tc: u32,
+        w: @[f64],
+        t: u32,
+        acc: f64,
+        ok_out: @mutable bool8
+    ) -> Pt3
+        requires w.length >= 4u64
+        terminates by tc -| t
+        reaches none
+    {
+        let act: bool8 = t < tc && (t as u64) < ti0.length && (t as u64) < ti1.length && (t as u64) < ti2.length;
+        let i0: u64 = match act {
+            true -> ti0[t as u64] as u64,
+            false -> 0u64
+        };
+        let i1: u64 = match act {
+            true -> ti1[t as u64] as u64,
+            false -> 0u64
+        };
+        let i2: u64 = match act {
+            true -> ti2[t as u64] as u64,
+            false -> 0u64
+        };
+        let vl: u64 = vc as u64;
+        let ok_v: bool8 = act && i0 < vl && i1 < vl && i2 < vl && i0 < vx.length && i1 < vx.length && i2 < vx.length && i0 < vy.length && i1 < vy.length
+            && i2 < vy.length && i0 < vz.length && i1 < vz.length && i2 < vz.length;
+        let na: f64 = match ok_v {
+            true -> acc + tri_area_at(vx, vy, vz, i0, i1, i2),
+            false -> acc
+        };
+        let hit: bool8 = ok_v && (na >= w[0] || t +| 1u32 == tc);
+        let hit_pt: Pt3 = match hit {
+            true -> {
+                $ok_out = true;
+                Pt3 {
+                    x: w[1] * vx[i0] + w[2] * vx[i1] + w[3] * vx[i2],
+                    y: w[1] * vy[i0] + w[2] * vy[i1] + w[3] * vy[i2],
+                    z: w[1] * vz[i0] + w[2] * vz[i1] + w[3] * vz[i2]
+                }
+            },
+            false -> {
+                match !act {
+                    true -> {
+                        $ok_out = false;
+                    },
+                    false -> {}
+                };
+                Pt3 { .. }
+            }
+        };
+        transition {
+            hit -> hit_pt,
+            act -> pick(vx, vy, vz, ti0, ti1, ti2, vc, tc, w, t + 1u32, na, ok_out),
+            _ -> hit_pt
+        }
+    }
+}
+
+public machine stratified_surface_audit(
+    vx: @[f64],
+    vy: @[f64],
+    vz: @[f64],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u32,
+    tc: u32,
+    rvx: @[f64],
+    rvy: @[f64],
+    rvz: @[f64],
+    rti0: @[u32],
+    rti1: @[u32],
+    rti2: @[u32],
+    rvc: u32,
+    rtc: u32,
+    tol_mm: f64,
+    max_probes: u32,
+    fail_on_open_boundary: bool8
+) -> StratifiedProbeReport
+    reaches none
+{
+    mutable rep: StratifiedProbeReport;
+    let valid: bool8 = vc >= 3u32 && tc > 0u32 && (vc as u64) <= vx.length && (vc as u64) <= vy.length && (vc as u64) <= vz.length;
+    match !valid {
+        true -> {
+            rep.verdict = |vd|::VERDICT_FAIL;
+        },
+        false -> {
+            rep.non_finite_verts = count_non_finite(vx, vy, vz, vc, 0u32, 0u32);
+            mutable edges: [ProbeEdgeSlot; 2048];
+            mutable vref: [VertNormalRef; 1024];
+            classify_tris(vx, vy, vz, ti0, ti1, ti2, vc, tc, @mutable edges[..], @mutable vref[..], @mutable rep, 0u32);
+            mutable s0_pts: [Pt3; 64];
+            mutable s1_pts: [Pt3; 64];
+            mutable s2_pts: [Pt3; 64];
+            mutable pn: [u32; 3];
+            harvest_edges(@edges[..], @mutable s0_pts[..], @mutable s1_pts[..], @mutable pn[..], @mutable rep, 0u64);
+            harvest_verts(vx, vy, vz, vc, @vref[..], @mutable s2_pts[..], @mutable pn[..], @mutable rep, 0u32);
+            let has_ref: bool8 = rtc > 0u32 && rvc >= 3u32;
+            let areas: [f64; 2] = [
+                total_mesh_area(vx, vy, vz, ti0, ti1, ti2, vc, tc),
+                match has_ref {
+                    true -> total_mesh_area(rvx, rvy, rvz, rti0, rti1, rti2, rvc, rtc),
+                    false -> 0.0
+                }
+            ];
+            let budget: u32 = match {
+                max_probes == 0u32 -> 125u32,
+                max_probes <= 250u32 -> max_probes,
+                _ -> 250u32
+            };
+            mutable err_sum: f64 = 0.0;
+            interleave_probes(
+                vx,
+                vy,
+                vz,
+                ti0,
+                ti1,
+                ti2,
+                vc,
+                tc,
+                rvx,
+                rvy,
+                rvz,
+                rti0,
+                rti1,
+                rti2,
+                rvc,
+                rtc,
+                has_ref,
+                @areas[..],
+                @s0_pts[..],
+                @s1_pts[..],
+                @s2_pts[..],
+                @pn[..],
+                budget,
+                0u32,
+                @mutable rep,
+                @mutable err_sum
+            );
+            rep.mean_err_mm = match rep.probes_evaluated > 0u32 {
+                true -> err_sum / |floats|::F64::from_u32(rep.probes_evaluated),
+                false -> 0.0
+            };
+            match rep.open_boundary_edges > 0u32 {
+                true -> {
+                    rep.degrade_reason = rep.degrade_reason | |vd|::DEGRADE_OPEN_BOUNDARY;
+                },
+                false -> {}
+            };
+            let eff_tol: f64 = match tol_mm > 0.0 {
+                true -> tol_mm,
+                false -> 0.25
+            };
+            let ok: bool8 = rep.probes_evaluated > 0u32 && rep.non_finite_verts == 0u32 && rep.degenerate_tris == 0u32 && rep.max_err_mm <= eff_tol
+                && (!fail_on_open_boundary || rep.open_boundary_edges == 0u32);
+            rep.sampled_pass = ok;
+            rep.verdict = |vd|::sampled_bound_verdict(ok);
+        }
+    };
+    rep
+
+    machine count_non_finite(
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        vc: u32,
+        i: u32,
+        acc: u32
+    ) -> u32
+        terminates by vc -| i
+        reaches none
+    {
+        let act: bool8 = i < vc && (i as u64) < vx.length && (i as u64) < vy.length && (i as u64) < vz.length;
+        let bad: bool8 = act && (!|floats|::F64::is_finite(vx[i as u64]) || !|floats|::F64::is_finite(vy[i as u64]) || !|floats|::F64::is_finite(vz[i as u64]));
+        let na: u32 = match bad {
+            true -> acc +| 1u32,
+            false -> acc
+        };
+        transition act {
+            true -> count_non_finite(vx, vy, vz, vc, i + 1u32, na),
+            false -> acc
+        }
+    }
+
+    machine insert_edge(
+        tbl: @mutable [ProbeEdgeSlot],
+        a: u32,
+        b: u32,
+        nm: @[f64]
+    )
+        requires nm.length >= 6u64
+        reaches none
+    {
+        match a == b || tbl.length == 0u64 {
+            true -> {},
+            false -> {
+                let lo: u32 = match a < b {
+                    true -> a,
+                    false -> b
+                };
+                let hi: u32 = match a < b {
+                    true -> b,
+                    false -> a
+                };
+                let h: u64 = (((lo as u64) *% 2654435761u64) ^ ((hi as u64) *% 2246822519u64)) % tbl.length;
+                probe(tbl, lo, hi, nm, h, 0u64);
+            }
+        };
+
+        machine probe(
+            tbl: @mutable [ProbeEdgeSlot],
+            lo: u32,
+            hi: u32,
+            nm: @[f64],
+            slot: u64,
+            step: u64
+        )
+            requires tbl.length > 0u64 && slot < tbl.length && step <= EDGE_MAX_PROBE && nm.length >= 6u64
+            terminates by EDGE_MAX_PROBE - step
+            reaches none
+        {
+            let full: bool8 = step == EDGE_MAX_PROBE;
+            let cur: ProbeEdgeSlot = match full {
+                true -> ProbeEdgeSlot { .. },
+                false -> tbl[slot]
+            };
+            let empty: bool8 = !full && cur.cnt == 0u16;
+            let hit: bool8 = !full && cur.cnt > 0u16 && cur.lo == lo && cur.hi == hi;
+            match empty {
+                true -> {
+                    tbl[slot] = ProbeEdgeSlot {
+                        lo: lo,
+                        hi: hi,
+                        cnt: 1u16,
+                        is_crease: 0u8,
+                        pad: 0u8,
+                        nx: |floats|::F32::from_f64(nm[0]),
+                        ny: |floats|::F32::from_f64(nm[1]),
+                        nz: |floats|::F32::from_f64(nm[2]),
+                        mx: |floats|::F32::from_f64(nm[3]),
+                        my: |floats|::F32::from_f64(nm[4]),
+                        mz: |floats|::F32::from_f64(nm[5])
+                    };
+                },
+                false -> {}
+            };
+            match hit {
+                true -> {
+                    let dot: f64 = |floats|::F64::from_f32(cur.nx) * nm[0] + |floats|::F64::from_f32(cur.ny) * nm[1] + |floats|::F64::from_f32(cur.nz) * nm[2];
+                    let cr: u8 = match cur.is_crease != 0u8 || dot < COS_35_DEG {
+                        true -> 1u8,
+                        false -> 0u8
+                    };
+                    tbl[slot] = ProbeEdgeSlot {
+                        lo: cur.lo,
+                        hi: cur.hi,
+                        cnt: cur.cnt +| 1u16,
+                        is_crease: cr,
+                        pad: 0u8,
+                        nx: cur.nx,
+                        ny: cur.ny,
+                        nz: cur.nz,
+                        mx: cur.mx,
+                        my: cur.my,
+                        mz: cur.mz
+                    };
+                },
+                false -> {}
+            };
+            let nxt: u64 = (slot + 1u64) % tbl.length;
+            transition {
+                empty || hit || full -> {},
+                _ -> probe(tbl, lo, hi, nm, nxt, step + 1u64)
+            }
+        }
+    }
+
+    machine mark_vert_norm(
+        vref: @mutable [VertNormalRef],
+        vi: u64,
+        nx: f64,
+        ny: f64,
+        nz: f64
+    )
+        reaches none
+    {
+        match vi < vref.length {
+            true -> {
+                let cur: VertNormalRef = vref[vi];
+                match cur.seen == 0u8 {
+                    true -> {
+                        vref[vi] = VertNormalRef {
+                            seen: 1u8,
+                            high_curv: 0u8,
+                            pad: 0u16,
+                            nx: |floats|::F32::from_f64(nx),
+                            ny: |floats|::F32::from_f64(ny),
+                            nz: |floats|::F32::from_f64(nz)
+                        };
+                    },
+                    false -> {
+                        let dot: f64 = |floats|::F64::from_f32(cur.nx) * nx + |floats|::F64::from_f32(cur.ny) * ny + |floats|::F64::from_f32(cur.nz) * nz;
+                        match dot < COS_20_DEG {
+                            true -> {
+                                vref[vi] = VertNormalRef {
+                                    seen: 1u8,
+                                    high_curv: 1u8,
+                                    pad: 0u16,
+                                    nx: cur.nx,
+                                    ny: cur.ny,
+                                    nz: cur.nz
+                                };
+                            },
+                            false -> {}
+                        };
+                    }
+                };
+            },
+            false -> {}
+        };
+    }
+
+    machine classify_tris(
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vc: u32,
+        tc: u32,
+        edges: @mutable [ProbeEdgeSlot],
+        vref: @mutable [VertNormalRef],
+        rep: @mutable StratifiedProbeReport,
+        t: u32
+    )
+        terminates by tc -| t
+        reaches none
+    {
+        let act: bool8 = t < tc && (t as u64) < ti0.length && (t as u64) < ti1.length && (t as u64) < ti2.length;
+        match act {
+            true -> {
+                let a: u32 = ti0[t as u64];
+                let b: u32 = ti1[t as u64];
+                let c: u32 = ti2[t as u64];
+                let ia: u64 = a as u64;
+                let ib: u64 = b as u64;
+                let ic: u64 = c as u64;
+                let vl: u64 = vc as u64;
+                let ok: bool8 = ia < vl && ib < vl && ic < vl && ia < vx.length && ib < vx.length && ic < vx.length && ia < vy.length && ib < vy.length
+                    && ic < vy.length && ia < vz.length && ib < vz.length && ic < vz.length;
+                match ok {
+                    true -> {
+                        let e1x: f64 = vx[ib] - vx[ia];
+                        let e1y: f64 = vy[ib] - vy[ia];
+                        let e1z: f64 = vz[ib] - vz[ia];
+                        let e2x: f64 = vx[ic] - vx[ia];
+                        let e2y: f64 = vy[ic] - vy[ia];
+                        let e2z: f64 = vz[ic] - vz[ia];
+                        let cx: f64 = e1y * e2z - e1z * e2y;
+                        let cy: f64 = e1z * e2x - e1x * e2z;
+                        let cz: f64 = e1x * e2y - e1y * e2x;
+                        let l2: f64 = cx * cx + cy * cy + cz * cz;
+                        match l2 <= 1.0e-18 {
+                            true -> {
+                                rep.degenerate_tris = rep.degenerate_tris +| 1u32;
+                            },
+                            false -> {
+                                let inv: f64 = 1.0 / |math|::sqrt_f64(l2);
+                                let nx: f64 = cx * inv;
+                                let ny: f64 = cy * inv;
+                                let nz: f64 = cz * inv;
+                                let eab: [f64; 6] = [
+                                    nx,
+                                    ny,
+                                    nz,
+                                    0.5 * (vx[ia] + vx[ib]),
+                                    0.5 * (vy[ia] + vy[ib]),
+                                    0.5 * (vz[ia] + vz[ib])
+                                ];
+                                let ebc: [f64; 6] = [
+                                    nx,
+                                    ny,
+                                    nz,
+                                    0.5 * (vx[ib] + vx[ic]),
+                                    0.5 * (vy[ib] + vy[ic]),
+                                    0.5 * (vz[ib] + vz[ic])
+                                ];
+                                let eca: [f64; 6] = [
+                                    nx,
+                                    ny,
+                                    nz,
+                                    0.5 * (vx[ic] + vx[ia]),
+                                    0.5 * (vy[ic] + vy[ia]),
+                                    0.5 * (vz[ic] + vz[ia])
+                                ];
+                                insert_edge(edges, a, b, @eab[..]);
+                                insert_edge(edges, b, c, @ebc[..]);
+                                insert_edge(edges, c, a, @eca[..]);
+                                mark_vert_norm(vref, ia, nx, ny, nz);
+                                mark_vert_norm(vref, ib, nx, ny, nz);
+                                mark_vert_norm(vref, ic, nx, ny, nz);
+                            }
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> classify_tris(vx, vy, vz, ti0, ti1, ti2, vc, tc, edges, vref, rep, t + 1u32),
+            false -> {}
+        }
+    }
+
+    machine harvest_edges(
+        edges: @[ProbeEdgeSlot],
+        s0: @mutable [Pt3],
+        s1: @mutable [Pt3],
+        pn: @mutable [u32],
+        rep: @mutable StratifiedProbeReport,
+        i: u64
+    )
+        requires pn.length >= 2u64
+        terminates by edges.length -| i
+        reaches none
+    {
+        let act: bool8 = i < edges.length;
+        match act && edges[i].cnt > 0u16 {
+            true -> {
+                let e: ProbeEdgeSlot = edges[i];
+                let mp: Pt3 = Pt3 {
+                    x: |floats|::F64::from_f32(e.mx),
+                    y: |floats|::F64::from_f32(e.my),
+                    z: |floats|::F64::from_f32(e.mz)
+                };
+                match e.cnt == 1u16 {
+                    true -> {
+                        rep.open_boundary_edges = rep.open_boundary_edges +| 1u32;
+                        match (pn[1] as u64) < s1.length {
+                            true -> {
+                                s1[pn[1] as u64] = mp;
+                                pn[1] = pn[1] +| 1u32;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                match e.cnt > 2u16 {
+                    true -> {
+                        rep.non_manifold_edges = rep.non_manifold_edges +| 1u32;
+                    },
+                    false -> {}
+                };
+                match e.cnt >= 2u16 && e.is_crease != 0u8 {
+                    true -> {
+                        rep.crease_edge_count = rep.crease_edge_count +| 1u32;
+                        match (pn[0] as u64) < s0.length {
+                            true -> {
+                                s0[pn[0] as u64] = mp;
+                                pn[0] = pn[0] +| 1u32;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> harvest_edges(edges, s0, s1, pn, rep, i + 1u64),
+            false -> {}
+        }
+    }
+
+    machine harvest_verts(
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        vc: u32,
+        vref: @[VertNormalRef],
+        s2: @mutable [Pt3],
+        pn: @mutable [u32],
+        rep: @mutable StratifiedProbeReport,
+        v: u32
+    )
+        requires pn.length >= 3u64
+        terminates by vc -| v
+        reaches none
+    {
+        let vu: u64 = v as u64;
+        let act: bool8 = v < vc && vu < vref.length && vu < vx.length && vu < vy.length && vu < vz.length;
+        match act && vref[vu].high_curv != 0u8 {
+            true -> {
+                rep.high_curv_verts = rep.high_curv_verts +| 1u32;
+                match (pn[2] as u64) < s2.length {
+                    true -> {
+                        s2[pn[2] as u64] = Pt3 { x: vx[vu], y: vy[vu], z: vz[vu] };
+                        pn[2] = pn[2] +| 1u32;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> harvest_verts(vx, vy, vz, vc, vref, s2, pn, rep, v + 1u32),
+            false -> {}
+        }
+    }
+
+    machine interleave_probes(
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vc: u32,
+        tc: u32,
+        rvx: @[f64],
+        rvy: @[f64],
+        rvz: @[f64],
+        rti0: @[u32],
+        rti1: @[u32],
+        rti2: @[u32],
+        rvc: u32,
+        rtc: u32,
+        has_ref: bool8,
+        areas: @[f64],
+        s0: @[Pt3],
+        s1: @[Pt3],
+        s2: @[Pt3],
+        pn: @[u32],
+        budget: u32,
+        k: u32,
+        rep: @mutable StratifiedProbeReport,
+        err_sum: @mutable f64
+    )
+        requires areas.length >= 2u64 && pn.length >= 3u64
+        terminates by budget -| k
+        reaches none
+    {
+        let act: bool8 = k < budget;
+        match act {
+            true -> {
+                let st: u32 = k % 5u32;
+                let rnd: u32 = k / 5u32;
+                mutable got: bool8 = false;
+                let p: Pt3 = match {
+                    st == 0u32 && rnd < pn[0] && (rnd as u64) < s0.length -> {
+                        got = true;
+                        s0[rnd as u64]
+                    },
+                    st == 1u32 && rnd < pn[1] && (rnd as u64) < s1.length -> {
+                        got = true;
+                        s1[rnd as u64]
+                    },
+                    st == 2u32 && rnd < pn[2] && (rnd as u64) < s2.length -> {
+                        got = true;
+                        s2[rnd as u64]
+                    },
+                    st == 3u32 && areas[0] > 0.0 -> sample_area_halton(vx, vy, vz, ti0, ti1, ti2, vc, tc, areas[0], rnd, @mutable got),
+                    st == 4u32 && has_ref && areas[1] > 0.0 -> sample_area_halton(rvx, rvy, rvz, rti0, rti1, rti2, rvc, rtc, areas[1], rnd, @mutable got),
+                    st == 4u32 && !has_ref && areas[0] > 0.0 -> sample_area_halton(vx, vy, vz, ti0, ti1, ti2, vc, tc, areas[0], rnd +| 128u32, @mutable got),
+                    _ -> Pt3 { .. }
+                };
+                match got {
+                    true -> {
+                        let d: f64 = match {
+                            st == 4u32 && has_ref -> min_pt_mesh_dist(p, vx, vy, vz, ti0, ti1, ti2, vc, tc),
+                            has_ref -> min_pt_mesh_dist(p, rvx, rvy, rvz, rti0, rti1, rti2, rvc, rtc),
+                            _ -> min_pt_mesh_dist(p, vx, vy, vz, ti0, ti1, ti2, vc, tc)
+                        };
+                        let stu: u64 = st as u64;
+                        rep.probes_evaluated = rep.probes_evaluated +| 1u32;
+                        rep.stratum_counts[stu] = rep.stratum_counts[stu] +| 1u32;
+                        rep.stratum_max_err_mm[stu] = |math|::max_f64(rep.stratum_max_err_mm[stu], d);
+                        rep.max_err_mm = |math|::max_f64(rep.max_err_mm, d);
+                        $err_sum = $err_sum + d;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true ->
+                interleave_probes(
+                    vx,
+                    vy,
+                    vz,
+                    ti0,
+                    ti1,
+                    ti2,
+                    vc,
+                    tc,
+                    rvx,
+                    rvy,
+                    rvz,
+                    rti0,
+                    rti1,
+                    rti2,
+                    rvc,
+                    rtc,
+                    has_ref,
+                    areas,
+                    s0,
+                    s1,
+                    s2,
+                    pn,
+                    budget,
+                    k + 1u32,
+                    rep,
+                    err_sum
+                ),
+            false -> {}
+        }
+    }
+}
+
+public machine stratified_to_clause(
+    rep: @StratifiedProbeReport,
+    tol_mm: f64
+) -> |vd|::ClauseResult
+    reaches none
+{
+    |vd|::sampled_clause(rep.sampled_pass, rep.max_err_mm, tol_mm, |vd|::CLAUSE_STRATIFIED_SURFACE)
+}

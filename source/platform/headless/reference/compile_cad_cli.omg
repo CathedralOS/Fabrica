@@ -1,0 +1,954 @@
+// Offline CAD-Ingest Compiler CLI (`fabrica-headless compile-cad`).
+//
+// Compiles high-resolution OEM CAD (`.step` ISO 10303-21 B-Rep) or structured-light 3D scans
+// (`.stl` binary, 2.5M+ triangles) into compact, glass-smooth, crease-sharp `FCAD` v1 pure-Omega
+// embedded Base64 asset modules (`~8K-16K` tris, `~80-180 KB`, `< 2 ms` zero-alloc Wasm decode).
+//
+// Usage:
+//   fabrica-headless compile-cad <in.step|stl> --out-omg <out.omg>
+//     [--fn-name <name>] [--out-stl <preview.stl>]
+//     [--target-tris 12000] [--cell-mm 0.65] [--denoise 5]
+//     [--sigma-deg 22.0] [--crease-deg 32.0] [--chord-mm 0.04]
+//     [--axis-mode 0..4] [--offset tx ty tz] [--scale 1.0]
+//     [--flatten-box <axis 0|1|2> <val> <x0> <y0> <z0> <x1> <y1> <z1>]
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use {system}/arguments/arguments.omg as argv;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg as err;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {geometry}/loft/loft_core.omg as core;
+use {geometry}/cad_ingest/cad_asset.omg as ca;
+use {geometry}/cad_ingest/scan_denoise.omg as sd;
+use {geometry}/cad_ingest/bilateral_denoise.omg as bd;
+use {geometry}/cad_ingest/qem_simplify.omg as qem;
+use {geometry}/cad_ingest/crease_emit.omg as ce;
+use {geometry}/cad_ingest/trademark_erase.omg as tme;
+use {geometry}/cad_ingest/step/step_import.omg as si;
+use {geometry}/cad_ingest/step/step_tessellate.omg as st;
+use {geometry}/reference/ref_extract.omg as refx;
+use {geometry}/subd/subd_fit_io.omg as fio;
+use cli/commands_cad.omg as cad;
+use reference/ref_inspect.omg as refi;
+
+const OUT_WHT: u64 = 131072u64;
+const OUT_STL: u64 = 8388608u64;
+
+data ScanWork {
+    ht_keys: [u64; 1048576];
+    ht_vals: [u32; 1048576];
+    vx: [f32; 450000];
+    vy: [f32; 450000];
+    vz: [f32; 450000];
+    sx: [f64; 450000];
+    sy: [f64; 450000];
+    sz: [f64; 450000];
+    cnt_v: [u32; 450000];
+    mnx: [f32; 450000];
+    mny: [f32; 450000];
+    mnz: [f32; 450000];
+    mxx: [f32; 450000];
+    mxy: [f32; 450000];
+    mxz: [f32; 450000];
+    qs: [|sd|::Quadric; 450000];
+    ti0: [u32; 900000];
+    ti1: [u32; 900000];
+    ti2: [u32; 900000];
+    vf_off: [u32; 450001];
+    vf_idx: [u32; 2700000];
+    fnx: [f32; 900000];
+    fny: [f32; 900000];
+    fnz: [f32; 900000];
+    farea: [f32; 900000];
+    nx2: [f32; 900000];
+    ny2: [f32; 900000];
+    nz2: [f32; 900000];
+    uf_parent: [u32; 450000];
+    v_locked: [u8; 450000];
+    e_keys: [u64; 2097152];
+    e_f0: [u32; 2097152];
+    e_f1: [u32; 2097152];
+    heap: [|qem|::EdgeItem; 2097152];
+}
+
+data StepWork {
+    ents: [|si|::StepEntity; 262144];
+    refs: [u32; 524288];
+    fids: [u32; 8192];
+}
+
+data OutWork {
+    lv: [|core|::LoftVertex; 131072];
+    li: [u32; 196608];
+    wv: [|core|::LoftVertex; 65536];
+    wi: [u32; 196608];
+    ht_keys: [u64; 131072];
+    ht_vals: [u32; 131072];
+    raw_fcad: [u8; 1048576];
+    b64: [u8; 1572864];
+    omg: [u8; 1572864];
+}
+
+data CompileOpts [copy] {
+    target_tris: u32;
+    cell_mm: f64;
+    denoise_iters: u32;
+    sigma_deg: f64;
+    crease_deg: f64;
+    chord_mm: f64;
+    axis_mode: u32;
+    tx_mm: f64;
+    ty_mm: f64;
+    tz_mm: f64;
+    scale: f64;
+    fb_count: u32;
+    fbs: [|sd|::FlattenBox; 4];
+}
+
+machine read_arg(
+    idx: u64,
+    buf: @mutable [u8]
+) -> u64
+    ensures result <= buf.length
+    reaches |process|::ProcessArguments
+{
+    let rd: |argv|::ArgumentRead = |argv|::ProcessArgumentReader::read_argument(idx, buf);
+    transition rd {
+        |argv|::ArgumentRead::Ok { length } if length <= buf.length -> length,
+        _ -> 0u64
+    }
+}
+
+machine parse_f64_or(
+    b: @[u8],
+    def: f64
+) -> f64
+    reaches none
+{
+    mutable ok: bool8 = false;
+    let v: f64 = |refx|::parse_f64_slice(b, @mutable ok);
+    transition ok {
+        true -> v,
+        false -> def
+    }
+}
+
+machine parse_u32_or(
+    b: @[u8],
+    def: u32
+) -> u32
+    reaches none
+{
+    mutable ok: bool8 = false;
+    let v: u64 = |refi|::parse_u64_dec(b, @mutable ok);
+    transition ok {
+        true -> |cv|::narrow_u64_to_u32_saturating(v),
+        false -> def
+    }
+}
+
+machine is_step_ext(
+    p: @[u8]
+) -> bool8
+    reaches none
+{
+    let n: u64 = p.length;
+    let is4: bool8 = n >= 4u64 && p[n - 4u64] == 46u8 && (p[n - 3u64] == 115u8 || p[n - 3u64] == 83u8) && (p[n - 2u64] == 116u8 || p[n - 2u64] == 84u8)
+        && (p[n - 1u64] == 112u8 || p[n - 1u64] == 80u8);
+    let is5: bool8 = n >= 5u64 && p[n - 5u64] == 46u8 && (p[n - 4u64] == 115u8 || p[n - 4u64] == 83u8) && (p[n - 3u64] == 116u8 || p[n - 3u64] == 84u8)
+        && (p[n - 2u64] == 101u8 || p[n - 2u64] == 69u8) && (p[n - 1u64] == 112u8 || p[n - 1u64] == 80u8);
+    is4 || is5
+}
+
+machine append_bytes(
+    dst: @mutable [u8],
+    pos: @mutable u64,
+    src: @[u8]
+)
+    reaches none
+{
+    copy_k(dst, pos, src, 0u64, src.length);
+
+    machine copy_k(
+        dst: @mutable [u8],
+        pos: @mutable u64,
+        src: @[u8],
+        i: u64,
+        n: u64
+    )
+        requires n <= src.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n {
+            true -> {
+                let p: u64 = $pos;
+                match p < dst.length {
+                    true -> {
+                        dst[p] = src[i];
+                        $pos = p +| 1u64;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> copy_k(dst, pos, src, i + 1u64, n)
+        }
+    }
+}
+
+machine append_u64_dec(
+    dst: @mutable [u8],
+    pos: @mutable u64,
+    v: u64
+)
+    reaches none
+{
+    mutable tmp: [u8; 24];
+    mutable n: u64 = 0u64;
+    match v == 0u64 {
+        true -> {
+            tmp[0u64] = 48u8;
+            n = 1u64;
+        },
+        false -> digits(v, @mutable tmp[..], @mutable n)
+    };
+    emit_rev(@tmp[..], n, dst, pos);
+
+    machine digits(
+        x: u64,
+        t: @mutable [u8],
+        n: @mutable u64
+    )
+        terminates by x
+        reaches none
+    {
+        match x > 0u64 {
+            true -> {
+                let k: u64 = $n;
+                match k < t.length {
+                    true -> {
+                        t[k] = (48u64 +| (x % 10u64)) as u8;
+                        $n = k +| 1u64;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition x == 0u64 {
+            true -> {},
+            false -> digits(x / 10u64, t, n)
+        }
+    }
+
+    machine emit_rev(
+        t: @[u8],
+        rem: u64,
+        dst: @mutable [u8],
+        pos: @mutable u64
+    )
+        terminates by rem
+        reaches none
+    {
+        match rem > 0u64 && rem - 1u64 < t.length {
+            true -> {
+                let p: u64 = $pos;
+                match p < dst.length {
+                    true -> {
+                        dst[p] = t[rem - 1u64];
+                        $pos = p +| 1u64;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition rem == 0u64 {
+            true -> {},
+            false -> emit_rev(t, rem - 1u64, dst, pos)
+        }
+    }
+}
+
+public machine run_compile_cad(
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable ibuf: [u8; 2048];
+    mutable omg_buf: [u8; 2048];
+    mutable stl_buf: [u8; 2048];
+    mutable fn_buf: [u8; 128];
+    let ilen: u64 = read_arg(2u64, @mutable ibuf[..]);
+    mutable omg_len: u64 = 0u64;
+    mutable stl_len: u64 = 0u64;
+    mutable fn_len: u64 = 0u64;
+    mutable opts: CompileOpts = CompileOpts {
+        target_tris: 12000u32,
+        cell_mm: 0.65,
+        denoise_iters: 5u32,
+        sigma_deg: 22.0,
+        crease_deg: 32.0,
+        chord_mm: 0.04,
+        axis_mode: 0u32,
+        tx_mm: 0.0,
+        ty_mm: 0.0,
+        tz_mm: 0.0,
+        scale: 1.0,
+        fb_count: 0u32,
+        ..
+    };
+    parse_flags(3u64, @mutable omg_buf[..], @mutable omg_len, @mutable stl_buf[..], @mutable stl_len, @mutable fn_buf[..], @mutable fn_len, @mutable opts);
+    let ipath: @[u8] = @ibuf[..ilen];
+    let olen_c: u64 = match omg_len <= omg_buf.length {
+        true -> omg_len,
+        false -> omg_buf.length
+    };
+    let slen_c: u64 = match stl_len <= stl_buf.length {
+        true -> stl_len,
+        false -> stl_buf.length
+    };
+    let flen_c: u64 = match fn_len <= fn_buf.length {
+        true -> fn_len,
+        false -> fn_buf.length
+    };
+    let opath: @[u8] = @omg_buf[..olen_c];
+    let spath: @[u8] = @stl_buf[..slen_c];
+    let fn_name: @[u8] = match flen_c > 0u64 {
+        true -> @fn_buf[..flen_c],
+        false -> "asset_b64"
+    };
+
+    let rc: i32 = match ilen == 0u64 || (omg_len == 0u64 && stl_len == 0u64) {
+        true -> {
+            |err|::ErrorConsole::write_line("usage: fabrica-headless compile-cad <in.step|stl> --out-omg <out.omg> [--fn-name asset_b64] [--out-stl <out.stl>] [--target-tris 12000] [--cell-mm 0.65] [--denoise 5] [--sigma-deg 22] [--crease-deg 32] [--chord-mm 0.04] [--axis-mode 0..4] [--offset tx ty tz] [--scale 1.0] [--flatten-box ax val x0 y0 z0 x1 y1 z1]");
+            1i32
+        },
+        false -> blocks? exec_compile(ipath, opath, spath, fn_name, @opts)
+    };
+    rc
+
+    machine parse_flags(
+        idx: u64,
+        ob: @mutable [u8],
+        olen: @mutable u64,
+        sb: @mutable [u8],
+        slen: @mutable u64,
+        fb: @mutable [u8],
+        flen: @mutable u64,
+        opts: @mutable CompileOpts
+    )
+        requires idx <= 64u64
+        terminates by 64u64 - idx
+        reaches |process|::ProcessArguments
+    {
+        mutable ab: [u8; 64];
+        mutable vb: [u8; 64];
+        let al: u64 = match idx < 64u64 {
+            true -> read_arg(idx, @mutable ab[..]),
+            false -> 0u64
+        };
+        let a: @[u8] = @ab[..al];
+        let step: u64 = match {
+            al == 0u64 -> 0u64,
+            |slice|::bytes_equal(a, "--out-omg") -> {
+                $olen = read_arg(idx +| 1u64, ob);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--out-stl") -> {
+                $slen = read_arg(idx +| 1u64, sb);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--fn-name") -> {
+                $flen = read_arg(idx +| 1u64, fb);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--target-tris") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                opts.target_tris = parse_u32_or(@vb[..vl], 12000u32);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--cell-mm") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                opts.cell_mm = parse_f64_or(@vb[..vl], 0.65);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--denoise") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                opts.denoise_iters = parse_u32_or(@vb[..vl], 5u32);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--sigma-deg") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                opts.sigma_deg = parse_f64_or(@vb[..vl], 22.0);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--crease-deg") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                opts.crease_deg = parse_f64_or(@vb[..vl], 32.0);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--chord-mm") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                opts.chord_mm = parse_f64_or(@vb[..vl], 0.04);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--axis-mode") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                opts.axis_mode = parse_u32_or(@vb[..vl], 0u32);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--scale") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                opts.scale = parse_f64_or(@vb[..vl], 1.0);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--offset") -> {
+                let l1: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                opts.tx_mm = parse_f64_or(@vb[..l1], 0.0);
+                let l2: u64 = read_arg(idx +| 2u64, @mutable vb[..]);
+                opts.ty_mm = parse_f64_or(@vb[..l2], 0.0);
+                let l3: u64 = read_arg(idx +| 3u64, @mutable vb[..]);
+                opts.tz_mm = parse_f64_or(@vb[..l3], 0.0);
+                4u64
+            },
+            |slice|::bytes_equal(a, "--erase-box") -> {
+                let k: u64 = opts.fb_count as u64;
+                match k < 4u64 {
+                    true -> {
+                        let l0: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                        let x0: f64 = parse_f64_or(@vb[..l0], 0.0);
+                        let l1: u64 = read_arg(idx +| 2u64, @mutable vb[..]);
+                        let y0: f64 = parse_f64_or(@vb[..l1], 0.0);
+                        let l2: u64 = read_arg(idx +| 3u64, @mutable vb[..]);
+                        let z0: f64 = parse_f64_or(@vb[..l2], 0.0);
+                        let l3: u64 = read_arg(idx +| 4u64, @mutable vb[..]);
+                        let x1: f64 = parse_f64_or(@vb[..l3], 0.0);
+                        let l4: u64 = read_arg(idx +| 5u64, @mutable vb[..]);
+                        let y1: f64 = parse_f64_or(@vb[..l4], 0.0);
+                        let l5: u64 = read_arg(idx +| 6u64, @mutable vb[..]);
+                        let z1: f64 = parse_f64_or(@vb[..l5], 0.0);
+                        opts.fbs[k] = |sd|::FlattenBox {
+                            enabled: true,
+                            min_x: x0,
+                            min_y: y0,
+                            min_z: z0,
+                            max_x: x1,
+                            max_y: y1,
+                            max_z: z1,
+                            axis: 3u32,
+                            target_val: 0.0
+                        };
+                        opts.fb_count = opts.fb_count +| 1u32;
+                    },
+                    false -> {}
+                };
+                7u64
+            },
+            |slice|::bytes_equal(a, "--flatten-box") -> {
+                let k: u64 = opts.fb_count as u64;
+                match k < 4u64 {
+                    true -> {
+                        let l0: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                        let ax: u32 = parse_u32_or(@vb[..l0], 1u32);
+                        let l1: u64 = read_arg(idx +| 2u64, @mutable vb[..]);
+                        let val: f64 = parse_f64_or(@vb[..l1], 0.0);
+                        let l2: u64 = read_arg(idx +| 3u64, @mutable vb[..]);
+                        let x0: f64 = parse_f64_or(@vb[..l2], 0.0);
+                        let l3: u64 = read_arg(idx +| 4u64, @mutable vb[..]);
+                        let y0: f64 = parse_f64_or(@vb[..l3], 0.0);
+                        let l4: u64 = read_arg(idx +| 5u64, @mutable vb[..]);
+                        let z0: f64 = parse_f64_or(@vb[..l4], 0.0);
+                        let l5: u64 = read_arg(idx +| 6u64, @mutable vb[..]);
+                        let x1: f64 = parse_f64_or(@vb[..l5], 0.0);
+                        let l6: u64 = read_arg(idx +| 7u64, @mutable vb[..]);
+                        let y1: f64 = parse_f64_or(@vb[..l6], 0.0);
+                        let l7: u64 = read_arg(idx +| 8u64, @mutable vb[..]);
+                        let z1: f64 = parse_f64_or(@vb[..l7], 0.0);
+                        opts.fbs[k] = |sd|::FlattenBox {
+                            enabled: true,
+                            min_x: x0,
+                            min_y: y0,
+                            min_z: z0,
+                            max_x: x1,
+                            max_y: y1,
+                            max_z: z1,
+                            axis: ax,
+                            target_val: val
+                        };
+                        opts.fb_count = opts.fb_count +| 1u32;
+                    },
+                    false -> {}
+                };
+                9u64
+            },
+            _ -> 1u64
+        };
+        let nxt_idx: u64 = idx +| step;
+        transition step > 0u64 && nxt_idx > idx && nxt_idx < 64u64 {
+            true -> parse_flags(nxt_idx, ob, olen, sb, slen, fb, flen, opts),
+            false -> {}
+        }
+    }
+}
+
+machine exec_compile(
+    ipath: @[u8],
+    opath: @[u8],
+    spath: @[u8],
+    fn_name: @[u8],
+    opts: @CompileOpts
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let fsz: u64 = blocks? |refi|::file_byte_len(ipath);
+    let rc: i32 = match fsz == 0u64 || fsz > 268435456u64 {
+        true -> {
+            |err|::ErrorConsole::write("compile-cad: cannot read input: ");
+            |err|::ErrorConsole::write_line(ipath);
+            2i32
+        },
+        false ->
+            match |pages|::allocate_zeroed::<u8>(fsz) {
+                |pages|::ZeroedAllocation::Failed -> 2i32,
+                |pages|::ZeroedAllocation::Ready { storage as own_in } -> {
+                    mutable in_pg: |pages|::PageBuffer<u8> = move own_in;
+                    let in_buf: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable in_pg);
+                    let got: u64 = blocks? |refi|::load_or_probe_mesh(ipath, false, false, in_buf);
+                    let safe_got: u64 = match got <= in_buf.length {
+                        true -> got,
+                        false -> 0u64
+                    };
+                    let r1: i32 = match safe_got == 0u64 {
+                        true -> 2i32,
+                        false -> blocks? run_pipeline(ipath, @in_buf[..safe_got], opath, spath, fn_name, opts)
+                    };
+                    |pages|::release_plain::<u8>(move in_pg);
+                    r1
+                }
+            }
+    };
+    rc
+}
+
+machine run_pipeline(
+    ipath: @[u8],
+    in_bytes: @[u8],
+    opath: @[u8],
+    spath: @[u8],
+    fn_name: @[u8],
+    opts: @CompileOpts
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let rc: i32 = match |pages|::allocate_zeroed::<OutWork>(1u64) {
+        |pages|::ZeroedAllocation::Failed -> 2i32,
+        |pages|::ZeroedAllocation::Ready { storage as own_ow } -> {
+            mutable ow_pg: |pages|::PageBuffer<OutWork> = move own_ow;
+            let ow_sl: @mutable [OutWork] = |pages|::as_mut_slice::<OutWork>(@mutable ow_pg);
+            let r1: i32 = match ow_sl.length >= 1u64 {
+                false -> 2i32,
+                true -> blocks? run_pipeline_work(ipath, in_bytes, opath, spath, fn_name, opts, @mutable ow_sl[0u64])
+            };
+            |pages|::release_plain::<OutWork>(move ow_pg);
+            r1
+        }
+    };
+    rc
+}
+
+machine run_pipeline_work(
+    ipath: @[u8],
+    in_bytes: @[u8],
+    opath: @[u8],
+    spath: @[u8],
+    fn_name: @[u8],
+    opts: @CompileOpts,
+    ow: @mutable OutWork
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable cur: |core|::MeshCursor = |core|::empty_cursor();
+    let ok_mesh: bool8 = match is_step_ext(ipath) {
+        true -> compile_step(in_bytes, opts, @mutable ow.lv[..], @mutable ow.li[..], @mutable cur),
+        false -> compile_stl_scan(in_bytes, opts, @mutable ow.lv[..], @mutable ow.li[..], @mutable cur)
+    };
+    let rc: i32 = match !ok_mesh || cur.vcount == 0u32 || cur.icount == 0u32 {
+        true -> {
+            |err|::ErrorConsole::write_line("compile-cad: mesh compilation produced 0 triangles");
+            2i32
+        },
+        false -> blocks? emit_outputs(ipath, opath, spath, fn_name, ow, cur.vcount, cur.icount)
+    };
+    rc
+}
+
+machine compile_step(
+    in_bytes: @[u8],
+    opts: @CompileOpts,
+    out_v: @mutable [|core|::LoftVertex],
+    out_i: @mutable [u32],
+    cur: @mutable |core|::MeshCursor
+) -> bool8
+    reaches |process|::StandardOutput + |vm|::OsPageMemory
+{
+    let ok: bool8 = match |pages|::allocate_zeroed::<StepWork>(1u64) {
+        |pages|::ZeroedAllocation::Failed -> false,
+        |pages|::ZeroedAllocation::Ready { storage as own_sw } -> {
+            mutable sw_pg: |pages|::PageBuffer<StepWork> = move own_sw;
+            let sw_sl: @mutable [StepWork] = |pages|::as_mut_slice::<StepWork>(@mutable sw_pg);
+            let done: bool8 = match sw_sl.length >= 1u64 {
+                false -> false,
+                true -> compile_step_work(in_bytes, opts, @mutable sw_sl[0u64], out_v, out_i, cur)
+            };
+            |pages|::release_plain::<StepWork>(move sw_pg);
+            done
+        }
+    };
+    ok
+}
+
+machine compile_step_work(
+    in_bytes: @[u8],
+    opts: @CompileOpts,
+    sw: @mutable StepWork,
+    out_v: @mutable [|core|::LoftVertex],
+    out_i: @mutable [u32],
+    cur: @mutable |core|::MeshCursor
+) -> bool8
+    reaches |process|::StandardOutput
+{
+    let pstats: |si|::StepParseStats = |si|::parse_step_brep(in_bytes, @mutable sw.ents[..], @mutable sw.refs[..], @mutable sw.fids[..]);
+    let trep: |st|::StepTessReport = |st|::tessellate_step_brep(@sw.ents[..], @sw.refs[..], @sw.fids[..], pstats.face_count, opts.chord_mm, out_v, out_i, cur);
+    |console|::Console::write("STEP_BREP ents=");
+    |refi|::write_u64(pstats.entity_count as u64);
+    |console|::Console::write(" faces=");
+    |refi|::write_u64(pstats.face_count as u64);
+    |console|::Console::write(" ok=");
+    |refi|::write_u64(trep.faces_ok as u64);
+    |console|::Console::write(" skip=");
+    |refi|::write_u64(trep.faces_skipped as u64);
+    |console|::Console::write(" tris=");
+    |refi|::write_u64(trep.tris_out as u64);
+    |console|::Console::write_line("");
+    trep.tris_out > 0u32 && !cur.overflow
+}
+
+machine compile_stl_scan(
+    in_bytes: @[u8],
+    opts: @CompileOpts,
+    out_v: @mutable [|core|::LoftVertex],
+    out_i: @mutable [u32],
+    cur: @mutable |core|::MeshCursor
+) -> bool8
+    reaches |process|::StandardOutput + |vm|::OsPageMemory
+{
+    let ok: bool8 = match |pages|::allocate_zeroed::<ScanWork>(1u64) {
+        |pages|::ZeroedAllocation::Failed -> false,
+        |pages|::ZeroedAllocation::Ready { storage as own_sw } -> {
+            mutable sw_pg: |pages|::PageBuffer<ScanWork> = move own_sw;
+            let sw_sl: @mutable [ScanWork] = |pages|::as_mut_slice::<ScanWork>(@mutable sw_pg);
+            let done: bool8 = match sw_sl.length >= 1u64 {
+                false -> false,
+                true -> compile_stl_work(in_bytes, opts, @mutable sw_sl[0u64], out_v, out_i, cur)
+            };
+            |pages|::release_plain::<ScanWork>(move sw_pg);
+            done
+        }
+    };
+    ok
+}
+
+machine compile_stl_work(
+    in_bytes: @[u8],
+    opts: @CompileOpts,
+    sw: @mutable ScanWork,
+    out_v: @mutable [|core|::LoftVertex],
+    out_i: @mutable [u32],
+    cur: @mutable |core|::MeshCursor
+) -> bool8
+    reaches |process|::StandardOutput
+{
+    let xf: |sd|::IngestTransform = |sd|::IngestTransform {
+        axis_mode: opts.axis_mode,
+        tx_mm: opts.tx_mm,
+        ty_mm: opts.ty_mm,
+        tz_mm: opts.tz_mm,
+        scale: opts.scale
+    };
+    let cnt: |sd|::IndexedCounts = |sd|::ingest_stl_lindstrom_qem(
+        in_bytes,
+        xf,
+        opts.cell_mm,
+        @mutable sw.ht_keys[..],
+        @mutable sw.ht_vals[..],
+        @mutable sw.vx[..],
+        @mutable sw.vy[..],
+        @mutable sw.vz[..],
+        @mutable sw.sx[..],
+        @mutable sw.sy[..],
+        @mutable sw.sz[..],
+        @mutable sw.cnt_v[..],
+        @mutable sw.mnx[..],
+        @mutable sw.mny[..],
+        @mutable sw.mnz[..],
+        @mutable sw.mxx[..],
+        @mutable sw.mxy[..],
+        @mutable sw.mxz[..],
+        @mutable sw.qs[..],
+        @mutable sw.ti0[..],
+        @mutable sw.ti1[..],
+        @mutable sw.ti2[..]
+    );
+    apply_fbs(
+        opts,
+        cnt.vcount,
+        cnt.tcount,
+        @mutable sw.vx[..],
+        @mutable sw.vy[..],
+        @mutable sw.vz[..],
+        @sw.ti0[..],
+        @sw.ti1[..],
+        @sw.ti2[..],
+        @mutable sw.sx[..],
+        @mutable sw.sy[..],
+        @mutable sw.sz[..],
+        @mutable sw.cnt_v[..],
+        0u64
+    );
+    |bd|::bilateral_normal_denoise(
+        cnt.vcount,
+        cnt.tcount,
+        @mutable sw.vx[..],
+        @mutable sw.vy[..],
+        @mutable sw.vz[..],
+        @sw.ti0[..],
+        @sw.ti1[..],
+        @sw.ti2[..],
+        @mutable sw.vf_off[..],
+        @mutable sw.vf_idx[..],
+        @mutable sw.fnx[..],
+        @mutable sw.fny[..],
+        @mutable sw.fnz[..],
+        @mutable sw.farea[..],
+        @mutable sw.nx2[..],
+        @mutable sw.ny2[..],
+        @mutable sw.nz2[..],
+        opts.denoise_iters,
+        opts.sigma_deg
+    );
+    let qrep: |qem|::QemReport = |qem|::qem_simplify_mesh(
+        cnt.vcount,
+        cnt.tcount,
+        opts.target_tris,
+        opts.crease_deg,
+        @mutable sw.vx[..],
+        @mutable sw.vy[..],
+        @mutable sw.vz[..],
+        @mutable sw.ti0[..],
+        @mutable sw.ti1[..],
+        @mutable sw.ti2[..],
+        @mutable sw.qs[..],
+        @mutable sw.uf_parent[..],
+        @mutable sw.v_locked[..],
+        @mutable sw.e_keys[..],
+        @mutable sw.e_f0[..],
+        @mutable sw.e_f1[..],
+        @mutable sw.vf_off[..],
+        @mutable sw.vf_idx[..],
+        @mutable sw.heap[..]
+    );
+    let ok_emit: bool8 = |ce|::emit_crease_split_loft(
+        cnt.vcount,
+        cnt.tcount,
+        opts.crease_deg,
+        @sw.vx[..],
+        @sw.vy[..],
+        @sw.vz[..],
+        @sw.ti0[..],
+        @sw.ti1[..],
+        @sw.ti2[..],
+        @mutable sw.vf_off[..],
+        @mutable sw.vf_idx[..],
+        @mutable sw.fnx[..],
+        @mutable sw.fny[..],
+        @mutable sw.fnz[..],
+        @mutable sw.farea[..],
+        out_v,
+        out_i,
+        cur
+    );
+    |console|::Console::write("SCAN_COMPILE lindstrom_v=");
+    |refi|::write_u64(cnt.vcount as u64);
+    |console|::Console::write(" lindstrom_t=");
+    |refi|::write_u64(cnt.tcount as u64);
+    |console|::Console::write(" qem_t=");
+    |refi|::write_u64(qrep.final_tris as u64);
+    |console|::Console::write(" creases=");
+    |refi|::write_u64(qrep.creases_locked as u64);
+    |console|::Console::write(" bnd=");
+    |refi|::write_u64(qrep.boundaries_locked as u64);
+    |console|::Console::write(" emitted_t=");
+    |refi|::write_u64((cur.icount / 3u32) as u64);
+    |console|::Console::write_line("");
+    ok_emit && cur.icount > 0u32 && !cur.overflow
+
+    machine apply_fbs(
+        opts: @CompileOpts,
+        vc: u32,
+        tc: u32,
+        vx: @mutable [f32],
+        vy: @mutable [f32],
+        vz: @mutable [f32],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        sx: @mutable [f64],
+        sy: @mutable [f64],
+        sz: @mutable [f64],
+        cnt: @mutable [u32],
+        k: u64
+    )
+        requires k <= 4u64
+        terminates by 4u64 - k
+        reaches none
+    {
+        match k < 4u64 && k < (opts.fb_count as u64) {
+            true ->
+                match opts.fbs[k].axis == 3u32 {
+                    true -> |tme|::erase_trademark_box(opts.fbs[k], vc, tc, 180u32, vx, vy, vz, ti0, ti1, ti2, sx, sy, sz, cnt),
+                    false -> |sd|::apply_flatten_box(opts.fbs[k], vc, vx, vy, vz)
+                },
+            false -> {}
+        };
+        transition k == 4u64 {
+            true -> {},
+            false -> apply_fbs(opts, vc, tc, vx, vy, vz, ti0, ti1, ti2, sx, sy, sz, cnt, k + 1u64)
+        }
+    }
+}
+
+machine emit_outputs(
+    ipath: @[u8],
+    opath: @[u8],
+    spath: @[u8],
+    fn_name: @[u8],
+    ow: @mutable OutWork,
+    vcount: u32,
+    icount: u32
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable wvc: u32 = 0u32;
+    let raw_len: u64 = |ca|::weld_and_encode_fcad_from_loft(
+        @ow.lv[..],
+        vcount,
+        @ow.li[..],
+        icount,
+        10.0,
+        @mutable ow.ht_keys[..],
+        @mutable ow.ht_vals[..],
+        OUT_WHT - 1u64,
+        @mutable ow.wv[..],
+        @mutable ow.wi[..],
+        @mutable ow.raw_fcad[..],
+        @mutable wvc
+    );
+    let b64_len: u64 = match raw_len > 0u64 {
+        true -> |ca|::encode_base64(@ow.raw_fcad[..], raw_len, @mutable ow.b64[..]),
+        false -> 0u64
+    };
+    let hdr: |ca|::FcadHeader = match b64_len > 0u64 && b64_len <= ow.b64.length {
+        true -> |ca|::parse_fcad_b64_header(@ow.b64[..b64_len]),
+        false -> |ca|::FcadHeader { .. }
+    };
+    |console|::Console::write("FCAD_OUT welded_v=");
+    |refi|::write_u64(wvc as u64);
+    |console|::Console::write(" tris=");
+    |refi|::write_u64(hdr.tcount as u64);
+    |console|::Console::write(" raw_bytes=");
+    |refi|::write_u64(raw_len);
+    |console|::Console::write(" b64_bytes=");
+    |refi|::write_u64(b64_len);
+    |console|::Console::write(" bbox_mm=[");
+    |refi|::write_f64_2(hdr.min_x);
+    |console|::Console::write("..");
+    |refi|::write_f64_2(hdr.max_x);
+    |console|::Console::write(", ");
+    |refi|::write_f64_2(hdr.min_y);
+    |console|::Console::write("..");
+    |refi|::write_f64_2(hdr.max_y);
+    |console|::Console::write(", ");
+    |refi|::write_f64_2(hdr.min_z);
+    |console|::Console::write("..");
+    |refi|::write_f64_2(hdr.max_z);
+    |console|::Console::write_line("]");
+
+    let ok_omg: bool8 = match opath.length > 0u64 && hdr.valid && b64_len <= ow.b64.length {
+        false -> opath.length == 0u64 && hdr.valid,
+        true -> {
+            mutable pos: u64 = 0u64;
+            append_bytes(@mutable ow.omg[..], @mutable pos, "// Auto-compiled FCAD v1 CAD asset by `fabrica-headless compile-cad`.\n// Source: ");
+            append_bytes(@mutable ow.omg[..], @mutable pos, ipath);
+            append_bytes(@mutable ow.omg[..], @mutable pos, "\n// Welded verts: ");
+            append_u64_dec(@mutable ow.omg[..], @mutable pos, wvc as u64);
+            append_bytes(@mutable ow.omg[..], @mutable pos, " | Triangles: ");
+            append_u64_dec(@mutable ow.omg[..], @mutable pos, hdr.tcount as u64);
+            append_bytes(@mutable ow.omg[..], @mutable pos, " | Raw bytes: ");
+            append_u64_dec(@mutable ow.omg[..], @mutable pos, raw_len);
+            append_bytes(@mutable ow.omg[..], @mutable pos, "\npublic machine ");
+            append_bytes(@mutable ow.omg[..], @mutable pos, fn_name);
+            append_bytes(@mutable ow.omg[..], @mutable pos, "() -> @[u8]\n    reaches none\n{\n    \"");
+            append_bytes(@mutable ow.omg[..], @mutable pos, @ow.b64[..b64_len]);
+            append_bytes(@mutable ow.omg[..], @mutable pos, "\"\n}\n");
+            let safe_p: u64 = match pos <= ow.omg.length {
+                true -> pos,
+                false -> ow.omg.length
+            };
+            blocks? |cad|::write_file_bytes(opath, @ow.omg[..safe_p])
+        }
+    };
+
+    match spath.length > 0u64 && hdr.valid {
+        true ->
+            match |pages|::allocate_zeroed::<u8>(OUT_STL) {
+                |pages|::ZeroedAllocation::Failed -> {},
+                |pages|::ZeroedAllocation::Ready { storage as own_s } -> {
+                    mutable sp: |pages|::PageBuffer<u8> = move own_s;
+                    let sb: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable sp);
+                    // Export the exact welded FCAD-ready mesh to binary STL (mm) for visual render-stl & ref-diff!
+                    let sl: u64 = |fio|::export_loft_to_binary_stl_mm(@ow.wv[..], wvc, @ow.wi[..], icount, sb);
+                    match sl > 84u64 && sl <= sb.length {
+                        true -> {
+                            _ = blocks? |cad|::write_file_bytes(spath, @sb[..sl]);
+                        },
+                        false -> {}
+                    };
+                    |pages|::release_plain::<u8>(move sp);
+                }
+            },
+        false -> {}
+    };
+
+    let rc: i32 = match ok_omg {
+        true -> 0i32,
+        false -> 2i32
+    };
+    rc
+}

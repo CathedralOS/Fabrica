@@ -1,0 +1,755 @@
+// Curved Analytic & NURBS/B-Spline STEP B-Rep Surface Tessellators (`cad_ingest/step_surfaces.omg`).
+//
+// Companion to `step_tessellate.omg`: tessellates `CONICAL_SURFACE`, `SPHERICAL_SURFACE`,
+// `TOROIDAL_SURFACE`, and `B_SPLINE_SURFACE` / `B_SPLINE_SURFACE_WITH_KNOTS` (rational & non-rational)
+// with exact analytical normals into `LoftVertex` (cm), zero heap allocation (`reaches none`).
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use loft/loft_core.omg as core;
+use reference/ref_extract.omg as refx;
+
+public data AngleSpan [copy] {
+    a0: f64;
+    da: f64;
+}
+
+public data SurfFrame [copy] {
+    ox: f64;
+    oy: f64;
+    oz: f64;
+    ux: f64;
+    uy: f64;
+    uz: f64;
+    vx: f64;
+    vy: f64;
+    vz: f64;
+    zx: f64;
+    zy: f64;
+    zz: f64;
+}
+
+machine u32_sat(
+    v: f64
+) -> u32
+    reaches none
+{
+    let s: u32 in |numeric_policy|::Saturating = |floats|::U32::from_f64(v);
+    s as - |numeric_policy|::Saturating
+}
+
+// Pick the minimal contiguous angular span across both `[0, 2pi)` and `[-pi, pi)` representations
+// so partial arcs crossing `0` or `pi` never wrongly expand into a 360-deg full surface!
+public machine resolve_angle_span(
+    p_min: f64,
+    p_max: f64,
+    s_min: f64,
+    s_max: f64,
+    force_full: bool8
+) -> AngleSpan
+    reaches none
+{
+    let dp: f64 = p_max - p_min;
+    let ds: f64 = s_max - s_min;
+    let best_d: f64 = |math|::min_f64(dp, ds);
+    let is_full: bool8 = force_full || best_d > 5.85;
+    let dp_c: f64 = |math|::max_f64(dp, 0.05);
+    let ds_c: f64 = |math|::max_f64(ds, 0.05);
+    transition {
+        is_full -> AngleSpan { a0: 0.0, da: |core|::TAU },
+        ds < dp -> AngleSpan { a0: s_min, da: ds_c },
+        _ -> AngleSpan { a0: p_min, da: dp_c }
+    }
+}
+
+public machine accum_angle_bounds(
+    ang: f64,
+    p_min: @mutable f64,
+    p_max: @mutable f64,
+    s_min: @mutable f64,
+    s_max: @mutable f64
+)
+    reaches none
+{
+    let a_pos: f64 = match ang < 0.0 {
+        true -> ang + |core|::TAU,
+        false -> ang
+    };
+    match a_pos < ($p_min) {
+        true -> {
+            $p_min = a_pos;
+        },
+        false -> {}
+    };
+    match a_pos >($p_max) {
+        true -> {
+            $p_max = a_pos;
+        },
+        false -> {}
+    };
+    match ang < ($s_min) {
+        true -> {
+            $s_min = ang;
+        },
+        false -> {}
+    };
+    match ang >($s_max) {
+        true -> {
+            $s_max = ang;
+        },
+        false -> {}
+    };
+}
+
+// Exact analytical `CONICAL_SURFACE` tessellator: `r(z) = r0 + z * tan(semi_angle)`.
+public machine tess_conical_face_from_pts(
+    ax: SurfFrame,
+    r0: f64,
+    semi_angle: f64,
+    sgn: f64,
+    bx: @[f64],
+    by: @[f64],
+    bz: @[f64],
+    bn: u64,
+    force_full: bool8,
+    verts: @mutable [|core|::LoftVertex],
+    indices: @mutable [u32],
+    cur: @mutable |core|::MeshCursor
+) -> bool8
+    requires bn <= bx.length && bn <= by.length && bn <= bz.length
+    reaches none
+{
+    mutable z_min: f64 = 1.0e12;
+    mutable z_max: f64 = -1.0e12;
+    mutable p_min: f64 = 1.0e12;
+    mutable p_max: f64 = -1.0e12;
+    mutable s_min: f64 = 1.0e12;
+    mutable s_max: f64 = -1.0e12;
+    scan_c(bx, by, bz, bn, ax, @mutable z_min, @mutable z_max, @mutable p_min, @mutable p_max, @mutable s_min, @mutable s_max, 0u64);
+    let ok: bool8 = z_max > z_min + 1.0e-4 && bn >= 2u64;
+    match ok {
+        true -> {
+            let sp: AngleSpan = resolve_angle_span(p_min, p_max, s_min, s_max, force_full);
+            let ca_s: f64 = |math|::cos(semi_angle);
+            let sa_s: f64 = |math|::sin(semi_angle);
+            let tan_s: f64 = match |core|::abs_f64(ca_s) > 1.0e-5 {
+                true -> sa_s / ca_s,
+                false -> 0.0
+            };
+            let est: u32 = u32_sat(sp.da / 0.14 + 2.0);
+            let segs: u32 = match {
+                est < 12u32 -> 12u32,
+                est > 48u32 -> 48u32,
+                _ -> est
+            };
+            emit_cone(ax, r0, tan_s, ca_s, sa_s, sgn, z_min, z_max, sp.a0, sp.da, segs, verts, indices, cur, 0u32);
+        },
+        false -> {}
+    };
+    ok && !cur.overflow
+
+    machine scan_c(
+        bx: @[f64],
+        by: @[f64],
+        bz: @[f64],
+        n: u64,
+        ax: SurfFrame,
+        zmn: @mutable f64,
+        zmx: @mutable f64,
+        pmn: @mutable f64,
+        pmx: @mutable f64,
+        smn: @mutable f64,
+        smx: @mutable f64,
+        i: u64
+    )
+        requires n <= bx.length && n <= by.length && n <= bz.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n {
+            true -> {
+                let dx: f64 = bx[i] - ax.ox;
+                let dy: f64 = by [i] - ax.oy;
+                let dz: f64 = bz[i] - ax.oz;
+                let z: f64 = dx * ax.zx + dy * ax.zy + dz * ax.zz;
+                let u: f64 = dx * ax.ux + dy * ax.uy + dz * ax.uz;
+                let v: f64 = dx * ax.vx + dy * ax.vy + dz * ax.vz;
+                match z < ($zmn) {
+                    true -> {
+                        $zmn = z;
+                    },
+                    false -> {}
+                };
+                match z >($zmx) {
+                    true -> {
+                        $zmx = z;
+                    },
+                    false -> {}
+                };
+                match u * u + v * v > 1.0e-8 {
+                    true -> accum_angle_bounds(|refx|::atan2_f64(v, u), pmn, pmx, smn, smx),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> scan_c(bx, by, bz, n, ax, zmn, zmx, pmn, pmx, smn, smx, i + 1u64)
+        }
+    }
+
+    machine emit_cone(
+        ax: SurfFrame,
+        r0: f64,
+        tan_s: f64,
+        ca_s: f64,
+        sa_s: f64,
+        sgn: f64,
+        z0: f64,
+        z1: f64,
+        a0: f64,
+        da: f64,
+        segs: u32,
+        verts: @mutable [|core|::LoftVertex],
+        indices: @mutable [u32],
+        cur: @mutable |core|::MeshCursor,
+        k: u32
+    )
+        requires k <= segs
+        terminates by segs - k
+        reaches none
+    {
+        match k < segs {
+            true -> {
+                let ang0: f64 = a0 + da * |floats|::F64::from_u32(k) / |floats|::F64::from_u32(segs);
+                let ang1: f64 = a0 + da * |floats|::F64::from_u32(k + 1u32) / |floats|::F64::from_u32(segs);
+                let c0: f64 = |math|::cos(ang0);
+                let s0: f64 = |math|::sin(ang0);
+                let c1: f64 = |math|::cos(ang1);
+                let s1: f64 = |math|::sin(ang1);
+                let rad0x: f64 = ax.ux * c0 + ax.vx * s0;
+                let rad0y: f64 = ax.uy * c0 + ax.vy * s0;
+                let rad0z: f64 = ax.uz * c0 + ax.vz * s0;
+                let rad1x: f64 = ax.ux * c1 + ax.vx * s1;
+                let rad1y: f64 = ax.uy * c1 + ax.vy * s1;
+                let rad1z: f64 = ax.uz * c1 + ax.vz * s1;
+                let n0x: f64 = (ca_s * rad0x - sa_s * ax.zx) * sgn;
+                let n0y: f64 = (ca_s * rad0y - sa_s * ax.zy) * sgn;
+                let n0z: f64 = (ca_s * rad0z - sa_s * ax.zz) * sgn;
+                let n1x: f64 = (ca_s * rad1x - sa_s * ax.zx) * sgn;
+                let n1y: f64 = (ca_s * rad1y - sa_s * ax.zy) * sgn;
+                let n1z: f64 = (ca_s * rad1z - sa_s * ax.zz) * sgn;
+                let ra: f64 = |math|::max_f64(r0 + z0 * tan_s, 0.001);
+                let rb: f64 = |math|::max_f64(r0 + z1 * tan_s, 0.001);
+                let v00: u32 = |core|::push_loft_vertex(
+                    verts,
+                    cur,
+                    (ax.ox + ra * rad0x + ax.zx * z0) * 0.1,
+                    (ax.oy + ra * rad0y + ax.zy * z0) * 0.1,
+                    (ax.oz + ra * rad0z + ax.zz * z0) * 0.1,
+                    n0x,
+                    n0y,
+                    n0z,
+                    0.0,
+                    0.0
+                );
+                let v10: u32 = |core|::push_loft_vertex(
+                    verts,
+                    cur,
+                    (ax.ox + ra * rad1x + ax.zx * z0) * 0.1,
+                    (ax.oy + ra * rad1y + ax.zy * z0) * 0.1,
+                    (ax.oz + ra * rad1z + ax.zz * z0) * 0.1,
+                    n1x,
+                    n1y,
+                    n1z,
+                    1.0,
+                    0.0
+                );
+                let v11: u32 = |core|::push_loft_vertex(
+                    verts,
+                    cur,
+                    (ax.ox + rb * rad1x + ax.zx * z1) * 0.1,
+                    (ax.oy + rb * rad1y + ax.zy * z1) * 0.1,
+                    (ax.oz + rb * rad1z + ax.zz * z1) * 0.1,
+                    n1x,
+                    n1y,
+                    n1z,
+                    1.0,
+                    1.0
+                );
+                let v01: u32 = |core|::push_loft_vertex(
+                    verts,
+                    cur,
+                    (ax.ox + rb * rad0x + ax.zx * z1) * 0.1,
+                    (ax.oy + rb * rad0y + ax.zy * z1) * 0.1,
+                    (ax.oz + rb * rad0z + ax.zz * z1) * 0.1,
+                    n0x,
+                    n0y,
+                    n0z,
+                    0.0,
+                    1.0
+                );
+                match sgn > 0.0 {
+                    true -> {
+                        _ = |core|::push_loft_tri(indices, cur, v00, v10, v11);
+                        _ = |core|::push_loft_tri(indices, cur, v00, v11, v01);
+                    },
+                    false -> {
+                        _ = |core|::push_loft_tri(indices, cur, v00, v11, v10);
+                        _ = |core|::push_loft_tri(indices, cur, v00, v01, v11);
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition k == segs {
+            true -> {},
+            false -> emit_cone(ax, r0, tan_s, ca_s, sa_s, sgn, z0, z1, a0, da, segs, verts, indices, cur, k + 1u32)
+        }
+    }
+}
+
+// Exact analytical `SPHERICAL_SURFACE` tessellator.
+public machine tess_spherical_face_from_pts(
+    ax: SurfFrame,
+    r: f64,
+    sgn: f64,
+    bx: @[f64],
+    by: @[f64],
+    bz: @[f64],
+    bn: u64,
+    verts: @mutable [|core|::LoftVertex],
+    indices: @mutable [u32],
+    cur: @mutable |core|::MeshCursor
+) -> bool8
+    requires bn <= bx.length && bn <= by.length && bn <= bz.length
+    reaches none
+{
+    mutable ph_min: f64 = 1.0e12;
+    mutable ph_max: f64 = -1.0e12;
+    mutable p_min: f64 = 1.0e12;
+    mutable p_max: f64 = -1.0e12;
+    mutable s_min: f64 = 1.0e12;
+    mutable s_max: f64 = -1.0e12;
+    scan_s(bx, by, bz, bn, ax, @mutable ph_min, @mutable ph_max, @mutable p_min, @mutable p_max, @mutable s_min, @mutable s_max, 0u64);
+    let ok: bool8 = ph_max > ph_min + 1.0e-3 && bn >= 2u64;
+    match ok {
+        true -> {
+            let sp: AngleSpan = resolve_angle_span(p_min, p_max, s_min, s_max, false);
+            let nu: u32 = |math|::max_u32(6u32, |math|::min_u32(20u32, u32_sat(sp.da / 0.25 + 2.0)));
+            let nv: u32 = |math|::max_u32(4u32, |math|::min_u32(14u32, u32_sat((ph_max - ph_min) / 0.25 + 2.0)));
+            emit_sph_v(ax, r, sgn, sp.a0, sp.da, ph_min, ph_max - ph_min, nu, nv, verts, indices, cur, 0u32);
+        },
+        false -> {}
+    };
+    ok && !cur.overflow
+
+    machine scan_s(
+        bx: @[f64],
+        by: @[f64],
+        bz: @[f64],
+        n: u64,
+        ax: SurfFrame,
+        phmn: @mutable f64,
+        phmx: @mutable f64,
+        pmn: @mutable f64,
+        pmx: @mutable f64,
+        smn: @mutable f64,
+        smx: @mutable f64,
+        i: u64
+    )
+        requires n <= bx.length && n <= by.length && n <= bz.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n {
+            true -> {
+                let dx: f64 = bx[i] - ax.ox;
+                let dy: f64 = by [i] - ax.oy;
+                let dz: f64 = bz[i] - ax.oz;
+                let u: f64 = dx * ax.ux + dy * ax.uy + dz * ax.uz;
+                let v: f64 = dx * ax.vx + dy * ax.vy + dz * ax.vz;
+                let z: f64 = dx * ax.zx + dy * ax.zy + dz * ax.zz;
+                let rho: f64 = |math|::sqrt_f64(u * u + v * v);
+                let ph: f64 = |refx|::atan2_f64(z, rho);
+                match ph < ($phmn) {
+                    true -> {
+                        $phmn = ph;
+                    },
+                    false -> {}
+                };
+                match ph >($phmx) {
+                    true -> {
+                        $phmx = ph;
+                    },
+                    false -> {}
+                };
+                match rho > 1.0e-5 {
+                    true -> accum_angle_bounds(|refx|::atan2_f64(v, u), pmn, pmx, smn, smx),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> scan_s(bx, by, bz, n, ax, phmn, phmx, pmn, pmx, smn, smx, i + 1u64)
+        }
+    }
+
+    machine emit_sph_v(
+        ax: SurfFrame,
+        r: f64,
+        sgn: f64,
+        a0: f64,
+        da: f64,
+        p0: f64,
+        dp: f64,
+        nu: u32,
+        nv: u32,
+        verts: @mutable [|core|::LoftVertex],
+        indices: @mutable [u32],
+        cur: @mutable |core|::MeshCursor,
+        iv: u32
+    )
+        requires iv <= nv
+        terminates by nv - iv
+        reaches none
+    {
+        match iv < nv {
+            true -> {
+                let ph0: f64 = p0 + dp * |floats|::F64::from_u32(iv) / |floats|::F64::from_u32(nv);
+                let ph1: f64 = p0 + dp * |floats|::F64::from_u32(iv + 1u32) / |floats|::F64::from_u32(nv);
+                emit_sph_u(ax, r, sgn, a0, da, ph0, ph1, nu, verts, indices, cur, 0u32);
+            },
+            false -> {}
+        };
+        transition iv == nv {
+            true -> {},
+            false -> emit_sph_v(ax, r, sgn, a0, da, p0, dp, nu, nv, verts, indices, cur, iv + 1u32)
+        }
+
+        machine emit_sph_u(
+            ax: SurfFrame,
+            r: f64,
+            sgn: f64,
+            a0: f64,
+            da: f64,
+            ph0: f64,
+            ph1: f64,
+            nu: u32,
+            verts: @mutable [|core|::LoftVertex],
+            indices: @mutable [u32],
+            cur: @mutable |core|::MeshCursor,
+            iu: u32
+        )
+            requires iu <= nu
+            terminates by nu - iu
+            reaches none
+        {
+            match iu < nu {
+                true -> {
+                    let th0: f64 = a0 + da * |floats|::F64::from_u32(iu) / |floats|::F64::from_u32(nu);
+                    let th1: f64 = a0 + da * |floats|::F64::from_u32(iu + 1u32) / |floats|::F64::from_u32(nu);
+                    let d00: |core|::Vec3F = sph_dir(ax, th0, ph0);
+                    let d10: |core|::Vec3F = sph_dir(ax, th1, ph0);
+                    let d11: |core|::Vec3F = sph_dir(ax, th1, ph1);
+                    let d01: |core|::Vec3F = sph_dir(ax, th0, ph1);
+                    let v00: u32 = |core|::push_loft_vertex(
+                        verts,
+                        cur,
+                        (ax.ox + r * d00.x) * 0.1,
+                        (ax.oy + r * d00.y) * 0.1,
+                        (ax.oz + r * d00.z) * 0.1,
+                        d00.x * sgn,
+                        d00.y * sgn,
+                        d00.z * sgn,
+                        0.0,
+                        0.0
+                    );
+                    let v10: u32 = |core|::push_loft_vertex(
+                        verts,
+                        cur,
+                        (ax.ox + r * d10.x) * 0.1,
+                        (ax.oy + r * d10.y) * 0.1,
+                        (ax.oz + r * d10.z) * 0.1,
+                        d10.x * sgn,
+                        d10.y * sgn,
+                        d10.z * sgn,
+                        1.0,
+                        0.0
+                    );
+                    let v11: u32 = |core|::push_loft_vertex(
+                        verts,
+                        cur,
+                        (ax.ox + r * d11.x) * 0.1,
+                        (ax.oy + r * d11.y) * 0.1,
+                        (ax.oz + r * d11.z) * 0.1,
+                        d11.x * sgn,
+                        d11.y * sgn,
+                        d11.z * sgn,
+                        1.0,
+                        1.0
+                    );
+                    let v01: u32 = |core|::push_loft_vertex(
+                        verts,
+                        cur,
+                        (ax.ox + r * d01.x) * 0.1,
+                        (ax.oy + r * d01.y) * 0.1,
+                        (ax.oz + r * d01.z) * 0.1,
+                        d01.x * sgn,
+                        d01.y * sgn,
+                        d01.z * sgn,
+                        0.0,
+                        1.0
+                    );
+                    match sgn > 0.0 {
+                        true -> {
+                            _ = |core|::push_loft_tri(indices, cur, v00, v10, v11);
+                            _ = |core|::push_loft_tri(indices, cur, v00, v11, v01);
+                        },
+                        false -> {
+                            _ = |core|::push_loft_tri(indices, cur, v00, v11, v10);
+                            _ = |core|::push_loft_tri(indices, cur, v00, v01, v11);
+                        }
+                    };
+                },
+                false -> {}
+            };
+            transition iu == nu {
+                true -> {},
+                false -> emit_sph_u(ax, r, sgn, a0, da, ph0, ph1, nu, verts, indices, cur, iu + 1u32)
+            }
+
+            machine sph_dir(
+                ax: SurfFrame,
+                th: f64,
+                ph: f64
+            ) -> |core|::Vec3F
+                reaches none
+            {
+                let cp: f64 = |math|::cos(ph);
+                let sp: f64 = |math|::sin(ph);
+                let ct: f64 = |math|::cos(th);
+                let st: f64 = |math|::sin(th);
+                |core|::v3(
+                    cp * (ax.ux * ct + ax.vx * st) + sp * ax.zx,
+                    cp * (ax.uy * ct + ax.vy * st) + sp * ax.zy,
+                    cp * (ax.uz * ct + ax.vz * st) + sp * ax.zz
+                )
+            }
+        }
+    }
+}
+
+// Exact analytical `TOROIDAL_SURFACE` tessellator (`major_r`, `minor_r`).
+public machine tess_toroidal_face_from_pts(
+    ax: SurfFrame,
+    rmaj: f64,
+    rmin: f64,
+    sgn: f64,
+    bx: @[f64],
+    by: @[f64],
+    bz: @[f64],
+    bn: u64,
+    verts: @mutable [|core|::LoftVertex],
+    indices: @mutable [u32],
+    cur: @mutable |core|::MeshCursor
+) -> bool8
+    requires bn <= bx.length && bn <= by.length && bn <= bz.length
+    reaches none
+{
+    mutable up_min: f64 = 1.0e12;
+    mutable up_max: f64 = -1.0e12;
+    mutable us_min: f64 = 1.0e12;
+    mutable us_max: f64 = -1.0e12;
+    mutable vp_min: f64 = 1.0e12;
+    mutable vp_max: f64 = -1.0e12;
+    mutable vs_min: f64 = 1.0e12;
+    mutable vs_max: f64 = -1.0e12;
+    scan_t(
+        bx,
+        by,
+        bz,
+        bn,
+        ax,
+        rmaj,
+        @mutable up_min,
+        @mutable up_max,
+        @mutable us_min,
+        @mutable us_max,
+        @mutable vp_min,
+        @mutable vp_max,
+        @mutable vs_min,
+        @mutable vs_max,
+        0u64
+    );
+    let ok: bool8 = bn >= 2u64 && rmaj > 0.01 && rmin > 0.01;
+    match ok {
+        true -> {
+            let su: AngleSpan = resolve_angle_span(up_min, up_max, us_min, us_max, false);
+            let sv: AngleSpan = resolve_angle_span(vp_min, vp_max, vs_min, vs_max, false);
+            let nu: u32 = |math|::max_u32(6u32, |math|::min_u32(24u32, u32_sat(su.da / 0.20 + 2.0)));
+            let nv: u32 = |math|::max_u32(4u32, |math|::min_u32(16u32, u32_sat(sv.da / 0.25 + 2.0)));
+            emit_tor_v(ax, rmaj, rmin, sgn, su.a0, su.da, sv.a0, sv.da, nu, nv, verts, indices, cur, 0u32);
+        },
+        false -> {}
+    };
+    ok && !cur.overflow
+
+    machine scan_t(
+        bx: @[f64],
+        by: @[f64],
+        bz: @[f64],
+        n: u64,
+        ax: SurfFrame,
+        rmaj: f64,
+        upmn: @mutable f64,
+        upmx: @mutable f64,
+        usmn: @mutable f64,
+        usmx: @mutable f64,
+        vpmn: @mutable f64,
+        vpmx: @mutable f64,
+        vsmn: @mutable f64,
+        vsmx: @mutable f64,
+        i: u64
+    )
+        requires n <= bx.length && n <= by.length && n <= bz.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n {
+            true -> {
+                let dx: f64 = bx[i] - ax.ox;
+                let dy: f64 = by [i] - ax.oy;
+                let dz: f64 = bz[i] - ax.oz;
+                let u: f64 = dx * ax.ux + dy * ax.uy + dz * ax.uz;
+                let v: f64 = dx * ax.vx + dy * ax.vy + dz * ax.vz;
+                let z: f64 = dx * ax.zx + dy * ax.zy + dz * ax.zz;
+                let rho: f64 = |math|::sqrt_f64(u * u + v * v);
+                accum_angle_bounds(|refx|::atan2_f64(v, u), upmn, upmx, usmn, usmx);
+                accum_angle_bounds(|refx|::atan2_f64(z, rho - rmaj), vpmn, vpmx, vsmn, vsmx);
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> scan_t(bx, by, bz, n, ax, rmaj, upmn, upmx, usmn, usmx, vpmn, vpmx, vsmn, vsmx, i + 1u64)
+        }
+    }
+
+    machine emit_tor_v(
+        ax: SurfFrame,
+        rmaj: f64,
+        rmin: f64,
+        sgn: f64,
+        u0: f64,
+        du: f64,
+        v0: f64,
+        dv: f64,
+        nu: u32,
+        nv: u32,
+        verts: @mutable [|core|::LoftVertex],
+        indices: @mutable [u32],
+        cur: @mutable |core|::MeshCursor,
+        iv: u32
+    )
+        requires iv <= nv
+        terminates by nv - iv
+        reaches none
+    {
+        match iv < nv {
+            true -> {
+                let va: f64 = v0 + dv * |floats|::F64::from_u32(iv) / |floats|::F64::from_u32(nv);
+                let vb: f64 = v0 + dv * |floats|::F64::from_u32(iv + 1u32) / |floats|::F64::from_u32(nv);
+                emit_tor_u(ax, rmaj, rmin, sgn, u0, du, va, vb, nu, verts, indices, cur, 0u32);
+            },
+            false -> {}
+        };
+        transition iv == nv {
+            true -> {},
+            false -> emit_tor_v(ax, rmaj, rmin, sgn, u0, du, v0, dv, nu, nv, verts, indices, cur, iv + 1u32)
+        }
+
+        machine emit_tor_u(
+            ax: SurfFrame,
+            rmaj: f64,
+            rmin: f64,
+            sgn: f64,
+            u0: f64,
+            du: f64,
+            va: f64,
+            vb: f64,
+            nu: u32,
+            verts: @mutable [|core|::LoftVertex],
+            indices: @mutable [u32],
+            cur: @mutable |core|::MeshCursor,
+            iu: u32
+        )
+            requires iu <= nu
+            terminates by nu - iu
+            reaches none
+        {
+            match iu < nu {
+                true -> {
+                    let ua: f64 = u0 + du * |floats|::F64::from_u32(iu) / |floats|::F64::from_u32(nu);
+                    let ub: f64 = u0 + du * |floats|::F64::from_u32(iu + 1u32) / |floats|::F64::from_u32(nu);
+                    let v00: u32 = push_tor(ax, rmaj, rmin, sgn, ua, va, verts, cur);
+                    let v10: u32 = push_tor(ax, rmaj, rmin, sgn, ub, va, verts, cur);
+                    let v11: u32 = push_tor(ax, rmaj, rmin, sgn, ub, vb, verts, cur);
+                    let v01: u32 = push_tor(ax, rmaj, rmin, sgn, ua, vb, verts, cur);
+                    match sgn > 0.0 {
+                        true -> {
+                            _ = |core|::push_loft_tri(indices, cur, v00, v10, v11);
+                            _ = |core|::push_loft_tri(indices, cur, v00, v11, v01);
+                        },
+                        false -> {
+                            _ = |core|::push_loft_tri(indices, cur, v00, v11, v10);
+                            _ = |core|::push_loft_tri(indices, cur, v00, v01, v11);
+                        }
+                    };
+                },
+                false -> {}
+            };
+            transition iu == nu {
+                true -> {},
+                false -> emit_tor_u(ax, rmaj, rmin, sgn, u0, du, va, vb, nu, verts, indices, cur, iu + 1u32)
+            }
+
+            machine push_tor(
+                ax: SurfFrame,
+                rmaj: f64,
+                rmin: f64,
+                sgn: f64,
+                ua: f64,
+                va: f64,
+                verts: @mutable [|core|::LoftVertex],
+                cur: @mutable |core|::MeshCursor
+            ) -> u32
+                reaches none
+            {
+                let cu: f64 = |math|::cos(ua);
+                let su: f64 = |math|::sin(ua);
+                let cv: f64 = |math|::cos(va);
+                let sv: f64 = |math|::sin(va);
+                let rx: f64 = ax.ux * cu + ax.vx * su;
+                let ry: f64 = ax.uy * cu + ax.vy * su;
+                let rz: f64 = ax.uz * cu + ax.vz * su;
+                let rad: f64 = rmaj + rmin * cv;
+                |core|::push_loft_vertex(
+                    verts,
+                    cur,
+                    (ax.ox + rad * rx + rmin * sv * ax.zx) * 0.1,
+                    (ax.oy + rad * ry + rmin * sv * ax.zy) * 0.1,
+                    (ax.oz + rad * rz + rmin * sv * ax.zz) * 0.1,
+                    (cv * rx + sv * ax.zx) * sgn,
+                    (cv * ry + sv * ax.zy) * sgn,
+                    (cv * rz + sv * ax.zz) * sgn,
+                    0.5,
+                    0.5
+                )
+            }
+        }
+    }
+}

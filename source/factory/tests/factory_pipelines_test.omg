@@ -1,0 +1,658 @@
+// Unit tests for Virtual Hardware Factory Pipelines & Metrology Bridge (`FactoryPipelinesTests::run`):
+// 1. Pipeline D (`checked_script`) valid multi-step script with inline `expect` assertions & step deltas
+// 2. Pipeline D (`checked_script`) failing `expect vol_min=999999` -> exact failing line + O(1) auto-rollback
+// 3. `evaluate_mesh_against_contract` on crisp 32-gon holed box (PASS + STL readback), tampered contract (FAIL),
+//    and 1.2 mm shifted hole (FAIL with exact `contract_fail_count > 0`)
+// 4. Unified 4-pipeline dispatch & tournament ranking (`pipeline_dispatch.omg`)
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/float/float.omg as fbits;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {geometry}/mold/part_dsl.omg as dsl;
+use {fabrica_design}/metrology/verdict.omg as vd;
+use core/contract.omg as con;
+use core/pipeline_iface.omg as pipe;
+use pipelines/checked_script.omg as cs;
+use pipelines/contract_eval.omg as ceval;
+use pipelines/pipeline_dispatch.omg as disp;
+
+const TWO_PI: f64 = 6.28318530717958647692;
+
+public trait FactoryPipelinesTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+
+machine contains_sub(
+    hay: @[u8],
+    needle: @[u8]
+) -> bool8 {
+    transition {
+        needle.length == 0u64 -> true,
+        hay.length >= needle.length -> scan(hay, needle, 0u64, hay.length - needle.length),
+        _ -> false
+    }
+
+    machine scan(
+        h: @[u8],
+        n: @[u8],
+        i: u64,
+        max_i: u64
+    ) -> bool8
+        requires n.length > 0u64 && n.length <= h.length && max_i == h.length - n.length && i <= h.length
+        terminates by h.length - i
+    {
+        let hit: bool8 = i <= max_i && |slice|::bytes_equal(@h[i..(i + n.length)], n);
+        transition {
+            hit -> true,
+            i <= max_i -> scan(h, n, i + 1u64, max_i),
+            _ -> false
+        }
+    }
+}
+
+machine abs_f64(
+    x: f64
+) -> f64
+    reaches none
+{
+    transition x < 0.0 {
+        true -> 0.0 - x,
+        false -> x
+    }
+}
+
+data MeshBuf [copy] {
+    vc: u32;
+    tc: u32;
+}
+
+machine add_vert(
+    vx: @mutable [f64],
+    vy: @mutable [f64],
+    vz: @mutable [f64],
+    mb: @mutable MeshBuf,
+    x: f64,
+    y: f64,
+    z: f64
+) -> u32
+    reaches none
+{
+    let idx: u32 = mb.vc;
+    let iu: u64 = idx as u64;
+    match iu < vx.length && iu < vy.length && iu < vz.length {
+        true -> {
+            vx[iu] = x;
+            vy[iu] = y;
+            vz[iu] = z;
+            mb.vc = idx +| 1u32;
+        },
+        false -> {}
+    };
+    idx
+}
+
+machine add_tri(
+    ti0: @mutable [u32],
+    ti1: @mutable [u32],
+    ti2: @mutable [u32],
+    mb: @mutable MeshBuf,
+    a: u32,
+    b: u32,
+    c: u32
+)
+    reaches none
+{
+    let tu: u64 = mb.tc as u64;
+    match tu < ti0.length && tu < ti1.length && tu < ti2.length {
+        true -> {
+            ti0[tu] = a;
+            ti1[tu] = b;
+            ti2[tu] = c;
+            mb.tc = mb.tc +| 1u32;
+        },
+        false -> {}
+    };
+}
+
+// Build a watertight, closed 2-manifold box `[-half_w, half_w] x [-half_w, half_w] x [z0, z1]`
+// pierced by a crisp 32-gon circular through-hole of radius `r_hole` centered at `(hole_dx, hole_dy)`.
+// Total: 128 vertices, 256 triangles, 0 open edges, exact outward winding & positive volume.
+machine build_watertight_holed_box(
+    vx: @mutable [f64],
+    vy: @mutable [f64],
+    vz: @mutable [f64],
+    ti0: @mutable [u32],
+    ti1: @mutable [u32],
+    ti2: @mutable [u32],
+    mb: @mutable MeshBuf,
+    half_w: f64,
+    z0: f64,
+    z1: f64,
+    r_hole: f64,
+    hole_dx: f64,
+    hole_dy: f64
+)
+    reaches none
+{
+    let n: u32 = 32u32;
+    let base: u32 = mb.vc;
+    push_rings(vx, vy, vz, mb, n, half_w, z0, z1, r_hole, hole_dx, hole_dy, 0u32);
+    push_strips(ti0, ti1, ti2, mb, base, n, 0u32);
+
+    machine push_rings(
+        vx: @mutable [f64],
+        vy: @mutable [f64],
+        vz: @mutable [f64],
+        mb: @mutable MeshBuf,
+        n: u32,
+        hw: f64,
+        z0: f64,
+        z1: f64,
+        r: f64,
+        dx: f64,
+        dy: f64,
+        i: u32
+    )
+        terminates by n -| i
+        reaches none
+    {
+        let act: bool8 = i < n;
+        match act {
+            true -> {
+                let th: f64 = TWO_PI * |floats|::F64::from_u32(i) / |floats|::F64::from_u32(n);
+                let ca: f64 = |math|::cos(th);
+                let sa: f64 = |math|::sin(th);
+                let m_abs: f64 = |math|::max_f64(abs_f64(ca), abs_f64(sa));
+                let scale: f64 = hw / |math|::max_f64(m_abs, 1.0e-9);
+                let ox: f64 = scale * ca;
+                let oy: f64 = scale * sa;
+                let ix: f64 = dx + r * ca;
+                let iy: f64 = dy + r * sa;
+                // 4 verts per angle i: OB=0, OT=1, IB=2, IT=3
+                _ = add_vert(vx, vy, vz, mb, ox, oy, z0);
+                _ = add_vert(vx, vy, vz, mb, ox, oy, z1);
+                _ = add_vert(vx, vy, vz, mb, ix, iy, z0);
+                _ = add_vert(vx, vy, vz, mb, ix, iy, z1);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> push_rings(vx, vy, vz, mb, n, hw, z0, z1, r, dx, dy, i + 1u32),
+            false -> {}
+        }
+    }
+
+    machine push_strips(
+        ti0: @mutable [u32],
+        ti1: @mutable [u32],
+        ti2: @mutable [u32],
+        mb: @mutable MeshBuf,
+        base: u32,
+        n: u32,
+        i: u32
+    )
+        terminates by n -| i
+        reaches none
+    {
+        let act: bool8 = i < n;
+        match act {
+            true -> {
+                let j: u32 = match i +| 1u32 < n {
+                    true -> i +| 1u32,
+                    false -> 0u32
+                };
+                let ob0: u32 = base +| (i *| 4u32);
+                let ot0: u32 = ob0 +| 1u32;
+                let ib0: u32 = ob0 +| 2u32;
+                let it0: u32 = ob0 +| 3u32;
+                let ob1: u32 = base +| (j *| 4u32);
+                let ot1: u32 = ob1 +| 1u32;
+                let ib1: u32 = ob1 +| 2u32;
+                let it1: u32 = ob1 +| 3u32;
+                // Outer wall (outward)
+                add_tri(ti0, ti1, ti2, mb, ob0, ob1, ot1);
+                add_tri(ti0, ti1, ti2, mb, ob0, ot1, ot0);
+                // Inner hole wall (normal pointing inward into hole)
+                add_tri(ti0, ti1, ti2, mb, ib0, it1, ib1);
+                add_tri(ti0, ti1, ti2, mb, ib0, it0, it1);
+                // Top cap (+Z)
+                add_tri(ti0, ti1, ti2, mb, it0, ot0, ot1);
+                add_tri(ti0, ti1, ti2, mb, it0, ot1, it1);
+                // Bottom cap (-Z)
+                add_tri(ti0, ti1, ti2, mb, ib0, ob1, ob0);
+                add_tri(ti0, ti1, ti2, mb, ib0, ib1, ob1);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> push_strips(ti0, ti1, ti2, mb, base, n, i + 1u32),
+            false -> {}
+        }
+    }
+}
+
+machine write_u32_le(
+    dst: @mutable [u8],
+    off: u64,
+    v: u32
+)
+    reaches none
+{
+    match dst.length >= 4u64 && off <= dst.length - 4u64 {
+        true -> {
+            dst[off] = (v & 255u32) as u8;
+            dst[off + 1u64] = ((v >> 8u32) & 255u32) as u8;
+            dst[off + 2u64] = ((v >> 16u32) & 255u32) as u8;
+            dst[off + 3u64] = ((v >> 24u32) & 255u32) as u8;
+        },
+        false -> {}
+    };
+}
+
+machine write_f32_le(
+    dst: @mutable [u8],
+    off: u64,
+    v: f64
+)
+    reaches none
+{
+    write_u32_le(dst, off, |fbits|::to_bits(|floats|::F32::from_f64(v)));
+}
+
+machine serialize_mesh_stl(
+    vx: @[f64],
+    vy: @[f64],
+    vz: @[f64],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    tc: u32,
+    dst: @mutable [u8]
+) -> u64
+    ensures result <= dst.length
+    reaches none
+{
+    write_u32_le(dst, 80u64, tc);
+    walk(vx, vy, vz, ti0, ti1, ti2, tc, dst, 0u32);
+    |math|::min_u64(84u64 +| ((tc as u64) *| 50u64), dst.length)
+
+    machine walk(
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        tc: u32,
+        dst: @mutable [u8],
+        t: u32
+    )
+        terminates by tc -| t
+        reaches none
+    {
+        let act: bool8 = t < tc && (t as u64) < ti0.length && (t as u64) < ti1.length && (t as u64) < ti2.length;
+        match act {
+            true -> {
+                let i0: u64 = ti0[t as u64] as u64;
+                let i1: u64 = ti1[t as u64] as u64;
+                let i2: u64 = ti2[t as u64] as u64;
+                let off: u64 = 84u64 +| ((t as u64) *| 50u64);
+                match i0 < vx.length && i1 < vx.length && i2 < vx.length && i0 < vy.length && i1 < vy.length && i2 < vy.length && i0 < vz.length
+                        && i1 < vz.length && i2 < vz.length {
+                    true -> {
+                        write_f32_le(dst, off, 0.0);
+                        write_f32_le(dst, off +| 4u64, 0.0);
+                        write_f32_le(dst, off +| 8u64, 1.0);
+                        write_f32_le(dst, off +| 12u64, vx[i0]);
+                        write_f32_le(dst, off +| 16u64, vy[i0]);
+                        write_f32_le(dst, off +| 20u64, vz[i0]);
+                        write_f32_le(dst, off +| 24u64, vx[i1]);
+                        write_f32_le(dst, off +| 28u64, vy[i1]);
+                        write_f32_le(dst, off +| 32u64, vz[i1]);
+                        write_f32_le(dst, off +| 36u64, vx[i2]);
+                        write_f32_le(dst, off +| 40u64, vy[i2]);
+                        write_f32_le(dst, off +| 44u64, vz[i2]);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> walk(vx, vy, vz, ti0, ti1, ti2, tc, dst, t + 1u32),
+            false -> {}
+        }
+    }
+}
+
+// Test 1: `checked_script` valid multi-step script with `expect wt=true`,
+// `expect vol_min=... vol_max=...`, `expect bbox_w=...`, `expect open_edges=0`, `expect min_wall=...`
+// -> PASSES, records per-step deltas, `expects_passed >= 3`, `rolled_back == false`.
+public machine test_checked_script_valid_pass_and_deltas()
+    satisfies FactoryPipelinesTests::run
+    crashes? Trap
+{
+    mutable scene: |dsl|::DslScene = |dsl|::empty_scene(true);
+    let script: @[u8] = "# Multi-step checked CAD script\nbase = box(80, 50, 4)\nexpect wt=true open_edges=0\nexpect vol_min=15000 vol_max=17000\nexpect bbox_w=80 bbox_d=50 bbox_h=4 tol=0.25\nexpect min_wall=2.0\nboss1 = boss(M3, heatset, h=8, ribs=4) | at(0, 0, 4) | expect(wt=true, open_edges=0)\n";
+    mutable rep_buf: [u8; 2048];
+    let res: |cs|::CheckedScriptResult = |cs|::run_checked_script(@mutable scene, script, @mutable rep_buf[..]);
+
+    check(res.ok);
+    check(!res.rolled_back);
+    check(res.failed_line == 0u32);
+    check(res.steps_run >= 6u32);
+    check(res.expects_passed == 5u32);
+    check(res.expects_failed == 0u32);
+    check(res.fidelity == |con|::FIDELITY_VERIFIED_SOLID);
+    check(res.delta_vol_mm3 > 16000.0);
+    check(res.final_open_edges == 0u32);
+    check(res.report_len > 80u64 && res.report_len < 2048u64);
+    check(res.delta_count >= 5u32);
+    check(abs_f64(res.deltas[0u64].d_vol_mm3 - 16000.0) < 1.0);
+    check(res.deltas[0u64].d_tris == 12);
+    check(res.deltas[0u64].d_verts == 8);
+    check(res.deltas[0u64].open_edges == 0u32);
+    check(scene.part_count == 2u32);
+    check(scene.cp_depth == 0u32);
+
+    let log: @[u8] = @rep_buf[..res.report_len];
+    check(contains_sub(log, "STEP d_vol="));
+    check(contains_sub(log, "EXPECT_OK"));
+}
+
+// Test 2: `checked_script` with a failing `expect vol_min=999999` -> FAILS at exact line number,
+// `rolled_back == true`, and `DslScene` is restored identically to pre-script state!
+public machine test_checked_script_failing_expect_rollback()
+    satisfies FactoryPipelinesTests::run
+    crashes? Trap
+{
+    mutable scene: |dsl|::DslScene = |dsl|::empty_scene(true);
+    let init_r: |dsl|::EvalResult = |dsl|::eval_script(@mutable scene, "orig = box(40, 30, 5)\n");
+    check(init_r.ok && scene.part_count == 1u32);
+    let orig_slot: u64 = |dsl|::part_slot(@scene, 0u32) as u64;
+    let orig_vol_x1000: i64 = scene.pool[orig_slot].volume_mm3_x1000;
+    check(orig_vol_x1000 == 6000000i64);
+
+    // Line 1: overwrite `orig`, Line 2: add `extra`, Line 3: passing expect, Line 4: FAILING expect vol_min=999999!
+    let bad_script: @[u8] = "orig = box(10, 10, 2)\nextra = cyl(r=4, h=10)\nexpect wt=true\nexpect vol_min=999999\n";
+    mutable rep_buf: [u8; 2048];
+    let res: |cs|::CheckedScriptResult = |cs|::run_checked_script(@mutable scene, bad_script, @mutable rep_buf[..]);
+
+    check(!res.ok);
+    check(res.rolled_back);
+    check(res.failed_line == 4u32);
+    check(res.expects_passed == 1u32);
+    check(res.expects_failed == 1u32);
+    check(res.fidelity == |con|::FIDELITY_NONE);
+    check(res.report_len > 40u64 && res.report_len < 2048u64);
+    check(contains_sub(@rep_buf[..res.report_len], "L4: EXPECT_FAIL vol_min"));
+    check(contains_sub(@rep_buf[..res.report_len], "ROLLBACK"));
+
+    // Verify DslScene was restored IDENTICALLY to pre-script state!
+    check(scene.part_count == 1u32);
+    check(scene.cp_depth == 0u32);
+    check(|dsl|::find_part_index(@scene, "extra") == -1);
+    check(|dsl|::find_part_index(@scene, "orig") == 0);
+    let after_slot: u64 = |dsl|::part_slot(@scene, 0u32) as u64;
+    check(scene.pool[after_slot].volume_mm3_x1000 == orig_vol_x1000);
+    check(scene.pool[after_slot].watertight);
+}
+
+// Test 3: `evaluate_mesh_against_contract` on:
+//  (A) Crisp 32-gon circular hole in watertight 24x24x4 mm box -> PASS opening IoU/Hausdorff/pin-clearance + STL readback
+//  (B) Tampered contract (`locked=true`, tolerance modified) -> immediately FAILS with integrity violation
+//  (C) 1.2 mm shifted hole -> FAILS opening clause and populates exact `contract_fail_count > 0`
+public machine test_contract_eval_bridge_pass_tamper_and_shifted_hole()
+    satisfies FactoryPipelinesTests::run
+    crashes? Trap
+{
+    let fcon_src: @[u8] = "part holed_plate\nbbox 24.0 24.0 4.0 tol 0.2\nsurface med 0.20 p95 0.40 iou 0.94\nopening center_bore 0.0 0.0 0.0 0 0 1 r 5.0 pin 9.2 iou 0.90 haus 0.20 clr 0.20\nbudget wall 2.0 tris 512 boot 400.0 frame 4.0\n";
+    mutable contract: |con|::AcceptanceContract = |con|::make_empty_contract();
+    let pr: |con|::ContractParseResult = |con|::parse_contract_text(fcon_src, @mutable contract);
+    check(pr.ok && pr.openings_parsed == 1u32);
+    |con|::lock_contract(@mutable contract);
+    check(|con|::verify_contract_integrity(@contract));
+
+    // (A) Crisp 32-gon circular hole centered at (0, 0) in 24x24x4 mm watertight box.
+    mutable vx: [f64; 256];
+    mutable vy: [f64; 256];
+    mutable vz: [f64; 256];
+    mutable ti0: [u32; 512];
+    mutable ti1: [u32; 512];
+    mutable ti2: [u32; 512];
+    mutable mb: MeshBuf;
+    build_watertight_holed_box(
+        @mutable vx[..],
+        @mutable vy[..],
+        @mutable vz[..],
+        @mutable ti0[..],
+        @mutable ti1[..],
+        @mutable ti2[..],
+        @mutable mb,
+        12.0,
+        -2.0,
+        2.0,
+        5.0,
+        0.0,
+        0.0
+    );
+    check(mb.vc == 128u32 && mb.tc == 256u32);
+
+    mutable stl_buf: [u8; 16384];
+    let stl_len: u64 = serialize_mesh_stl(@vx[..], @vy[..], @vz[..], @ti0[..], @ti1[..], @ti2[..], mb.tc, @mutable stl_buf[..]);
+    check(stl_len == 84u64 + 256u64 * 50u64);
+
+    let cfg: |ceval|::ContractEvalConfig = |ceval|::default_eval_config(|pipe|::PIPE_ANALYTIC_BREP, |con|::FIDELITY_ANALYTIC_BREP, |con|::DEGRADE_NONE);
+    let empty_b: [u8; 1] = [0u8];
+    let ev_pass: |ceval|::ContractEvalResult = |ceval|::evaluate_mesh_against_contract(
+        @vx[..],
+        @vy[..],
+        @vz[..],
+        @ti0[..],
+        @ti1[..],
+        @ti2[..],
+        mb.vc,
+        mb.tc,
+        @vx[..],
+        @vy[..],
+        @vz[..],
+        @ti0[..],
+        @ti1[..],
+        @ti2[..],
+        mb.vc,
+        mb.tc,
+        @contract,
+        @cfg,
+        @stl_buf[..stl_len],
+        @empty_b[..0u64]
+    );
+    check(ev_pass.integrity_ok);
+    check(ev_pass.fail_flags == |ceval|::FAIL_NONE);
+    check(ev_pass.candidate.ran_ok);
+    check(ev_pass.candidate.contract_fail_count == 0u32);
+    check(ev_pass.candidate.contract_pass_count >= 5u32);
+    check(ev_pass.candidate.stl_readback_pass);
+    check(ev_pass.candidate.open_edges == 0u32);
+    check(|pipe|::candidate_is_qualified(@ev_pass.candidate));
+    check(|vd|::can_ship(@ev_pass.summary));
+    // Stratified probe MUST stay strict 3-valued UNKNOWN + sampled_pass!
+    check(ev_pass.probe.verdict == |vd|::VERDICT_UNKNOWN && ev_pass.probe.sampled_pass);
+    // Crisp 32-gon opening checks
+    check(ev_pass.opening_count == 1u32);
+    check(ev_pass.openings[0u64].verdict == |vd|::VERDICT_PASS && ev_pass.openings[0u64].loop_found);
+    check(ev_pass.openings[0u64].iou >= 0.96 && ev_pass.openings[0u64].hausdorff_mm < 0.08 && ev_pass.openings[0u64].pin_clearance_mm > 0.30);
+
+    // (B) Tampered contract (`locked = true`, tolerance modified) -> IMMEDIATELY FAILS integrity!
+    mutable tampered: |con|::AcceptanceContract = contract;
+    tampered.openings[0u64].max_hausdorff_mm = 0.50;
+    check(tampered.locked);
+    let ev_tamper: |ceval|::ContractEvalResult = |ceval|::evaluate_mesh_against_contract(
+        @vx[..],
+        @vy[..],
+        @vz[..],
+        @ti0[..],
+        @ti1[..],
+        @ti2[..],
+        mb.vc,
+        mb.tc,
+        @vx[..],
+        @vy[..],
+        @vz[..],
+        @ti0[..],
+        @ti1[..],
+        @ti2[..],
+        mb.vc,
+        mb.tc,
+        @tampered,
+        @cfg,
+        @stl_buf[..stl_len],
+        @empty_b[..0u64]
+    );
+    check(!ev_tamper.integrity_ok);
+    check((ev_tamper.fail_flags & |ceval|::FAIL_CONTRACT_INTEGRITY) != 0u32);
+    check(ev_tamper.candidate.contract_fail_count >= 1u32);
+    check(!|pipe|::candidate_is_qualified(@ev_tamper.candidate));
+    check(!|vd|::can_ship(@ev_tamper.summary));
+
+    // (C) 1.2 mm shifted hole -> FAILS opening clause and populates exact `contract_fail_count > 0`!
+    mutable svx: [f64; 256];
+    mutable svy: [f64; 256];
+    mutable svz: [f64; 256];
+    mutable sti0: [u32; 512];
+    mutable sti1: [u32; 512];
+    mutable sti2: [u32; 512];
+    mutable smb: MeshBuf;
+    build_watertight_holed_box(
+        @mutable svx[..],
+        @mutable svy[..],
+        @mutable svz[..],
+        @mutable sti0[..],
+        @mutable sti1[..],
+        @mutable sti2[..],
+        @mutable smb,
+        12.0,
+        -2.0,
+        2.0,
+        5.0,
+        1.2,
+        0.0
+    );
+    let ev_shift: |ceval|::ContractEvalResult = |ceval|::evaluate_mesh_against_contract(
+        @svx[..],
+        @svy[..],
+        @svz[..],
+        @sti0[..],
+        @sti1[..],
+        @sti2[..],
+        smb.vc,
+        smb.tc,
+        @svx[..0u64],
+        @svy[..0u64],
+        @svz[..0u64],
+        @sti0[..0u64],
+        @sti1[..0u64],
+        @sti2[..0u64],
+        0u32,
+        0u32,
+        @contract,
+        @cfg,
+        @empty_b[..0u64],
+        @empty_b[..0u64]
+    );
+    check(ev_shift.integrity_ok);
+    check((ev_shift.fail_flags & |ceval|::FAIL_OPENING) != 0u32);
+    check(ev_shift.candidate.contract_fail_count == 1u32);
+    check(ev_shift.openings[0u64].verdict == |vd|::VERDICT_FAIL);
+    check(ev_shift.openings[0u64].center_err_mm >= 1.1 && ev_shift.openings[0u64].hausdorff_mm >= 1.1);
+    check(!|pipe|::candidate_is_qualified(@ev_shift.candidate));
+    check(!|vd|::can_ship(@ev_shift.summary));
+
+    // Verify Text-for-State report conversion from `ContractEvalResult`.
+    let mi: |con|::ModelReportInput = |ceval|::eval_to_model_report_input(@ev_shift);
+    mutable rbuf: [u8; 2048];
+    let rlen: u64 = |con|::format_model_report(@contract, @mi, @mutable rbuf[..]);
+    check(rlen > 100u64 && contains_sub(@rbuf[..rlen], "opening:center_bore"));
+}
+
+// Test 4: Unified 4-pipeline dispatch & tournament ranking (`pipeline_dispatch.omg`).
+public machine test_unified_pipeline_dispatch_and_tournament()
+    satisfies FactoryPipelinesTests::run
+    crashes? Trap
+{
+    // Contract for a 40x30x6 mm solid enclosure plate (no opening, so all 4 pipelines can compete!).
+    let fcon_src: @[u8] = "part solid_block\nbbox 40.0 30.0 6.0 tol 0.5\nsurface med 0.25 p95 0.50 iou 0.94\nbudget wall 2.0 tris 512 boot 400.0 frame 4.0\n";
+    mutable contract: |con|::AcceptanceContract = |con|::make_empty_contract();
+    let pr: |con|::ContractParseResult = |con|::parse_contract_text(fcon_src, @mutable contract);
+    check(pr.ok);
+    |con|::lock_contract(@mutable contract);
+
+    // Build a 40x30x6 mm box via `part_dsl` for input mesh to pipelines A/B/C.
+    mutable init_scene: |dsl|::DslScene = |dsl|::empty_scene(true);
+    let er0: |dsl|::EvalResult = |dsl|::eval_script(@mutable init_scene, "blk = box(40, 30, 6)\n");
+    check(er0.ok);
+    mutable vx: [f64; 512];
+    mutable vy: [f64; 512];
+    mutable vz: [f64; 512];
+    mutable ti0: [u32; 1024];
+    mutable ti1: [u32; 1024];
+    mutable ti2: [u32; 1024];
+    mutable vc: u32 = 0u32;
+    mutable tc: u32 = 0u32;
+    check(|disp|::extract_dsl_scene_mesh_f64(
+        @init_scene,
+        @mutable vx[..],
+        @mutable vy[..],
+        @mutable vz[..],
+        @mutable ti0[..],
+        @mutable ti1[..],
+        @mutable ti2[..],
+        @mutable vc,
+        @mutable tc
+    ));
+
+    // Run all 4 pipelines via `run_pipeline_tournament`!
+    // Pipeline D (`checked_script`) runs with `expect` assertions -> `FIDELITY_VERIFIED_SOLID` (tier 5) -> MUST WIN!
+    mutable dsl_scene: |dsl|::DslScene = |dsl|::empty_scene(true);
+    let dsl_script: @[u8] = "blk = box(40, 30, 6)\nexpect wt=true open_edges=0\nexpect bbox_w=40 bbox_d=30 bbox_h=6 tol=0.2\nexpect vol_min=7100 vol_max=7300\n";
+    mutable srep: [u8; 1024];
+    let empty_b: [u8; 1] = [0u8];
+    let req: |disp|::DispatchRequest = |disp|::default_dispatch_request(|disp|::MASK_ALL);
+    let dres: |disp|::DispatchResult = |disp|::run_pipeline_tournament(
+        @vx[..],
+        @vy[..],
+        @vz[..],
+        @ti0[..],
+        @ti1[..],
+        @ti2[..],
+        vc,
+        tc,
+        @empty_b[..0u64],
+        @empty_b[..0u64],
+        @mutable dsl_scene,
+        dsl_script,
+        @mutable srep[..],
+        @contract,
+        @req
+    );
+    check(dres.candidate_count == 4u32);
+    check(dres.ran_mask == |disp|::MASK_ALL);
+    check(dres.checked_script_res.ok && dres.checked_script_res.expects_passed == 3u32);
+    check(dres.decision.qualified_count == 4u32);
+    check(dres.decision.disqualified_count == 0u32);
+    check(dres.decision.winner_idx == 3);
+    check(dres.decision.winner_pipeline_id == |pipe|::PIPE_CHECKED_SCRIPT);
+}

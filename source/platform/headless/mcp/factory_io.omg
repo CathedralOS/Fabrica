@@ -1,0 +1,1037 @@
+// Durable Virtual Hardware Factory MCP Session Persistence, STL Welding Loader,
+// Scene TriMesh Merger, and Zero-GPU PNG Diagnostic Sheet Writers (`mcp/factory_io.omg`).
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/float/float.omg as fbits;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {fabrica_design}/metrology/verdict.omg as vd;
+use {fabrica_factory}/core/contract.omg as con;
+use {fabrica_factory}/core/pipeline_iface.omg as pipe;
+use {fabrica_factory}/core/sha256.omg as sha;
+use {fabrica_factory}/core/text_fmt.omg as fmt;
+use {fabrica_factory}/pipelines/contract_eval.omg as ceval;
+use {fabrica_factory}/pipelines/pipeline_dispatch.omg as disp;
+use {fabrica_manufacturing}/mesh/stl.omg;
+use {fabrica_rendering}/diagnostics/rimcheck.omg as rim;
+use {fabrica_rendering}/diagnostics/zebra_diag.omg as zdiag;
+use {geometry}/core/mesh.omg as gmesh;
+use {geometry}/loft/loft.omg;
+use {geometry}/mold/part_dsl.omg as dsl;
+use cli/commands_cad.omg as cad;
+use media/png.omg;
+
+const WELD_EPS_MM: f64 = 1.0e-4;
+
+public data FactorySession [copy] {
+    boot_token: [u8; 8];
+    boot_counter: u64;
+    session_dir: [u8; 128];
+    session_dir_len: u64;
+    has_contract: bool8;
+    contract: |con|::AcceptanceContract;
+}
+
+machine min_u64(
+    a: u64,
+    b: u64
+) -> u64
+    ensures result <= a && result <= b
+    reaches none
+{
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine abs_f64(
+    x: f64
+) -> f64
+    reaches none
+{
+    transition x < 0.0 {
+        true -> 0.0 - x,
+        false -> x
+    }
+}
+
+machine build_session_path(
+    sess: @FactorySession,
+    name: @[u8],
+    suffix: @[u8],
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    mutable w: |fmt|::BufWriter = |fmt|::bw_init();
+    let dlen: u64 = min_u64(sess.session_dir_len, 128u64);
+    |fmt|::bw_bytes(@mutable w, out, @sess.session_dir[..dlen]);
+    |fmt|::bw_byte(@mutable w, out, 47u8);
+    |fmt|::bw_bytes(@mutable w, out, name);
+    |fmt|::bw_bytes(@mutable w, out, suffix);
+    min_u64(w.pos, out.length)
+}
+
+machine parse_u64_prefix(
+    src: @[u8]
+) -> u64
+    reaches none
+{
+    walk(src, 0u64, 0u64)
+
+    machine walk(
+        s: @[u8],
+        i: u64,
+        acc: u64
+    ) -> u64
+        requires i <= s.length
+        terminates by s.length - i
+        reaches none
+    {
+        let dig: bool8 = i < s.length && s[i] >= 48u8 && s[i] <= 57u8;
+        let next: u64 = match dig {
+            true -> acc *| 10u64 +| ((s[i] -| 48u8) as u64),
+            false -> acc
+        };
+        transition dig {
+            true -> walk(s, i + 1u64, next),
+            false -> acc
+        }
+    }
+}
+
+machine sanitize_name(
+    raw: @[u8],
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let lim: u64 = min_u64(raw.length, min_u64(out.length, 48u64));
+    let written: u64 = copy_safe(raw, out, lim, 0u64, 0u64);
+    let final_len: u64 = match written == 0u64 {
+        true -> {
+            mutable w: |fmt|::BufWriter = |fmt|::bw_init();
+            |fmt|::bw_bytes(@mutable w, out, "default");
+            min_u64(w.pos, out.length)
+        },
+        false -> written
+    };
+    final_len
+
+    machine is_safe_ch(
+        c: u8
+    ) -> bool8
+        reaches none
+    {
+        (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 45u8
+    }
+
+    machine copy_safe(
+        s: @[u8],
+        d: @mutable [u8],
+        lim: u64,
+        i: u64,
+        wp: u64
+    ) -> u64
+        requires lim <= s.length && lim <= d.length && i <= lim && wp <= d.length
+        ensures result <= d.length
+        terminates by lim - i
+        reaches none
+    {
+        let act: bool8 = i < lim && wp < d.length;
+        let nw: u64 = match act {
+            true -> {
+                let c: u8 = s[i];
+                d[wp] = match is_safe_ch(c) {
+                    true -> c,
+                    false -> 95u8
+                };
+                wp + 1u64
+            },
+            false -> wp
+        };
+        transition act {
+            true -> copy_safe(s, d, lim, i + 1u64, nw),
+            false -> wp
+        }
+    }
+}
+
+// Initialize durable session directory, increment persisted boot counter,
+// and derive a unique 8-hex-char SHA-256 `boot_token` for this server process.
+public machine init_factory_session(
+    sess_dir: @[u8]
+) -> FactorySession
+    blocks?
+    terminates?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable sess: FactorySession = FactorySession { contract: |con|::make_empty_contract(), .. };
+    let dlen: u64 = min_u64(sess_dir.length, 128u64);
+    _ = |slice|::copy_bytes_range(sess_dir, @mutable sess.session_dir[..], 0u64, 0u64, dlen);
+    sess.session_dir_len = dlen;
+    let dir_slice: @[u8] = @sess.session_dir[..dlen];
+    match dlen > 0u64 && |bytes|::no_nul(dir_slice) {
+        true -> {
+            _ = blocks? |fs|::Filesystem::create_dir_all(dir_slice as + |paths|::Path);
+        },
+        false -> {}
+    };
+
+    mutable cpath: [u8; 256];
+    let cplen: u64 = build_session_path(@sess, "boot_counter", ".txt", @mutable cpath[..]);
+    mutable cbuf: [u8; 64];
+    let rd: |cad|::FileReadResult = blocks? |cad|::read_file_bytes(@cpath[..cplen], @mutable cbuf[..]);
+    let prev_cnt: u64 = match rd.ok {
+        true -> parse_u64_prefix(@cbuf[..min_u64(rd.length, cbuf.length)]),
+        false -> 0u64
+    };
+    let next_cnt: u64 = prev_cnt +| 1u64;
+    sess.boot_counter = next_cnt;
+
+    mutable wbuf: [u8; 32];
+    mutable w: |fmt|::BufWriter = |fmt|::bw_init();
+    |fmt|::bw_u64(@mutable w, @mutable wbuf[..], next_cnt);
+    |fmt|::bw_byte(@mutable w, @mutable wbuf[..], 10u8);
+    _ = blocks? |cad|::write_file_bytes(@cpath[..cplen], @wbuf[..min_u64(w.pos, wbuf.length)]);
+
+    mutable st: |sha|::Sha256State = |sha|::sha256_init();
+    |sha|::sha256_update(@mutable st, "FABRICA_MCP_BOOT_V1:");
+    |sha|::sha256_update(@mutable st, @sess.session_dir[..dlen]);
+    |sha|::sha256_update(@mutable st, ":");
+    |sha|::sha256_update_u64_le(@mutable st, next_cnt);
+    let dig: |sha|::Sha256Digest = |sha|::sha256_finalize(@st);
+    mutable hex: [u8; 64];
+    _ = |sha|::format_hex(@dig, @mutable hex[..]);
+    _ = |slice|::copy_bytes_range(@hex[..8u64], @mutable sess.boot_token[..], 0u64, 0u64, 8u64);
+    sess
+}
+
+// Validate optional `session_id` ("<boot_token>:<name>") against the live `boot_token`.
+// Returns 0 on success (filling `name_out` and `name_len_out`), or error byte length in `err_out` on mismatch.
+public machine validate_session_id(
+    sess: @FactorySession,
+    raw_sid: @[u8],
+    name_out: @mutable [u8],
+    name_len_out: @mutable u64,
+    err_out: @mutable [u8]
+) -> u64
+    ensures result <= err_out.length
+    reaches none
+{
+    let res: u64 = match raw_sid.length == 0u64 {
+        true -> {
+            $name_len_out = sanitize_name("default", name_out);
+            0u64
+        },
+        false -> {
+            let colon: u64 = find_colon(raw_sid, 0u64);
+            match colon < raw_sid.length {
+                false -> {
+                    $name_len_out = sanitize_name(raw_sid, name_out);
+                    0u64
+                },
+                true -> {
+                    let prefix: @[u8] = @raw_sid[..colon];
+                    let rest: @[u8] = @raw_sid[(colon + 1u64)..];
+                    let nlen: u64 = sanitize_name(rest, name_out);
+                    $name_len_out = nlen;
+                    let matched: bool8 = |slice|::bytes_equal(prefix, @sess.boot_token[..]);
+                    match matched {
+                        true -> 0u64,
+                        false -> {
+                            mutable rpath: [u8; 256];
+                            let rplen: u64 = build_session_path(sess, @name_out[..min_u64(nlen, name_out.length)], ".frecipe", @mutable rpath[..]);
+                            mutable w: |fmt|::BufWriter = |fmt|::bw_init();
+                            |fmt|::bw_bytes(@mutable w, err_out, "ERR SESSION_LOST_TO_SERVER_RESTART: expected boot_token=");
+                            |fmt|::bw_bytes(@mutable w, err_out, @sess.boot_token[..]);
+                            |fmt|::bw_bytes(@mutable w, err_out, ", got=");
+                            |fmt|::bw_bytes(@mutable w, err_out, prefix);
+                            |fmt|::bw_bytes(@mutable w, err_out, "; persisted recipe available in ");
+                            |fmt|::bw_bytes(@mutable w, err_out, @rpath[..rplen]);
+                            min_u64(w.pos, err_out.length)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    res
+
+    machine find_colon(
+        s: @[u8],
+        i: u64
+    ) -> u64
+        requires i <= s.length
+        ensures result <= s.length
+        terminates by s.length - i
+        reaches none
+    {
+        transition i < s.length && s[i] != 58u8 {
+            true -> find_colon(s, i + 1u64),
+            false -> i
+        }
+    }
+}
+
+public machine persist_session_recipe(
+    sess: @FactorySession,
+    name: @[u8],
+    code: @[u8],
+    plan_hex: @[u8],
+    path_out: @mutable [u8]
+) -> u64
+    ensures result <= path_out.length
+    blocks?
+    terminates?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let plen: u64 = build_session_path(sess, name, ".frecipe", path_out);
+    mutable buf: [u8; 33280];
+    mutable w: |fmt|::BufWriter = |fmt|::bw_init();
+    |fmt|::bw_bytes(@mutable w, @mutable buf[..], "# fabrica_mcp session=");
+    |fmt|::bw_bytes(@mutable w, @mutable buf[..], name);
+    |fmt|::bw_bytes(@mutable w, @mutable buf[..], " boot_token=");
+    |fmt|::bw_bytes(@mutable w, @mutable buf[..], @sess.boot_token[..]);
+    |fmt|::bw_byte(@mutable w, @mutable buf[..], 10u8);
+    match plan_hex.length > 0u64 {
+        true -> {
+            |fmt|::bw_bytes(@mutable w, @mutable buf[..], "# contract_plan_id=");
+            |fmt|::bw_bytes(@mutable w, @mutable buf[..], plan_hex);
+            |fmt|::bw_byte(@mutable w, @mutable buf[..], 10u8);
+        },
+        false -> {}
+    };
+    |fmt|::bw_bytes(@mutable w, @mutable buf[..], code);
+    |fmt|::bw_byte(@mutable w, @mutable buf[..], 10u8);
+    let ok: bool8 = blocks? |cad|::write_file_bytes(@path_out[..plen], @buf[..min_u64(w.pos, buf.length)]);
+    transition ok {
+        true -> plen,
+        false -> 0u64
+    }
+}
+
+public machine persist_session_contract(
+    sess: @FactorySession,
+    name: @[u8],
+    contract: @|con|::AcceptanceContract
+) -> bool8
+    blocks?
+    terminates?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable pbuf: [u8; 256];
+    let plen: u64 = build_session_path(sess, name, ".fcon", @mutable pbuf[..]);
+    mutable cbuf: [u8; 8192];
+    let clen: u64 = |con|::format_contract_text(contract, @mutable cbuf[..]);
+    blocks? |cad|::write_file_bytes(@pbuf[..plen], @cbuf[..clen])
+}
+
+// === Binary STL Loader with Vertex Welding (for `check_contract({ mesh_stl })`) ===
+
+machine rd_u32_le(
+    b: @[u8],
+    off: u64
+) -> u32
+    reaches none
+{
+    transition b.length >= 4u64 && off <= b.length - 4u64 {
+        true -> (b[off] as u32) | ((b[off + 1u64] as u32) << 8u32) | ((b[off + 2u64] as u32) << 16u32) | ((b[off + 3u64] as u32) << 24u32),
+        false -> 0u32
+    }
+}
+
+machine rd_f32_le_f64(
+    b: @[u8],
+    off: u64,
+    ok: @mutable bool8
+) -> f64
+    reaches none
+{
+    let fv: f32 = |fbits|::from_bits(rd_u32_le(b, off));
+    let res: f64 = match |floats|::F32::is_finite(fv) {
+        true -> |floats|::F64::from_f32(fv),
+        false -> {
+            $ok = false;
+            0.0
+        }
+    };
+    res
+}
+
+public machine load_binary_stl_mesh_f64(
+    stl_bytes: @[u8],
+    vx: @mutable [f64],
+    vy: @mutable [f64],
+    vz: @mutable [f64],
+    ti0: @mutable [u32],
+    ti1: @mutable [u32],
+    ti2: @mutable [u32],
+    vc_out: @mutable u32,
+    tc_out: @mutable u32
+) -> bool8
+    reaches none
+{
+    $vc_out = 0u32;
+    $tc_out = 0u32;
+    let vcap: u64 = min_u64(512u64, min_u64(vx.length, min_u64(vy.length, vz.length)));
+    let tcap: u64 = min_u64(1024u64, min_u64(ti0.length, min_u64(ti1.length, ti2.length)));
+    let has_hdr: bool8 = stl_bytes.length >= 84u64;
+    let tc_raw: u64 = match has_hdr {
+        true -> rd_u32_le(stl_bytes, 80u64) as u64,
+        false -> 0u64
+    };
+    let exp_len: u64 = 84u64 +| (tc_raw *| 50u64);
+    let hdr_ok: bool8 = has_hdr && tc_raw > 0u64 && stl_bytes.length == exp_len && tc_raw <= tcap;
+    let ok: bool8 = match !hdr_ok {
+        true -> false,
+        false -> {
+            mutable vc: u32 = 0u32;
+            mutable tc: u32 = 0u32;
+            mutable valid: bool8 = true;
+            parse_tris(stl_bytes, tc_raw, 0u64, vx, vy, vz, ti0, ti1, ti2, vcap, tcap, @mutable vc, @mutable tc, @mutable valid);
+            $vc_out = vc;
+            $tc_out = tc;
+            valid && vc >= 3u32 && tc > 0u32
+        }
+    };
+    ok
+
+    machine find_or_add_vert(
+        vx: @mutable [f64],
+        vy: @mutable [f64],
+        vz: @mutable [f64],
+        vcap: u64,
+        vc: @mutable u32,
+        x: f64,
+        y: f64,
+        z: f64,
+        ok: @mutable bool8
+    ) -> u32
+        requires vcap <= 512u64 && vcap <= vx.length && vcap <= vy.length && vcap <= vz.length
+        reaches none
+    {
+        let cur: u64 = min_u64(($vc) as u64, vcap);
+        let found: i32 = scan(vx, vy, vz, cur, 0u64, x, y, z);
+        let idx: u32 = match found >= 0 {
+            true -> found as u32,
+            false ->
+                match cur < vcap {
+                    true -> {
+                        vx[cur] = x;
+                        vy[cur] = y;
+                        vz[cur] = z;
+                        $vc = (cur + 1u64) as u32;
+                        cur as u32
+                    },
+                    false -> {
+                        $ok = false;
+                        0u32
+                    }
+                }
+        };
+        idx
+
+        machine scan(
+            ax: @[f64],
+            ay: @[f64],
+            az: @[f64],
+            lim: u64,
+            i: u64,
+            tx: f64,
+            ty: f64,
+            tz: f64
+        ) -> i32
+            requires lim <= 512u64 && lim <= ax.length && lim <= ay.length && lim <= az.length && i <= lim
+            terminates by lim - i
+            reaches none
+        {
+            let hit: bool8 = i < lim && abs_f64(ax[i] - tx) <= WELD_EPS_MM && abs_f64(ay[i] - ty) <= WELD_EPS_MM && abs_f64(az[i] - tz) <= WELD_EPS_MM;
+            transition {
+                hit -> i as i32,
+                i < lim -> scan(ax, ay, az, lim, i + 1u64, tx, ty, tz),
+                _ -> -1
+            }
+        }
+    }
+
+    machine parse_tris(
+        b: @[u8],
+        lim: u64,
+        t: u64,
+        vx: @mutable [f64],
+        vy: @mutable [f64],
+        vz: @mutable [f64],
+        ti0: @mutable [u32],
+        ti1: @mutable [u32],
+        ti2: @mutable [u32],
+        vcap: u64,
+        tcap: u64,
+        vc: @mutable u32,
+        tc: @mutable u32,
+        ok: @mutable bool8
+    )
+        requires t <= lim && lim <= tcap && vcap <= 512u64 && vcap <= vx.length && vcap <= vy.length && vcap <= vz.length
+        requires tcap <= ti0.length && tcap <= ti1.length && tcap <= ti2.length
+        terminates by lim - t
+        reaches none
+    {
+        let act: bool8 = t < lim && ($ok);
+        match act {
+            true -> {
+                let off: u64 = 84u64 +| (t *| 50u64);
+                let x0: f64 = rd_f32_le_f64(b, off +| 12u64, ok);
+                let y0: f64 = rd_f32_le_f64(b, off +| 16u64, ok);
+                let z0: f64 = rd_f32_le_f64(b, off +| 20u64, ok);
+                let x1: f64 = rd_f32_le_f64(b, off +| 24u64, ok);
+                let y1: f64 = rd_f32_le_f64(b, off +| 28u64, ok);
+                let z1: f64 = rd_f32_le_f64(b, off +| 32u64, ok);
+                let x2: f64 = rd_f32_le_f64(b, off +| 36u64, ok);
+                let y2: f64 = rd_f32_le_f64(b, off +| 40u64, ok);
+                let z2: f64 = rd_f32_le_f64(b, off +| 44u64, ok);
+                let i0: u32 = find_or_add_vert(vx, vy, vz, vcap, vc, x0, y0, z0, ok);
+                let i1: u32 = find_or_add_vert(vx, vy, vz, vcap, vc, x1, y1, z1, ok);
+                let i2: u32 = find_or_add_vert(vx, vy, vz, vcap, vc, x2, y2, z2, ok);
+                ti0[t] = i0;
+                ti1[t] = i1;
+                ti2[t] = i2;
+                $tc = ($tc) +| 1u32;
+            },
+            false -> {}
+        };
+        transition act {
+            true -> parse_tris(b, lim, t + 1u64, vx, vy, vz, ti0, ti1, ti2, vcap, tcap, vc, tc, ok),
+            false -> {}
+        }
+    }
+}
+
+// === Scene TriMesh Merger & Binary STL Emitter ===
+
+public machine build_scene_trimesh(
+    scene: @|dsl|::DslScene,
+    out_tm: @mutable |gmesh|::TriMesh
+) -> bool8
+    reaches none
+{
+    $out_tm = |gmesh|::empty_mesh();
+    let n: u32 = match scene.part_count <= 8u32 {
+        true -> scene.part_count,
+        false -> 8u32
+    };
+    copy_parts(scene, n, 0u32, out_tm);
+    !out_tm.overflow && out_tm.vcount >= 3u32 && out_tm.tcount >= 1u32
+
+    machine copy_v(
+        src: @|gmesh|::TriMesh,
+        lim: u64,
+        i: u64,
+        dst: @mutable |gmesh|::TriMesh
+    )
+        requires lim <= 512u64 && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                let p: |gmesh|::Vec3Um = src.verts[i];
+                _ = |gmesh|::push_vert(dst, p.x, p.y, p.z);
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> copy_v(src, lim, i + 1u64, dst),
+            false -> {}
+        }
+    }
+
+    machine copy_t(
+        src: @|gmesh|::TriMesh,
+        lim: u64,
+        i: u64,
+        vbase: u32,
+        dst: @mutable |gmesh|::TriMesh
+    )
+        requires lim <= 1024u64 && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                let tr: |gmesh|::Tri = src.tris[i];
+                let tcur: u64 = dst.tcount as u64;
+                match tcur < 1024u64 {
+                    true -> {
+                        dst.tris[tcur] = |gmesh|::Tri { v0: vbase +| tr.v0, v1: vbase +| tr.v1, v2: vbase +| tr.v2 };
+                        dst.tcount = dst.tcount +| 1u32;
+                    },
+                    false -> {
+                        dst.overflow = true;
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> copy_t(src, lim, i + 1u64, vbase, dst),
+            false -> {}
+        }
+    }
+
+    machine copy_parts(
+        sc: @|dsl|::DslScene,
+        lim: u32,
+        i: u32,
+        dst: @mutable |gmesh|::TriMesh
+    )
+        requires lim <= 8u32 && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                let sl: u64 = |dsl|::part_slot(sc, i) as u64;
+                let pm: @|gmesh|::TriMesh = @sc.pool[sl].mesh;
+                let vbase: u32 = dst.vcount;
+                let vc: u64 = min_u64(pm.vcount as u64, 512u64);
+                let tc: u64 = min_u64(pm.tcount as u64, 1024u64);
+                copy_v(pm, vc, 0u64, dst);
+                copy_t(pm, tc, 0u64, vbase, dst);
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> copy_parts(sc, lim, i + 1u32, dst),
+            false -> {}
+        }
+    }
+}
+
+public machine emit_stl_from_trimesh_buf(
+    tm: @|gmesh|::TriMesh,
+    out: @mutable [u8]
+) -> u64
+    reaches none
+{
+    mutable verts: [|loft|::LoftVertex; 512];
+    mutable indices: [u32; 3072];
+    mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+    let ok: bool8 = |cad|::trimesh_to_loft(tm, @mutable verts[..], @mutable indices[..], @mutable cur);
+    transition ok {
+        true -> |stl|::write_binary_stl(@verts[..], cur.vcount, @indices[..], cur.icount, "Fabrica Virtual Factory binary STL (mm)", out),
+        false -> 0u64
+    }
+}
+
+// === Zero-GPU PNG Diagnostic Sheet Renderers ===
+
+machine copy_f64_to_f32_arr(
+    src: @[f64],
+    dst: @mutable [f32],
+    n: u64
+)
+    requires n <= src.length && n <= dst.length
+    reaches none
+{
+    step(src, dst, n, 0u64)
+
+    machine step(
+        s: @[f64],
+        d: @mutable [f32],
+        lim: u64,
+        i: u64
+    )
+        requires lim <= s.length && lim <= d.length && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                d[i] = |floats|::F32::from_f64(s[i]);
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> step(s, d, lim, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+public machine render_diag_sheet_png(
+    vx: @[f64],
+    vy: @[f64],
+    vz: @[f64],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u32,
+    tc: u32,
+    markers: @[|zdiag|::SomMarker],
+    out_path: @[u8],
+    stats_out: @mutable |zdiag|::DiagStats,
+    bytes_out: @mutable u64
+) -> bool8
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    $bytes_out = 0u64;
+    let vn: u64 = min_u64(vc as u64, min_u64(512u64, min_u64(vx.length, min_u64(vy.length, vz.length))));
+    let tn: u64 = min_u64(tc as u64, min_u64(ti0.length, min_u64(ti1.length, ti2.length)));
+    let ok: bool8 = match vn >= 3u64 && tn > 0u64 && out_path.length > 0u64 {
+        false -> false,
+        true -> {
+            mutable fx: [f32; 512];
+            mutable fy: [f32; 512];
+            mutable fz: [f32; 512];
+            copy_f64_to_f32_arr(vx, @mutable fx[..], vn);
+            copy_f64_to_f32_arr(vy, @mutable fy[..], vn);
+            copy_f64_to_f32_arr(vz, @mutable fz[..], vn);
+
+            let rgba_bytes: u64 = (|zdiag|::DIAG_SHEET_W as u64) *| (|zdiag|::DIAG_SHEET_H as u64) *| 4u64;
+            let z_elems: u64 = (|zdiag|::DIAG_PANEL_SIZE as u64) *| (|zdiag|::DIAG_PANEL_SIZE as u64);
+            let png_cap: u64 = |png|::required_bytes(|zdiag|::DIAG_SHEET_W, |zdiag|::DIAG_SHEET_H);
+            let a_rgba: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(rgba_bytes);
+            match a_rgba {
+                |pages|::ZeroedAllocation::Failed -> false,
+                |pages|::ZeroedAllocation::Ready { storage as r_own } -> {
+                    mutable r_buf: |pages|::PageBuffer<u8> = move r_own;
+                    let a_z: |pages|::ZeroedAllocation<f32> = |pages|::allocate_zeroed::<f32>(z_elems);
+                    let res_inner: bool8 = match a_z {
+                        |pages|::ZeroedAllocation::Failed -> false,
+                        |pages|::ZeroedAllocation::Ready { storage as z_own } -> {
+                            mutable z_buf: |pages|::PageBuffer<f32> = move z_own;
+                            let a_png: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(png_cap);
+                            let res_p: bool8 = match a_png {
+                                |pages|::ZeroedAllocation::Failed -> false,
+                                |pages|::ZeroedAllocation::Ready { storage as p_own } -> {
+                                    mutable p_buf: |pages|::PageBuffer<u8> = move p_own;
+                                    let rgba_sl: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable r_buf);
+                                    let z_sl: @mutable [f32] = |pages|::as_mut_slice::<f32>(@mutable z_buf);
+                                    let png_sl: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable p_buf);
+                                    let empty_n: [f32; 1] = [0.0f32];
+                                    $stats_out = |zdiag|::render_2x2_diag_sheet(
+                                        @fx[..],
+                                        @fy[..],
+                                        @fz[..],
+                                        ti0,
+                                        ti1,
+                                        ti2,
+                                        @empty_n[..0u64],
+                                        @empty_n[..0u64],
+                                        @empty_n[..0u64],
+                                        vn,
+                                        tn,
+                                        markers,
+                                        25.0,
+                                        35.0,
+                                        0.0,
+                                        |zdiag|::AUTO_SECTION_Y,
+                                        rgba_sl,
+                                        z_sl
+                                    );
+                                    let nbytes: u64 = |png|::encode_rgba(rgba_sl, |zdiag|::DIAG_SHEET_W, |zdiag|::DIAG_SHEET_H, png_sl);
+                                    let safe_n: u64 = min_u64(nbytes, png_sl.length);
+                                    let wrote: bool8 = safe_n > 0u64 && (blocks? |cad|::write_file_bytes(out_path, @png_sl[..safe_n]));
+                                    match wrote {
+                                        true -> {
+                                            $bytes_out = safe_n;
+                                        },
+                                        false -> {}
+                                    };
+                                    |pages|::release_plain::<u8>(move p_buf);
+                                    wrote
+                                }
+                            };
+                            |pages|::release_plain::<f32>(move z_buf);
+                            res_p
+                        }
+                    };
+                    |pages|::release_plain::<u8>(move r_buf);
+                    res_inner
+                }
+            }
+        }
+    };
+    ok
+}
+
+public machine render_rimcheck_sheet_png(
+    vx: @[f64],
+    vy: @[f64],
+    vz: @[f64],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u32,
+    tc: u32,
+    targets: @[|rim|::RimTarget],
+    out_path: @[u8],
+    tiles_out: @mutable u32,
+    bytes_out: @mutable u64
+) -> bool8
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    $tiles_out = 0u32;
+    $bytes_out = 0u64;
+    let vn: u64 = min_u64(vc as u64, min_u64(512u64, min_u64(vx.length, min_u64(vy.length, vz.length))));
+    let tn: u64 = min_u64(tc as u64, min_u64(ti0.length, min_u64(ti1.length, ti2.length)));
+    let ok: bool8 = match vn >= 3u64 && tn > 0u64 && targets.length > 0u64 && out_path.length > 0u64 {
+        false -> false,
+        true -> {
+            mutable fx: [f32; 512];
+            mutable fy: [f32; 512];
+            mutable fz: [f32; 512];
+            copy_f64_to_f32_arr(vx, @mutable fx[..], vn);
+            copy_f64_to_f32_arr(vy, @mutable fy[..], vn);
+            copy_f64_to_f32_arr(vz, @mutable fz[..], vn);
+
+            let rgba_bytes: u64 = (|rim|::RIMCHECK_SHEET_W as u64) *| (|rim|::RIMCHECK_SHEET_H as u64) *| 4u64;
+            let z_elems: u64 = (|rim|::RIMCHECK_TILE_SIZE as u64) *| (|rim|::RIMCHECK_TILE_SIZE as u64);
+            let png_cap: u64 = |png|::required_bytes(|rim|::RIMCHECK_SHEET_W, |rim|::RIMCHECK_SHEET_H);
+            let a_rgba: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(rgba_bytes);
+            match a_rgba {
+                |pages|::ZeroedAllocation::Failed -> false,
+                |pages|::ZeroedAllocation::Ready { storage as r_own } -> {
+                    mutable r_buf: |pages|::PageBuffer<u8> = move r_own;
+                    let a_z: |pages|::ZeroedAllocation<f32> = |pages|::allocate_zeroed::<f32>(z_elems);
+                    let res_inner: bool8 = match a_z {
+                        |pages|::ZeroedAllocation::Failed -> false,
+                        |pages|::ZeroedAllocation::Ready { storage as z_own } -> {
+                            mutable z_buf: |pages|::PageBuffer<f32> = move z_own;
+                            let a_png: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(png_cap);
+                            let res_p: bool8 = match a_png {
+                                |pages|::ZeroedAllocation::Failed -> false,
+                                |pages|::ZeroedAllocation::Ready { storage as p_own } -> {
+                                    mutable p_buf: |pages|::PageBuffer<u8> = move p_own;
+                                    let rgba_sl: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable r_buf);
+                                    let z_sl: @mutable [f32] = |pages|::as_mut_slice::<f32>(@mutable z_buf);
+                                    let png_sl: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable p_buf);
+                                    $tiles_out = |rim|::render_rimcheck_sheet(@fx[..], @fy[..], @fz[..], ti0, ti1, ti2, vn, tn, targets, rgba_sl, z_sl);
+                                    let nbytes: u64 = |png|::encode_rgba(rgba_sl, |rim|::RIMCHECK_SHEET_W, |rim|::RIMCHECK_SHEET_H, png_sl);
+                                    let safe_n: u64 = min_u64(nbytes, png_sl.length);
+                                    let wrote: bool8 = safe_n > 0u64 && (blocks? |cad|::write_file_bytes(out_path, @png_sl[..safe_n]));
+                                    match wrote {
+                                        true -> {
+                                            $bytes_out = safe_n;
+                                        },
+                                        false -> {}
+                                    };
+                                    |pages|::release_plain::<u8>(move p_buf);
+                                    wrote
+                                }
+                            };
+                            |pages|::release_plain::<f32>(move z_buf);
+                            res_p
+                        }
+                    };
+                    |pages|::release_plain::<u8>(move r_buf);
+                    res_inner
+                }
+            }
+        }
+    };
+    ok
+}
+
+// === Diagnostic Marker Builders & Pipeline Mask Parser ===
+
+public machine fill_som_markers(
+    c: @|con|::AcceptanceContract,
+    dst: @mutable [|zdiag|::SomMarker]
+) -> u64
+    ensures result <= dst.length
+    reaches none
+{
+    let lim: u64 = min_u64(c.opening_count as u64, min_u64(24u64, dst.length));
+    step(c, dst, lim, 0u64);
+    lim
+
+    machine step(
+        con_in: @|con|::AcceptanceContract,
+        d: @mutable [|zdiag|::SomMarker],
+        lim: u64,
+        i: u64
+    )
+        requires lim <= 24u64 && lim <= d.length && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                let op: |con|::ContractOpening = con_in.openings[i];
+                d[i] = |zdiag|::SomMarker {
+                    x: op.cx,
+                    y: op.cy,
+                    z: op.cz,
+                    kind: |zdiag|::SOM_HOLE,
+                    index: (i as u32) +| 1u32
+                };
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> step(con_in, d, lim, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+public machine fill_rim_targets(
+    c: @|con|::AcceptanceContract,
+    has_eval: bool8,
+    ev: @|ceval|::ContractEvalResult,
+    dst: @mutable [|rim|::RimTarget]
+) -> u64
+    ensures result <= dst.length
+    reaches none
+{
+    let lim: u64 = min_u64(c.opening_count as u64, min_u64(8u64, dst.length));
+    step(c, has_eval, ev, dst, lim, 0u64);
+    lim
+
+    machine step(
+        con_in: @|con|::AcceptanceContract,
+        he: bool8,
+        ev_in: @|ceval|::ContractEvalResult,
+        d: @mutable [|rim|::RimTarget],
+        lim: u64,
+        i: u64
+    )
+        requires lim <= 8u64 && lim <= d.length && i <= lim
+        terminates by lim - i
+        reaches none
+    {
+        match i < lim {
+            true -> {
+                let op: |con|::ContractOpening = con_in.openings[i];
+                let pass: bool8 = he && i < (ev_in.opening_count as u64) && ev_in.openings[i].verdict == |vd|::VERDICT_PASS;
+                let iou_v: f64 = match he && i < (ev_in.opening_count as u64) {
+                    true -> ev_in.openings[i].iou,
+                    false -> 0.0
+                };
+                let haus_v: f64 = match he && i < (ev_in.opening_count as u64) {
+                    true -> ev_in.openings[i].hausdorff_mm,
+                    false -> 0.0
+                };
+                d[i] = |rim|::RimTarget {
+                    cx: op.cx,
+                    cy: op.cy,
+                    cz: op.cz,
+                    nx: op.nx,
+                    ny: op.ny,
+                    nz: op.nz,
+                    target_radius_mm: op.target_radius_mm,
+                    label_idx: (i as u32) +| 1u32,
+                    passed: pass,
+                    iou: iou_v,
+                    hausdorff_mm: haus_v
+                };
+            },
+            false -> {}
+        };
+        transition i < lim {
+            true -> step(con_in, he, ev_in, d, lim, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+public machine parse_pipeline_mask(
+    spec: @[u8]
+) -> u8
+    reaches none
+{
+    transition spec.length == 0u64 {
+        true -> |disp|::MASK_ALL,
+        false -> scan(spec, 0u64, 0u8)
+    }
+
+    machine is_sep(
+        c: u8
+    ) -> bool8
+        reaches none
+    {
+        c == 44u8 || c == 32u8 || c == 9u8 || c == 59u8 || c == 124u8
+    }
+
+    machine skip_seps(
+        s: @[u8],
+        p: u64
+    ) -> u64
+        requires p <= s.length
+        ensures result <= s.length
+        terminates by s.length - p
+        reaches none
+    {
+        let go: bool8 = p < s.length && is_sep(s[p]);
+        transition go {
+            true -> skip_seps(s, p + 1u64),
+            false -> p
+        }
+    }
+
+    machine scan_tok(
+        s: @[u8],
+        p: u64
+    ) -> u64
+        requires p <= s.length
+        ensures result >= p && result <= s.length
+        terminates by s.length - p
+        reaches none
+    {
+        let go: bool8 = p < s.length && !is_sep(s[p]);
+        transition go {
+            true -> scan_tok(s, p + 1u64),
+            false -> p
+        }
+    }
+
+    machine scan(
+        s: @[u8],
+        p: u64,
+        mask: u8
+    ) -> u8
+        requires p <= s.length
+        terminates by s.length - p
+        reaches none
+    {
+        let st: u64 = skip_seps(s, p);
+        let en: u64 = scan_tok(s, st);
+        let has: bool8 = st < en && en <= s.length;
+        let bit: u8 = match has {
+            false -> 0u8,
+            true -> {
+                let tok: @[u8] = @s[st..en];
+                let pid: u8 = |pipe|::parse_pipeline_id(tok);
+                match {
+                    |fmt|::ascii_eq(tok, "all") -> |disp|::MASK_ALL,
+                    pid == |pipe|::PIPE_FA_QEM -> |disp|::MASK_FA_QEM,
+                    pid == |pipe|::PIPE_HYBRID_SKIN -> |disp|::MASK_HYBRID_SKIN,
+                    pid == |pipe|::PIPE_ANALYTIC_BREP -> |disp|::MASK_ANALYTIC_BREP,
+                    pid == |pipe|::PIPE_CHECKED_SCRIPT -> |disp|::MASK_CHECKED_SCRIPT,
+                    _ -> 0u8
+                }
+            }
+        };
+        let nm: u8 = mask | bit;
+        let done_mask: u8 = match nm == 0u8 {
+            true -> |disp|::MASK_ALL,
+            false -> nm
+        };
+        transition has && en > p {
+            true -> scan(s, en, nm),
+            false -> done_mask
+        }
+    }
+}

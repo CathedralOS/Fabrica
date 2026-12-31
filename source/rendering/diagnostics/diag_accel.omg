@@ -1,0 +1,710 @@
+// Pure-Omega O(T) Zero-GPU Diagnostic Mesh Accelerators:
+//   - Single-pass O(T) area-weighted smooth vertex normal builder (`compute_vertex_normals_ot`)
+//   - Open-addressing O(T) welded edge hash table (`build_edge_hash_table`, `draw_edges_from_hash_table`,
+//     `classify_and_draw_edges_hashed`) for naked boundary & dihedral crease (>30 deg) classification.
+//
+// `reaches none`, zero heap allocation, caller-supplied scratch buffers, `wasm32_freestanding`-compatible.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use diagnostics/diag_canvas.omg as dc;
+
+public const EDGE_CREASE_BIT: u16 = 0x8000u16;
+public const EDGE_CNT_MASK: u16 = 0x7fffu16;
+const COS_30_DEFAULT: f64 = 0.86602540378443865;
+const MAX_EDGE_PROBES: u32 = 256u32;
+
+public machine edge_hash_cap_for_tris(
+    tc: u64
+) -> u64
+    reaches none
+{
+    let want: u64 = |math|::max_u64(64u64, tc *| 4u64);
+    grow(64u64, want, 0u32)
+
+    machine grow(
+        p: u64,
+        want: u64,
+        step: u32
+    ) -> u64
+        requires step <= 24u32
+        terminates by 24u32 - step
+        reaches none
+    {
+        let done: bool8 = p >= want || p >= 8388608u64 || step == 24u32;
+        transition done {
+            true -> p,
+            false -> grow(p *| 2u64, want, step + 1u32)
+        }
+    }
+}
+
+machine floor_pow2_cap(
+    n: u64
+) -> u64
+    reaches none
+{
+    transition n < 64u64 {
+        true -> 0u64,
+        false -> grow(64u64, n, 0u32)
+    }
+
+    machine grow(
+        p: u64,
+        lim: u64,
+        step: u32
+    ) -> u64
+        requires step <= 24u32
+        terminates by 24u32 - step
+        reaches none
+    {
+        let nxt: u64 = p *| 2u64;
+        let stop: bool8 = nxt > lim || nxt <= p || step == 24u32;
+        transition stop {
+            true -> p,
+            false -> grow(nxt, lim, step + 1u32)
+        }
+    }
+}
+
+machine edge_hash(
+    k: u64,
+    mask: u64
+) -> u64
+    reaches none
+{
+    let h1: u64 = (k ^ (k >> 30u64)) *% 0xbf58476d1ce4e5b9u64;
+    let h2: u64 = (h1 ^ (h1 >> 27u64)) *% 0x94d049bb133111ebu64;
+    (h2 ^ (h2 >> 31u64)) & mask
+}
+
+machine face_normal_unit(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    a: u64,
+    b: u64,
+    c: u64
+) -> |dc|::Vec3
+    reaches none
+{
+    let p0: |dc|::Vec3 = |dc|::vert_pt(vx, vy, vz, a);
+    let p1: |dc|::Vec3 = |dc|::vert_pt(vx, vy, vz, b);
+    let p2: |dc|::Vec3 = |dc|::vert_pt(vx, vy, vz, c);
+    |dc|::v3_norm(|dc|::v3_cross(|dc|::v3_sub(p1, p0), |dc|::v3_sub(p2, p0)))
+}
+
+// Single-pass O(T) + O(V) area-weighted smooth vertex normal computation into caller-supplied slices.
+public machine compute_vertex_normals_ot(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u64,
+    tc: u64,
+    vnx: @mutable [f32],
+    vny: @mutable [f32],
+    vnz: @mutable [f32]
+)
+    reaches none
+{
+    let vn: u64 = |math|::min_u64(
+        vc,
+        |math|::min_u64(|math|::min_u64(vx.length, |math|::min_u64(vy.length, vz.length)), |math|::min_u64(vnx.length, |math|::min_u64(vny.length, vnz.length)))
+    );
+    let tn: u64 = |math|::min_u64(tc, |math|::min_u64(ti0.length, |math|::min_u64(ti1.length, ti2.length)));
+    match vn > 0u64 {
+        true -> {
+            let zf: f32 = |dc|::f32_of(0.0);
+            zero_v(vnx, vny, vnz, vn, zf, 0u64);
+            accum_t(vx, vy, vz, ti0, ti1, ti2, vn, tn, vnx, vny, vnz, 0u64);
+            norm_v(vnx, vny, vnz, vn, 0u64);
+        },
+        false -> {}
+    };
+
+    machine zero_v(
+        vnx: @mutable [f32],
+        vny: @mutable [f32],
+        vnz: @mutable [f32],
+        vn: u64,
+        zf: f32,
+        i: u64
+    )
+        requires i <= vn && vn <= vnx.length && vn <= vny.length && vn <= vnz.length
+        terminates by vn - i
+        reaches none
+    {
+        match i < vn {
+            true -> {
+                vnx[i] = zf;
+                vny[i] = zf;
+                vnz[i] = zf;
+            },
+            false -> {}
+        };
+        transition i == vn {
+            true -> {},
+            false -> zero_v(vnx, vny, vnz, vn, zf, i + 1u64)
+        }
+    }
+
+    machine add_n(
+        vnx: @mutable [f32],
+        vny: @mutable [f32],
+        vnz: @mutable [f32],
+        idx: u64,
+        fn_w: |dc|::Vec3
+    )
+        requires idx < vnx.length && idx < vny.length && idx < vnz.length
+        reaches none
+    {
+        vnx[idx] = |dc|::f32_of(|dc|::f64_of(vnx[idx]) + fn_w.x);
+        vny[idx] = |dc|::f32_of(|dc|::f64_of(vny[idx]) + fn_w.y);
+        vnz[idx] = |dc|::f32_of(|dc|::f64_of(vnz[idx]) + fn_w.z);
+    }
+
+    machine accum_t(
+        vx: @[f32],
+        vy: @[f32],
+        vz: @[f32],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vn: u64,
+        tn: u64,
+        vnx: @mutable [f32],
+        vny: @mutable [f32],
+        vnz: @mutable [f32],
+        t: u64
+    )
+        requires t <= tn && tn <= ti0.length && tn <= ti1.length && tn <= ti2.length
+        requires vn <= vx.length && vn <= vy.length && vn <= vz.length
+        requires vn <= vnx.length && vn <= vny.length && vn <= vnz.length
+        terminates by tn - t
+        reaches none
+    {
+        match t < tn && ti0[t] != |dc|::DEAD_TRI {
+            true -> {
+                let a: u64 = ti0[t] as u64;
+                let b: u64 = ti1[t] as u64;
+                let c: u64 = ti2[t] as u64;
+                match a < vn && b < vn && c < vn {
+                    true -> {
+                        let p0: |dc|::Vec3 = |dc|::v3(|dc|::f64_of(vx[a]), |dc|::f64_of(vy[a]), |dc|::f64_of(vz[a]));
+                        let p1: |dc|::Vec3 = |dc|::v3(|dc|::f64_of(vx[b]), |dc|::f64_of(vy[b]), |dc|::f64_of(vz[b]));
+                        let p2: |dc|::Vec3 = |dc|::v3(|dc|::f64_of(vx[c]), |dc|::f64_of(vy[c]), |dc|::f64_of(vz[c]));
+                        let fn_w: |dc|::Vec3 = |dc|::v3_cross(|dc|::v3_sub(p1, p0), |dc|::v3_sub(p2, p0));
+                        add_n(vnx, vny, vnz, a, fn_w);
+                        add_n(vnx, vny, vnz, b, fn_w);
+                        add_n(vnx, vny, vnz, c, fn_w);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition t == tn {
+            true -> {},
+            false -> accum_t(vx, vy, vz, ti0, ti1, ti2, vn, tn, vnx, vny, vnz, t + 1u64)
+        }
+    }
+
+    machine norm_v(
+        vnx: @mutable [f32],
+        vny: @mutable [f32],
+        vnz: @mutable [f32],
+        vn: u64,
+        i: u64
+    )
+        requires i <= vn && vn <= vnx.length && vn <= vny.length && vn <= vnz.length
+        terminates by vn - i
+        reaches none
+    {
+        match i < vn {
+            true -> {
+                let n: |dc|::Vec3 = |dc|::v3_norm(|dc|::v3(|dc|::f64_of(vnx[i]), |dc|::f64_of(vny[i]), |dc|::f64_of(vnz[i])));
+                vnx[i] = |dc|::f32_of(n.x);
+                vny[i] = |dc|::f32_of(n.y);
+                vnz[i] = |dc|::f32_of(n.z);
+            },
+            false -> {}
+        };
+        transition i == vn {
+            true -> {},
+            false -> norm_v(vnx, vny, vnz, vn, i + 1u64)
+        }
+    }
+}
+
+// Single-pass O(T) open-addressing edge hash table builder.
+// Records `ht_keys[slot] = (min(u,v) << 32) | max(u,v)`, first/second incident triangles (`ht_t0`, `ht_t1`),
+// incidence count (`ht_cnt & EDGE_CNT_MASK`), and dihedral crease bit (`EDGE_CREASE_BIT`).
+// Returns the active power-of-2 table capacity (`0` if scratch buffers are too small).
+public machine build_edge_hash_table(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u64,
+    tc: u64,
+    crease_cos: f64,
+    ht_keys: @mutable [u64],
+    ht_t0: @mutable [u32],
+    ht_t1: @mutable [u32],
+    ht_cnt: @mutable [u16]
+) -> u64
+    reaches none
+{
+    let min_ht: u64 = |math|::min_u64(ht_keys.length, |math|::min_u64(ht_t0.length, |math|::min_u64(ht_t1.length, ht_cnt.length)));
+    let cap: u64 = floor_pow2_cap(min_ht);
+    let tn: u64 = |math|::min_u64(tc, |math|::min_u64(ti0.length, |math|::min_u64(ti1.length, ti2.length)));
+    let vn: u64 = |math|::min_u64(vc, |math|::min_u64(vx.length, |math|::min_u64(vy.length, vz.length)));
+    let res: u64 = match cap >= 64u64 && cap <= min_ht {
+        false -> 0u64,
+        true -> {
+            clear_ht(ht_keys, ht_cnt, cap, 0u64);
+            let mask: u64 = cap - 1u64;
+            insert_tris(vx, vy, vz, ti0, ti1, ti2, vn, tn, crease_cos, cap, mask, ht_keys, ht_t0, ht_t1, ht_cnt, 0u64);
+            cap
+        }
+    };
+    res
+
+    machine clear_ht(
+        keys: @mutable [u64],
+        cnt: @mutable [u16],
+        cap: u64,
+        i: u64
+    )
+        requires i <= cap && cap <= keys.length && cap <= cnt.length
+        terminates by cap - i
+        reaches none
+    {
+        match i < cap {
+            true -> {
+                keys[i] = 0u64;
+                cnt[i] = 0u16;
+            },
+            false -> {}
+        };
+        transition i == cap {
+            true -> {},
+            false -> clear_ht(keys, cnt, cap, i + 1u64)
+        }
+    }
+
+    machine insert_edge(
+        vx: @[f32],
+        vy: @[f32],
+        vz: @[f32],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vn: u64,
+        tn: u64,
+        crease_cos: f64,
+        t: u64,
+        ea: u64,
+        eb: u64,
+        fn_t: |dc|::Vec3,
+        cap: u64,
+        mask: u64,
+        ht_keys: @mutable [u64],
+        ht_t0: @mutable [u32],
+        ht_t1: @mutable [u32],
+        ht_cnt: @mutable [u16]
+    )
+        requires tn <= ti0.length && tn <= ti1.length && tn <= ti2.length
+        requires cap >= 64u64 && cap <= ht_keys.length && cap <= ht_t0.length && cap <= ht_t1.length && cap <= ht_cnt.length
+        reaches none
+    {
+        match ea != eb {
+            false -> {},
+            true -> {
+                let lo: u64 = match ea < eb {
+                    true -> ea,
+                    false -> eb
+                };
+                let hi: u64 = match ea < eb {
+                    true -> eb,
+                    false -> ea
+                };
+                let key: u64 = ((lo & 0xffffffffu64) << 32u64) | (hi & 0xffffffffu64);
+                let t32: u32 = match t < 0xffffffffu64 {
+                    true -> t as u32,
+                    false -> |dc|::DEAD_TRI
+                };
+                let s0: u64 = edge_hash(key, mask);
+                probe(vx, vy, vz, ti0, ti1, ti2, vn, tn, crease_cos, t32, key, fn_t, cap, mask, ht_keys, ht_t0, ht_t1, ht_cnt, s0, 0u32);
+            }
+        };
+
+        machine probe(
+            vx: @[f32],
+            vy: @[f32],
+            vz: @[f32],
+            ti0: @[u32],
+            ti1: @[u32],
+            ti2: @[u32],
+            vn: u64,
+            tn: u64,
+            crease_cos: f64,
+            t32: u32,
+            key: u64,
+            fn_t: |dc|::Vec3,
+            cap: u64,
+            mask: u64,
+            ht_keys: @mutable [u64],
+            ht_t0: @mutable [u32],
+            ht_t1: @mutable [u32],
+            ht_cnt: @mutable [u16],
+            slot: u64,
+            step: u32
+        )
+            requires step <= MAX_EDGE_PROBES && tn <= ti0.length && tn <= ti1.length && tn <= ti2.length
+            requires cap >= 64u64 && cap <= ht_keys.length && cap <= ht_t0.length && cap <= ht_t1.length && cap <= ht_cnt.length
+            terminates by MAX_EDGE_PROBES - step
+            reaches none
+        {
+            let keep_going: bool8 = match step < MAX_EDGE_PROBES && slot < cap {
+                false -> false,
+                true -> {
+                    let cur: u64 = ht_keys[slot];
+                    match {
+                        cur == 0u64 -> {
+                            ht_keys[slot] = key;
+                            ht_t0[slot] = t32;
+                            ht_t1[slot] = |dc|::DEAD_TRI;
+                            ht_cnt[slot] = 1u16;
+                            false
+                        },
+                        cur == key -> {
+                            let prev_raw: u16 = ht_cnt[slot];
+                            let prev_c: u16 = prev_raw & EDGE_CNT_MASK;
+                            let prev_cr: u16 = prev_raw & EDGE_CREASE_BIT;
+                            match prev_c == 1u16 {
+                                true -> {
+                                    ht_t1[slot] = t32;
+                                },
+                                false -> {}
+                            };
+                            let cr_bit: u16 = match prev_cr != 0u16 {
+                                true -> EDGE_CREASE_BIT,
+                                false -> {
+                                    let t0: u64 = ht_t0[slot] as u64;
+                                    match t0 < tn && ti0[t0] != |dc|::DEAD_TRI {
+                                        false -> 0u16,
+                                        true -> {
+                                            let a0: u64 = ti0[t0] as u64;
+                                            let b0: u64 = ti1[t0] as u64;
+                                            let c0: u64 = ti2[t0] as u64;
+                                            match a0 < vn && b0 < vn && c0 < vn {
+                                                false -> 0u16,
+                                                true -> {
+                                                    let fn0: |dc|::Vec3 = face_normal_unit(vx, vy, vz, a0, b0, c0);
+                                                    match |dc|::v3_dot(fn_t, fn0) < crease_cos {
+                                                        true -> EDGE_CREASE_BIT,
+                                                        false -> 0u16
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            };
+                            let nxt_c: u16 = match prev_c < EDGE_CNT_MASK {
+                                true -> prev_c +| 1u16,
+                                false -> prev_c
+                            };
+                            ht_cnt[slot] = nxt_c | cr_bit;
+                            false
+                        },
+                        _ -> true
+                    }
+                }
+            };
+            transition !keep_going || step == MAX_EDGE_PROBES {
+                true -> {},
+                false ->
+                    probe(
+                        vx,
+                        vy,
+                        vz,
+                        ti0,
+                        ti1,
+                        ti2,
+                        vn,
+                        tn,
+                        crease_cos,
+                        t32,
+                        key,
+                        fn_t,
+                        cap,
+                        mask,
+                        ht_keys,
+                        ht_t0,
+                        ht_t1,
+                        ht_cnt,
+                        (slot +| 1u64) & mask,
+                        step + 1u32
+                    )
+            }
+        }
+    }
+
+    machine insert_tris(
+        vx: @[f32],
+        vy: @[f32],
+        vz: @[f32],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vn: u64,
+        tn: u64,
+        crease_cos: f64,
+        cap: u64,
+        mask: u64,
+        ht_keys: @mutable [u64],
+        ht_t0: @mutable [u32],
+        ht_t1: @mutable [u32],
+        ht_cnt: @mutable [u16],
+        t: u64
+    )
+        requires t <= tn && tn <= ti0.length && tn <= ti1.length && tn <= ti2.length
+        requires cap >= 64u64 && cap <= ht_keys.length && cap <= ht_t0.length && cap <= ht_t1.length && cap <= ht_cnt.length
+        terminates by tn - t
+        reaches none
+    {
+        match t < tn && ti0[t] != |dc|::DEAD_TRI {
+            true -> {
+                let a: u64 = ti0[t] as u64;
+                let b: u64 = ti1[t] as u64;
+                let d: u64 = ti2[t] as u64;
+                match a < vn && b < vn && d < vn {
+                    true -> {
+                        let fn_t: |dc|::Vec3 = face_normal_unit(vx, vy, vz, a, b, d);
+                        insert_edge(vx, vy, vz, ti0, ti1, ti2, vn, tn, crease_cos, t, a, b, fn_t, cap, mask, ht_keys, ht_t0, ht_t1, ht_cnt);
+                        insert_edge(vx, vy, vz, ti0, ti1, ti2, vn, tn, crease_cos, t, b, d, fn_t, cap, mask, ht_keys, ht_t0, ht_t1, ht_cnt);
+                        insert_edge(vx, vy, vz, ti0, ti1, ti2, vn, tn, crease_cos, t, d, a, fn_t, cap, mask, ht_keys, ht_t0, ht_t1, ht_cnt);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition t == tn {
+            true -> {},
+            false -> insert_tris(vx, vy, vz, ti0, ti1, ti2, vn, tn, crease_cos, cap, mask, ht_keys, ht_t0, ht_t1, ht_cnt, t + 1u64)
+        }
+    }
+}
+
+// Single-pass O(cap) edge drawer over a prebuilt edge hash table (reusable across multiple cameras/tiles!).
+public machine draw_edges_from_hash_table(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    vc: u64,
+    ht_keys: @[u64],
+    ht_cnt: @[u16],
+    cap: u64,
+    cam: @|dc|::OrthoCam,
+    c: @|dc|::Canvas,
+    zbuf: @[f32],
+    c_crease: |dc|::Rgb,
+    c_naked: |dc|::Rgb,
+    depth_test_crease: bool8,
+    cull_to_vp: bool8,
+    rgba: @mutable [u8],
+    out_naked: @mutable u32,
+    out_crease: @mutable u32
+)
+    reaches none
+{
+    let lim: u64 = |math|::min_u64(cap, |math|::min_u64(ht_keys.length, ht_cnt.length));
+    let vn: u64 = |math|::min_u64(vc, |math|::min_u64(vx.length, |math|::min_u64(vy.length, vz.length)));
+    let vx0: f64 = |floats|::F64::from_i32(c.x0) - 4.0;
+    let vx1: f64 = |floats|::F64::from_i32(c.x1) + 4.0;
+    let vy0: f64 = |floats|::F64::from_i32(c.y0) - 4.0;
+    let vy1: f64 = |floats|::F64::from_i32(c.y1) + 4.0;
+    scan_ht(
+        vx,
+        vy,
+        vz,
+        vn,
+        ht_keys,
+        ht_cnt,
+        lim,
+        cam,
+        c,
+        zbuf,
+        c_crease,
+        c_naked,
+        depth_test_crease,
+        cull_to_vp,
+        vx0,
+        vx1,
+        vy0,
+        vy1,
+        rgba,
+        out_naked,
+        out_crease,
+        0u64
+    );
+
+    machine scan_ht(
+        vx: @[f32],
+        vy: @[f32],
+        vz: @[f32],
+        vn: u64,
+        ht_keys: @[u64],
+        ht_cnt: @[u16],
+        lim: u64,
+        cam: @|dc|::OrthoCam,
+        c: @|dc|::Canvas,
+        zbuf: @[f32],
+        c_crease: |dc|::Rgb,
+        c_naked: |dc|::Rgb,
+        depth_test_crease: bool8,
+        cull_to_vp: bool8,
+        vx0: f64,
+        vx1: f64,
+        vy0: f64,
+        vy1: f64,
+        rgba: @mutable [u8],
+        out_naked: @mutable u32,
+        out_crease: @mutable u32,
+        s: u64
+    )
+        requires s <= lim && lim <= ht_keys.length && lim <= ht_cnt.length
+        terminates by lim - s
+        reaches none
+    {
+        match s < lim {
+            true -> {
+                let raw: u16 = ht_cnt[s];
+                let is_naked: bool8 = (raw & EDGE_CNT_MASK) == 1u16;
+                let is_crease: bool8 = !is_naked && (raw & EDGE_CREASE_BIT) != 0u16;
+                match is_naked || is_crease {
+                    false -> {},
+                    true -> {
+                        let key: u64 = ht_keys[s];
+                        let ea: u64 = key >> 32u64;
+                        let eb: u64 = key & 0xffffffffu64;
+                        match key != 0u64 && ea < vn && eb < vn {
+                            false -> {},
+                            true -> {
+                                let p0: |dc|::Vec3 = |dc|::project_pt(cam, |dc|::vert_pt(vx, vy, vz, ea));
+                                let p1: |dc|::Vec3 = |dc|::project_pt(cam, |dc|::vert_pt(vx, vy, vz, eb));
+                                let in_vp: bool8 = !cull_to_vp || (|dc|::max_f64(p0.x, p1.x) >= vx0 && |dc|::min_f64(p0.x, p1.x) <= vx1 && |dc|::max_f64(
+                                    p0.y,
+                                    p1.y
+                                ) >= vy0 && |dc|::min_f64(p0.y, p1.y) <= vy1);
+                                match in_vp {
+                                    false -> {},
+                                    true ->
+                                        match is_naked {
+                                            true -> {
+                                                $out_naked = $out_naked +| 1u32;
+                                                |dc|::draw_line_z(rgba, c, zbuf, p0, p1, c_naked, 2, false, 0.01);
+                                            },
+                                            false -> {
+                                                $out_crease = $out_crease +| 1u32;
+                                                |dc|::draw_line_z(rgba, c, zbuf, p0, p1, c_crease, 1, depth_test_crease, 0.008);
+                                            }
+                                        }
+                                };
+                            }
+                        };
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition s == lim {
+            true -> {},
+            false ->
+                scan_ht(
+                    vx,
+                    vy,
+                    vz,
+                    vn,
+                    ht_keys,
+                    ht_cnt,
+                    lim,
+                    cam,
+                    c,
+                    zbuf,
+                    c_crease,
+                    c_naked,
+                    depth_test_crease,
+                    cull_to_vp,
+                    vx0,
+                    vx1,
+                    vy0,
+                    vy1,
+                    rgba,
+                    out_naked,
+                    out_crease,
+                    s + 1u64
+                )
+        }
+    }
+}
+
+// One-shot O(T) hashed edge classifier & renderer (build + draw).
+public machine classify_and_draw_edges_hashed(
+    vx: @[f32],
+    vy: @[f32],
+    vz: @[f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vc: u64,
+    tc: u64,
+    cam: @|dc|::OrthoCam,
+    c: @|dc|::Canvas,
+    zbuf: @[f32],
+    c_crease: |dc|::Rgb,
+    c_naked: |dc|::Rgb,
+    depth_test_crease: bool8,
+    cull_to_vp: bool8,
+    ht_keys: @mutable [u64],
+    ht_t0: @mutable [u32],
+    ht_t1: @mutable [u32],
+    ht_cnt: @mutable [u16],
+    rgba: @mutable [u8],
+    out_naked: @mutable u32,
+    out_crease: @mutable u32
+)
+    reaches none
+{
+    let cap: u64 = build_edge_hash_table(vx, vy, vz, ti0, ti1, ti2, vc, tc, COS_30_DEFAULT, ht_keys, ht_t0, ht_t1, ht_cnt);
+    match cap > 0u64 {
+        true ->
+            draw_edges_from_hash_table(
+                vx,
+                vy,
+                vz,
+                vc,
+                ht_keys,
+                ht_cnt,
+                cap,
+                cam,
+                c,
+                zbuf,
+                c_crease,
+                c_naked,
+                depth_test_crease,
+                cull_to_vp,
+                rgba,
+                out_naked,
+                out_crease
+            ),
+        false -> {}
+    };
+}

@@ -1,6 +1,7 @@
-// Pure-Omega stdio JSON-RPC 2.0 MCP server (`fabrica-mcp`) exposing 4 compact
-// engineering CAD tools (`eval`, `inspect`, `render`, `export`) over a
-// persistent transactional `part_dsl::DslScene` session.
+// Pure-Omega stdio JSON-RPC 2.0 Durable Virtual Hardware Factory MCP server (`fabrica-mcp`)
+// exposing 7 engineering CAD & factory tools (`eval`, `inspect`, `render`, `export`,
+// `check_contract`, `iterate`, `race_pipelines`) over a durable disk-persisted
+// `part_dsl::DslScene` session with `boot_token` restart detection.
 use {omega}/language/core/authority/filesystem_authority.omg as files;
 use {omega}/language/core/authority/process_authority.omg as process;
 use {omega}/language/core/collections/slice.omg;
@@ -27,6 +28,7 @@ use {geometry}/mold/part_dsl.omg as dsl;
 use {geometry}/core/solid.omg;
 use cli/commands_cad.omg as cad;
 use cli/devices.omg as devm;
+use mcp/factory_mcp.omg as fmcp;
 use mcp/mcp_json.omg as mj;
 
 const WORK_BUF_BYTES: u64 = 1048576u64;
@@ -138,37 +140,46 @@ machine starts_with_ci(
 // === Tool 1: eval({ code, strict? }) ===
 
 machine tool_eval(
+    sess: @|fmcp|::FactorySession,
     scene: @mutable |dsl|::DslScene,
     args: @[u8],
     text_out: @mutable [u8]
 ) -> ToolReply {
-    mutable code_buf: [u8; 32768];
-    let code: |mj|::JsonString = |mj|::get_string_field(args, "code", @mutable code_buf[..]);
-    let strict_arg: |mj|::JsonBool = |mj|::get_bool_field(args, "strict");
-    match strict_arg.found {
-        true -> {
-            scene.strict = strict_arg.value;
-        },
-        false -> {}
-    };
-    let reply: ToolReply = match code.found && !code.overflow {
-        false -> ToolReply {
-                len: put_bytes(text_out, 0u64, "ERR missing 'code' string; fix: pass {\"code\":\"p = box(20,20,4)\"}"),
-                is_error: true
-            },
-        true -> {
-            let clen: u64 = min_u64(code.len, code_buf.length);
-            let res: |dsl|::EvalResult = |dsl|::eval_script(scene, @code_buf[..clen]);
-            let obs_len: u64 = |dsl|::observe_dsl_scene(scene, text_out);
-            match !res.ok {
+    mutable sname_buf: [u8; 64];
+    mutable sname_len: u64 = 0u64;
+    let sid_err: u64 = |fmcp|::check_session_arg(sess, args, @mutable sname_buf[..], @mutable sname_len, text_out);
+    let reply: ToolReply = match sid_err > 0u64 {
+        true -> ToolReply { len: sid_err, is_error: true },
+        false -> {
+            mutable code_buf: [u8; 32768];
+            let code: |mj|::JsonString = |mj|::get_string_field(args, "code", @mutable code_buf[..]);
+            let strict_arg: |mj|::JsonBool = |mj|::get_bool_field(args, "strict");
+            match strict_arg.found {
                 true -> {
-                    scene.last_ok = true;
-                    scene.rolled_back = false;
-                    scene.last_error.used = 0u32;
+                    scene.strict = strict_arg.value;
                 },
                 false -> {}
             };
-            ToolReply { len: obs_len, is_error: !res.ok }
+            match code.found && !code.overflow {
+                false -> ToolReply {
+                        len: put_bytes(text_out, 0u64, "ERR missing 'code' string; fix: pass {\"code\":\"p = box(20,20,4)\"}"),
+                        is_error: true
+                    },
+                true -> {
+                    let clen: u64 = min_u64(code.len, code_buf.length);
+                    let res: |dsl|::EvalResult = |dsl|::eval_script(scene, @code_buf[..clen]);
+                    let obs_len: u64 = |dsl|::observe_dsl_scene(scene, text_out);
+                    match !res.ok {
+                        true -> {
+                            scene.last_ok = true;
+                            scene.rolled_back = false;
+                            scene.last_error.used = 0u32;
+                        },
+                        false -> {}
+                    };
+                    ToolReply { len: obs_len, is_error: !res.ok }
+                }
+            }
         }
     };
     reply
@@ -575,6 +586,7 @@ machine tool_export(
 // === JSON-RPC 2.0 Dispatcher ===
 
 machine dispatch_request(
+    sess: @mutable |fmcp|::FactorySession,
     scene: @mutable |dsl|::DslScene,
     req: @[u8],
     work: @mutable [u8]
@@ -582,7 +594,7 @@ machine dispatch_request(
     requires work.length >= WORK_BUF_BYTES
     blocks?
     terminates?
-    reaches |process|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    reaches |process|::StandardOutput + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
     let s: u64 = |mj|::skip_ws(req, 0u64);
     let e: u64 = |mj|::trim_ws_end(req, req.length);
@@ -604,7 +616,8 @@ machine dispatch_request(
                 true -> {},
                 false -> {
                     let resp_len: u64 = match {
-                        |slice|::bytes_equal(method, "initialize") -> |mj|::write_initialize_result(@mutable work[EXPORT_SPLIT..], id_raw),
+                        |slice|::bytes_equal(method, "initialize") ->
+                            |mj|::write_initialize_result_with_token(@mutable work[EXPORT_SPLIT..], id_raw, @sess.boot_token[..]),
                         |slice|::bytes_equal(method, "ping") -> |mj|::write_ping_result(@mutable work[EXPORT_SPLIT..], id_raw),
                         |slice|::bytes_equal(method, "tools/list") -> |mj|::write_tools_list_result(@mutable work[EXPORT_SPLIT..], id_raw),
                         |slice|::bytes_equal(method, "tools/call") -> {
@@ -619,15 +632,43 @@ machine dispatch_request(
                             let tname: @[u8] = @tname_buf[..tnlen];
                             let args_r: |mj|::JsonRange = |mj|::get_object_field(params, "arguments");
                             let args: @[u8] = @params[args_r.start..args_r.end];
-                            mutable text_buf: [u8; 4096];
+                            mutable text_buf: [u8; 16384];
                             let rep: ToolReply = match {
-                                |slice|::bytes_equal(tname, "eval") -> tool_eval(scene, args, @mutable text_buf[..]),
+                                |slice|::bytes_equal(tname, "eval") -> tool_eval(sess, scene, args, @mutable text_buf[..]),
                                 |slice|::bytes_equal(tname, "inspect") -> tool_inspect(scene, args, @mutable text_buf[..]),
                                 |slice|::bytes_equal(tname, "render") -> blocks? tool_render(scene, args, @mutable work[..EXPORT_SPLIT], @mutable text_buf[..]),
                                 |slice|::bytes_equal(tname, "export") -> blocks? tool_export(scene, args, @mutable work[..EXPORT_SPLIT], @mutable text_buf[..]),
+                                |slice|::bytes_equal(tname, "check_contract") -> {
+                                    let fr: |fmcp|::FactoryReply = blocks? |fmcp|::tool_check_contract(
+                                        sess,
+                                        scene,
+                                        args,
+                                        @mutable work[..EXPORT_SPLIT],
+                                        @mutable text_buf[..]
+                                    );
+                                    ToolReply { len: fr.len, is_error: fr.is_error }
+                                },
+                                |slice|::bytes_equal(tname, "iterate") -> {
+                                    let fr: |fmcp|::FactoryReply = blocks? |fmcp|::tool_iterate(
+                                        sess,
+                                        scene,
+                                        args,
+                                        @mutable work[..EXPORT_SPLIT],
+                                        @mutable text_buf[..]
+                                    );
+                                    ToolReply { len: fr.len, is_error: fr.is_error }
+                                },
+                                |slice|::bytes_equal(tname, "race_pipelines") -> {
+                                    let fr: |fmcp|::FactoryReply = blocks? |fmcp|::tool_race_pipelines(sess, scene, args, @mutable text_buf[..]);
+                                    ToolReply { len: fr.len, is_error: fr.is_error }
+                                },
                                 _ ->
                                     ToolReply {
-                                        len: put_bytes(@mutable text_buf[..], 0u64, "ERR unknown tool; fix: use eval, inspect, render, or export"),
+                                        len: put_bytes(
+                                            @mutable text_buf[..],
+                                            0u64,
+                                            "ERR unknown tool; fix: use eval, inspect, render, export, check_contract, iterate, or race_pipelines"
+                                        ),
                                         is_error: true
                                     }
                             };
@@ -713,6 +754,7 @@ machine skip_lsp_headers(
 }
 
 machine serve_loop(
+    sess: @mutable |fmcp|::FactorySession,
     scene: @mutable |dsl|::DslScene,
     work: @mutable [u8],
     line_buf: @mutable [u8]
@@ -720,7 +762,7 @@ machine serve_loop(
     requires work.length >= WORK_BUF_BYTES && line_buf.length >= MAX_LINE_BYTES
     blocks?
     terminates?
-    reaches |process|::StandardInput + |process|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    reaches |process|::StandardInput + |process|::StandardOutput + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
     let lr: |console|::LineReadResult = blocks? |console|::Console::read_line(line_buf);
     let cont: bool8 = match lr {
@@ -741,14 +783,14 @@ machine serve_loop(
                                     let body_len: u64 = min_u64(parsed[1], line_buf.length);
                                     let got: u64 = blocks? read_exact_stdin(line_buf, 0u64, body_len);
                                     match got == body_len {
-                                        true -> blocks? dispatch_request(scene, @line_buf[..got], work),
+                                        true -> blocks? dispatch_request(sess, scene, @line_buf[..got], work),
                                         false -> {}
                                     };
                                 },
                                 false -> {}
                             };
                         },
-                        false -> blocks? dispatch_request(scene, trimmed, work)
+                        false -> blocks? dispatch_request(sess, scene, trimmed, work)
                     };
                 }
             };
@@ -756,7 +798,7 @@ machine serve_loop(
         },
         |console|::LineReadResult::EndOfInput { count } if count <= line_buf.length -> {
             match count > 0u64 {
-                true -> blocks? dispatch_request(scene, @line_buf[..count], work),
+                true -> blocks? dispatch_request(sess, scene, @line_buf[..count], work),
                 false -> {}
             };
             false
@@ -764,7 +806,7 @@ machine serve_loop(
         _ -> false
     };
     transition cont {
-        true -> blocks? serve_loop(scene, work, line_buf),
+        true -> blocks? serve_loop(sess, scene, work, line_buf),
         false -> {}
     }
 }
@@ -772,7 +814,7 @@ machine serve_loop(
 public machine main()
     blocks?
     terminates?
-    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
     let alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(WORK_BUF_BYTES);
     let status: i32 = match alloc {
@@ -782,11 +824,12 @@ public machine main()
         },
         |pages|::ZeroedAllocation::Ready { storage as owned } -> {
             mutable page: |pages|::PageBuffer<u8> = move owned;
+            mutable sess: |fmcp|::FactorySession = blocks? |fmcp|::init_factory_session("/tmp/fabrica_mcp_sessions");
             mutable scene: |dsl|::DslScene = |dsl|::empty_scene(true);
             mutable line_buf: [u8; 65536];
             let slice_w: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable page);
             match slice_w.length >= WORK_BUF_BYTES {
-                true -> blocks? serve_loop(@mutable scene, slice_w, @mutable line_buf[..]),
+                true -> blocks? serve_loop(@mutable sess, @mutable scene, slice_w, @mutable line_buf[..]),
                 false -> {}
             };
             |pages|::release_plain::<u8>(move page);

@@ -1,0 +1,751 @@
+// Stage 3: Zheng-Fu-Au-Tai (2011) Feature-Preserving Bilateral Normal Denoising
+// (`cad_ingest/bilateral_denoise.omg`).
+//
+// Smooths structured-light scan grain on flat decks & curved lobes while preserving sharp
+// injection-molded creases (> sigma_deg) razor-crisp.
+//
+// Pure Omega (`reaches none`), zero heap allocation — caller supplies page-backed scratch buffers.
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use loft/loft_core.omg as core;
+
+public machine bilateral_normal_denoise(
+    vc: u32,
+    tc: u32,
+    vx: @mutable [f32],
+    vy: @mutable [f32],
+    vz: @mutable [f32],
+    ti0: @[u32],
+    ti1: @[u32],
+    ti2: @[u32],
+    vf_off: @mutable [u32],
+    vf_idx: @mutable [u32],
+    fnx: @mutable [f32],
+    fny: @mutable [f32],
+    fnz: @mutable [f32],
+    farea: @mutable [f32],
+    nx2: @mutable [f32],
+    ny2: @mutable [f32],
+    nz2: @mutable [f32],
+    iters: u32,
+    sigma_deg: f64
+)
+    reaches none
+{
+    let vn: u64 = |math|::min_u64(vc as u64, |math|::min_u64(vx.length, |math|::min_u64(vy.length, vz.length)));
+    let tn: u64 = |math|::min_u64(tc as u64, |math|::min_u64(ti0.length, |math|::min_u64(ti1.length, ti2.length)));
+    let ok: bool8 = iters > 0u32 && vn > 0u64 && tn > 0u64 && vn < vf_off.length && tn *| 3u64 <= vf_idx.length && tn <= fnx.length && tn <= fny.length
+        && tn <= fnz.length && tn <= farea.length && tn <= nx2.length && tn <= ny2.length && tn <= nz2.length;
+    match ok {
+        true -> {
+            build_vf_csr(vn, tn, ti0, ti1, ti2, vf_off, vf_idx);
+            compute_face_normals(vn, tn, vx, vy, vz, ti0, ti1, ti2, fnx, fny, fnz, farea, 0u64);
+            let rad_half: f64 = sigma_deg * 0.008726646259971648;
+            let s_n: f64 = 2.0 * |math|::sin(rad_half);
+            let inv_2s2: f64 = 0.5 / |math|::max_f64(s_n * s_n, 1.0e-5);
+            run_n_iters(vn, tn, ti0, ti1, ti2, vf_off, vf_idx, fnx, fny, fnz, farea, nx2, ny2, nz2, inv_2s2, 0u32, iters);
+            run_v_updates(vn, tn, vx, vy, vz, ti0, ti1, ti2, vf_off, vf_idx, fnx, fny, fnz, farea, 0u32, 4u32);
+        },
+        false -> {}
+    };
+
+    machine build_vf_csr(
+        vn: u64,
+        tn: u64,
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vf_off: @mutable [u32],
+        vf_idx: @mutable [u32]
+    )
+        requires vn < vf_off.length && tn <= ti0.length && tn <= ti1.length && tn <= ti2.length
+        reaches none
+    {
+        zero_off(vf_off, 0u64, vn + 1u64);
+        count_deg(vn, tn, ti0, ti1, ti2, vf_off, 0u64);
+        prefix_sum(vf_off, 0u64, vn, 0u32);
+        fill_csr(vn, tn, ti0, ti1, ti2, vf_off, vf_idx, 0u64);
+        shift_back(vf_off, vn);
+
+        machine zero_off(
+            a: @mutable [u32],
+            i: u64,
+            n: u64
+        )
+            requires n <= a.length && i <= n
+            terminates by n - i
+            reaches none
+        {
+            match i < n {
+                true -> {
+                    a[i] = 0u32;
+                },
+                false -> {}
+            };
+            transition i == n {
+                true -> {},
+                false -> zero_off(a, i + 1u64, n)
+            }
+        }
+
+        machine count_deg(
+            vn: u64,
+            tn: u64,
+            ti0: @[u32],
+            ti1: @[u32],
+            ti2: @[u32],
+            off: @mutable [u32],
+            t: u64
+        )
+            requires vn < off.length && tn <= ti0.length && tn <= ti1.length && tn <= ti2.length && t <= tn
+            terminates by tn - t
+            reaches none
+        {
+            match t < tn {
+                true -> {
+                    let a: u64 = ti0[t] as u64;
+                    let b: u64 = ti1[t] as u64;
+                    let c: u64 = ti2[t] as u64;
+                    match a < vn {
+                        true -> {
+                            off[a] = off[a] +| 1u32;
+                        },
+                        false -> {}
+                    };
+                    match b < vn {
+                        true -> {
+                            off[b] = off[b] +| 1u32;
+                        },
+                        false -> {}
+                    };
+                    match c < vn {
+                        true -> {
+                            off[c] = off[c] +| 1u32;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition t == tn {
+                true -> {},
+                false -> count_deg(vn, tn, ti0, ti1, ti2, off, t + 1u64)
+            }
+        }
+
+        machine prefix_sum(
+            off: @mutable [u32],
+            i: u64,
+            vn: u64,
+            acc: u32
+        )
+            requires vn < off.length && i <= vn
+            terminates by vn - i
+            reaches none
+        {
+            let cur: u32 = off[i];
+            off[i] = acc;
+            transition i == vn {
+                true -> {},
+                false -> prefix_sum(off, i + 1u64, vn, acc +| cur)
+            }
+        }
+
+        machine fill_csr(
+            vn: u64,
+            tn: u64,
+            ti0: @[u32],
+            ti1: @[u32],
+            ti2: @[u32],
+            off: @mutable [u32],
+            idx: @mutable [u32],
+            t: u64
+        )
+            requires vn < off.length && tn <= ti0.length && tn <= ti1.length && tn <= ti2.length && t <= tn
+            terminates by tn - t
+            reaches none
+        {
+            match t < tn {
+                true -> {
+                    let tu: u32 = |cv|::narrow_u64_to_u32_saturating(t);
+                    push_one(ti0[t] as u64, vn, tu, off, idx);
+                    push_one(ti1[t] as u64, vn, tu, off, idx);
+                    push_one(ti2[t] as u64, vn, tu, off, idx);
+                },
+                false -> {}
+            };
+            transition t == tn {
+                true -> {},
+                false -> fill_csr(vn, tn, ti0, ti1, ti2, off, idx, t + 1u64)
+            }
+
+            machine push_one(
+                v: u64,
+                vn: u64,
+                tu: u32,
+                off: @mutable [u32],
+                idx: @mutable [u32]
+            )
+                requires vn < off.length
+                reaches none
+            {
+                match v < vn {
+                    true -> {
+                        let p: u64 = off[v] as u64;
+                        match p < idx.length {
+                            true -> {
+                                idx[p] = tu;
+                            },
+                            false -> {}
+                        };
+                        off[v] = off[v] +| 1u32;
+                    },
+                    false -> {}
+                };
+            }
+        }
+
+        machine shift_back(
+            off: @mutable [u32],
+            i: u64
+        )
+            requires i < off.length
+            terminates by i
+            reaches none
+        {
+            match i > 0u64 {
+                true -> {
+                    off[i] = off[i - 1u64];
+                },
+                false -> {
+                    off[0u64] = 0u32;
+                }
+            };
+            transition i == 0u64 {
+                true -> {},
+                false -> shift_back(off, i - 1u64)
+            }
+        }
+    }
+
+    machine compute_face_normals(
+        vn: u64,
+        tn: u64,
+        vx: @[f32],
+        vy: @[f32],
+        vz: @[f32],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        fnx: @mutable [f32],
+        fny: @mutable [f32],
+        fnz: @mutable [f32],
+        farea: @mutable [f32],
+        t: u64
+    )
+        requires vn <= vx.length
+            && vn <= vy.length
+            && vn <= vz.length
+            && tn <= ti0.length
+            && tn <= ti1.length
+            && tn <= ti2.length
+            && tn <= fnx.length
+            && tn <= fny.length
+            && tn <= fnz.length
+            && tn <= farea.length
+            && t <= tn
+        terminates by tn - t
+        reaches none
+    {
+        match t < tn {
+            true -> {
+                let a: u64 = ti0[t] as u64;
+                let b: u64 = ti1[t] as u64;
+                let c: u64 = ti2[t] as u64;
+                match a < vn && b < vn && c < vn {
+                    true -> {
+                        let e1x: f64 = |core|::f64_of(vx[b]) - |core|::f64_of(vx[a]);
+                        let e1y: f64 = |core|::f64_of(vy[b]) - |core|::f64_of(vy[a]);
+                        let e1z: f64 = |core|::f64_of(vz[b]) - |core|::f64_of(vz[a]);
+                        let e2x: f64 = |core|::f64_of(vx[c]) - |core|::f64_of(vx[a]);
+                        let e2y: f64 = |core|::f64_of(vy[c]) - |core|::f64_of(vy[a]);
+                        let e2z: f64 = |core|::f64_of(vz[c]) - |core|::f64_of(vz[a]);
+                        let cx: f64 = e1y * e2z - e1z * e2y;
+                        let cy: f64 = e1z * e2x - e1x * e2z;
+                        let cz: f64 = e1x * e2y - e1y * e2x;
+                        let l: f64 = |math|::sqrt_f64(cx * cx + cy * cy + cz * cz);
+                        let inv: f64 = match l > 1.0e-12 {
+                            true -> 1.0 / l,
+                            false -> 0.0
+                        };
+                        fnx[t] = |core|::f32_of(cx * inv);
+                        fny[t] = |core|::f32_of(cy * inv);
+                        fnz[t] = |core|::f32_of(cz * inv);
+                        farea[t] = |core|::f32_of(l * 0.5);
+                    },
+                    false -> {
+                        fnx[t] = 0.0f32;
+                        fny[t] = 1.0f32;
+                        fnz[t] = 0.0f32;
+                        farea[t] = 0.0f32;
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition t == tn {
+            true -> {},
+            false -> compute_face_normals(vn, tn, vx, vy, vz, ti0, ti1, ti2, fnx, fny, fnz, farea, t + 1u64)
+        }
+    }
+
+    machine run_n_iters(
+        vn: u64,
+        tn: u64,
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vf_off: @[u32],
+        vf_idx: @[u32],
+        fnx: @mutable [f32],
+        fny: @mutable [f32],
+        fnz: @mutable [f32],
+        farea: @[f32],
+        nx2: @mutable [f32],
+        ny2: @mutable [f32],
+        nz2: @mutable [f32],
+        inv_2s2: f64,
+        it: u32,
+        max_it: u32
+    )
+        requires vn < vf_off.length
+            && tn <= ti0.length
+            && tn <= ti1.length
+            && tn <= ti2.length
+            && tn <= fnx.length
+            && tn <= fny.length
+            && tn <= fnz.length
+            && tn <= farea.length
+            && tn <= nx2.length
+            && tn <= ny2.length
+            && tn <= nz2.length
+            && it <= max_it
+        terminates by max_it - it
+        reaches none
+    {
+        match it < max_it {
+            true -> {
+                filter_faces(vn, tn, ti0, ti1, ti2, vf_off, vf_idx, fnx, fny, fnz, farea, nx2, ny2, nz2, inv_2s2, 0u64);
+                copy_back(tn, nx2, ny2, nz2, fnx, fny, fnz, 0u64);
+            },
+            false -> {}
+        };
+        transition it == max_it {
+            true -> {},
+            false -> run_n_iters(vn, tn, ti0, ti1, ti2, vf_off, vf_idx, fnx, fny, fnz, farea, nx2, ny2, nz2, inv_2s2, it + 1u32, max_it)
+        }
+
+        machine filter_faces(
+            vn: u64,
+            tn: u64,
+            ti0: @[u32],
+            ti1: @[u32],
+            ti2: @[u32],
+            vf_off: @[u32],
+            vf_idx: @[u32],
+            fnx: @[f32],
+            fny: @[f32],
+            fnz: @[f32],
+            farea: @[f32],
+            nx2: @mutable [f32],
+            ny2: @mutable [f32],
+            nz2: @mutable [f32],
+            inv_2s2: f64,
+            t: u64
+        )
+            requires vn < vf_off.length
+                && tn <= ti0.length
+                && tn <= ti1.length
+                && tn <= ti2.length
+                && tn <= fnx.length
+                && tn <= fny.length
+                && tn <= fnz.length
+                && tn <= farea.length
+                && tn <= nx2.length
+                && tn <= ny2.length
+                && tn <= nz2.length
+                && t <= tn
+            terminates by tn - t
+            reaches none
+        {
+            match t < tn {
+                true -> {
+                    let tx: f64 = |core|::f64_of(fnx[t]);
+                    let ty: f64 = |core|::f64_of(fny[t]);
+                    let tz: f64 = |core|::f64_of(fnz[t]);
+                    mutable ax: f64 = tx * |math|::max_f64(|core|::f64_of(farea[t]), 1.0e-5);
+                    mutable ay: f64 = ty * |math|::max_f64(|core|::f64_of(farea[t]), 1.0e-5);
+                    mutable az: f64 = tz * |math|::max_f64(|core|::f64_of(farea[t]), 1.0e-5);
+                    accum_vert_ring(ti0[t] as u64, vn, tn, vf_off, vf_idx, fnx, fny, fnz, farea, tx, ty, tz, inv_2s2, @mutable ax, @mutable ay, @mutable az);
+                    accum_vert_ring(ti1[t] as u64, vn, tn, vf_off, vf_idx, fnx, fny, fnz, farea, tx, ty, tz, inv_2s2, @mutable ax, @mutable ay, @mutable az);
+                    accum_vert_ring(ti2[t] as u64, vn, tn, vf_off, vf_idx, fnx, fny, fnz, farea, tx, ty, tz, inv_2s2, @mutable ax, @mutable ay, @mutable az);
+                    let l: f64 = |math|::sqrt_f64(ax * ax + ay * ay + az * az);
+                    match l > 1.0e-12 {
+                        true -> {
+                            let inv: f64 = 1.0 / l;
+                            nx2[t] = |core|::f32_of(ax * inv);
+                            ny2[t] = |core|::f32_of(ay * inv);
+                            nz2[t] = |core|::f32_of(az * inv);
+                        },
+                        false -> {
+                            nx2[t] = fnx[t];
+                            ny2[t] = fny[t];
+                            nz2[t] = fnz[t];
+                        }
+                    };
+                },
+                false -> {}
+            };
+            transition t == tn {
+                true -> {},
+                false -> filter_faces(vn, tn, ti0, ti1, ti2, vf_off, vf_idx, fnx, fny, fnz, farea, nx2, ny2, nz2, inv_2s2, t + 1u64)
+            }
+
+            machine accum_vert_ring(
+                v: u64,
+                vn: u64,
+                tn: u64,
+                vf_off: @[u32],
+                vf_idx: @[u32],
+                fnx: @[f32],
+                fny: @[f32],
+                fnz: @[f32],
+                farea: @[f32],
+                tx: f64,
+                ty: f64,
+                tz: f64,
+                inv_2s2: f64,
+                ax: @mutable f64,
+                ay: @mutable f64,
+                az: @mutable f64
+            )
+                requires vn < vf_off.length && tn <= fnx.length && tn <= fny.length && tn <= fnz.length && tn <= farea.length
+                reaches none
+            {
+                match v < vn {
+                    true -> {
+                        let s0: u64 = vf_off[v] as u64;
+                        let s1_raw: u64 = vf_off[v + 1u64] as u64;
+                        let s1: u64 = match s1_raw <= vf_idx.length {
+                            true -> s1_raw,
+                            false -> vf_idx.length
+                        };
+                        match s0 < s1 {
+                            true -> ring_loop(s0, s1, tn, vf_idx, fnx, fny, fnz, farea, tx, ty, tz, inv_2s2, ax, ay, az),
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+
+                machine ring_loop(
+                    k: u64,
+                    s1: u64,
+                    tn: u64,
+                    vf_idx: @[u32],
+                    fnx: @[f32],
+                    fny: @[f32],
+                    fnz: @[f32],
+                    farea: @[f32],
+                    tx: f64,
+                    ty: f64,
+                    tz: f64,
+                    inv_2s2: f64,
+                    ax: @mutable f64,
+                    ay: @mutable f64,
+                    az: @mutable f64
+                )
+                    requires s1 <= vf_idx.length && k <= s1 && tn <= fnx.length && tn <= fny.length && tn <= fnz.length && tn <= farea.length
+                    terminates by s1 - k
+                    reaches none
+                {
+                    match k < s1 {
+                        true -> {
+                            let nb: u64 = vf_idx[k] as u64;
+                            match nb < tn {
+                                true -> {
+                                    let bx: f64 = |core|::f64_of(fnx[nb]);
+                                    let by: f64 = |core|::f64_of(fny[nb]);
+                                    let bz: f64 = |core|::f64_of(fnz[nb]);
+                                    let dx: f64 = bx - tx;
+                                    let dy: f64 = by -ty;
+                                    let dz: f64 = bz - tz;
+                                    let d2: f64 = dx * dx + dy * dy + dz * dz;
+                                    let arg: f64 = d2 * inv_2s2;
+                                    match arg < 6.0 {
+                                        true -> {
+                                            let w: f64 = |core|::f64_of(farea[nb]) / (1.0 + arg + 0.5 * arg * arg + 0.1667 * arg * arg * arg);
+                                            $ax = ($ax) + bx * w;
+                                            $ay = ($ay) + by * w;
+                                            $az = ($az) + bz * w;
+                                        },
+                                        false -> {}
+                                    };
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                    transition k == s1 {
+                        true -> {},
+                        false -> ring_loop(k + 1u64, s1, tn, vf_idx, fnx, fny, fnz, farea, tx, ty, tz, inv_2s2, ax, ay, az)
+                    }
+                }
+            }
+        }
+
+        machine copy_back(
+            tn: u64,
+            sx: @[f32],
+            sy: @[f32],
+            sz: @[f32],
+            dx: @mutable [f32],
+            dy: @mutable [f32],
+            dz: @mutable [f32],
+            t: u64
+        )
+            requires tn <= sx.length && tn <= sy.length && tn <= sz.length && tn <= dx.length && tn <= dy.length && tn <= dz.length && t <= tn
+            terminates by tn - t
+            reaches none
+        {
+            match t < tn {
+                true -> {
+                    dx[t] = sx[t];
+                    dy[t] = sy[t];
+                    dz[t] = sz[t];
+                },
+                false -> {}
+            };
+            transition t == tn {
+                true -> {},
+                false -> copy_back(tn, sx, sy, sz, dx, dy, dz, t + 1u64)
+            }
+        }
+    }
+
+    machine run_v_updates(
+        vn: u64,
+        tn: u64,
+        vx: @mutable [f32],
+        vy: @mutable [f32],
+        vz: @mutable [f32],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vf_off: @[u32],
+        vf_idx: @[u32],
+        fnx: @[f32],
+        fny: @[f32],
+        fnz: @[f32],
+        farea: @[f32],
+        it: u32,
+        max_it: u32
+    )
+        requires vn <= vx.length
+            && vn <= vy.length
+            && vn <= vz.length
+            && vn < vf_off.length
+            && tn <= ti0.length
+            && tn <= ti1.length
+            && tn <= ti2.length
+            && tn <= fnx.length
+            && tn <= fny.length
+            && tn <= fnz.length
+            && tn <= farea.length
+            && it <= max_it
+        terminates by max_it - it
+        reaches none
+    {
+        match it < max_it {
+            true -> update_v_loop(vn, tn, vx, vy, vz, ti0, ti1, ti2, vf_off, vf_idx, fnx, fny, fnz, farea, 0u64),
+            false -> {}
+        };
+        transition it == max_it {
+            true -> {},
+            false -> run_v_updates(vn, tn, vx, vy, vz, ti0, ti1, ti2, vf_off, vf_idx, fnx, fny, fnz, farea, it + 1u32, max_it)
+        }
+
+        machine update_v_loop(
+            vn: u64,
+            tn: u64,
+            vx: @mutable [f32],
+            vy: @mutable [f32],
+            vz: @mutable [f32],
+            ti0: @[u32],
+            ti1: @[u32],
+            ti2: @[u32],
+            vf_off: @[u32],
+            vf_idx: @[u32],
+            fnx: @[f32],
+            fny: @[f32],
+            fnz: @[f32],
+            farea: @[f32],
+            v: u64
+        )
+            requires vn <= vx.length
+                && vn <= vy.length
+                && vn <= vz.length
+                && vn < vf_off.length
+                && tn <= ti0.length
+                && tn <= ti1.length
+                && tn <= ti2.length
+                && tn <= fnx.length
+                && tn <= fny.length
+                && tn <= fnz.length
+                && tn <= farea.length
+                && v <= vn
+            terminates by vn - v
+            reaches none
+        {
+            match v < vn {
+                true -> {
+                    let s0: u64 = vf_off[v] as u64;
+                    let s1_raw: u64 = vf_off[v + 1u64] as u64;
+                    let s1: u64 = match s1_raw <= vf_idx.length {
+                        true -> s1_raw,
+                        false -> vf_idx.length
+                    };
+                    let px: f64 = |core|::f64_of(vx[v]);
+                    let py: f64 = |core|::f64_of(vy[v]);
+                    let pz: f64 = |core|::f64_of(vz[v]);
+                    mutable dx_acc: f64 = 0.0;
+                    mutable dy_acc: f64 = 0.0;
+                    mutable dz_acc: f64 = 0.0;
+                    mutable w_acc: f64 = 0.0;
+                    match s0 < s1 {
+                        true ->
+                            proj_loop(
+                                s0,
+                                s1,
+                                vn,
+                                tn,
+                                vx,
+                                vy,
+                                vz,
+                                ti0,
+                                ti1,
+                                ti2,
+                                vf_idx,
+                                fnx,
+                                fny,
+                                fnz,
+                                farea,
+                                px,
+                                py,
+                                pz,
+                                @mutable dx_acc,
+                                @mutable dy_acc,
+                                @mutable dz_acc,
+                                @mutable w_acc
+                            ),
+                        false -> {}
+                    };
+                    match w_acc > 1.0e-10 {
+                        true -> {
+                            let inv_w: f64 = 1.0 / w_acc;
+                            let mx: f64 = |core|::clamp_range(dx_acc * inv_w, -0.30, 0.30);
+                            let my: f64 = |core|::clamp_range(dy_acc * inv_w, -0.30, 0.30);
+                            let mz: f64 = |core|::clamp_range(dz_acc * inv_w, -0.30, 0.30);
+                            vx[v] = |core|::f32_of(px + mx);
+                            vy[v] = |core|::f32_of(py + my);
+                            vz[v] = |core|::f32_of(pz + mz);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition v == vn {
+                true -> {},
+                false -> update_v_loop(vn, tn, vx, vy, vz, ti0, ti1, ti2, vf_off, vf_idx, fnx, fny, fnz, farea, v + 1u64)
+            }
+
+            machine proj_loop(
+                k: u64,
+                s1: u64,
+                vn: u64,
+                tn: u64,
+                vx: @[f32],
+                vy: @[f32],
+                vz: @[f32],
+                ti0: @[u32],
+                ti1: @[u32],
+                ti2: @[u32],
+                vf_idx: @[u32],
+                fnx: @[f32],
+                fny: @[f32],
+                fnz: @[f32],
+                farea: @[f32],
+                px: f64,
+                py: f64,
+                pz: f64,
+                dx_acc: @mutable f64,
+                dy_acc: @mutable f64,
+                dz_acc: @mutable f64,
+                w_acc: @mutable f64
+            )
+                requires s1 <= vf_idx.length
+                    && k <= s1
+                    && vn <= vx.length
+                    && vn <= vy.length
+                    && vn <= vz.length
+                    && tn <= ti0.length
+                    && tn <= ti1.length
+                    && tn <= ti2.length
+                    && tn <= fnx.length
+                    && tn <= fny.length
+                    && tn <= fnz.length
+                    && tn <= farea.length
+                terminates by s1 - k
+                reaches none
+            {
+                match k < s1 {
+                    true -> {
+                        let t: u64 = vf_idx[k] as u64;
+                        match t < tn {
+                            true -> {
+                                let a: u64 = ti0[t] as u64;
+                                let b: u64 = ti1[t] as u64;
+                                let c: u64 = ti2[t] as u64;
+                                match a < vn && b < vn && c < vn {
+                                    true -> {
+                                        let cx: f64 = (|core|::f64_of(vx[a]) + |core|::f64_of(vx[b]) + |core|::f64_of(vx[c])) * 0.3333333333333333;
+                                        let cy: f64 = (|core|::f64_of(vy[a]) + |core|::f64_of(vy[b]) + |core|::f64_of(vy[c])) * 0.3333333333333333;
+                                        let cz: f64 = (|core|::f64_of(vz[a]) + |core|::f64_of(vz[b]) + |core|::f64_of(vz[c])) * 0.3333333333333333;
+                                        let nx: f64 = |core|::f64_of(fnx[t]);
+                                        let ny: f64 = |core|::f64_of(fny[t]);
+                                        let nz: f64 = |core|::f64_of(fnz[t]);
+                                        let dot: f64 = nx * (cx - px) + ny * (cy - py) + nz * (cz - pz);
+                                        let w: f64 = |math|::max_f64(|core|::f64_of(farea[t]), 1.0e-5);
+                                        $dx_acc = ($dx_acc) + nx * dot * w;
+                                        $dy_acc = ($dy_acc) + ny * dot * w;
+                                        $dz_acc = ($dz_acc) + nz * dot * w;
+                                        $w_acc = ($w_acc) + w;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                transition k == s1 {
+                    true -> {},
+                    false -> proj_loop(k + 1u64, s1, vn, tn, vx, vy, vz, ti0, ti1, ti2, vf_idx, fnx, fny, fnz, farea, px, py, pz, dx_acc, dy_acc, dz_acc, w_acc)
+                }
+            }
+        }
+    }
+}

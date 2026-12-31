@@ -1,0 +1,1068 @@
+// Compact Compiled CAD Asset Format (`FCAD` v1) Codec & Zero-Alloc Runtime Decoder (`cad_ingest/cad_asset.omg`).
+//
+// Binary layout (little-endian, 40-byte header + 8 B/vert + 6 B/tri):
+//   [0..3]   magic "FCAD"
+//   [4..5]   version (u16 = 1)
+//   [6..7]   flags (u16)
+//   [8..11]  vcount (u32, <= 65535)
+//   [12..15] tcount (u32)
+//   [16..27] bbox_min (3 x f32 in mm)
+//   [28..39] bbox_max (3 x f32 in mm)
+//   [40 .. 40 + vcount*8)           vertices: 3 x u16 quantized in bbox (~4 um res) + 2 x u8 octahedral normal
+//   [40 + vcount*8 .. + tcount*6)   triangles: 3 x u16 indices
+//
+// Pure Omega (`reaches none`), zero heap allocation, `wasm32_freestanding`-compatible.
+// Streaming Base64 decoder decodes directly from an embedded `@[u8]` string literal into `LoftVertex`
+// + `u32` indices with zero intermediate buffer (~1-2 ms for 12,000 triangles).
+use {omega}/language/core/float/float.omg as fbits;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use loft/loft_core.omg as core;
+
+public const FCAD_VERSION: u16 = 1u16;
+public const FCAD_HEADER_BYTES: u64 = 40u64;
+
+public data FcadHeader [copy] {
+    vcount: u32;
+    tcount: u32;
+    min_x: f64;
+    min_y: f64;
+    min_z: f64;
+    max_x: f64;
+    max_y: f64;
+    max_z: f64;
+    valid: bool8;
+}
+
+public data OctBytes [copy] {
+    ox: u8;
+    oy: u8;
+}
+
+// Rigid 3D transform mapping compiled asset coordinates (mm) into scene coordinates (cm).
+public data AssetFrame [copy] {
+    ox_cm: f64;
+    oy_cm: f64;
+    oz_cm: f64;
+    ux: f64;
+    uy: f64;
+    uz: f64;
+    vx: f64;
+    vy: f64;
+    vz: f64;
+    wx: f64;
+    wy: f64;
+    wz: f64;
+    mm_to_unit: f64;
+}
+
+public machine identity_mm_to_cm(
+    tx_cm: f64,
+    ty_cm: f64,
+    tz_cm: f64
+) -> AssetFrame
+    reaches none
+{
+    AssetFrame {
+        ox_cm: tx_cm,
+        oy_cm: ty_cm,
+        oz_cm: tz_cm,
+        ux: 1.0,
+        uy: 0.0,
+        uz: 0.0,
+        vx: 0.0,
+        vy: 1.0,
+        vz: 0.0,
+        wx: 0.0,
+        wy: 0.0,
+        wz: 1.0,
+        mm_to_unit: 0.1
+    }
+}
+
+machine f32_bits_le(
+    v: f32
+) -> u32
+    reaches none
+{
+    |fbits|::to_bits(v)
+}
+
+machine f32_from_bits_le(
+    bits: u32
+) -> f32
+    reaches none
+{
+    |fbits|::from_bits(bits)
+}
+
+machine u32_sat(
+    v: f64
+) -> u32
+    reaches none
+{
+    let s: u32 in |numeric_policy|::Saturating = |floats|::U32::from_f64(v);
+    s as - |numeric_policy|::Saturating
+}
+
+machine put_u16_le(
+    dst: @mutable [u8],
+    pos: u64,
+    v: u16
+)
+    reaches none
+{
+    match dst.length >= 2u64 && pos <= dst.length - 2u64 {
+        true -> {
+            dst[pos] = (v & 0xffu16) as u8;
+            dst[pos + 1u64] = ((v >> 8u16) & 0xffu16) as u8;
+        },
+        false -> {}
+    };
+}
+
+machine put_u32_le(
+    dst: @mutable [u8],
+    pos: u64,
+    v: u32
+)
+    reaches none
+{
+    match dst.length >= 4u64 && pos <= dst.length - 4u64 {
+        true -> {
+            dst[pos] = (v & 0xffu32) as u8;
+            dst[pos + 1u64] = ((v >> 8u32) & 0xffu32) as u8;
+            dst[pos + 2u64] = ((v >> 16u32) & 0xffu32) as u8;
+            dst[pos + 3u64] = ((v >> 24u32) & 0xffu32) as u8;
+        },
+        false -> {}
+    };
+}
+
+machine put_f32_le(
+    dst: @mutable [u8],
+    pos: u64,
+    v: f64
+)
+    reaches none
+{
+    put_u32_le(dst, pos, f32_bits_le(|core|::f32_of(v)));
+}
+
+// Octahedral unit-vector encoding into two unsigned bytes (`[0..255]` mapping `[-1..+1]`, ~0.5 deg precision).
+public machine encode_oct_u8(
+    nx: f64,
+    ny: f64,
+    nz: f64
+) -> OctBytes
+    reaches none
+{
+    let l1: f64 = |core|::abs_f64(nx) + |core|::abs_f64(ny) + |core|::abs_f64(nz);
+    let px: f64 = match l1 > 1.0e-12 {
+        true -> nx / l1,
+        false -> 0.0
+    };
+    let py: f64 = match l1 > 1.0e-12 {
+        true -> ny / l1,
+        false -> 1.0
+    };
+    let pz: f64 = match l1 > 1.0e-12 {
+        true -> nz / l1,
+        false -> 0.0
+    };
+    let sx: f64 = match px >= 0.0 {
+        true -> 1.0,
+        false -> -1.0
+    };
+    let sy: f64 = match py >= 0.0 {
+        true -> 1.0,
+        false -> -1.0
+    };
+    let ex: f64 = match pz < 0.0 {
+        true -> (1.0 - |core|::abs_f64(py)) * sx,
+        false -> px
+    };
+    let ey: f64 = match pz < 0.0 {
+        true -> (1.0 - |core|::abs_f64(px)) * sy,
+        false -> py
+    };
+    let qx: u32 = u32_sat(|core|::clamp_range((ex * 0.5 + 0.5) * 255.0 + 0.5, 0.0, 255.0));
+    let qy: u32 = u32_sat(|core|::clamp_range((ey * 0.5 + 0.5) * 255.0 + 0.5, 0.0, 255.0));
+    OctBytes { ox: (qx & 0xffu32) as u8, oy: (qy & 0xffu32) as u8 }
+}
+
+public machine decode_oct_u8(
+    ox: u8,
+    oy: u8
+) -> |core|::Vec3F
+    reaches none
+{
+    let fx: f64 = (|floats|::F64::from_u32(ox as u32) / 255.0) * 2.0 - 1.0;
+    let fy: f64 = (|floats|::F64::from_u32(oy as u32) / 255.0) * 2.0 - 1.0;
+    let fz: f64 = 1.0 - |core|::abs_f64(fx) - |core|::abs_f64(fy);
+    let t: f64 = match fz < 0.0 {
+        true -> 0.0 - fz,
+        false -> 0.0
+    };
+    let nx: f64 = match fx >= 0.0 {
+        true -> fx - t,
+        false -> fx + t
+    };
+    let ny: f64 = match fy >= 0.0 {
+        true -> fy - t,
+        false -> fy + t
+    };
+    |core|::v3_norm(|core|::v3(nx, ny, fz))
+}
+
+machine quant_u16(
+    val: f64,
+    lo: f64,
+    span: f64
+) -> u16
+    reaches none
+{
+    let t: f64 = match span > 1.0e-9 {
+        true -> |core|::clamp_range((val - lo) / span, 0.0, 1.0),
+        false -> 0.5
+    };
+    let q: u32 = u32_sat(t * 65535.0 + 0.5);
+    (q & 0xffffu32) as u16
+}
+
+// Encode a `LoftVertex` mesh (whose positions are in cm, multiplied by `pos_scale_to_mm`, e.g. 10.0)
+// into a compact `FCAD` v1 binary buffer. Returns total bytes written, or 0 on overflow/invalid input.
+public machine encode_fcad_from_loft(
+    verts: @[|core|::LoftVertex],
+    vcount: u32,
+    indices: @[u32],
+    icount: u32,
+    pos_scale_to_mm: f64,
+    out_bytes: @mutable [u8]
+) -> u64
+    reaches none
+{
+    let vc: u64 = vcount as u64;
+    let tc: u64 = (icount / 3u32) as u64;
+    let total_bytes: u64 = FCAD_HEADER_BYTES +| vc *| 8u64 +| tc *| 6u64;
+    let ok: bool8 = vc > 0u64 && vc <= 65535u64 && vc <= verts.length && tc > 0u64 && tc *| 3u64 <= indices.length && total_bytes >= FCAD_HEADER_BYTES
+        && total_bytes <= out_bytes.length;
+    transition ok {
+        false -> 0u64,
+        true -> do_encode(verts, vc, indices, tc, pos_scale_to_mm, out_bytes, total_bytes)
+    }
+
+    machine do_encode(
+        verts: @[|core|::LoftVertex],
+        vc: u64,
+        indices: @[u32],
+        tc: u64,
+        sc: f64,
+        dst: @mutable [u8],
+        total: u64
+    ) -> u64
+        requires vc > 0u64 && vc <= verts.length && tc *| 3u64 <= indices.length && total >= FCAD_HEADER_BYTES && total <= dst.length
+        reaches none
+    {
+        mutable mn_x: f64 = 1.0e12;
+        mutable mn_y: f64 = 1.0e12;
+        mutable mn_z: f64 = 1.0e12;
+        mutable mx_x: f64 = -1.0e12;
+        mutable mx_y: f64 = -1.0e12;
+        mutable mx_z: f64 = -1.0e12;
+        find_bbox(verts, vc, sc, 0u64, @mutable mn_x, @mutable mn_y, @mutable mn_z, @mutable mx_x, @mutable mx_y, @mutable mx_z);
+
+        // Header (40 bytes)
+        dst[0u64] = 70u8; // 'F'
+        dst[1u64] = 67u8; // 'C'
+        dst[2u64] = 65u8; // 'A'
+        dst[3u64] = 68u8; // 'D'
+        put_u16_le(dst, 4u64, FCAD_VERSION);
+        put_u16_le(dst, 6u64, 0u16);
+        put_u32_le(dst, 8u64, |cv|::narrow_u64_to_u32_saturating(vc));
+        put_u32_le(dst, 12u64, |cv|::narrow_u64_to_u32_saturating(tc));
+        put_f32_le(dst, 16u64, mn_x);
+        put_f32_le(dst, 20u64, mn_y);
+        put_f32_le(dst, 24u64, mn_z);
+        put_f32_le(dst, 28u64, mx_x);
+        put_f32_le(dst, 32u64, mx_y);
+        put_f32_le(dst, 36u64, mx_z);
+
+        let sx: f64 = mx_x - mn_x;
+        let sy: f64 = mx_y - mn_y;
+        let sz: f64 = mx_z - mn_z;
+        write_verts(verts, vc, sc, mn_x, mn_y, mn_z, sx, sy, sz, dst, 0u64);
+        write_tris(indices, tc, dst, FCAD_HEADER_BYTES +| vc *| 8u64, 0u64);
+        total
+    }
+
+    machine find_bbox(
+        verts: @[|core|::LoftVertex],
+        vc: u64,
+        sc: f64,
+        i: u64,
+        mn_x: @mutable f64,
+        mn_y: @mutable f64,
+        mn_z: @mutable f64,
+        mx_x: @mutable f64,
+        mx_y: @mutable f64,
+        mx_z: @mutable f64
+    )
+        requires vc <= verts.length && i <= vc
+        terminates by vc - i
+        reaches none
+    {
+        match i < vc {
+            true -> {
+                let x: f64 = |core|::f64_of(verts[i].px) * sc;
+                let y: f64 = |core|::f64_of(verts[i].py) * sc;
+                let z: f64 = |core|::f64_of(verts[i].pz) * sc;
+                match x < $mn_x {
+                    true -> {
+                        $mn_x = x;
+                    },
+                    false -> {}
+                };
+                match y < $mn_y {
+                    true -> {
+                        $mn_y = y;
+                    },
+                    false -> {}
+                };
+                match z < $mn_z {
+                    true -> {
+                        $mn_z = z;
+                    },
+                    false -> {}
+                };
+                match x > $mx_x {
+                    true -> {
+                        $mx_x = x;
+                    },
+                    false -> {}
+                };
+                match y > $mx_y {
+                    true -> {
+                        $mx_y = y;
+                    },
+                    false -> {}
+                };
+                match z > $mx_z {
+                    true -> {
+                        $mx_z = z;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == vc {
+            true -> {},
+            false -> find_bbox(verts, vc, sc, i + 1u64, mn_x, mn_y, mn_z, mx_x, mx_y, mx_z)
+        }
+    }
+
+    machine write_verts(
+        verts: @[|core|::LoftVertex],
+        vc: u64,
+        sc: f64,
+        mn_x: f64,
+        mn_y: f64,
+        mn_z: f64,
+        sx: f64,
+        sy: f64,
+        sz: f64,
+        dst: @mutable [u8],
+        i: u64
+    )
+        requires vc <= verts.length && i <= vc
+        terminates by vc - i
+        reaches none
+    {
+        match i < vc {
+            true -> {
+                let off: u64 = FCAD_HEADER_BYTES +| i *| 8u64;
+                let qx: u16 = quant_u16(|core|::f64_of(verts[i].px) * sc, mn_x, sx);
+                let qy: u16 = quant_u16(|core|::f64_of(verts[i].py) * sc, mn_y, sy);
+                let qz: u16 = quant_u16(|core|::f64_of(verts[i].pz) * sc, mn_z, sz);
+                let oct: OctBytes = encode_oct_u8(|core|::f64_of(verts[i].nx), |core|::f64_of(verts[i].ny), |core|::f64_of(verts[i].nz));
+                put_u16_le(dst, off, qx);
+                put_u16_le(dst, off +| 2u64, qy);
+                put_u16_le(dst, off +| 4u64, qz);
+                let o6: u64 = off +| 6u64;
+                let o7: u64 = off +| 7u64;
+                match o6 < dst.length && o7 < dst.length {
+                    true -> {
+                        dst[o6] = oct.ox;
+                        dst[o7] = oct.oy;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == vc {
+            true -> {},
+            false -> write_verts(verts, vc, sc, mn_x, mn_y, mn_z, sx, sy, sz, dst, i + 1u64)
+        }
+    }
+
+    machine write_tris(
+        indices: @[u32],
+        tc: u64,
+        dst: @mutable [u8],
+        base: u64,
+        t: u64
+    )
+        requires tc *| 3u64 <= indices.length && t <= tc
+        terminates by tc - t
+        reaches none
+    {
+        match t < tc {
+            true -> {
+                let k: u64 = t *| 3u64;
+                let off: u64 = base +| t *| 6u64;
+                let k1: u64 = k +| 1u64;
+                let k2: u64 = k +| 2u64;
+                match k < indices.length && k1 < indices.length && k2 < indices.length {
+                    true -> {
+                        put_u16_le(dst, off, (indices[k] & 0xffffu32) as u16);
+                        put_u16_le(dst, off +| 2u64, (indices[k1] & 0xffffu32) as u16);
+                        put_u16_le(dst, off +| 4u64, (indices[k2] & 0xffffu32) as u16);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition t == tc {
+            true -> {},
+            false -> write_tris(indices, tc, dst, base, t + 1u64)
+        }
+    }
+}
+
+// Quantized `(qx, qy, qz, ox, oy)` hash-welding FCAD encoder.
+// Welds smooth vertices that share identical quantized position AND identical octahedral normal
+// (keeping sharp creases split!) so a 16K-triangle crease-split mesh (~48K unindexed corners)
+// compacts to ~10K unique vertices (~180 KB raw) well below the u16 index ceiling.
+public machine weld_and_encode_fcad_from_loft(
+    verts: @[|core|::LoftVertex],
+    vcount: u32,
+    indices: @[u32],
+    icount: u32,
+    pos_scale_to_mm: f64,
+    ht_keys: @mutable [u64],
+    ht_vals: @mutable [u32],
+    ht_mask: u64,
+    welded_verts: @mutable [|core|::LoftVertex],
+    welded_indices: @mutable [u32],
+    out_bytes: @mutable [u8],
+    out_welded_vcount: @mutable u32
+) -> u64
+    reaches none
+{
+    $out_welded_vcount = 0u32;
+    let vc: u64 = vcount as u64;
+    let ic: u64 = icount as u64;
+    let ok: bool8 = vc > 0u64 && vc <= verts.length && ic > 0u64 && (ic % 3u64) == 0u64 && ic <= indices.length && ic <= welded_indices.length
+        && ht_mask > 0u64 && ht_mask +| 1u64 <= ht_keys.length && ht_mask +| 1u64 <= ht_vals.length;
+    transition ok {
+        false -> 0u64,
+        true -> run_weld(verts, vc, indices, ic, pos_scale_to_mm, ht_keys, ht_vals, ht_mask, welded_verts, welded_indices, out_bytes, out_welded_vcount)
+    }
+
+    machine run_weld(
+        verts: @[|core|::LoftVertex],
+        vc: u64,
+        indices: @[u32],
+        ic: u64,
+        sc: f64,
+        ht_keys: @mutable [u64],
+        ht_vals: @mutable [u32],
+        ht_mask: u64,
+        wverts: @mutable [|core|::LoftVertex],
+        wind: @mutable [u32],
+        dst: @mutable [u8],
+        out_wvc: @mutable u32
+    ) -> u64
+        requires vc > 0u64 && vc <= verts.length && ic <= indices.length && ic <= wind.length
+        reaches none
+    {
+        mutable mn_x: f64 = 1.0e12;
+        mutable mn_y: f64 = 1.0e12;
+        mutable mn_z: f64 = 1.0e12;
+        mutable mx_x: f64 = -1.0e12;
+        mutable mx_y: f64 = -1.0e12;
+        mutable mx_z: f64 = -1.0e12;
+        scan_bb(verts, vc, sc, 0u64, @mutable mn_x, @mutable mn_y, @mutable mn_z, @mutable mx_x, @mutable mx_y, @mutable mx_z);
+        clear_ht(ht_keys, ht_mask +| 1u64, 0u64);
+        let sx: f64 = mx_x - mn_x;
+        let sy: f64 = mx_y - mn_y;
+        let sz: f64 = mx_z - mn_z;
+        mutable wvc: u32 = 0u32;
+        mutable overflow: bool8 = false;
+        weld_loop(verts, indices, ic, sc, mn_x, mn_y, mn_z, sx, sy, sz, ht_keys, ht_vals, ht_mask, wverts, wind, @mutable wvc, @mutable overflow, 0u64);
+        $out_wvc = wvc;
+        let ic32: u32 = |cv|::narrow_u64_to_u32_saturating(ic);
+        transition overflow || wvc == 0u32 || wvc > 65535u32 {
+            true -> 0u64,
+            false -> encode_fcad_from_loft(@wverts[..], wvc, @wind[..], ic32, sc, dst)
+        }
+    }
+
+    machine scan_bb(
+        verts: @[|core|::LoftVertex],
+        vc: u64,
+        sc: f64,
+        i: u64,
+        mn_x: @mutable f64,
+        mn_y: @mutable f64,
+        mn_z: @mutable f64,
+        mx_x: @mutable f64,
+        mx_y: @mutable f64,
+        mx_z: @mutable f64
+    )
+        requires vc <= verts.length && i <= vc
+        terminates by vc - i
+        reaches none
+    {
+        match i < vc {
+            true -> {
+                let x: f64 = |core|::f64_of(verts[i].px) * sc;
+                let y: f64 = |core|::f64_of(verts[i].py) * sc;
+                let z: f64 = |core|::f64_of(verts[i].pz) * sc;
+                match x < $mn_x {
+                    true -> {
+                        $mn_x = x;
+                    },
+                    false -> {}
+                };
+                match y < $mn_y {
+                    true -> {
+                        $mn_y = y;
+                    },
+                    false -> {}
+                };
+                match z < $mn_z {
+                    true -> {
+                        $mn_z = z;
+                    },
+                    false -> {}
+                };
+                match x > $mx_x {
+                    true -> {
+                        $mx_x = x;
+                    },
+                    false -> {}
+                };
+                match y > $mx_y {
+                    true -> {
+                        $mx_y = y;
+                    },
+                    false -> {}
+                };
+                match z > $mx_z {
+                    true -> {
+                        $mx_z = z;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == vc {
+            true -> {},
+            false -> scan_bb(verts, vc, sc, i + 1u64, mn_x, mn_y, mn_z, mx_x, mx_y, mx_z)
+        }
+    }
+
+    machine clear_ht(
+        ht_keys: @mutable [u64],
+        n: u64,
+        i: u64
+    )
+        requires i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n && i < ht_keys.length {
+            true -> {
+                ht_keys[i] = 0u64;
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> clear_ht(ht_keys, n, i + 1u64)
+        }
+    }
+
+    machine hash_vkey(
+        k: u64,
+        mask: u64
+    ) -> u64
+        reaches none
+    {
+        let h: u64 = (k ^ (k >> 33u64)) *% 0xff51afd7ed558ccdu64;
+        ((h ^ (h >> 33u64)) *% 0xc4ceb9fe1a85ec53u64) & mask
+    }
+
+    machine lookup_or_insert(
+        key: u64,
+        lv: |core|::LoftVertex,
+        ht_keys: @mutable [u64],
+        ht_vals: @mutable [u32],
+        ht_mask: u64,
+        wverts: @mutable [|core|::LoftVertex],
+        wvc: @mutable u32,
+        overflow: @mutable bool8,
+        slot: u64,
+        step: u64
+    ) -> u32
+        requires step <= 128u64
+        terminates by 128u64 - step
+        reaches none
+    {
+        let in_b: bool8 = step < 128u64 && slot < ht_keys.length && slot < ht_vals.length;
+        let cur_k: u64 = match in_b {
+            true -> ht_keys[slot],
+            false -> 0u64
+        };
+        let done_hit: bool8 = in_b && cur_k == key;
+        let done_ins: bool8 = in_b && cur_k == 0u64;
+        let out_v: u32 = match {
+            !in_b -> {
+                $overflow = true;
+                0u32
+            },
+            done_hit -> ht_vals[slot],
+            done_ins -> {
+                let id: u32 = $wvc;
+                let idu: u64 = id as u64;
+                match idu < wverts.length && id < 65535u32 {
+                    true -> {
+                        wverts[idu] = lv;
+                        ht_keys[slot] = key;
+                        ht_vals[slot] = id;
+                        $wvc = id +| 1u32;
+                    },
+                    false -> {
+                        $overflow = true;
+                    }
+                };
+                id
+            },
+            _ -> 0u32
+        };
+        let cont: bool8 = in_b && !done_hit && !done_ins;
+        transition cont {
+            false -> out_v,
+            true -> lookup_or_insert(key, lv, ht_keys, ht_vals, ht_mask, wverts, wvc, overflow, (slot +| 1u64) & ht_mask, step + 1u64)
+        }
+    }
+
+    machine weld_loop(
+        verts: @[|core|::LoftVertex],
+        indices: @[u32],
+        ic: u64,
+        sc: f64,
+        mn_x: f64,
+        mn_y: f64,
+        mn_z: f64,
+        sx: f64,
+        sy: f64,
+        sz: f64,
+        ht_keys: @mutable [u64],
+        ht_vals: @mutable [u32],
+        ht_mask: u64,
+        wverts: @mutable [|core|::LoftVertex],
+        wind: @mutable [u32],
+        wvc: @mutable u32,
+        overflow: @mutable bool8,
+        k: u64
+    )
+        requires ic <= indices.length && ic <= wind.length && k <= ic
+        terminates by ic - k
+        reaches none
+    {
+        match k < ic && !$overflow {
+            true -> {
+                let src_i: u64 = indices[k] as u64;
+                match src_i < verts.length {
+                    true -> {
+                        let lv: |core|::LoftVertex = verts[src_i];
+                        let qx: u64 = quant_u16(|core|::f64_of(lv.px) * sc, mn_x, sx) as u64;
+                        let qy: u64 = quant_u16(|core|::f64_of(lv.py) * sc, mn_y, sy) as u64;
+                        let qz: u64 = quant_u16(|core|::f64_of(lv.pz) * sc, mn_z, sz) as u64;
+                        let oct: OctBytes = encode_oct_u8(|core|::f64_of(lv.nx), |core|::f64_of(lv.ny), |core|::f64_of(lv.nz));
+                        // Non-zero 64-bit key packing qx (16b), qy (16b), qz (16b), ox (8b), oy (8b).
+                        // XOR with a fixed non-zero constant so key == 0 never collides with empty slot!
+                        let raw_k: u64 = (qx << 48u64) | (qy << 32u64) | (qz << 16u64) | ((oct.ox as u64) << 8u64) | (oct.oy as u64);
+                        let key: u64 = match raw_k == 0u64 {
+                            true -> 0x9e3779b97f4a7c15u64,
+                            false -> raw_k
+                        };
+                        let slot: u64 = hash_vkey(key, ht_mask);
+                        wind[k] = lookup_or_insert(key, lv, ht_keys, ht_vals, ht_mask, wverts, wvc, overflow, slot, 0u64);
+                    },
+                    false -> {
+                        $overflow = true;
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition k == ic || $overflow {
+            true -> {},
+            false -> weld_loop(verts, indices, ic, sc, mn_x, mn_y, mn_z, sx, sy, sz, ht_keys, ht_vals, ht_mask, wverts, wind, wvc, overflow, k + 1u64)
+        }
+    }
+}
+
+// Standard RFC 4648 Base64 encoding (pure Omega, zero alloc).
+machine b64_char(
+    v: u32
+) -> u8
+    reaches none
+{
+    transition {
+        v < 26u32 -> (65u32 +| v) as u8,
+        v < 52u32 -> (97u32 +| (v -| 26u32)) as u8,
+        v < 62u32 -> (48u32 +| (v -| 52u32)) as u8,
+        v == 62u32 -> 43u8,
+        _ -> 47u8
+    }
+}
+
+public machine encode_base64(
+    src: @[u8],
+    src_len: u64,
+    dst: @mutable [u8]
+) -> u64
+    ensures result <= dst.length
+    reaches none
+{
+    let n: u64 = match src_len <= src.length {
+        true -> src_len,
+        false -> src.length
+    };
+    let groups: u64 = (n +| 2u64) / 3u64;
+    let out_len: u64 = groups *| 4u64;
+    transition out_len <= dst.length {
+        false -> 0u64,
+        true -> step(src, n, dst, 0u64, groups, out_len)
+    }
+
+    machine step(
+        src: @[u8],
+        n: u64,
+        dst: @mutable [u8],
+        g: u64,
+        groups: u64,
+        out_len: u64
+    ) -> u64
+        requires n <= src.length && out_len <= dst.length && groups *| 4u64 <= dst.length && g <= groups
+        ensures result <= dst.length
+        terminates by groups - g
+        reaches none
+    {
+        match g < groups {
+            true -> {
+                let si: u64 = g *| 3u64;
+                let di: u64 = g *| 4u64;
+                let si1: u64 = si +| 1u64;
+                let si2: u64 = si +| 2u64;
+                let b0: u32 = match si < n {
+                    true -> src[si] as u32,
+                    false -> 0u32
+                };
+                let has1: bool8 = si1 < n;
+                let has2: bool8 = si2 < n;
+                let b1: u32 = match has1 {
+                    true -> src[si1] as u32,
+                    false -> 0u32
+                };
+                let b2: u32 = match has2 {
+                    true -> src[si2] as u32,
+                    false -> 0u32
+                };
+                let triple: u32 = (b0 << 16u32) | (b1 << 8u32) | b2;
+                let di1: u64 = di +| 1u64;
+                let di2: u64 = di +| 2u64;
+                let di3: u64 = di +| 3u64;
+                match di < dst.length && di1 < dst.length && di2 < dst.length && di3 < dst.length {
+                    true -> {
+                        dst[di] = b64_char((triple >> 18u32) & 63u32);
+                        dst[di1] = b64_char((triple >> 12u32) & 63u32);
+                        dst[di2] = match has1 {
+                            true -> b64_char((triple >> 6u32) & 63u32),
+                            false -> 61u8
+                        };
+                        dst[di3] = match has2 {
+                            true -> b64_char(triple & 63u32),
+                            false -> 61u8
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition g == groups {
+            true -> out_len,
+            false -> step(src, n, dst, g + 1u64, groups, out_len)
+        }
+    }
+}
+
+// Direct O(1) random-access byte read from an unpadded/padded Base64 string (zero scratch buffer!).
+machine b64_val(
+    c: u8
+) -> u32
+    ensures result < 64u32
+    reaches none
+{
+    transition {
+        c >= 65u8 && c <= 90u8 -> (c - 65u8) as u32,
+        c >= 97u8 && c <= 122u8 -> ((c - 97u8) as u32) + 26u32,
+        c >= 48u8 && c <= 57u8 -> ((c - 48u8) as u32) + 52u32,
+        c == 43u8 -> 62u32,
+        c == 47u8 -> 63u32,
+        _ -> 0u32
+    }
+}
+
+machine b64_byte_at(
+    b64: @[u8],
+    byte_idx: u64
+) -> u8
+    reaches none
+{
+    let g: u64 = byte_idx / 3u64;
+    let rem: u64 = byte_idx % 3u64;
+    let ci: u64 = g *| 4u64;
+    let ci1: u64 = ci +| 1u64;
+    let ci2: u64 = ci +| 2u64;
+    let ci3: u64 = ci +| 3u64;
+    let out: u8 = match ci < b64.length && ci1 < b64.length && ci2 < b64.length && ci3 < b64.length {
+        false -> 0u8,
+        true -> {
+            let v0: u32 = b64_val(b64[ci]);
+            let v1: u32 = b64_val(b64[ci1]);
+            let v2: u32 = b64_val(b64[ci2]);
+            let v3: u32 = b64_val(b64[ci3]);
+            let r: u8 = match rem {
+                0u64 -> (((v0 << 2u32) | (v1 >> 4u32)) & 0xffu32) as u8,
+                1u64 -> ((((v1 & 15u32) << 4u32) | (v2 >> 2u32)) & 0xffu32) as u8,
+                _ -> ((((v2 & 3u32) << 6u32) | v3) & 0xffu32) as u8
+            };
+            r
+        }
+    };
+    out
+}
+
+public machine b64_byte_pub(
+    b64: @[u8],
+    byte_idx: u64
+) -> u8
+    reaches none
+{
+    b64_byte_at(b64, byte_idx)
+}
+
+public machine b64_u16_le_pub(
+    b64: @[u8],
+    off: u64
+) -> u16
+    reaches none
+{
+    b64_u16_le(b64, off)
+}
+
+machine b64_u16_le(
+    b64: @[u8],
+    off: u64
+) -> u16
+    reaches none
+{
+    (b64_byte_at(b64, off) as u16) | ((b64_byte_at(b64, off +| 1u64) as u16) << 8u16)
+}
+
+machine b64_u32_le(
+    b64: @[u8],
+    off: u64
+) -> u32
+    reaches none
+{
+    (b64_byte_at(b64, off) as u32) | ((b64_byte_at(b64, off +| 1u64) as u32) << 8u32) | ((b64_byte_at(b64, off +| 2u64) as u32) << 16u32) | ((b64_byte_at(
+        b64,
+        off +| 3u64
+    ) as u32) << 24u32)
+}
+
+machine b64_f32_le(
+    b64: @[u8],
+    off: u64
+) -> f64
+    reaches none
+{
+    |core|::f64_of(f32_from_bits_le(b64_u32_le(b64, off)))
+}
+
+public machine parse_fcad_b64_header(
+    b64: @[u8]
+) -> FcadHeader
+    reaches none
+{
+    let raw_len: u64 = (b64.length / 4u64) *| 3u64;
+    let m_ok: bool8 = raw_len >= FCAD_HEADER_BYTES && b64_byte_at(b64, 0u64) == 70u8 && b64_byte_at(b64, 1u64) == 67u8 && b64_byte_at(b64, 2u64) == 65u8
+        && b64_byte_at(b64, 3u64) == 68u8 && b64_u16_le(b64, 4u64) == FCAD_VERSION;
+    let vc: u32 = match m_ok {
+        true -> b64_u32_le(b64, 8u64),
+        false -> 0u32
+    };
+    let tc: u32 = match m_ok {
+        true -> b64_u32_le(b64, 12u64),
+        false -> 0u32
+    };
+    let need: u64 = FCAD_HEADER_BYTES +| (vc as u64) *| 8u64 +| (tc as u64) *| 6u64;
+    let ok: bool8 = m_ok && vc > 0u32 && tc > 0u32 && need <= raw_len;
+    FcadHeader {
+        vcount: vc,
+        tcount: tc,
+        min_x: match ok {
+            true -> b64_f32_le(b64, 16u64),
+            false -> 0.0
+        },
+        min_y: match ok {
+            true -> b64_f32_le(b64, 20u64),
+            false -> 0.0
+        },
+        min_z: match ok {
+            true -> b64_f32_le(b64, 24u64),
+            false -> 0.0
+        },
+        max_x: match ok {
+            true -> b64_f32_le(b64, 28u64),
+            false -> 0.0
+        },
+        max_y: match ok {
+            true -> b64_f32_le(b64, 32u64),
+            false -> 0.0
+        },
+        max_z: match ok {
+            true -> b64_f32_le(b64, 36u64),
+            false -> 0.0
+        },
+        valid: ok
+    }
+}
+
+// Zero-alloc streaming decode of an embedded `FCAD` Base64 asset directly into `LoftVertex` + `u32`
+// indices under `AssetFrame` (preserving exact quantized positions and crease-split normals!).
+public machine decode_fcad_b64_to_loft(
+    b64: @[u8],
+    frame: AssetFrame,
+    verts: @mutable [|core|::LoftVertex],
+    indices: @mutable [u32],
+    cur: @mutable |core|::MeshCursor
+) -> bool8
+    reaches none
+{
+    let hdr: FcadHeader = parse_fcad_b64_header(b64);
+    let ok: bool8 = match hdr.valid && !cur.overflow {
+        true -> {
+            let base_v: u32 = cur.vcount;
+            let vc: u64 = hdr.vcount as u64;
+            let tc: u64 = hdr.tcount as u64;
+            let sx: f64 = (hdr.max_x - hdr.min_x) / 65535.0;
+            let sy: f64 = (hdr.max_y - hdr.min_y) / 65535.0;
+            let sz: f64 = (hdr.max_z - hdr.min_z) / 65535.0;
+            dec_verts(b64, hdr, frame, sx, sy, sz, verts, cur, 0u64, vc);
+            dec_tris(b64, FCAD_HEADER_BYTES +| vc *| 8u64, base_v, hdr.vcount, indices, cur, 0u64, tc);
+            !cur.overflow
+        },
+        false -> false
+    };
+    ok
+
+    machine dec_verts(
+        b64: @[u8],
+        h: FcadHeader,
+        f: AssetFrame,
+        sx: f64,
+        sy: f64,
+        sz: f64,
+        verts: @mutable [|core|::LoftVertex],
+        cur: @mutable |core|::MeshCursor,
+        i: u64,
+        vc: u64
+    )
+        requires i <= vc
+        terminates by vc - i
+        reaches none
+    {
+        match i < vc && !cur.overflow {
+            true -> {
+                let off: u64 = FCAD_HEADER_BYTES +| i *| 8u64;
+                let lx: f64 = h.min_x + |floats|::F64::from_u32(b64_u16_le(b64, off) as u32) * sx;
+                let ly: f64 = h.min_y + |floats|::F64::from_u32(b64_u16_le(b64, off +| 2u64) as u32) * sy;
+                let lz: f64 = h.min_z + |floats|::F64::from_u32(b64_u16_le(b64, off +| 4u64) as u32) * sz;
+                let ln: |core|::Vec3F = decode_oct_u8(b64_byte_at(b64, off +| 6u64), b64_byte_at(b64, off +| 7u64));
+                let sc: f64 = f.mm_to_unit;
+                let px: f64 = f.ox_cm + (f.ux * lx + f.vx * ly + f.wx * lz) * sc;
+                let py: f64 = f.oy_cm + (f.uy * lx + f.vy * ly + f.wy * lz) * sc;
+                let pz: f64 = f.oz_cm + (f.uz * lx + f.vz * ly + f.wz * lz) * sc;
+                let wn: |core|::Vec3F = |core|::v3_norm(|core|::v3(
+                    f.ux * ln.x + f.vx * ln.y + f.wx * ln.z,
+                    f.uy * ln.x + f.vy * ln.y + f.wy * ln.z,
+                    f.uz * ln.x + f.vz * ln.y + f.wz * ln.z
+                ));
+                _ = |core|::push_loft_vertex(verts, cur, px, py, pz, wn.x, wn.y, wn.z, 0.5, 0.5);
+            },
+            false -> {}
+        };
+        transition i == vc || cur.overflow {
+            true -> {},
+            false -> dec_verts(b64, h, f, sx, sy, sz, verts, cur, i + 1u64, vc)
+        }
+    }
+
+    machine dec_tris(
+        b64: @[u8],
+        base_off: u64,
+        base_v: u32,
+        vc: u32,
+        indices: @mutable [u32],
+        cur: @mutable |core|::MeshCursor,
+        t: u64,
+        tc: u64
+    )
+        requires t <= tc
+        terminates by tc - t
+        reaches none
+    {
+        match t < tc && !cur.overflow {
+            true -> {
+                let off: u64 = base_off +| t *| 6u64;
+                let i0: u32 = b64_u16_le(b64, off) as u32;
+                let i1: u32 = b64_u16_le(b64, off +| 2u64) as u32;
+                let i2: u32 = b64_u16_le(b64, off +| 4u64) as u32;
+                match i0 < vc && i1 < vc && i2 < vc {
+                    true -> {
+                        _ = |core|::push_loft_tri(indices, cur, base_v +| i0, base_v +| i1, base_v +| i2);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition t == tc || cur.overflow {
+            true -> {},
+            false -> dec_tris(b64, base_off, base_v, vc, indices, cur, t + 1u64, tc)
+        }
+    }
+}

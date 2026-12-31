@@ -1,0 +1,495 @@
+// Pure-Omega Zero-GPU Factory Diagnostics CLI (`fabrica-headless factory-diag`).
+//
+// Usage:
+//   fabrica-headless factory-diag <mesh.stl|obj|3mf> <out_diag.png>
+//     [--rimcheck <out_rim.png>] [--contract <file.fcon>]
+//     [--rot-x/y/z deg] [--axis-mode 0..4] [--offset tx ty tz]
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg as err;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {fabrica_design}/metrology/geom2d.omg as g2;
+use {fabrica_design}/metrology/opening_gate.omg as og;
+use {fabrica_design}/metrology/verdict.omg as vd;
+use {fabrica_factory}/core/contract.omg as con;
+use {fabrica_rendering}/diagnostics/rimcheck.omg as rim;
+use {fabrica_rendering}/diagnostics/zebra_diag.omg as zdiag;
+use {geometry}/cad_ingest/scan_denoise.omg as sd;
+use factory/factory_cli_io.omg as fio;
+use factory/factory_mesh_io.omg as fmio;
+use reference/ref_inspect.omg as refi;
+
+data DiagArena {
+    ht_keys: [u64; 2097152];
+    ht_vals: [u32; 2097152];
+    vx6: [f64; 524288];
+    vy6: [f64; 524288];
+    vz6: [f64; 524288];
+    vx3: [f32; 524288];
+    vy3: [f32; 524288];
+    vz3: [f32; 524288];
+    ti0: [u32; 1048576];
+    ti1: [u32; 1048576];
+    ti2: [u32; 1048576];
+}
+
+machine verdict_str(
+    v: u8
+) -> @[u8]
+    reaches none
+{
+    transition {
+        v == |vd|::VERDICT_PASS -> "PASS",
+        v == |vd|::VERDICT_FAIL -> "FAIL",
+        _ -> "UNKNOWN"
+    }
+}
+
+public machine run_factory_diag(
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable mbuf: [u8; 2048];
+    mutable dbuf: [u8; 2048];
+    let mlen: u64 = |fio|::read_arg(2u64, @mutable mbuf[..]);
+    let dlen: u64 = |fio|::read_arg(3u64, @mutable dbuf[..]);
+    let mpath: @[u8] = @mbuf[..mlen];
+    let dpath: @[u8] = @dbuf[..dlen];
+
+    mutable opts: |fio|::FactoryCliOpts = |fio|::default_factory_opts();
+    mutable paths: |fio|::FactoryCliPaths;
+    |fio|::parse_factory_flags(4u64, @mutable opts, @mutable paths);
+
+    let rc: i32 = match mlen == 0u64 || dlen == 0u64 {
+        true -> {
+            |err|::ErrorConsole::write_line("usage: fabrica-headless factory-diag <mesh.stl|obj|3mf> <out_diag.png> [--rimcheck <out_rim.png>] [--contract <file.fcon>] [--rot-x/y/z deg] [--axis-mode 0..4] [--offset tx ty tz]");
+            2i32
+        },
+        false -> blocks? exec_diag(mpath, dpath, @opts, @paths)
+    };
+    rc
+}
+
+machine exec_diag(
+    mpath: @[u8],
+    dpath: @[u8],
+    opts: @|fio|::FactoryCliOpts,
+    ps: @|fio|::FactoryCliPaths
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable dummy: [u8; 1];
+    let need: u64 = blocks? |refi|::load_or_probe_mesh(mpath, true, true, @mutable dummy[..]);
+    let rc: i32 = match need == 0u64 || need > 268435456u64 {
+        true -> {
+            |err|::ErrorConsole::write("factory-diag: cannot read mesh: ");
+            |err|::ErrorConsole::write_line(mpath);
+            2i32
+        },
+        false ->
+            match |pages|::allocate_zeroed::<u8>(need) {
+                |pages|::ZeroedAllocation::Failed -> 2i32,
+                |pages|::ZeroedAllocation::Ready { storage as own_m } -> {
+                    mutable mp: |pages|::PageBuffer<u8> = move own_m;
+                    let mb: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable mp);
+                    let got: u64 = blocks? |refi|::load_or_probe_mesh(mpath, true, false, mb);
+                    let safe_got: u64 = |fio|::min_u64(got, mb.length);
+                    let r1: i32 = match safe_got < 84u64 {
+                        true -> {
+                            |err|::ErrorConsole::write_line("factory-diag: invalid or empty mesh bytes");
+                            2i32
+                        },
+                        false ->
+                            match |pages|::allocate_zeroed::<DiagArena>(1u64) {
+                                |pages|::ZeroedAllocation::Failed -> 2i32,
+                                |pages|::ZeroedAllocation::Ready { storage as own_a } -> {
+                                    mutable ap: |pages|::PageBuffer<DiagArena> = move own_a;
+                                    let asl: @mutable [DiagArena] = |pages|::as_mut_slice::<DiagArena>(@mutable ap);
+                                    let r2: i32 = match asl.length >= 1u64 {
+                                        false -> 2i32,
+                                        true -> blocks? run_diag_arena(@mb[..safe_got], dpath, opts, ps, @mutable asl[0u64])
+                                    };
+                                    |pages|::release_plain::<DiagArena>(move ap);
+                                    r2
+                                }
+                            }
+                    };
+                    |pages|::release_plain::<u8>(move mp);
+                    r1
+                }
+            }
+    };
+    rc
+}
+
+machine run_diag_arena(
+    stl_bytes: @[u8],
+    dpath: @[u8],
+    opts: @|fio|::FactoryCliOpts,
+    ps: @|fio|::FactoryCliPaths,
+    a: @mutable DiagArena
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let xf: |sd|::IngestTransform = |sd|::IngestTransform {
+        axis_mode: opts.axis_mode,
+        tx_mm: opts.tx_mm,
+        ty_mm: opts.ty_mm,
+        tz_mm: opts.tz_mm,
+        scale: 1.0
+    };
+    let cnt: |sd|::IndexedCounts = |fmio|::weld_binary_stl_exact(
+        stl_bytes,
+        xf,
+        @mutable a.ht_keys[..],
+        @mutable a.ht_vals[..],
+        @mutable a.vx6[..],
+        @mutable a.vy6[..],
+        @mutable a.vz6[..],
+        @mutable a.vx3[..],
+        @mutable a.vy3[..],
+        @mutable a.vz3[..],
+        @mutable a.ti0[..],
+        @mutable a.ti1[..],
+        @mutable a.ti2[..]
+    );
+    let rc: i32 = match cnt.vcount < 3u32 || cnt.tcount == 0u32 {
+        true -> {
+            |err|::ErrorConsole::write_line("factory-diag: mesh welding produced 0 triangles");
+            2i32
+        },
+        false -> {
+            mutable contract: |con|::AcceptanceContract = |con|::make_empty_contract();
+            let clen: u64 = |fio|::min_u64(ps.contract_len, ps.contract_buf.length);
+            let has_con_arg: bool8 = clen > 0u64;
+            let con_ok: bool8 = match has_con_arg {
+                true -> blocks? |fio|::parse_contract_file(@ps.contract_buf[..clen], @mutable contract),
+                false -> true
+            };
+            match !con_ok {
+                true -> {
+                    |err|::ErrorConsole::write("factory-diag: failed to parse contract: ");
+                    |err|::ErrorConsole::write_line(@ps.contract_buf[..clen]);
+                    2i32
+                },
+                false -> {
+                    mutable markers: [|zdiag|::SomMarker; 32];
+                    mutable m_cnt: u64 = 0u64;
+                    mutable rims: [|rim|::RimTarget; 8];
+                    mutable r_cnt: u64 = 0u64;
+                    mutable fails: u32 = 0u32;
+
+                    match has_con_arg {
+                        true -> {
+                            eval_diag_openings(
+                                @a.vx6[..],
+                                @a.vy6[..],
+                                @a.vz6[..],
+                                @a.ti0[..],
+                                @a.ti1[..],
+                                @a.ti2[..],
+                                cnt.vcount,
+                                cnt.tcount,
+                                @contract,
+                                @mutable markers[..],
+                                @mutable m_cnt,
+                                @mutable rims[..],
+                                @mutable r_cnt,
+                                @mutable fails,
+                                0u32
+                            );
+                            eval_diag_grooves(
+                                @a.vx6[..],
+                                @a.vy6[..],
+                                @a.vz6[..],
+                                @a.ti0[..],
+                                @a.ti1[..],
+                                @a.ti2[..],
+                                cnt.vcount,
+                                cnt.tcount,
+                                @contract,
+                                @mutable markers[..],
+                                @mutable m_cnt,
+                                @mutable fails,
+                                0u32
+                            );
+                        },
+                        false -> {}
+                    };
+
+                    mutable stats: |zdiag|::DiagStats;
+                    let ok_d: bool8 = blocks? |fio|::write_zebra_diag_png_f32(
+                        @a.vx3[..],
+                        @a.vy3[..],
+                        @a.vz3[..],
+                        @a.ti0[..],
+                        @a.ti1[..],
+                        @a.ti2[..],
+                        cnt.vcount,
+                        cnt.tcount,
+                        @markers[..|fio|::min_u64(m_cnt, markers.length)],
+                        opts.rot_x_deg,
+                        opts.rot_y_deg,
+                        opts.rot_z_deg,
+                        dpath,
+                        @mutable stats
+                    );
+
+                    let rlen: u64 = |fio|::min_u64(ps.rimcheck_len, ps.rimcheck_buf.length);
+                    let ok_r: bool8 = match rlen > 0u64 {
+                        false -> true,
+                        true ->
+                            blocks? |fio|::write_rimcheck_png_f32(
+                                @a.vx3[..],
+                                @a.vy3[..],
+                                @a.vz3[..],
+                                @a.ti0[..],
+                                @a.ti1[..],
+                                @a.ti2[..],
+                                cnt.vcount,
+                                cnt.tcount,
+                                @rims[..|fio|::min_u64(r_cnt, rims.length)],
+                                @ps.rimcheck_buf[..rlen]
+                            )
+                    };
+
+                    |console|::Console::write("DIAG naked_edges=");
+                    |refi|::write_u64(stats.naked_edges as u64);
+                    |console|::Console::write(" crease_edges=");
+                    |refi|::write_u64(stats.crease_edges as u64);
+                    |console|::Console::write(" backface_px=");
+                    |refi|::write_u64(stats.backface_pixels as u64);
+                    |console|::Console::write(" zebra=");
+                    |console|::Console::write(
+                        match stats.zebra_rendered {
+                            true -> "true",
+                            false -> "false"
+                        }
+                    );
+                    |console|::Console::write(" verts=");
+                    |refi|::write_u64(cnt.vcount as u64);
+                    |console|::Console::write(" tris=");
+                    |refi|::write_u64(cnt.tcount as u64);
+                    |console|::Console::write(" contract_fails=");
+                    |refi|::write_u64(fails as u64);
+                    |console|::Console::write_line("");
+
+                    match {
+                        !ok_d || !ok_r -> 2i32,
+                        fails > 0u32 -> 1i32,
+                        _ -> 0i32
+                    }
+                }
+            }
+        }
+    };
+    rc
+
+    machine eval_diag_openings(
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vc: u32,
+        tc: u32,
+        c: @|con|::AcceptanceContract,
+        mk: @mutable [|zdiag|::SomMarker],
+        mc: @mutable u64,
+        rm: @mutable [|rim|::RimTarget],
+        rc: @mutable u64,
+        fails: @mutable u32,
+        i: u32
+    )
+        requires i <= 24u32
+        terminates by 24u32 - i
+        reaches |process|::StandardOutput
+    {
+        let act: bool8 = i < c.opening_count && i < 24u32;
+        match act {
+            true -> {
+                let op: |con|::ContractOpening = c.openings[i as u64];
+                let tgt: |og|::OpeningTarget = |og|::OpeningTarget {
+                    cx: op.cx,
+                    cy: op.cy,
+                    cz: op.cz,
+                    nx: op.nx,
+                    ny: op.ny,
+                    nz: op.nz,
+                    target_radius_mm: op.target_radius_mm,
+                    pin_diameter_mm: op.pin_diameter_mm,
+                    min_iou: op.min_iou,
+                    max_hausdorff_mm: op.max_hausdorff_mm,
+                    min_pin_clearance_mm: op.min_pin_clearance_mm,
+                    slice_offset_mm: 0.0,
+                    scan_half_span_mm: 1.6,
+                    scan_slices: 7u32,
+                    is_slot: op.is_slot,
+                    slot_len_mm: op.slot_len_mm
+                };
+                let cr: |og|::OpeningCheckResult = |og|::evaluate_opening_slice(vx, vy, vz, ti0, ti1, ti2, vc, tc, @tgt);
+                let pass: bool8 = cr.verdict == |vd|::VERDICT_PASS;
+                match !pass {
+                    true -> {
+                        $fails = ($fails) +| 1u32;
+                    },
+                    false -> {}
+                };
+                let fr: |g2|::Frame2D = |g2|::make_frame(op.nx, op.ny, op.nz);
+                let fit_x: f64 = op.cx + cr.fit_cx_mm * fr.ux + cr.fit_cy_mm * fr.vx + cr.best_slice_offset_mm * fr.nx;
+                let fit_y: f64 = op.cy + cr.fit_cx_mm * fr.uy + cr.fit_cy_mm * fr.vy + cr.best_slice_offset_mm * fr.ny;
+                let fit_z: f64 = op.cz + cr.fit_cx_mm * fr.uz + cr.fit_cy_mm * fr.vz + cr.best_slice_offset_mm * fr.nz;
+                let nl: u64 = |fio|::min_u64(op.name_len as u64, 24u64);
+                |console|::Console::write("OPENING ");
+                |console|::Console::write(@op.name[..nl]);
+                |console|::Console::write(" verdict=");
+                |console|::Console::write(verdict_str(cr.verdict));
+                |console|::Console::write(" iou=");
+                |refi|::write_f64_3(cr.iou);
+                |console|::Console::write(" haus=");
+                |refi|::write_f64_3(cr.hausdorff_mm);
+                |console|::Console::write(" r=");
+                |refi|::write_f64_3(cr.fit_radius_mm);
+                |console|::Console::write(" ctr_err=");
+                |refi|::write_f64_3(cr.center_err_mm);
+                |console|::Console::write(" pin_clr=");
+                |refi|::write_f64_3(cr.pin_clearance_mm);
+                |console|::Console::write(" fit=(");
+                |refi|::write_f64_3(fit_x);
+                |console|::Console::write(",");
+                |refi|::write_f64_3(fit_y);
+                |console|::Console::write(",");
+                |refi|::write_f64_3(fit_z);
+                |console|::Console::write(") edges=");
+                |refi|::write_u64(cr.rim_edges as u64);
+                |console|::Console::write_line("");
+
+                let mi: u64 = $mc;
+                match mi < mk.length {
+                    true -> {
+                        mk[mi] = |zdiag|::SomMarker {
+                            x: op.cx,
+                            y: op.cy,
+                            z: op.cz,
+                            kind: |zdiag|::SOM_HOLE,
+                            index: i +| 1u32
+                        };
+                        $mc = mi +| 1u64;
+                    },
+                    false -> {}
+                };
+                let ri: u64 = $rc;
+                match ri < rm.length {
+                    true -> {
+                        rm[ri] = |rim|::RimTarget {
+                            cx: op.cx,
+                            cy: op.cy,
+                            cz: op.cz,
+                            nx: op.nx,
+                            ny: op.ny,
+                            nz: op.nz,
+                            target_radius_mm: op.target_radius_mm,
+                            label_idx: i +| 1u32,
+                            passed: pass,
+                            iou: cr.iou,
+                            hausdorff_mm: cr.hausdorff_mm
+                        };
+                        $rc = ri +| 1u64;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> eval_diag_openings(vx, vy, vz, ti0, ti1, ti2, vc, tc, c, mk, mc, rm, rc, fails, i + 1u32),
+            false -> {}
+        }
+    }
+
+    machine eval_diag_grooves(
+        vx: @[f64],
+        vy: @[f64],
+        vz: @[f64],
+        ti0: @[u32],
+        ti1: @[u32],
+        ti2: @[u32],
+        vc: u32,
+        tc: u32,
+        c: @|con|::AcceptanceContract,
+        mk: @mutable [|zdiag|::SomMarker],
+        mc: @mutable u64,
+        fails: @mutable u32,
+        i: u32
+    )
+        requires i <= 8u32
+        terminates by 8u32 - i
+        reaches |process|::StandardOutput
+    {
+        let act: bool8 = i < c.groove_count && i < 8u32;
+        match act {
+            true -> {
+                let gr: |con|::ContractGroove = c.grooves[i as u64];
+                let gtgt: |og|::GrooveTarget = |og|::GrooveTarget {
+                    cx: gr.cx,
+                    cy: gr.cy,
+                    cz: gr.cz,
+                    nx: gr.nx,
+                    ny: gr.ny,
+                    nz: gr.nz,
+                    r_inner: gr.r_inner_mm,
+                    r_outer: gr.r_outer_mm,
+                    wx: 0.0,
+                    wz: 0.0,
+                    expected_min_depth_mm: gr.min_depth_mm,
+                    expected_max_depth_mm: gr.max_depth_mm,
+                    probe_half_span_mm: 5.0
+                };
+                let gres: |og|::GrooveCheckResult = |og|::evaluate_groove_depth(vx, vy, vz, ti0, ti1, ti2, vc, tc, @gtgt);
+                match gres.verdict != |vd|::VERDICT_PASS {
+                    true -> {
+                        $fails = ($fails) +| 1u32;
+                    },
+                    false -> {}
+                };
+                let nl: u64 = |fio|::min_u64(gr.name_len as u64, 24u64);
+                |console|::Console::write("GROOVE ");
+                |console|::Console::write(@gr.name[..nl]);
+                |console|::Console::write(" verdict=");
+                |console|::Console::write(verdict_str(gres.verdict));
+                |console|::Console::write(" depth=");
+                |refi|::write_f64_3(gres.measured_depth_mm);
+                |console|::Console::write_line("");
+
+                let mi: u64 = $mc;
+                match mi < mk.length {
+                    true -> {
+                        mk[mi] = |zdiag|::SomMarker {
+                            x: gr.cx,
+                            y: gr.cy,
+                            z: gr.cz,
+                            kind: |zdiag|::SOM_FACE,
+                            index: i +| 1u32
+                        };
+                        $mc = mi +| 1u64;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> eval_diag_grooves(vx, vy, vz, ti0, ti1, ti2, vc, tc, c, mk, mc, fails, i + 1u32),
+            false -> {}
+        }
+    }
+}
