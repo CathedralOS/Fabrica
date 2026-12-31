@@ -1,21 +1,11 @@
-// Pure-Omega, zero-heap (`reaches none`), `wasm32_freestanding`-compatible
-// Offline Scan-to-SubD Surface Fitter (`fit_subd_cage_to_stl`).
-//
-// Fits a coarse symmetric pure-quad Catmull-Clark control cage (`SubdCage`,
-// <= 64 verts / <= 64 quads) to a 1:1 OEM reference scan mesh (binary or ASCII
-// STL bytes, including large Wesk scans) by:
-//   1. Area-weighted downsampling into a deterministic 32^3 spatial voxel grid.
-//   2. Pre-aligning the cage bounding box to the aligned target scan bounds.
-//   3. Iterative Level-2 Catmull-Clark evaluation + bidirectional residual
-//      scatter (SubD->Ref + Ref->SubD) + crease-aware Laplacian fairing +
-//      optional exact bilateral X-symmetry preservation.
-//   4. Measuring exact bidirectional `median_mm`, `p95_mm`, and 3-axis
-//      orthographic silhouette `IoU` via `ref_diff_stl`.
+// Pure-Omega, zero-heap (`reaches none`) Offline Scan-to-SubD Surface Fitter (`fit_subd_cage_to_stl`).
+// Fits a coarse pure-quad Catmull-Clark cage to a 1:1 OEM reference STL via voxel-grid ICP + fairing.
 use {omega}/language/core/float/float_operations.omg as floats;
 use {omega}/language/core/math/math.omg;
 use loft.omg;
 use loft_core.omg as core;
 use subd.omg;
+use subd_shell.omg as ssh;
 use ref_diff.omg as refd;
 use subd_fit_io.omg as fio;
 use reference/mesh_source.omg;
@@ -26,17 +16,19 @@ use reference/numeric.omg;
 public const FIT_PRESET_BOX: u32 = |fio|::FIT_PRESET_BOX;
 public const FIT_PRESET_ERGONOMIC: u32 = |fio|::FIT_PRESET_ERGONOMIC;
 public const FIT_PRESET_HANDHELD: u32 = |fio|::FIT_PRESET_HANDHELD;
-public const FIT_MAX_STL_BYTES: u64 = 262144u64;
+public const FIT_MAX_STL_BYTES: u64 = 1048576u64;
 
 const CM_TO_MM: f64 = 10.0;
 const HUGE_F64: f64 = 1.0e30;
-const MAX_CAGE_V: u64 = 64u64;
+const MAX_CAGE_V: u64 = 192u64;
 
 public data SubdFitOptions [copy] {
     iters: u32;
     subd_levels: u32;
     symmetric_x: bool8;
     auto_fit_bbox: bool8;
+    normal_guided: bool8;
+    half_shell_pull: f64;
     step_damping: f64;
     fairing_weight: f64;
     bwd_weight: f64;
@@ -63,22 +55,22 @@ data NearHit [copy] {
 }
 
 data CageTopo [copy] {
-    nbr_cnt: [u8; 64];
-    nbrs: [[u8; 8]; 64];
-    crease_cnt: [u8; 64];
-    crease_nbrs: [[u8; 4]; 64];
-    mirror: [u8; 64];
+    nbr_cnt: [u8; 192];
+    nbrs: [[u8; 8]; 192];
+    crease_cnt: [u8; 192];
+    crease_nbrs: [[u8; 4]; 192];
+    mirror: [u8; 192];
 }
 
 data FitAccum [copy] {
-    fx: [f64; 64];
-    fy: [f64; 64];
-    fz: [f64; 64];
-    fw: [f64; 64];
-    bx: [f64; 64];
-    by: [f64; 64];
-    bz: [f64; 64];
-    bw: [f64; 64];
+    fx: [f64; 192];
+    fy: [f64; 192];
+    fz: [f64; 192];
+    fw: [f64; 192];
+    bx: [f64; 192];
+    by: [f64; 192];
+    bz: [f64; 192];
+    bw: [f64; 192];
 }
 
 public machine default_subd_fit_options(
@@ -90,6 +82,8 @@ public machine default_subd_fit_options(
         subd_levels: 2u32,
         symmetric_x: true,
         auto_fit_bbox: true,
+        normal_guided: false,
+        half_shell_pull: 0.0,
         step_damping: 0.45,
         fairing_weight: 0.03,
         bwd_weight: 0.45,
@@ -149,9 +143,7 @@ public machine emit_fitted_cage_omega(
     |fio|::emit_fitted_cage_omega_raw(cage, rep.after.median_mm, rep.after.p95_mm, rep.after.min_iou, rep.iters_run, dst)
 }
 
-// ============================================================================
 // Spatial-Grid Nearest Point Query
-// ============================================================================
 
 machine ccoord(
     v: f64,
@@ -194,11 +186,14 @@ machine nearest_pt3_in_grid(
         let nb: NearHit = match act {
             true -> {
                 let p: |mesh_source|::Pt3 = pts[k as u64];
+                let qn2: f64 = q.nx * q.nx + q.ny * q.ny + q.nz * q.nz;
+                let ndot: f64 = q.nx * p.nx + q.ny * p.ny + q.nz * p.nz;
+                let n_ok: bool8 = qn2 < 0.25 || ndot >= 0.20;
                 let dx: f64 = q.x - p.x;
                 let dy: f64 = q.y - p.y;
                 let dz: f64 = q.z - p.z;
                 let d2: f64 = dx * dx + dy * dy + dz * dz;
-                match d2 < best.d2 {
+                match n_ok && d2 < best.d2 {
                     true -> NearHit { pt: p, d2: d2, found: true },
                     false -> best
                 }
@@ -285,9 +280,7 @@ machine nearest_pt3_in_grid(
     }
 }
 
-// ============================================================================
 // Cage Topology, Creases, Bilateral X-Symmetry & BBox Pre-Align
-// ============================================================================
 
 machine add_nbr_unique(
     topo: @mutable CageTopo,
@@ -661,9 +654,9 @@ machine apply_step_and_fairing(
     reaches none
 {
     let vc: u64 = |math|::min_u64(cage.vcount as u64, MAX_CAGE_V);
-    mutable nx: [f64; 64];
-    mutable ny: [f64; 64];
-    mutable nz: [f64; 64];
+    mutable nx: [f64; 192];
+    mutable ny: [f64; 192];
+    mutable nz: [f64; 192];
     compute(cage, topo, acc, vc, damp, fair_w, bwd_w, max_step_mm, @mutable nx, @mutable ny, @mutable nz, 0u64);
     write_back(cage, @nx, @ny, @nz, vc, 0u64);
 
@@ -676,9 +669,9 @@ machine apply_step_and_fairing(
         fair_w: f64,
         bwd_w: f64,
         max_step: f64,
-        nx: @mutable [f64; 64],
-        ny: @mutable [f64; 64],
-        nz: @mutable [f64; 64],
+        nx: @mutable [f64; 192],
+        ny: @mutable [f64; 192],
+        nz: @mutable [f64; 192],
         c: u64
     )
         requires vc <= MAX_CAGE_V && c <= vc
@@ -770,9 +763,9 @@ machine apply_step_and_fairing(
 
     machine write_back(
         cage: @mutable |subd|::SubdCage,
-        nx: @[f64; 64],
-        ny: @[f64; 64],
-        nz: @[f64; 64],
+        nx: @[f64; 192],
+        ny: @[f64; 192],
+        nz: @[f64; 192],
         vc: u64,
         c: u64
     )
@@ -829,8 +822,8 @@ public machine fit_subd_cage_to_stl(
                 _ -> opts.subd_levels
             };
             let cr_cos: f32 = |core|::f32_of(0.82);
-            mutable sub_v: [|loft|::LoftVertex; 2048];
-            mutable sub_i: [u32; 12288];
+            mutable sub_v: [|loft|::LoftVertex; 8192];
+            mutable sub_i: [u32; 49152];
             mutable sub_cur: |loft|::MeshCursor = |loft|::empty_cursor();
             let ev0: bool8 = |subd|::subd_eval_to_loft(cage, lvl, cr_cos, @mutable sub_v[..], @mutable sub_i[..], @mutable sub_cur);
             let stl0_len: u64 = |math|::min_u64(
@@ -942,13 +935,33 @@ public machine fit_subd_cage_to_stl(
                 @pts_b[..nb64],
                 @params,
                 opts.symmetric_x,
+                opts.normal_guided,
                 @mutable sub_v[..],
                 @mutable sub_i[..],
                 0u32,
                 n_iters
             );
             sub_cur = |loft|::empty_cursor();
-            let ev_end: bool8 = |subd|::subd_eval_to_loft(cage, lvl, cr_cos, @mutable sub_v[..], @mutable sub_i[..], @mutable sub_cur);
+            let ev_end: bool8 = match |math|::abs_f64(opts.half_shell_pull) > 0.5 {
+                true -> {
+                    mutable shw: |ssh|::SubdShellWork;
+                    let srep: |ssh|::SubdShellReport = |ssh|::build_subd_half_shell(
+                        cage,
+                        lvl,
+                        2.0,
+                        0.0,
+                        0.4,
+                        opts.half_shell_pull,
+                        cr_cos,
+                        @mutable shw,
+                        @mutable sub_v[..],
+                        @mutable sub_i[..],
+                        @mutable sub_cur
+                    );
+                    srep.ok
+                },
+                false -> |subd|::subd_eval_to_loft(cage, lvl, cr_cos, @mutable sub_v[..], @mutable sub_i[..], @mutable sub_cur)
+            };
             let stl_end_len: u64 = |math|::min_u64(
                 match ev_end {
                     true -> |fio|::export_loft_to_binary_stl_mm(@sub_v[..], sub_cur.vcount, @sub_i[..], sub_cur.icount, out_stl_buf),
@@ -1017,6 +1030,7 @@ public machine fit_subd_cage_to_stl(
         ref_pts: @[|mesh_source|::Pt3],
         p: @[f64; 5],
         sym_x: bool8,
+        norm_g: bool8,
         sub_v: @mutable [|loft|::LoftVertex],
         sub_i: @mutable [u32],
         it: u32,
@@ -1035,12 +1049,12 @@ public machine fit_subd_cage_to_stl(
                         let vc: u64 = |math|::min_u64(cage.vcount as u64, MAX_CAGE_V);
                         let svc: u64 = |math|::min_u64(cur.vcount as u64, sub_v.length);
                         mutable acc: FitAccum;
-                        fwd_pass(cage, vc, @sub_v[..svc], gs, head, nxt, ref_pts, p[0], @mutable acc, 0u64);
+                        fwd_pass(cage, vc, @sub_v[..svc], gs, head, nxt, ref_pts, p[0], norm_g, @mutable acc, 0u64);
                         let b_stride: u64 = match ref_pts.length > 160u64 {
                             true -> ref_pts.length / 160u64,
                             false -> 1u64
                         };
-                        bwd_pass(cage, vc, @sub_v[..svc], ref_pts, b_stride, p[0], @mutable acc, 0u64);
+                        bwd_pass(cage, vc, @sub_v[..svc], ref_pts, b_stride, p[0], norm_g, @mutable acc, 0u64);
                         let prog: f64 = |floats|::F64::from_u32(it) / |math|::max_f64(1.0, |floats|::F64::from_u32(n_iters));
                         let fair: f64 = p[2] * (1.0 - 0.65 * prog);
                         let max_step: f64 = |math|::max_f64(0.6, (0.14 * p[4]) / (1.0 + prog * 2.5));
@@ -1057,7 +1071,7 @@ public machine fit_subd_cage_to_stl(
         };
         transition it == n_iters {
             true -> {},
-            false -> fit_loop(cage, topo, lvl, cr_cos, gs, head, nxt, ref_pts, p, sym_x, sub_v, sub_i, it + 1u32, n_iters)
+            false -> fit_loop(cage, topo, lvl, cr_cos, gs, head, nxt, ref_pts, p, sym_x, norm_g, sub_v, sub_i, it + 1u32, n_iters)
         }
     }
 
@@ -1070,6 +1084,7 @@ public machine fit_subd_cage_to_stl(
         nxt: @[u32],
         ref_pts: @[|mesh_source|::Pt3],
         inv_2s2: f64,
+        norm_g: bool8,
         acc: @mutable FitAccum,
         m: u64
     )
@@ -1084,7 +1099,9 @@ public machine fit_subd_cage_to_stl(
                     x: |core|::f64_of(v.px) * CM_TO_MM,
                     y: |core|::f64_of(v.py) * CM_TO_MM,
                     z: |core|::f64_of(v.pz) * CM_TO_MM,
-                    ..
+                    nx: |numeric|::sel::<f64>(norm_g, |core|::f64_of(v.nx), 0.0),
+                    ny: |numeric|::sel::<f64>(norm_g, |core|::f64_of(v.ny), 0.0),
+                    nz: |numeric|::sel::<f64>(norm_g, |core|::f64_of(v.nz), 0.0)
                 };
                 let hit: NearHit = nearest_pt3_in_grid(q, gs, head, nxt, ref_pts);
                 match hit.found {
@@ -1096,13 +1113,14 @@ public machine fit_subd_cage_to_stl(
         };
         transition m == sv.length {
             true -> {},
-            false -> fwd_pass(cage, vc, sv, gs, head, nxt, ref_pts, inv_2s2, acc, m + 1u64)
+            false -> fwd_pass(cage, vc, sv, gs, head, nxt, ref_pts, inv_2s2, norm_g, acc, m + 1u64)
         }
     }
 
     machine nearest_sub_v(
         sv: @[|loft|::LoftVertex],
         t: |mesh_source|::Pt3,
+        norm_g: bool8,
         i: u64,
         best: NearHit
     ) -> NearHit
@@ -1116,11 +1134,13 @@ public machine fit_subd_cage_to_stl(
                 let px: f64 = |core|::f64_of(v.px) * CM_TO_MM;
                 let py: f64 = |core|::f64_of(v.py) * CM_TO_MM;
                 let pz: f64 = |core|::f64_of(v.pz) * CM_TO_MM;
+                let ndot: f64 = |core|::f64_of(v.nx) * t.nx + |core|::f64_of(v.ny) * t.ny + |core|::f64_of(v.nz) * t.nz;
+                let n_ok: bool8 = !norm_g || ndot >= 0.20;
                 let dx: f64 = t.x - px;
                 let dy: f64 = t.y - py;
                 let dz: f64 = t.z - pz;
                 let d2: f64 = dx * dx + dy * dy + dz * dz;
-                match d2 < best.d2 {
+                match n_ok && d2 < best.d2 {
                     true -> NearHit {
                             pt: |mesh_source|::Pt3 { x: px, y: py, z: pz, .. },
                             d2: d2,
@@ -1133,7 +1153,7 @@ public machine fit_subd_cage_to_stl(
         };
         transition i == sv.length {
             true -> best,
-            false -> nearest_sub_v(sv, t, i + 1u64, nb)
+            false -> nearest_sub_v(sv, t, norm_g, i + 1u64, nb)
         }
     }
 
@@ -1144,6 +1164,7 @@ public machine fit_subd_cage_to_stl(
         ref_pts: @[|mesh_source|::Pt3],
         stride: u64,
         inv_2s2: f64,
+        norm_g: bool8,
         acc: @mutable FitAccum,
         k: u64
     )
@@ -1154,7 +1175,7 @@ public machine fit_subd_cage_to_stl(
         match k < ref_pts.length {
             true -> {
                 let t: |mesh_source|::Pt3 = ref_pts[k];
-                let hit: NearHit = nearest_sub_v(sv, t, 0u64, NearHit { d2: HUGE_F64,.. });
+                let hit: NearHit = nearest_sub_v(sv, t, norm_g, 0u64, NearHit { d2: HUGE_F64,.. });
                 match hit.found {
                     true -> scatter_residual_to_cage(cage, vc, hit.pt, t.x - hit.pt.x, t.y - hit.pt.y, t.z - hit.pt.z, inv_2s2, true, acc),
                     false -> {}
@@ -1168,7 +1189,7 @@ public machine fit_subd_cage_to_stl(
         };
         transition k == ref_pts.length {
             true -> {},
-            false -> bwd_pass(cage, vc, sv, ref_pts, stride, inv_2s2, acc, nk)
+            false -> bwd_pass(cage, vc, sv, ref_pts, stride, inv_2s2, norm_g, acc, nk)
         }
     }
 }
