@@ -1,0 +1,247 @@
+// Pure-Omega Offline HTML Bundler CLI (`fabrica-bundle-html`).
+//
+// Usage:
+//   fabrica-bundle-html <template.html.in> <module.wasm> <out.html> ["<Page Title>"]
+//
+// Uses OS-page-backed streaming buffers (512 KiB template, 4 MiB Wasm, 16 MiB HTML)
+// and delegates RFC 4648 Base64 encoding and HTML substitution to `web/bundle_html_lib.omg`.
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/arguments/arguments.omg as argv;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg as err;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use web/bundle_html_lib.omg as lib;
+
+const TEMPLATE_CAP: u64 = 524288u64;
+const WASM_CAP: u64 = 4194304u64;
+const OUT_CAP: u64 = 16777216u64;
+
+machine print_usage()
+    reaches |process|::StandardError
+{
+    |err|::ErrorConsole::write_line("usage: fabrica-bundle-html <template.html.in> <module.wasm> <out.html> [\"<Page Title>\"]");
+}
+
+machine read_arg(
+    idx: u64,
+    buf: @mutable [u8]
+) -> u64
+    ensures result <= buf.length
+    reaches |process|::ProcessArguments
+{
+    let rd: |argv|::ArgumentRead = |argv|::ProcessArgumentReader::read_argument(idx, buf);
+    transition rd {
+        |argv|::ArgumentRead::Ok { length } if length <= buf.length -> length,
+        _ -> 0u64
+    }
+}
+
+machine write_u64(
+    n: u64
+)
+    reaches |process|::StandardOutput
+{
+    mutable buf: [u8; 20];
+    let start: u64 = fmt(@mutable buf[..], 20u64, n);
+    match start < 20u64 {
+        true -> |console|::Console::write(@buf[start..]),
+        false -> {}
+    };
+
+    machine fmt(
+        out: @mutable [u8],
+        end: u64,
+        v: u64
+    ) -> u64
+        terminates by end
+        reaches none
+    {
+        let ok: bool8 = end > 0u64 && end <= out.length;
+        match ok {
+            true -> {
+                out[end - 1u64] = (48u64 + v % 10u64) as u8;
+            },
+            false -> {}
+        };
+        transition {
+            !ok -> out.length,
+            v < 10u64 -> end - 1u64,
+            _ -> fmt(out, end - 1u64, v / 10u64)
+        }
+    }
+}
+
+machine read_file_checked(
+    path: @[u8],
+    dst: @mutable [u8]
+) -> u64
+    blocks?
+    terminates?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let ok_path: bool8 = path.length > 0u64 && |bytes|::no_nul(path);
+    let count: u64 = match ok_path {
+        false -> 0u64,
+        true -> {
+            let fsize: u64 = match blocks? |fs|::Filesystem::metadata_path(path as + |paths|::Path) {
+                |fs|::MetadataResult::Ok { meta } if meta.length > 0 -> meta.length as u64,
+                _ -> 0u64
+            };
+            match fsize > 0u64 && fsize <= dst.length {
+                false -> 0u64,
+                true ->
+                    match blocks? |fs|::Filesystem::read_all(path as + |paths|::Path, dst, dst.length) {
+                        |fs|::IoResult::Ok { count as n } if n == fsize && n <= dst.length -> n,
+                        _ -> 0u64
+                    }
+            }
+        }
+    };
+    count
+}
+
+machine write_file_checked(
+    path: @[u8],
+    data: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let ok: bool8 = match path.length > 0u64 && |bytes|::no_nul(path) {
+        false -> false,
+        true ->
+            match blocks? |fs|::Filesystem::write_all(path as + |paths|::Path, data) {
+                |fs|::UnitResult::Ok -> true,
+                _ -> false
+            }
+    };
+    ok
+}
+
+machine run_bundle(
+    tpl_buf: @mutable [u8],
+    wasm_buf: @mutable [u8],
+    out_buf: @mutable [u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardOutput + |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable a_tpl: [u8; 1024];
+    mutable a_wasm: [u8; 1024];
+    mutable a_out: [u8; 1024];
+    mutable a_title: [u8; 512];
+
+    let l_tpl: u64 = read_arg(1u64, @mutable a_tpl[..]);
+    let l_wasm: u64 = read_arg(2u64, @mutable a_wasm[..]);
+    let l_out: u64 = read_arg(3u64, @mutable a_out[..]);
+    let l_title: u64 = read_arg(4u64, @mutable a_title[..]);
+
+    let ok: bool8 = match l_tpl == 0u64 || l_wasm == 0u64 || l_out == 0u64 {
+        true -> {
+            print_usage();
+            false
+        },
+        false -> {
+            let tpl_path: @[u8] = @a_tpl[..l_tpl];
+            let wasm_path: @[u8] = @a_wasm[..l_wasm];
+            let out_path: @[u8] = @a_out[..l_out];
+            let title_str: @[u8] = @a_title[..l_title];
+
+            let tpl_len: u64 = blocks? read_file_checked(tpl_path, tpl_buf);
+            let wasm_len: u64 = match tpl_len > 0u64 {
+                true -> blocks? read_file_checked(wasm_path, wasm_buf),
+                false -> 0u64
+            };
+            match {
+                tpl_len == 0u64 || tpl_len > tpl_buf.length -> {
+                    |err|::ErrorConsole::write_line("fabrica-bundle-html: failed to read template (missing, empty, or > 512 KiB)");
+                    false
+                },
+                wasm_len == 0u64 || wasm_len > wasm_buf.length -> {
+                    |err|::ErrorConsole::write_line("fabrica-bundle-html: failed to read wasm module (missing, empty, or > 4 MiB)");
+                    false
+                },
+                _ -> {
+                    let rep: |lib|::BundleReport = |lib|::bundle_wasm_into_html(@tpl_buf[..tpl_len], @wasm_buf[..wasm_len], title_str, out_buf);
+                    let final_ok: bool8 = rep.ok && rep.wasm_injected && rep.out_len > 0u64 && rep.out_len <= out_buf.length;
+                    match final_ok {
+                        false -> {
+                            |err|::ErrorConsole::write_line("fabrica-bundle-html: template substitution failed or output exceeded 16 MiB");
+                            false
+                        },
+                        true ->
+                            match blocks? write_file_checked(out_path, @out_buf[..rep.out_len]) {
+                                false -> {
+                                    |err|::ErrorConsole::write_line("fabrica-bundle-html: failed to write output HTML");
+                                    false
+                                },
+                                true -> {
+                                    |console|::Console::write("Bundled ");
+                                    |console|::Console::write(out_path);
+                                    |console|::Console::write(" (");
+                                    write_u64(rep.out_len);
+                                    |console|::Console::write(" B, wasm=");
+                                    write_u64(wasm_len);
+                                    |console|::Console::write(" B, b64=");
+                                    write_u64(rep.b64_len);
+                                    |console|::Console::write_line(" B)");
+                                    true
+                                }
+                            }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |process|::ProcessArguments + |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let ok: bool8 = match |pages|::allocate_zeroed::<u8>(TEMPLATE_CAP) {
+        |pages|::ZeroedAllocation::Failed -> false,
+        |pages|::ZeroedAllocation::Ready { storage as tbuf } -> {
+            mutable tstore: |pages|::PageBuffer<u8> = move tbuf;
+            let r0: bool8 = match |pages|::allocate_zeroed::<u8>(WASM_CAP) {
+                |pages|::ZeroedAllocation::Failed -> false,
+                |pages|::ZeroedAllocation::Ready { storage as wbuf } -> {
+                    mutable wstore: |pages|::PageBuffer<u8> = move wbuf;
+                    let r1: bool8 = match |pages|::allocate_zeroed::<u8>(OUT_CAP) {
+                        |pages|::ZeroedAllocation::Failed -> false,
+                        |pages|::ZeroedAllocation::Ready { storage as obuf } -> {
+                            mutable ostore: |pages|::PageBuffer<u8> = move obuf;
+                            let done: bool8 = blocks? run_bundle(
+                                |pages|::as_mut_slice::<u8>(@mutable tstore),
+                                |pages|::as_mut_slice::<u8>(@mutable wstore),
+                                |pages|::as_mut_slice::<u8>(@mutable ostore)
+                            );
+                            |pages|::release_plain::<u8>(move ostore);
+                            done
+                        }
+                    };
+                    |pages|::release_plain::<u8>(move wstore);
+                    r1
+                }
+            };
+            |pages|::release_plain::<u8>(move tstore);
+            r0
+        }
+    };
+    |exit|::ProcessExit::exit_process(
+        match ok {
+            true -> 0i32,
+            false -> 1i32
+        }
+    );
+}

@@ -1,0 +1,1060 @@
+// Pure-Omega analytic 3D PBR software renderer & ray picker.
+// Renders directly into an RGBA8 [u8] surface sub-rectangle with studio
+// GGX/Fresnel PBR lighting, softbox environment reflections, clearcoat glass,
+// procedural ABS micro-bead grain, brushed metal + screw drive slots,
+// Beer-Lambert Glacier translucency, soft studio shadows, emissive glow, live
+// BGR555/RGB32 3D screen texturing, cutaway caps, explode transforms, X-ray
+// shell pass, selection outline/tint, and 3x3 coarse stepping during camera drag.
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use {viewport}/camera.omg;
+use core/math3d.omg as m3;
+use mesh/primitives.omg as prim;
+use core/scene.omg as sc;
+
+data Rgb [copy] {
+    r: f64;
+    g: f64;
+    b: f64;
+}
+
+machine clamp_u8(
+    v: f64
+) -> u8 {
+    let c: f64 = |math|::clamp_f64(v + 0.5, 0.0, 255.0);
+    let sat: u8 in |numeric_policy|::Saturating = |floats|::U8::from_f64(c);
+    sat as - |numeric_policy|::Saturating
+}
+
+machine to_u32_sat(
+    v: f64
+) -> u32 {
+    let sat: u32 in |numeric_policy|::Saturating = |floats|::U32::from_f64(v);
+    sat as - |numeric_policy|::Saturating
+}
+
+machine unpack_rgb(
+    color: u32
+) -> Rgb {
+    Rgb {
+        r: |floats|::F64::from_u32((color >> 16u32) & 255u32),
+        g: |floats|::F64::from_u32((color >> 8u32) & 255u32),
+        b: |floats|::F64::from_u32(color & 255u32)
+    }
+}
+
+// Decode a Fabrica/GBA 15-bit BGR555 pixel (R in bits 0..4, G in 5..9, B in 10..14).
+public machine decode_bgr555(
+    pixel: u16
+) -> u32 {
+    let p: u32 = pixel as u32;
+    let r5: u32 = p & 31u32;
+    let g5: u32 = (p >> 5u32) & 31u32;
+    let b5: u32 = (p >> 10u32) & 31u32;
+    let r8: u32 = (r5 <<% 3u32) | (r5 >> 2u32);
+    let g8: u32 = (g5 <<% 3u32) | (g5 >> 2u32);
+    let b8: u32 = (b5 <<% 3u32) | (b5 >> 2u32);
+    (r8 <<% 16u32) | (g8 <<% 8u32) | b8
+}
+
+machine trace_loop(
+    scene: @|sc|::Scene,
+    r: @|m3|::Ray,
+    mode: u32,
+    idx: u64,
+    h: @mutable |m3|::Hit
+)
+    terminates by scene.count -| idx
+{
+    // mode: 0 = all, 1 = skip XRAY, 2 = only XRAY,
+    //       3 = skip XRAY|GLACIER, 4 = only XRAY|GLACIER,
+    //       5 = skip GLACIER, 6 = only GLACIER
+    let active: bool8 = idx < scene.count && idx < scene.primitives.length;
+    match active {
+        true -> {
+            let p: |prim|::Primitive = scene.primitives[idx];
+            let is_xray: bool8 = (p.material & |prim|::MAT_XRAY) != 0u32;
+            let is_glacier: bool8 = (p.material & |prim|::MAT_GLACIER_SHELL) != 0u32;
+            let is_trans: bool8 = is_xray || is_glacier;
+            let include: bool8 = match mode {
+                1u32 -> !is_xray,
+                2u32 -> is_xray,
+                3u32 -> !is_trans,
+                4u32 -> is_trans,
+                5u32 -> !is_glacier,
+                6u32 -> is_glacier,
+                _ -> true
+            };
+            match include {
+                true -> |prim|::intersect(r, @p, scene.cutaway, scene.explode_amount, idx as u32, h),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> trace_loop(scene, r, mode, idx + 1u64, h),
+        false -> {}
+    }
+}
+
+machine trace_shadow_loop(
+    scene: @|sc|::Scene,
+    r: @|m3|::Ray,
+    max_t: f64,
+    idx: u64
+) -> bool8
+    terminates by scene.count -| idx
+{
+    let active: bool8 = idx < scene.count && idx < scene.primitives.length;
+    let blocked: bool8 = match active {
+        false -> false,
+        true -> {
+            let p: |prim|::Primitive = scene.primitives[idx];
+            let skip_trans: bool8 = (p.material & (|prim|::MAT_GLACIER_SHELL | |prim|::MAT_GLASS)) != 0u32 || (scene.xray_enabled && (p.material & |prim|::MAT_XRAY) != 0u32);
+            match skip_trans {
+                true -> false,
+                false -> {
+                    mutable sh: |m3|::Hit = |m3|::Hit { t: max_t, .. };
+                    |prim|::intersect(r, @p, scene.cutaway, scene.explode_amount, idx as u32, @mutable sh);
+                    sh.part_id != 0u32
+                }
+            }
+        }
+    };
+    transition {
+        blocked -> true,
+        active -> trace_shadow_loop(scene, r, max_t, idx + 1u64),
+        _ -> false
+    }
+}
+
+public machine trace(
+    scene: @|sc|::Scene,
+    r: @|m3|::Ray,
+    skip_xray: bool8
+) -> |m3|::Hit {
+    mutable h: |m3|::Hit = |m3|::miss();
+    let mode: u32 = match skip_xray {
+        true -> 1u32,
+        false -> 0u32
+    };
+    trace_loop(scene, r, mode, 0u64, @mutable h);
+    h
+}
+
+machine trace_mode(
+    scene: @|sc|::Scene,
+    r: @|m3|::Ray,
+    mode: u32,
+    max_t: f64
+) -> |m3|::Hit {
+    mutable h: |m3|::Hit = |m3|::Hit { t: max_t, .. };
+    trace_loop(scene, r, mode, 0u64, @mutable h);
+    h
+}
+
+machine trace_xray_front(
+    scene: @|sc|::Scene,
+    r: @|m3|::Ray,
+    max_t: f64
+) -> |m3|::Hit {
+    trace_mode(scene, r, 2u32, max_t)
+}
+
+public machine pick(
+    scene: @|sc|::Scene,
+    pose: |camera|::Pose,
+    width: u32,
+    height: u32,
+    px: u32,
+    py: u32
+) -> u32 {
+    let valid: bool8 = width > 0u32 && height > 0u32 && px < width && py < height;
+    let res: u32 = match valid {
+        false -> 0u32,
+        true -> {
+            let cam: |m3|::CameraRays = |m3|::camera_rays(pose, width, height);
+            let ray: |m3|::Ray = |m3|::pixel_ray(@cam, |floats|::F64::from_u32(px), |floats|::F64::from_u32(py));
+            let solid: |m3|::Hit = trace(scene, @ray, scene.xray_enabled);
+            match solid.part_id != 0u32 || !scene.xray_enabled {
+                true -> solid.part_id,
+                false -> {
+                    let shell: |m3|::Hit = trace_xray_front(scene, @ray, |m3|::FAR_T);
+                    shell.part_id
+                }
+            }
+        }
+    };
+    res
+}
+
+machine background_rgb(
+    scene: @|sc|::Scene,
+    nx_screen: f64,
+    ny_screen: f64
+) -> Rgb {
+    let top: Rgb = unpack_rgb(scene.bg_top_color);
+    let bot: Rgb = unpack_rgb(scene.bg_bottom_color);
+    let t: f64 = |m3|::clamp01(ny_screen);
+    let dx: f64 = nx_screen - 0.5;
+    let dy: f64 = ny_screen - 0.48;
+    let dist2: f64 = dx * dx + dy * dy;
+    let glow: f64 = 15.0 / (1.0 + 7.5 * dist2);
+    let vig: f64 = 1.0 - 0.14 * |m3|::clamp01(dist2 * 2.4);
+    Rgb {
+        r: (top.r + (bot.r - top.r) * t) * vig + glow,
+        g: (top.g + (bot.g - top.g) * t) * vig + glow * 1.04,
+        b: (top.b + (bot.b - top.b) * t) * vig + glow * 1.14
+    }
+}
+
+machine sample_screen_u16(
+    u: f64,
+    v: f64,
+    screen_pixels: @[u16],
+    screen_w: u32,
+    screen_h: u32,
+    fallback_rgb: u32
+) -> Rgb {
+    let has_tex: bool8 = screen_w > 0u32 && screen_h > 0u32 && screen_pixels.length > 0u64;
+    let res: Rgb = match has_tex {
+        false -> unpack_rgb(fallback_rgb),
+        true -> {
+            let fw: f64 = |floats|::F64::from_u32(screen_w);
+            let fh: f64 = |floats|::F64::from_u32(screen_h);
+            let fx_full: f64 = |m3|::clamp01(u) * fw;
+            let fy_full: f64 = |m3|::clamp01(v) * fh;
+            let raw_sx: u32 = to_u32_sat(fx_full);
+            let raw_sy: u32 = to_u32_sat(fy_full);
+            let sx: u32 = match raw_sx >= screen_w {
+                true -> screen_w - 1u32,
+                false -> raw_sx
+            };
+            let sy: u32 = match raw_sy >= screen_h {
+                true -> screen_h - 1u32,
+                false -> raw_sy
+            };
+            let idx: u64 = (sy as u64) *| (screen_w as u64) +| (sx as u64);
+            let rgb24: u32 = match idx < screen_pixels.length {
+                true -> decode_bgr555(screen_pixels[idx]),
+                false -> fallback_rgb
+            };
+            let base: Rgb = unpack_rgb(rgb24);
+            // Subtle LCD pixel grid attenuation near sub-pixel cell boundaries.
+            let frac_x: f64 = fx_full - |floats|::F64::from_u32(sx);
+            let frac_y: f64 = fy_full - |floats|::F64::from_u32(sy);
+            let grid_edge: bool8 = frac_x < 0.08 || frac_x > 0.92 || frac_y < 0.08 || frac_y > 0.92;
+            let grid: f64 = match grid_edge {
+                true -> 0.91,
+                false -> 1.0
+            };
+            Rgb { r: base.r * grid, g: base.g * grid, b: base.b * grid }
+        }
+    };
+    res
+}
+
+machine sample_screen_u32(
+    u: f64,
+    v: f64,
+    screen_pixels: @[u32],
+    screen_w: u32,
+    screen_h: u32,
+    fallback_rgb: u32
+) -> Rgb {
+    let has_tex: bool8 = screen_w > 0u32 && screen_h > 0u32 && screen_pixels.length > 0u64;
+    let res: Rgb = match has_tex {
+        false -> unpack_rgb(fallback_rgb),
+        true -> {
+            let fw: f64 = |floats|::F64::from_u32(screen_w);
+            let fh: f64 = |floats|::F64::from_u32(screen_h);
+            let fx_full: f64 = |m3|::clamp01(u) * fw;
+            let fy_full: f64 = |m3|::clamp01(v) * fh;
+            let raw_sx: u32 = to_u32_sat(fx_full);
+            let raw_sy: u32 = to_u32_sat(fy_full);
+            let sx: u32 = match raw_sx >= screen_w {
+                true -> screen_w - 1u32,
+                false -> raw_sx
+            };
+            let sy: u32 = match raw_sy >= screen_h {
+                true -> screen_h - 1u32,
+                false -> raw_sy
+            };
+            let idx: u64 = (sy as u64) *| (screen_w as u64) +| (sx as u64);
+            let rgb24: u32 = match idx < screen_pixels.length {
+                true -> screen_pixels[idx] & 0x00ffffffu32,
+                false -> fallback_rgb
+            };
+            let base: Rgb = unpack_rgb(rgb24);
+            let frac_x: f64 = fx_full - |floats|::F64::from_u32(sx);
+            let frac_y: f64 = fy_full - |floats|::F64::from_u32(sy);
+            let grid_edge: bool8 = frac_x < 0.08 || frac_x > 0.92 || frac_y < 0.08 || frac_y > 0.92;
+            let grid: f64 = match grid_edge {
+                true -> 0.91,
+                false -> 1.0
+            };
+            Rgb { r: base.r * grid, g: base.g * grid, b: base.b * grid }
+        }
+    };
+    res
+}
+
+machine eval_studio_env(
+    rx: f64,
+    ry: f64,
+    rz: f64,
+    rough: f64
+) -> Rgb {
+    let up: f64 = |m3|::clamp01(ry * 0.5 + 0.5);
+    let base_r: f64 = 0.08 + 0.16 * up;
+    let base_g: f64 = 0.09 + 0.19 * up;
+    let base_b: f64 = 0.13 + 0.23 * up;
+    let rt: f64 = |m3|::clamp01(rough * 1.15);
+    let rk: f64 = |m3|::max_f64(0.0, rx * 0.448 + ry * 0.777 + rz * 0.438);
+    let rk2: f64 = rk * rk;
+    let rk4: f64 = rk2 * rk2;
+    let rk8: f64 = rk4 * rk4;
+    let rk16: f64 = rk8 * rk8;
+    let soft_k: f64 = rk16 + (rk4 - rk16) * rt;
+    let rr: f64 = |m3|::max_f64(0.0, rx * -0.621 + ry * 0.351 + rz * -0.701);
+    let rr2: f64 = rr * rr;
+    let rr4: f64 = rr2 * rr2;
+    let rr8: f64 = rr4 * rr4;
+    let soft_r: f64 = rr8 + (rr4 - rr8) * rt;
+    let ts: f64 = |m3|::max_f64(0.0, ry);
+    let ts2: f64 = ts * ts;
+    let ts4: f64 = ts2 * ts2;
+    let wk: f64 = soft_k * (1.25 - 0.75 * rough);
+    let wr: f64 = soft_r * (0.85 - 0.45 * rough);
+    let wt: f64 = ts4 * (0.65 - 0.35 * rough);
+    Rgb {
+        r: base_r + 1.15 * wk + 0.45 * wr + 0.32 * wt,
+        g: base_g + 1.10 * wk + 0.62 * wr + 0.36 * wt,
+        b: base_b + 1.02 * wk + 0.88 * wr + 0.44 * wt
+    }
+}
+
+machine axis_comp(
+    axis: u32,
+    x: f64,
+    y: f64,
+    z: f64
+) -> f64 {
+    transition {
+        axis == |prim|::AXIS_X -> x,
+        axis == |prim|::AXIS_Y -> y,
+        _ -> z
+    }
+}
+
+machine shade_hit(
+    scene: @|sc|::Scene,
+    r: @|m3|::Ray,
+    h: @|m3|::Hit,
+    screen_rgb: Rgb,
+    prim_backlight: f64,
+    do_shadow: bool8
+) -> Rgb {
+    let mat: u32 = h.material;
+    let pidx: u64 = h.prim_index as u64;
+    let has_prim: bool8 = pidx < scene.primitives.length;
+    let p_kind: u32 = match has_prim {
+        true -> scene.primitives[pidx].kind,
+        false -> |prim|::PRIM_NONE
+    };
+    let p_axis: u32 = match has_prim {
+        true -> scene.primitives[pidx].axis,
+        false -> |prim|::AXIS_Z
+    };
+    let p_p1: f64 = match has_prim {
+        true -> scene.primitives[pidx].p1,
+        false -> 0.0
+    };
+    let p_ex: f64 = match has_prim {
+        true -> scene.primitives[pidx].ex,
+        false -> 0.0
+    };
+    let p_ey: f64 = match has_prim {
+        true -> scene.primitives[pidx].ey,
+        false -> 0.0
+    };
+    let p_ez: f64 = match has_prim {
+        true -> scene.primitives[pidx].ez,
+        false -> 0.0
+    };
+
+    // World hit position and object-local hit position (sticks to exploded parts).
+    let wx: f64 = r.ox + r.dx * h.t;
+    let wy: f64 = r.oy + r.dy * h.t;
+    let wz: f64 = r.oz + r.dz * h.t;
+    let lx: f64 = wx - p_ex * scene.explode_amount;
+    let ly: f64 = wy - p_ey * scene.explode_amount;
+    let lz: f64 = wz - p_ez * scene.explode_amount;
+
+    let is_screen: bool8 = (mat & |prim|::MAT_SCREEN) != 0u32;
+    let is_emissive: bool8 = (mat & |prim|::MAT_EMISSIVE) != 0u32;
+    let is_abs: bool8 = (mat & |prim|::MAT_ABS_PLASTIC) != 0u32;
+    let is_brushed: bool8 = (mat & |prim|::MAT_BRUSHED_METAL) != 0u32;
+    let is_screw: bool8 = p_kind == |prim|::PRIM_CAPSULE && p_p1 > 0.0 && is_brushed;
+
+    // Subtle procedural ABS micro-bead grain and brushed metal modulation.
+    let g1: f64 = match is_abs {
+        true -> |math|::sin(lx * 42.0) * |math|::sin(ly * 42.0) * |math|::sin(lz * 42.0),
+        false -> 0.0
+    };
+    let g2: f64 = match is_abs {
+        true -> |math|::sin(lx * 89.0 + 1.3) * |math|::sin(ly * 89.0 + 2.1) * |math|::sin(lz * 89.0 + 0.7),
+        false -> 0.0
+    };
+    let n_eff: |m3|::Vec3 = match is_abs {
+        true -> |m3|::normalize(|m3|::Vec3 { x: h.nx + g1 * 0.024, y: h.ny + g2 * 0.024, z: h.nz + (g1 - g2) * 0.012 }),
+        false -> |m3|::Vec3 { x: h.nx, y: h.ny, z: h.nz }
+    };
+
+    let ndotd: f64 = r.dx * n_eff.x + r.dy * n_eff.y + r.dz * n_eff.z;
+    let facing: f64 = |m3|::min_f64(1.0, |m3|::abs_f64(ndotd));
+    let rim: f64 = (1.0 - facing) * (1.0 - facing);
+    let omf: f64 = 1.0 - facing;
+    let omf5: f64 = rim * rim * omf;
+
+    // Reflection vector R = reflect(r.d, n_eff)
+    let refl_x: f64 = r.dx - 2.0 * ndotd * n_eff.x;
+    let refl_y: f64 = r.dy - 2.0 * ndotd * n_eff.y;
+    let refl_z: f64 = r.dz - 2.0 * ndotd * n_eff.z;
+
+    let raw_k: f64 = 0.448 * n_eff.x + 0.777 * n_eff.y + 0.438 * n_eff.z;
+    let k_dot: f64 = |m3|::max_f64(0.0, raw_k);
+    let r_dot: f64 = |m3|::max_f64(0.0, -0.621 * n_eff.x + 0.351 * n_eff.y - 0.701 * n_eff.z);
+
+    let half_v: |m3|::Vec3 = |m3|::normalize(|m3|::Vec3 { x: 0.448 - r.dx, y: 0.777 - r.dy, z: 0.438 - r.dz });
+    let ndh: f64 = |m3|::max_f64(0.0, n_eff.x * half_v.x + n_eff.y * half_v.y + n_eff.z * half_v.z);
+    let vdh: f64 = |m3|::max_f64(0.0, (0.0 - r.dx) * half_v.x + (0.0 - r.dy) * half_v.y + (0.0 - r.dz) * half_v.z);
+    let omv: f64 = 1.0 - vdh;
+    let omv2: f64 = omv * omv;
+    let omv5: f64 = omv2 * omv2 * omv;
+
+    let raw: Rgb = match {
+        is_screen -> {
+            let bl: f64 = (|math|::clamp_f64(prim_backlight, 0.0, 255.0) / 255.0) * (|floats|::F64::from_u8(scene.screen_backlight) / 255.0);
+            let dark_base: f64 = 0.65 + 0.35 * k_dot;
+            let s2: f64 = ndh * ndh;
+            let s4: f64 = s2 * s2;
+            let s8: f64 = s4 * s4;
+            let s16: f64 = s8 * s8;
+            let s32: f64 = s16 * s16;
+            let env_g: Rgb = eval_studio_env(refl_x, refl_y, refl_z, 0.08);
+            let fres_g: f64 = 0.04 + 0.96 * omf5;
+            let diag: f64 = |m3|::clamp01(1.0 - |m3|::abs_f64((h.u * 0.75 + h.v * 0.45) - 0.58) * 3.8);
+            let diag_w: f64 = diag * diag * 0.08;
+            let g_fac: f64 = (0.20 + 0.48 * (1.0 - bl)) * 255.0;
+            let sheen_w: f64 = (0.26 * fres_g + 0.06 * s32 + diag_w * 0.35) * g_fac;
+            Rgb {
+                r: 9.0 * dark_base + screen_rgb.r * bl + env_g.r * sheen_w,
+                g: 13.0 * dark_base + screen_rgb.g * bl + env_g.g * sheen_w * 1.02,
+                b: 15.0 * dark_base + screen_rgb.b * bl + env_g.b * sheen_w * 1.06
+            }
+        },
+        is_emissive -> {
+            let base: Rgb = unpack_rgb(h.color);
+            let boost: f64 = 1.12 + 0.18 * facing;
+            Rgb {
+                r: base.r * boost + 24.0,
+                g: base.g * boost + 20.0,
+                b: base.b * boost + 12.0
+            }
+        },
+        _ -> {
+            let shadow: f64 = match do_shadow && k_dot > 0.02 {
+                true -> {
+                    let sray: |m3|::Ray = |m3|::make_ray(wx + h.nx * 0.008, wy + h.ny * 0.008, wz + h.nz * 0.008, 0.448, 0.777, 0.438);
+                    match trace_shadow_loop(scene, @sray, 40.0, 0u64) {
+                        true -> 0.42,
+                        false -> 1.0
+                    }
+                },
+                false -> 1.0
+            };
+
+            let base_raw: Rgb = unpack_rgb(h.color);
+            let brush: f64 = match is_brushed {
+                true -> 0.5 * |math|::sin(lx * 72.0 + ly * 14.0) + 0.5 * |math|::sin(lz * 72.0 + ly * 18.0),
+                false -> 0.0
+            };
+            let screw_cap: bool8 = is_screw && |m3|::abs_f64(axis_comp(p_axis, h.nx, h.ny, h.nz)) > 0.70;
+            let su: f64 = h.u * 2.0 - 1.0;
+            let sv: f64 = h.v * 2.0 - 1.0;
+            let srr: f64 = |math|::sqrt_f64(su * su + sv * sv);
+            let in_slot: bool8 = screw_cap && srr < 0.64 && ((|m3|::abs_f64(su) < 0.14 && |m3|::abs_f64(sv) < 0.62) || (|m3|::abs_f64(sv) < 0.14
+                && |m3|::abs_f64(su) < 0.62));
+            let in_bevel: bool8 = screw_cap && !in_slot && srr < 0.68 && ((|m3|::abs_f64(su) < 0.19 && |m3|::abs_f64(sv) < 0.66) || (|m3|::abs_f64(sv) < 0.19
+                && |m3|::abs_f64(su) < 0.66));
+            let lathe_ring: f64 = match screw_cap {
+                true -> |math|::sin(srr * 24.0) * 0.035,
+                false -> 0.0
+            };
+            let slot_ao: f64 = match {
+                in_slot -> 0.16,
+                in_bevel -> 0.62,
+                _ -> 1.0
+            };
+            let alb_mod: f64 = (1.0 + (g1 * 0.6 + g2 * 0.4) * 0.028 + brush * 0.04 + lathe_ring) / 255.0;
+            let ar: f64 = |m3|::clamp01(base_raw.r * alb_mod);
+            let ag: f64 = |m3|::clamp01(base_raw.g * alb_mod);
+            let ab: f64 = |m3|::clamp01(base_raw.b * alb_mod);
+
+            let is_gold: bool8 = (mat & |prim|::MAT_GOLD_ENIG) != 0u32;
+            let is_copper: bool8 = (mat & |prim|::MAT_COPPER) != 0u32;
+            let is_metal: bool8 = (mat & |prim|::MAT_METAL) != 0u32;
+            let is_glass: bool8 = (mat & |prim|::MAT_GLASS) != 0u32;
+            let is_glacier: bool8 = (mat & |prim|::MAT_GLACIER_SHELL) != 0u32;
+            let is_pcb: bool8 = (mat & |prim|::MAT_PCB_MASK) != 0u32;
+            let is_epoxy: bool8 = (mat & |prim|::MAT_EPOXY_IC) != 0u32;
+            let is_rubber: bool8 = (mat & |prim|::MAT_RUBBER) != 0u32;
+
+            let metallic: f64 = match {
+                is_gold -> 0.96,
+                is_brushed -> 0.94,
+                is_copper -> 0.92,
+                is_metal -> 0.90,
+                _ -> 0.0
+            };
+            let abs_g: f64 = g1 * 0.6 + g2 * 0.4;
+            let rough: f64 = match {
+                is_gold -> 0.19,
+                is_brushed -> |math|::clamp_f64(0.26 + brush * 0.04, 0.20, 0.32),
+                is_copper -> 0.25,
+                is_metal -> 0.25,
+                is_glass -> 0.08,
+                is_glacier -> 0.26,
+                is_pcb -> 0.34,
+                is_abs -> |math|::clamp_f64(0.46 + abs_g * 0.035, 0.40, 0.52),
+                is_epoxy -> 0.62,
+                is_rubber -> 0.78,
+                _ -> 0.68
+            };
+            let cc_w: f64 = match {
+                is_glass -> 0.85,
+                is_glacier -> 0.45,
+                is_pcb -> 0.42,
+                is_epoxy -> 0.14,
+                is_abs -> 0.08,
+                _ -> 0.0
+            };
+
+            // GGX Microfacet NDF & Smith-Schlick Geometry
+            let alpha_r: f64 = rough * rough;
+            let a2: f64 = |m3|::max_f64(alpha_r * alpha_r, 0.0004);
+            let d_den: f64 = ndh * ndh * (a2 - 1.0) + 1.0;
+            let ndf: f64 = a2 / (3.14159265 * d_den * d_den);
+            let k_g: f64 = (rough + 1.0) * (rough + 1.0) * 0.125;
+            let ndv: f64 = |m3|::max_f64(0.001, facing);
+            let gv: f64 = ndv / (ndv * (1.0 - k_g) + k_g);
+            let gl: f64 = k_dot / (k_dot * (1.0 - k_g) + k_g);
+            let g_term: f64 = gv * gl;
+            let ct_scalar: f64 = |m3|::min_f64(2.4, (ndf * g_term) / |m3|::max_f64(4.0 * ndv * k_dot + 0.001, 0.001) * k_dot);
+
+            // Schlick Fresnel F0 & F
+            let f0r: f64 = 0.04 + (ar - 0.04) * metallic;
+            let f0g: f64 = 0.04 + (ag - 0.04) * metallic;
+            let f0b: f64 = 0.04 + (ab - 0.04) * metallic;
+            let fr: f64 = f0r + (1.0 - f0r) * omv5;
+            let fg: f64 = f0g + (1.0 - f0g) * omv5;
+            let fb: f64 = f0b + (1.0 - f0b) * omv5;
+
+            let kd_r: f64 = (1.0 - fr) * (1.0 - metallic);
+            let kd_g: f64 = (1.0 - fg) * (1.0 - metallic);
+            let kd_b: f64 = (1.0 - fb) * (1.0 - metallic);
+
+            let ndl_diff: f64 = match is_rubber {
+                true -> |m3|::max_f64(0.0, (raw_k + 0.28) / 1.28),
+                false -> k_dot
+            };
+            let up_n: f64 = 0.5 + 0.5 * n_eff.y;
+            let hemi_s: f64 = 0.82 + 0.18 * shadow;
+            let hemi_r: f64 = (0.27 + (0.43 - 0.27) * up_n) * hemi_s;
+            let hemi_g: f64 = (0.29 + (0.48 - 0.29) * up_n) * hemi_s;
+            let hemi_b: f64 = (0.34 + (0.56 - 0.34) * up_n) * hemi_s;
+            let diff_r: f64 = kd_r * ar * (hemi_r + 0.95 * ndl_diff * shadow + 0.32 * r_dot);
+            let diff_g: f64 = kd_g * ag * (hemi_g + 0.91 * ndl_diff * shadow + 0.42 * r_dot);
+            let diff_b: f64 = kd_b * ab * (hemi_b + 0.85 * ndl_diff * shadow + 0.58 * r_dot);
+
+            let brush_mod: f64 = match is_brushed {
+                true -> 1.0 + brush * 0.12,
+                false -> 1.0
+            };
+            let spec_r: f64 = ct_scalar * fr * 0.95 * shadow * brush_mod;
+            let spec_g: f64 = ct_scalar * fg * 0.91 * shadow * brush_mod;
+            let spec_b: f64 = ct_scalar * fb * 0.85 * shadow * brush_mod;
+
+            // Studio softbox IBL reflection
+            let env: Rgb = eval_studio_env(refl_x, refl_y, refl_z, rough);
+            let one_m_r: f64 = 1.0 - rough;
+            let fe_r: f64 = f0r + (|m3|::max_f64(one_m_r, f0r) - f0r) * omf5;
+            let fe_g: f64 = f0g + (|m3|::max_f64(one_m_r, f0g) - f0g) * omf5;
+            let fe_b: f64 = f0b + (|m3|::max_f64(one_m_r, f0b) - f0b) * omf5;
+            let ibl_scale: f64 = (1.0 - rough * 0.40) * (0.72 + 0.28 * shadow) * brush_mod;
+            let ibl_r: f64 = env.r * fe_r * ibl_scale;
+            let ibl_g: f64 = env.g * fe_g * ibl_scale;
+            let ibl_b: f64 = env.b * fe_b * ibl_scale;
+            let graz: f64 = (rim * omf) * (0.55 + 0.45 * up_n) * (1.0 - 0.45 * rough) * (0.75 + 0.25 * shadow);
+            let rim_r: f64 = (0.12 + (f0r * 0.32 - 0.12) * metallic) * graz;
+            let rim_g: f64 = (0.14 + (f0g * 0.32 - 0.14) * metallic) * graz;
+            let rim_b: f64 = (0.18 + (f0b * 0.32 - 0.18) * metallic) * graz;
+
+            // Optional dielectric clearcoat (glass, PCB solder mask, ABS, IC epoxy)
+            let cc_rgb: Rgb = match cc_w > 0.0 {
+                false -> Rgb { r: 0.0, g: 0.0, b: 0.0 },
+                true -> {
+                    let cc_den: f64 = ndh * ndh * (0.0004 - 1.0) + 1.0;
+                    let cc_d: f64 = |m3|::min_f64(2.2, (0.0004 / (3.14159265 * cc_den * cc_den)) * 0.16 * k_dot * shadow);
+                    let cc_f: f64 = 0.04 + 0.96 * omf5;
+                    let env_cc: Rgb = eval_studio_env(refl_x, refl_y, refl_z, 0.10);
+                    let w_cc: f64 = cc_w * 0.55;
+                    Rgb {
+                        r: (cc_d * 0.95 + env_cc.r * cc_f) * w_cc,
+                        g: (cc_d * 0.92 + env_cc.g * cc_f) * w_cc,
+                        b: (cc_d * 0.90 + env_cc.b * cc_f * 1.04) * w_cc
+                    }
+                }
+            };
+
+            let out_scale: f64 = slot_ao * 255.0;
+            Rgb {
+                r: (diff_r + spec_r + ibl_r + cc_rgb.r + rim_r) * out_scale,
+                g: (diff_g + spec_g + ibl_g + cc_rgb.g + rim_g) * out_scale,
+                b: (diff_b + spec_b + ibl_b + cc_rgb.b + rim_b) * out_scale
+            }
+        }
+    };
+
+    // Crisp selection outline and subtle cyan-mint highlight on the selected part.
+    let selected: bool8 = scene.selected_part_id != 0u32 && h.part_id == scene.selected_part_id;
+    let res: Rgb = match selected {
+        false -> raw,
+        true -> {
+            let focus: f64 = 0.20 + 0.72 * rim;
+            let keep: f64 = 1.0 - focus;
+            Rgb {
+                r: raw.r * keep + 96.0 * focus,
+                g: raw.g * keep + 247.0 * focus,
+                b: raw.b * keep + 200.0 * focus
+            }
+        }
+    };
+    res
+}
+
+machine composite_shell(
+    scene: @|sc|::Scene,
+    ray: @|m3|::Ray,
+    shell: @|m3|::Hit,
+    base_rgb: Rgb
+) -> Rgb {
+    let shell_rgb: Rgb = shade_hit(scene, ray, shell, Rgb { .. }, 0.0, false);
+    let facing: f64 = |m3|::min_f64(1.0, |m3|::abs_f64(ray.dx * shell.nx + ray.dy * shell.ny + ray.dz * shell.nz));
+    let u: f64 = 1.0 - facing;
+    let rim: f64 = u * u;
+    let is_glacier: bool8 = (shell.material & |prim|::MAT_GLACIER_SHELL) != 0u32;
+    let res: Rgb = match is_glacier {
+        true -> {
+            let fres: f64 = 0.04 + 0.96 * (rim * rim);
+            let sb: Rgb = unpack_rgb(shell.color);
+            let tw: f64 = 0.48 * (0.55 + 0.45 * u);
+            let tr: f64 = base_rgb.r * (1.0 - tw + tw * (sb.r / 255.0));
+            let tg: f64 = base_rgb.g * (1.0 - tw + tw * (sb.g / 255.0));
+            let tb: f64 = base_rgb.b * (1.0 - tw + tw * (sb.b / 255.0));
+            let alpha: f64 = |math|::clamp_f64(0.34 + 0.44 * rim + 0.16 * fres, 0.24, 0.88);
+            let inv: f64 = 1.0 - alpha;
+            Rgb {
+                r: shell_rgb.r * alpha + tr * inv + 28.0 * fres,
+                g: shell_rgb.g * alpha + tg * inv + 32.0 * fres,
+                b: shell_rgb.b * alpha + tb * inv + 38.0 * fres
+            }
+        },
+        false -> {
+            let alpha: f64 = |math|::clamp_f64(scene.xray_alpha + 0.38 * rim, 0.08, 0.86);
+            let inv: f64 = 1.0 - alpha;
+            Rgb {
+                r: shell_rgb.r * alpha + base_rgb.r * inv,
+                g: shell_rgb.g * alpha + base_rgb.g * inv,
+                b: shell_rgb.b * alpha + base_rgb.b * inv
+            }
+        }
+    };
+    res
+}
+
+machine prim_backlight_of(
+    scene: @|sc|::Scene,
+    prim_index: u32
+) -> f64 {
+    let idx: u64 = prim_index as u64;
+    transition idx < scene.primitives.length {
+        true -> scene.primitives[idx].p0,
+        false -> 255.0
+    }
+}
+
+machine evaluate_pixel_u16(
+    scene: @|sc|::Scene,
+    cam: @|m3|::CameraRays,
+    screen_pixels: @[u16],
+    screen_w: u32,
+    screen_h: u32,
+    lx: u32,
+    ly: u32,
+    do_shadow: bool8
+) -> Rgb {
+    let fx: f64 = |floats|::F64::from_u32(lx);
+    let fy: f64 = |floats|::F64::from_u32(ly);
+    let fw: f64 = |floats|::F64::from_u32(cam.width);
+    let fh: f64 = |floats|::F64::from_u32(cam.height);
+    let ray: |m3|::Ray = |m3|::pixel_ray(cam, fx, fy);
+    let use_shell: bool8 = scene.xray_enabled || scene.has_glacier;
+    let opaque_mode: u32 = match {
+        scene.xray_enabled -> 3u32,
+        scene.has_glacier -> 5u32,
+        _ -> 0u32
+    };
+    let shell_mode: u32 = match scene.xray_enabled {
+        true -> 4u32,
+        false -> 6u32
+    };
+    let hit: |m3|::Hit = trace_mode(scene, @ray, opaque_mode, |m3|::FAR_T);
+    let base_rgb: Rgb = match hit.part_id == 0u32 {
+        true -> background_rgb(scene, (fx + 0.5) / fw, (fy + 0.5) / fh),
+        false -> {
+            let scr: Rgb = match (hit.material & |prim|::MAT_SCREEN) != 0u32 {
+                true -> sample_screen_u16(hit.u, hit.v, screen_pixels, screen_w, screen_h, hit.color),
+                false -> Rgb { .. }
+            };
+            let bl: f64 = prim_backlight_of(scene, hit.prim_index);
+            shade_hit(scene, @ray, @hit, scr, bl, do_shadow)
+        }
+    };
+    let out: Rgb = match use_shell {
+        false -> base_rgb,
+        true -> {
+            let shell: |m3|::Hit = trace_mode(scene, @ray, shell_mode, hit.t);
+            match shell.part_id == 0u32 {
+                true -> base_rgb,
+                false -> composite_shell(scene, @ray, @shell, base_rgb)
+            }
+        }
+    };
+    out
+}
+
+machine evaluate_pixel_u32(
+    scene: @|sc|::Scene,
+    cam: @|m3|::CameraRays,
+    screen_pixels: @[u32],
+    screen_w: u32,
+    screen_h: u32,
+    lx: u32,
+    ly: u32,
+    do_shadow: bool8
+) -> Rgb {
+    let fx: f64 = |floats|::F64::from_u32(lx);
+    let fy: f64 = |floats|::F64::from_u32(ly);
+    let fw: f64 = |floats|::F64::from_u32(cam.width);
+    let fh: f64 = |floats|::F64::from_u32(cam.height);
+    let ray: |m3|::Ray = |m3|::pixel_ray(cam, fx, fy);
+    let use_shell: bool8 = scene.xray_enabled || scene.has_glacier;
+    let opaque_mode: u32 = match {
+        scene.xray_enabled -> 3u32,
+        scene.has_glacier -> 5u32,
+        _ -> 0u32
+    };
+    let shell_mode: u32 = match scene.xray_enabled {
+        true -> 4u32,
+        false -> 6u32
+    };
+    let hit: |m3|::Hit = trace_mode(scene, @ray, opaque_mode, |m3|::FAR_T);
+    let base_rgb: Rgb = match hit.part_id == 0u32 {
+        true -> background_rgb(scene, (fx + 0.5) / fw, (fy + 0.5) / fh),
+        false -> {
+            let scr: Rgb = match (hit.material & |prim|::MAT_SCREEN) != 0u32 {
+                true -> sample_screen_u32(hit.u, hit.v, screen_pixels, screen_w, screen_h, hit.color),
+                false -> Rgb { .. }
+            };
+            let bl: f64 = prim_backlight_of(scene, hit.prim_index);
+            shade_hit(scene, @ray, @hit, scr, bl, do_shadow)
+        }
+    };
+    let out: Rgb = match use_shell {
+        false -> base_rgb,
+        true -> {
+            let shell: |m3|::Hit = trace_mode(scene, @ray, shell_mode, hit.t);
+            match shell.part_id == 0u32 {
+                true -> base_rgb,
+                false -> composite_shell(scene, @ray, @shell, base_rgb)
+            }
+        }
+    };
+    out
+}
+
+machine write_rgba(
+    dst: @mutable [u8],
+    offset: u64,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8
+) {
+    let i1: u64 = offset +| 1u64;
+    let i2: u64 = offset +| 2u64;
+    let i3: u64 = offset +| 3u64;
+    match offset < dst.length && i1 < dst.length && i2 < dst.length && i3 < dst.length {
+        true -> {
+            dst[offset] = r;
+            dst[i1] = g;
+            dst[i2] = b;
+            dst[i3] = a;
+        },
+        false -> {}
+    };
+}
+
+machine copy_rgba(
+    dst: @mutable [u8],
+    src_off: u64,
+    dst_off: u64
+) {
+    let s1: u64 = src_off +| 1u64;
+    let s2: u64 = src_off +| 2u64;
+    let s3: u64 = src_off +| 3u64;
+    let d1: u64 = dst_off +| 1u64;
+    let d2: u64 = dst_off +| 2u64;
+    let d3: u64 = dst_off +| 3u64;
+    let ok: bool8 = src_off < dst.length && s1 < dst.length && s2 < dst.length && s3 < dst.length && dst_off < dst.length && d1 < dst.length && d2 < dst.length
+        && d3 < dst.length;
+    match ok {
+        true -> {
+            let r: u8 = dst[src_off];
+            let g: u8 = dst[s1];
+            let b: u8 = dst[s2];
+            let a: u8 = dst[s3];
+            dst[dst_off] = r;
+            dst[d1] = g;
+            dst[d2] = b;
+            dst[d3] = a;
+        },
+        false -> {}
+    };
+}
+
+machine render_row_u16(
+    scene: @|sc|::Scene,
+    cam: @|m3|::CameraRays,
+    screen_pixels: @[u16],
+    screen_w: u32,
+    screen_h: u32,
+    dst_rgba: @mutable [u8],
+    dst_stride_bytes: u64,
+    row_base: u64,
+    ly: u32,
+    lx: u32,
+    vw: u32,
+    coarse: bool8
+)
+    terminates by vw -| lx
+{
+    let active: bool8 = lx < vw;
+    match active {
+        true -> {
+            let off: u64 = row_base +| (lx as u64) *| 4u64;
+            let copy_above: bool8 = coarse && ly % 3u32 != 0u32 && off >= dst_stride_bytes;
+            let copy_left: bool8 = !copy_above && coarse && lx % 3u32 != 0u32 && off >= 4u64;
+            match {
+                copy_above -> copy_rgba(dst_rgba, off -| dst_stride_bytes, off),
+                copy_left -> copy_rgba(dst_rgba, off -| 4u64, off),
+                _ -> {
+                    let c: Rgb = evaluate_pixel_u16(scene, cam, screen_pixels, screen_w, screen_h, lx, ly, !coarse);
+                    write_rgba(dst_rgba, off, clamp_u8(c.r), clamp_u8(c.g), clamp_u8(c.b), 255u8);
+                }
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> render_row_u16(scene, cam, screen_pixels, screen_w, screen_h, dst_rgba, dst_stride_bytes, row_base, ly, lx + 1u32, vw, coarse),
+        false -> {}
+    }
+}
+
+machine render_rows_u16(
+    scene: @|sc|::Scene,
+    cam: @|m3|::CameraRays,
+    screen_pixels: @[u16],
+    screen_w: u32,
+    screen_h: u32,
+    dst_rgba: @mutable [u8],
+    dst_stride_bytes: u64,
+    vx_bytes: u64,
+    vy: u32,
+    ly: u32,
+    vw: u32,
+    vh: u32,
+    coarse: bool8
+)
+    terminates by vh -| ly
+{
+    let active: bool8 = ly < vh;
+    match active {
+        true -> {
+            let row_base: u64 = ((vy as u64) +| (ly as u64)) *| dst_stride_bytes +| vx_bytes;
+            render_row_u16(scene, cam, screen_pixels, screen_w, screen_h, dst_rgba, dst_stride_bytes, row_base, ly, 0u32, vw, coarse);
+        },
+        false -> {}
+    };
+    transition active {
+        true -> render_rows_u16(scene, cam, screen_pixels, screen_w, screen_h, dst_rgba, dst_stride_bytes, vx_bytes, vy, ly + 1u32, vw, vh, coarse),
+        false -> {}
+    }
+}
+
+machine render_row_u32(
+    scene: @|sc|::Scene,
+    cam: @|m3|::CameraRays,
+    screen_pixels: @[u32],
+    screen_w: u32,
+    screen_h: u32,
+    dst_rgba: @mutable [u8],
+    dst_stride_bytes: u64,
+    row_base: u64,
+    ly: u32,
+    lx: u32,
+    vw: u32,
+    coarse: bool8
+)
+    terminates by vw -| lx
+{
+    let active: bool8 = lx < vw;
+    match active {
+        true -> {
+            let off: u64 = row_base +| (lx as u64) *| 4u64;
+            let copy_above: bool8 = coarse && ly % 3u32 != 0u32 && off >= dst_stride_bytes;
+            let copy_left: bool8 = !copy_above && coarse && lx % 3u32 != 0u32 && off >= 4u64;
+            match {
+                copy_above -> copy_rgba(dst_rgba, off -| dst_stride_bytes, off),
+                copy_left -> copy_rgba(dst_rgba, off -| 4u64, off),
+                _ -> {
+                    let c: Rgb = evaluate_pixel_u32(scene, cam, screen_pixels, screen_w, screen_h, lx, ly, !coarse);
+                    write_rgba(dst_rgba, off, clamp_u8(c.r), clamp_u8(c.g), clamp_u8(c.b), 255u8);
+                }
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> render_row_u32(scene, cam, screen_pixels, screen_w, screen_h, dst_rgba, dst_stride_bytes, row_base, ly, lx + 1u32, vw, coarse),
+        false -> {}
+    }
+}
+
+machine render_rows_u32(
+    scene: @|sc|::Scene,
+    cam: @|m3|::CameraRays,
+    screen_pixels: @[u32],
+    screen_w: u32,
+    screen_h: u32,
+    dst_rgba: @mutable [u8],
+    dst_stride_bytes: u64,
+    vx_bytes: u64,
+    vy: u32,
+    ly: u32,
+    vw: u32,
+    vh: u32,
+    coarse: bool8
+)
+    terminates by vh -| ly
+{
+    let active: bool8 = ly < vh;
+    match active {
+        true -> {
+            let row_base: u64 = ((vy as u64) +| (ly as u64)) *| dst_stride_bytes +| vx_bytes;
+            render_row_u32(scene, cam, screen_pixels, screen_w, screen_h, dst_rgba, dst_stride_bytes, row_base, ly, 0u32, vw, coarse);
+        },
+        false -> {}
+    };
+    transition active {
+        true -> render_rows_u32(scene, cam, screen_pixels, screen_w, screen_h, dst_rgba, dst_stride_bytes, vx_bytes, vy, ly + 1u32, vw, vh, coarse),
+        false -> {}
+    }
+}
+
+machine valid_viewport(
+    dst_len: u64,
+    dst_stride_bytes: u64,
+    vx: u32,
+    vy: u32,
+    vw: u32,
+    vh: u32
+) -> bool8 {
+    let x_end: u64 = ((vx as u64) +| (vw as u64)) *| 4u64;
+    let y_end: u64 = (vy as u64) +| (vh as u64);
+    let max_rows: u64 = match dst_stride_bytes > 0u64 {
+        true -> dst_len / dst_stride_bytes,
+        false -> 0u64
+    };
+    vw > 0u32 && vh > 0u32 && dst_stride_bytes >= 4u64 && x_end <= dst_stride_bytes && y_end <= max_rows
+}
+
+// Render the 3D scene into an RGBA8 [u8] surface sub-rectangle (vx, vy, vw, vh),
+// sampling any PRIM_SCREEN primitive from a BGR555 [u16] framebuffer.
+public machine render_rgba(
+    scene: @|sc|::Scene,
+    pose: |camera|::Pose,
+    screen_pixels: @[u16],
+    screen_w: u32,
+    screen_h: u32,
+    dst_rgba: @mutable [u8],
+    dst_stride_bytes: u64,
+    vx: u32,
+    vy: u32,
+    vw: u32,
+    vh: u32,
+    coarse: bool8
+) -> bool8 {
+    let ok: bool8 = valid_viewport(dst_rgba.length, dst_stride_bytes, vx, vy, vw, vh);
+    match ok {
+        true -> {
+            let cam: |m3|::CameraRays = |m3|::camera_rays(pose, vw, vh);
+            let vx_bytes: u64 = (vx as u64) *| 4u64;
+            render_rows_u16(scene, @cam, screen_pixels, screen_w, screen_h, dst_rgba, dst_stride_bytes, vx_bytes, vy, 0u32, vw, vh, coarse);
+        },
+        false -> {}
+    };
+    ok
+}
+
+// Variant of render_rgba sampling PRIM_SCREEN from an 0x00RRGGBB [u32] framebuffer.
+public machine render_rgba_u32(
+    scene: @|sc|::Scene,
+    pose: |camera|::Pose,
+    screen_pixels: @[u32],
+    screen_w: u32,
+    screen_h: u32,
+    dst_rgba: @mutable [u8],
+    dst_stride_bytes: u64,
+    vx: u32,
+    vy: u32,
+    vw: u32,
+    vh: u32,
+    coarse: bool8
+) -> bool8 {
+    let ok: bool8 = valid_viewport(dst_rgba.length, dst_stride_bytes, vx, vy, vw, vh);
+    match ok {
+        true -> {
+            let cam: |m3|::CameraRays = |m3|::camera_rays(pose, vw, vh);
+            let vx_bytes: u64 = (vx as u64) *| 4u64;
+            render_rows_u32(scene, @cam, screen_pixels, screen_w, screen_h, dst_rgba, dst_stride_bytes, vx_bytes, vy, 0u32, vw, vh, coarse);
+        },
+        false -> {}
+    };
+    ok
+}

@@ -1,0 +1,1030 @@
+// Guaranteed-2-manifold Boolean3 result assembly (`solid_boolean`: Union, Subtract, Intersect).
+// Ports elalish/manifold/src/boolean_result.cpp: inclusion numbers (c1,c2,c3), PairUp for
+// partial/new/whole halfedges, GetAxisAlignedProjection, exact Shewchuk 2D loop triangulation,
+// and full SurfaceSpec + TriMeta inheritance (with inverted surface normals on Subtract).
+// Zero heap allocation (`reaches none`), double-precision f64 mm, u32 halfedge indices.
+use {omega}/language/core/math/math.omg;
+use solid_kernel/core/types.omg as ty;
+use solid_kernel/core/solid_core.omg as core;
+use solid_kernel/boolean/boolean3.omg as b3;
+
+public data EdgePos [copy] {
+    pos: f64;
+    vert: u32;
+    coll_id: u32;
+    is_start: bool8;
+}
+
+public data NewEdgeVert [copy] {
+    face_p: u32;
+    face_q: u32;
+    ep: EdgePos;
+}
+
+public data FaceHalfEdge [copy] {
+    face_key: u32;
+    u: u32;
+    v: u32;
+}
+
+// === Utility Helpers ===
+
+public machine abs_i32(
+    v: i32
+) -> u32
+    reaches none
+{
+    transition v < 0 {
+        true -> (0 -| v) as u32,
+        false -> v as u32
+    }
+}
+
+public machine project_2d(
+    p: |ty|::Vec3,
+    n: |ty|::Vec3
+) -> |ty|::Vec2
+    reaches none
+{
+    // manifold::GetAxisAlignedProjection: zero-rotation axis drop matching dominant normal
+    let ax: f64 = |math|::abs_f64(n.x);
+    let ay: f64 = |math|::abs_f64(n.y);
+    let az: f64 = |math|::abs_f64(n.z);
+    let res: |ty|::Vec2 = match {
+        az >= ax && az >= ay ->
+            |ty|::v2(
+                match n.z < 0.0 {
+                    true -> 0.0 - p.x,
+                    false -> p.x
+                },
+                p.y
+            ),
+        ay >= ax ->
+            |ty|::v2(
+                match n.y < 0.0 {
+                    true -> 0.0 - p.z,
+                    false -> p.z
+                },
+                p.x
+            ),
+        _ ->
+            |ty|::v2(
+                match n.x < 0.0 {
+                    true -> 0.0 - p.y,
+                    false -> p.y
+                },
+                p.z
+            )
+    };
+    res
+}
+
+// === PairUp: Partition Starts & Ends, Sort Each by (pos, coll_id), Emit Matched Halfedges ===
+
+machine ep_less(
+    a: @EdgePos,
+    b: @EdgePos
+) -> bool8
+    reaches none
+{
+    a.pos < b.pos || (a.pos == b.pos && a.coll_id < b.coll_id)
+}
+
+machine sort_ep(
+    arr: @mutable [EdgePos],
+    n: u32
+)
+    reaches none
+{
+    // Insertion sort (edge runs have small length, typically 2..16 vertices, stable & fast!)
+    outer(arr, n, 1u32)
+
+    machine insert_k(
+        arr: @mutable [EdgePos],
+        key: EdgePos,
+        j: u32
+    )
+        reaches none
+        terminates by j
+    {
+        let act: bool8 = j > 0u32 && (j as u64) < arr.length && ep_less(@key, @arr[(j - 1u32) as u64]);
+        match act {
+            true -> {
+                arr[j as u64] = arr[(j - 1u32) as u64];
+            },
+            false ->
+                match (j as u64) < arr.length {
+                    true -> {
+                        arr[j as u64] = key;
+                    },
+                    false -> {}
+                }
+        };
+        transition act {
+            true -> insert_k(arr, key, j - 1u32),
+            false -> {}
+        }
+    }
+
+    machine outer(
+        arr: @mutable [EdgePos],
+        n: u32,
+        i: u32
+    )
+        reaches none
+        terminates by n -| i
+    {
+        let act: bool8 = i < n && (i as u64) < arr.length;
+        match act {
+            true -> {
+                let key: EdgePos = arr[i as u64];
+                insert_k(arr, key, i);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> outer(arr, n, i + 1u32),
+            false -> {}
+        }
+    }
+}
+
+machine pair_up_emit(
+    eps: @[EdgePos],
+    n: u32,
+    face_left: u32,
+    face_right: u32,
+    fhe: @mutable [FaceHalfEdge],
+    fhe_cnt: @mutable u32,
+    overflow: @mutable bool8
+)
+    reaches none
+{
+    mutable starts: [EdgePos; 128];
+    mutable ends: [EdgePos; 128];
+    mutable ns: u32 = 0u32;
+    mutable ne: u32 = 0u32;
+    split(eps, n, @mutable starts[..], @mutable ns, @mutable ends[..], @mutable ne, 0u32);
+    sort_ep(@mutable starts[..], ns);
+    sort_ep(@mutable ends[..], ne);
+    let pairs: u32 = |ty|::min_u32(ns, ne);
+    emit(@starts[..], @ends[..], pairs, face_left, face_right, fhe, fhe_cnt, overflow, 0u32);
+
+    machine split(
+        eps: @[EdgePos],
+        n: u32,
+        st: @mutable [EdgePos],
+        ns: @mutable u32,
+        en: @mutable [EdgePos],
+        ne: @mutable u32,
+        i: u32
+    )
+        reaches none
+        terminates by n -| i
+    {
+        let act: bool8 = i < n && (i as u64) < eps.length;
+        match act {
+            true -> {
+                let e: EdgePos = eps[i as u64];
+                match e.is_start {
+                    true -> {
+                        let c: u32 = $ns;
+                        match (c as u64) < st.length {
+                            true -> {
+                                st[c as u64] = e;
+                                $ns = c +| 1u32;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {
+                        let c: u32 = $ne;
+                        match (c as u64) < en.length {
+                            true -> {
+                                en[c as u64] = e;
+                                $ne = c +| 1u32;
+                            },
+                            false -> {}
+                        };
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> split(eps, n, st, ns, en, ne, i + 1u32),
+            false -> {}
+        }
+    }
+
+    machine emit(
+        st: @[EdgePos],
+        en: @[EdgePos],
+        pairs: u32,
+        fl: u32,
+        fr: u32,
+        fhe: @mutable [FaceHalfEdge],
+        cnt: @mutable u32,
+        ovf: @mutable bool8,
+        i: u32
+    )
+        reaches none
+        terminates by pairs -| i
+    {
+        let act: bool8 = i < pairs && (i as u64) < st.length && (i as u64) < en.length;
+        match act {
+            true -> {
+                let u: u32 = st[i as u64].vert;
+                let v: u32 = en[i as u64].vert;
+                match u != v {
+                    true -> {
+                        let c: u32 = $cnt;
+                        let c0: u64 = c as u64;
+                        let c1: u64 = c0 +| 1u64;
+                        match c0 < fhe.length && c1 < fhe.length {
+                            true -> {
+                                fhe[c0] = FaceHalfEdge { face_key: fl, u: u, v: v };
+                                fhe[c1] = FaceHalfEdge { face_key: fr, u: v, v: u };
+                                $cnt = c +| 2u32;
+                            },
+                            false -> {
+                                $ovf = true;
+                            }
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> emit(st, en, pairs, fl, fr, fhe, cnt, ovf, i + 1u32),
+            false -> {}
+        }
+    }
+}
+
+// === In-Place Heapsorts for NewEdgeVert and FaceHalfEdge ===
+
+machine nev_less(
+    a: @NewEdgeVert,
+    b: @NewEdgeVert
+) -> bool8
+    reaches none
+{
+    a.face_p < b.face_p || (a.face_p == b.face_p && (a.face_q < b.face_q || (a.face_q == b.face_q && a.ep.coll_id < b.ep.coll_id)))
+}
+
+public machine sort_nev(
+    arr: @mutable [NewEdgeVert],
+    n: u32
+)
+    reaches none
+{
+    match n > 1u32 && (n as u64) <= arr.length {
+        true -> {
+            build_h(arr, n, n / 2u32);
+            extract(arr, n - 1u32);
+        },
+        false -> {}
+    };
+
+    machine sift(
+        a: @mutable [NewEdgeVert],
+        root: u32,
+        end_e: u32,
+        budget: u32
+    )
+        reaches none
+        terminates by budget
+    {
+        let left: u32 = root *| 2u32 +| 1u32;
+        let has_l: bool8 = budget > 0u32 && root < end_e && left < end_e && (root as u64) < a.length && (left as u64) < a.length;
+        let sw: u32 = match has_l {
+            true -> {
+                let s1: u32 = match nev_less(@a[root as u64], @a[left as u64]) {
+                    true -> left,
+                    false -> root
+                };
+                let right: u32 = left +| 1u32;
+                match right < end_e && (right as u64) < a.length && (s1 as u64) < a.length && nev_less(@a[s1 as u64], @a[right as u64]) {
+                    true -> right,
+                    false -> s1
+                }
+            },
+            false -> root
+        };
+        let do_sw: bool8 = has_l && sw != root && (sw as u64) < a.length;
+        match do_sw {
+            true -> {
+                let t: NewEdgeVert = a[root as u64];
+                a[root as u64] = a[sw as u64];
+                a[sw as u64] = t;
+            },
+            false -> {}
+        };
+        transition do_sw {
+            true -> sift(a, sw, end_e, budget - 1u32),
+            false -> {}
+        }
+    }
+
+    machine build_h(
+        a: @mutable [NewEdgeVert],
+        n: u32,
+        rem: u32
+    )
+        reaches none
+        terminates by rem
+    {
+        let act: bool8 = rem > 0u32;
+        match act {
+            true -> {
+                sift(a, rem - 1u32, n, 32u32);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> build_h(a, n, rem - 1u32),
+            false -> {}
+        }
+    }
+
+    machine extract(
+        a: @mutable [NewEdgeVert],
+        end_i: u32
+    )
+        reaches none
+        terminates by end_i
+    {
+        let act: bool8 = end_i > 0u32 && (end_i as u64) < a.length;
+        match act {
+            true -> {
+                let t: NewEdgeVert = a[0u64];
+                a[0u64] = a[end_i as u64];
+                a[end_i as u64] = t;
+                sift(a, 0u32, end_i, 32u32);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> extract(a, end_i - 1u32),
+            false -> {}
+        }
+    }
+}
+
+machine fhe_less(
+    a: @FaceHalfEdge,
+    b: @FaceHalfEdge
+) -> bool8
+    reaches none
+{
+    a.face_key < b.face_key || (a.face_key == b.face_key && (a.u < b.u || (a.u == b.u && a.v < b.v)))
+}
+
+public machine sort_fhe(
+    arr: @mutable [FaceHalfEdge],
+    n: u32
+)
+    reaches none
+{
+    match n > 1u32 && (n as u64) <= arr.length {
+        true -> {
+            build_h(arr, n, n / 2u32);
+            extract(arr, n - 1u32);
+        },
+        false -> {}
+    };
+
+    machine sift(
+        a: @mutable [FaceHalfEdge],
+        root: u32,
+        end_e: u32,
+        budget: u32
+    )
+        reaches none
+        terminates by budget
+    {
+        let left: u32 = root *| 2u32 +| 1u32;
+        let has_l: bool8 = budget > 0u32 && root < end_e && left < end_e && (root as u64) < a.length && (left as u64) < a.length;
+        let sw: u32 = match has_l {
+            true -> {
+                let s1: u32 = match fhe_less(@a[root as u64], @a[left as u64]) {
+                    true -> left,
+                    false -> root
+                };
+                let right: u32 = left +| 1u32;
+                match right < end_e && (right as u64) < a.length && (s1 as u64) < a.length && fhe_less(@a[s1 as u64], @a[right as u64]) {
+                    true -> right,
+                    false -> s1
+                }
+            },
+            false -> root
+        };
+        let do_sw: bool8 = has_l && sw != root && (sw as u64) < a.length;
+        match do_sw {
+            true -> {
+                let t: FaceHalfEdge = a[root as u64];
+                a[root as u64] = a[sw as u64];
+                a[sw as u64] = t;
+            },
+            false -> {}
+        };
+        transition do_sw {
+            true -> sift(a, sw, end_e, budget - 1u32),
+            false -> {}
+        }
+    }
+
+    machine build_h(
+        a: @mutable [FaceHalfEdge],
+        n: u32,
+        rem: u32
+    )
+        reaches none
+        terminates by rem
+    {
+        let act: bool8 = rem > 0u32;
+        match act {
+            true -> {
+                sift(a, rem - 1u32, n, 32u32);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> build_h(a, n, rem - 1u32),
+            false -> {}
+        }
+    }
+
+    machine extract(
+        a: @mutable [FaceHalfEdge],
+        end_i: u32
+    )
+        reaches none
+        terminates by end_i
+    {
+        let act: bool8 = end_i > 0u32 && (end_i as u64) < a.length;
+        match act {
+            true -> {
+                let t: FaceHalfEdge = a[0u64];
+                a[0u64] = a[end_i as u64];
+                a[end_i as u64] = t;
+                sift(a, 0u32, end_i, 32u32);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> extract(a, end_i - 1u32),
+            false -> {}
+        }
+    }
+}
+
+// === Emit Partial, New, and Whole Halfedges ===
+
+public machine append_partial_edges(
+    ha: @|ty|::SolidHeader,
+    va: @[|ty|::Vec3],
+    hea: @[|ty|::HalfEdge],
+    ix: @[|b3|::Ix12],
+    n_ix: u32,
+    i_vert: @[i32],
+    va2r: @[u32],
+    face_offset: u32,
+    c3: i32,
+    out_v: @[|ty|::Vec3],
+    whole_he: @mutable [u8],
+    fhe: @mutable [FaceHalfEdge],
+    fhe_cnt: @mutable u32,
+    overflow: @mutable bool8
+)
+    reaches none
+{
+    walk_runs(va, hea, ix, n_ix, i_vert, va2r, face_offset, c3, out_v, whole_he, fhe, fhe_cnt, overflow, 0u32, n_ix +| 1u32)
+
+    machine push_copies(
+        eps: @mutable [EdgePos],
+        cnt: @mutable u32,
+        pos: f64,
+        base_v: u32,
+        cid: u32,
+        is_st: bool8,
+        n: u32,
+        j: u32
+    )
+        reaches none
+        terminates by n -| j
+    {
+        let act: bool8 = j < n;
+        match act {
+            true -> {
+                let c: u32 = $cnt;
+                match (c as u64) < eps.length {
+                    true -> {
+                        eps[c as u64] = EdgePos { pos: pos, vert: base_v +| j, coll_id: cid, is_start: is_st };
+                        $cnt = c +| 1u32;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> push_copies(eps, cnt, pos, base_v, cid, is_st, n, j + 1u32),
+            false -> {}
+        }
+    }
+
+    machine walk_runs(
+        va: @[|ty|::Vec3],
+        hea: @[|ty|::HalfEdge],
+        ix: @[|b3|::Ix12],
+        n_ix: u32,
+        i_vert: @[i32],
+        va2r: @[u32],
+        face_off: u32,
+        c3: i32,
+        out_v: @[|ty|::Vec3],
+        whole_he: @mutable [u8],
+        fhe: @mutable [FaceHalfEdge],
+        fhe_cnt: @mutable u32,
+        ovf: @mutable bool8,
+        idx: u32,
+        budget: u32
+    )
+        reaches none
+        terminates by budget
+    {
+        let act: bool8 = budget > 0u32 && idx < n_ix && (idx as u64) < ix.length;
+        let next_idx: u32 = match act {
+            true -> {
+                let e: u32 = ix[idx as u64].edge_a;
+                let pair: u32 = match (e as u64) < hea.length {
+                    true -> hea[e as u64].pair,
+                    false -> |ty|::INVALID_U32
+                };
+                match (e as u64) < whole_he.length {
+                    true -> {
+                        whole_he[e as u64] = 0u8;
+                    },
+                    false -> {}
+                };
+                match pair != |ty|::INVALID_U32 && (pair as u64) < whole_he.length {
+                    true -> {
+                        whole_he[pair as u64] = 0u8;
+                    },
+                    false -> {}
+                };
+                let vs: u32 = |core|::he_start_vert(hea, e);
+                let ve: u32 = |core|::he_end_vert(hea, e);
+                let evec: |ty|::Vec3 = match (vs as u64) < va.length && (ve as u64) < va.length {
+                    true -> |ty|::v3_sub(va[ve as u64], va[vs as u64]),
+                    false -> |ty|::v3(1.0, 0.0, 0.0)
+                };
+                mutable eps: [EdgePos; 128];
+                mutable ep_cnt: u32 = 0u32;
+                let end_run: u32 = collect_run(ix, n_ix, e, c3, evec, out_v, @mutable eps[..], @mutable ep_cnt, idx);
+                // Add retained start vertex & end vertex endpoints
+                match (vs as u64) < i_vert.length && (vs as u64) < va2r.length {
+                    true -> {
+                        let inc: i32 = i_vert[vs as u64];
+                        let rv: u32 = va2r[vs as u64];
+                        match inc != 0 && (rv as u64) < out_v.length {
+                            true ->
+                                push_copies(
+                                    @mutable eps[..],
+                                    @mutable ep_cnt,
+                                    |ty|::v3_dot(out_v[rv as u64], evec),
+                                    rv,
+                                    |ty|::INVALID_U32,
+                                    inc > 0,
+                                    abs_i32(inc),
+                                    0u32
+                                ),
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                match (ve as u64) < i_vert.length && (ve as u64) < va2r.length {
+                    true -> {
+                        let inc: i32 = i_vert[ve as u64];
+                        let rv: u32 = va2r[ve as u64];
+                        match inc != 0 && (rv as u64) < out_v.length {
+                            true ->
+                                push_copies(
+                                    @mutable eps[..],
+                                    @mutable ep_cnt,
+                                    |ty|::v3_dot(out_v[rv as u64], evec),
+                                    rv,
+                                    |ty|::INVALID_U32,
+                                    inc < 0,
+                                    abs_i32(inc),
+                                    0u32
+                                ),
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                match pair != |ty|::INVALID_U32 {
+                    true -> pair_up_emit(@eps[..], ep_cnt, face_off +| (e / 3u32), face_off +| (pair / 3u32), fhe, fhe_cnt, ovf),
+                    false -> {}
+                };
+                end_run
+            },
+            false -> n_ix
+        };
+        transition act {
+            true -> walk_runs(va, hea, ix, n_ix, i_vert, va2r, face_off, c3, out_v, whole_he, fhe, fhe_cnt, ovf, next_idx, budget - 1u32),
+            false -> {}
+        }
+    }
+
+    machine collect_run(
+        ix: @[|b3|::Ix12],
+        n_ix: u32,
+        e: u32,
+        c3: i32,
+        evec: |ty|::Vec3,
+        out_v: @[|ty|::Vec3],
+        eps: @mutable [EdgePos],
+        ep_cnt: @mutable u32,
+        k: u32
+    ) -> u32
+        reaches none
+        terminates by n_ix -| k
+    {
+        let act: bool8 = k < n_ix && (k as u64) < ix.length && ix[k as u64].edge_a == e;
+        match act {
+            true -> {
+                let inc: i32 = c3 *| ix[k as u64].x12;
+                let bv: u32 = ix[k as u64].out_v;
+                match inc != 0 && (bv as u64) < out_v.length {
+                    true -> push_copies(eps, ep_cnt, |ty|::v3_dot(out_v[bv as u64], evec), bv, k, inc < 0, abs_i32(inc), 0u32),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> collect_run(ix, n_ix, e, c3, evec, out_v, eps, ep_cnt, k + 1u32),
+            false -> k
+        }
+    }
+}
+
+public machine collect_new_edge_verts(
+    ix: @[|b3|::Ix12],
+    n_ix: u32,
+    hea: @[|ty|::HalfEdge],
+    c3: i32,
+    forward: bool8,
+    cid_off: u32,
+    nev: @mutable [NewEdgeVert],
+    nev_cnt: @mutable u32,
+    overflow: @mutable bool8
+)
+    reaches none
+{
+    walk(ix, n_ix, hea, c3, forward, cid_off, nev, nev_cnt, overflow, 0u32)
+
+    machine push_n(
+        nev: @mutable [NewEdgeVert],
+        cnt: @mutable u32,
+        ovf: @mutable bool8,
+        fp: u32,
+        fq: u32,
+        bv: u32,
+        cid: u32,
+        is_st: bool8,
+        n: u32,
+        j: u32
+    )
+        reaches none
+        terminates by n -| j
+    {
+        let act: bool8 = j < n;
+        match act {
+            true -> {
+                let c: u32 = $cnt;
+                match (c as u64) < nev.length {
+                    true -> {
+                        nev[c as u64] = NewEdgeVert {
+                            face_p: fp,
+                            face_q: fq,
+                            ep: EdgePos { pos: 0.0, vert: bv +| j, coll_id: cid, is_start: is_st }
+                        };
+                        $cnt = c +| 1u32;
+                    },
+                    false -> {
+                        $ovf = true;
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> push_n(nev, cnt, ovf, fp, fq, bv, cid, is_st, n, j + 1u32),
+            false -> {}
+        }
+    }
+
+    machine walk(
+        ix: @[|b3|::Ix12],
+        n_ix: u32,
+        hea: @[|ty|::HalfEdge],
+        c3: i32,
+        forward: bool8,
+        cid_off: u32,
+        nev: @mutable [NewEdgeVert],
+        cnt: @mutable u32,
+        ovf: @mutable bool8,
+        i: u32
+    )
+        reaches none
+        terminates by n_ix -| i
+    {
+        let act: bool8 = i < n_ix && (i as u64) < ix.length;
+        match act {
+            true -> {
+                let e: u32 = ix[i as u64].edge_a;
+                let fb: u32 = ix[i as u64].face_b;
+                let inc: i32 = c3 *| ix[i as u64].x12;
+                let dir: bool8 = inc < 0;
+                let mult: u32 = abs_i32(inc);
+                let bv: u32 = ix[i as u64].out_v;
+                let pair: u32 = match (e as u64) < hea.length {
+                    true -> hea[e as u64].pair,
+                    false -> |ty|::INVALID_U32
+                };
+                match mult > 0u32 && pair != |ty|::INVALID_U32 {
+                    true -> {
+                        let f_l: u32 = e / 3u32;
+                        let f_r: u32 = pair / 3u32;
+                        let cid: u32 = i +| cid_off;
+                        let fp_r: u32 = match forward {
+                            true -> f_r,
+                            false -> fb
+                        };
+                        let fq_r: u32 = match forward {
+                            true -> fb,
+                            false -> f_r
+                        };
+                        let fp_l: u32 = match forward {
+                            true -> f_l,
+                            false -> fb
+                        };
+                        let fq_l: u32 = match forward {
+                            true -> fb,
+                            false -> f_l
+                        };
+                        push_n(nev, cnt, ovf, fp_r, fq_r, bv, cid, dir == forward, mult, 0u32);
+                        push_n(nev, cnt, ovf, fp_l, fq_l, bv, cid, dir != forward, mult, 0u32);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> walk(ix, n_ix, hea, c3, forward, cid_off, nev, cnt, ovf, i + 1u32),
+            false -> {}
+        }
+    }
+}
+
+public machine append_new_edges(
+    nev: @[NewEdgeVert],
+    n_nev: u32,
+    num_face_p: u32,
+    out_v: @[|ty|::Vec3],
+    fhe: @mutable [FaceHalfEdge],
+    fhe_cnt: @mutable u32,
+    overflow: @mutable bool8
+)
+    reaches none
+{
+    walk(nev, n_nev, num_face_p, out_v, fhe, fhe_cnt, overflow, 0u32, n_nev +| 1u32)
+
+    machine gather_group(
+        nev: @[NewEdgeVert],
+        n_nev: u32,
+        fp: u32,
+        fq: u32,
+        out_v: @[|ty|::Vec3],
+        eps: @mutable [EdgePos],
+        cnt: @mutable u32,
+        bx: @mutable |ty|::Aabb3,
+        k: u32
+    ) -> u32
+        reaches none
+        terminates by n_nev -| k
+    {
+        let act: bool8 = k < n_nev && (k as u64) < nev.length && nev[k as u64].face_p == fp && nev[k as u64].face_q == fq;
+        match act {
+            true -> {
+                let ep: EdgePos = nev[k as u64].ep;
+                let c: u32 = $cnt;
+                match (c as u64) < eps.length {
+                    true -> {
+                        eps[c as u64] = ep;
+                        $cnt = c +| 1u32;
+                    },
+                    false -> {}
+                };
+                match (ep.vert as u64) < out_v.length {
+                    true -> {
+                        $bx = |ty|::aabb_include($bx, out_v[ep.vert as u64]);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> gather_group(nev, n_nev, fp, fq, out_v, eps, cnt, bx, k + 1u32),
+            false -> k
+        }
+    }
+
+    machine fill_axis(
+        eps: @mutable [EdgePos],
+        n: u32,
+        out_v: @[|ty|::Vec3],
+        axis: u32,
+        i: u32
+    )
+        reaches none
+        terminates by n -| i
+    {
+        let act: bool8 = i < n && (i as u64) < eps.length;
+        match act {
+            true -> {
+                let v: u32 = eps[i as u64].vert;
+                match (v as u64) < out_v.length {
+                    true -> {
+                        eps[i as u64].pos = |ty|::v3_axis(out_v[v as u64], axis);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> fill_axis(eps, n, out_v, axis, i + 1u32),
+            false -> {}
+        }
+    }
+
+    machine walk(
+        nev: @[NewEdgeVert],
+        n_nev: u32,
+        nfp: u32,
+        out_v: @[|ty|::Vec3],
+        fhe: @mutable [FaceHalfEdge],
+        fhe_cnt: @mutable u32,
+        ovf: @mutable bool8,
+        idx: u32,
+        budget: u32
+    )
+        reaches none
+        terminates by budget
+    {
+        let act: bool8 = budget > 0u32 && idx < n_nev && (idx as u64) < nev.length;
+        let next_idx: u32 = match act {
+            true -> {
+                let fp: u32 = nev[idx as u64].face_p;
+                let fq: u32 = nev[idx as u64].face_q;
+                mutable eps: [EdgePos; 128];
+                mutable ep_cnt: u32 = 0u32;
+                mutable bx: |ty|::Aabb3 = |ty|::aabb_empty();
+                let end_k: u32 = gather_group(nev, n_nev, fp, fq, out_v, @mutable eps[..], @mutable ep_cnt, @mutable bx, idx);
+                let sz: |ty|::Vec3 = |ty|::aabb_size(bx);
+                let axis: u32 = match {
+                    sz.x > sz.y && sz.x > sz.z -> 0u32,
+                    sz.y > sz.z -> 1u32,
+                    _ -> 2u32
+                };
+                fill_axis(@mutable eps[..], ep_cnt, out_v, axis, 0u32);
+                pair_up_emit(@eps[..], ep_cnt, fp, nfp +| fq, fhe, fhe_cnt, ovf);
+                end_k
+            },
+            false -> n_nev
+        };
+        transition act {
+            true -> walk(nev, n_nev, nfp, out_v, fhe, fhe_cnt, ovf, next_idx, budget - 1u32),
+            false -> {}
+        }
+    }
+}
+
+public machine append_whole_edges(
+    ha: @|ty|::SolidHeader,
+    hea: @[|ty|::HalfEdge],
+    whole_he: @[u8],
+    i_vert: @[i32],
+    va2r: @[u32],
+    face_offset: u32,
+    fhe: @mutable [FaceHalfEdge],
+    fhe_cnt: @mutable u32,
+    overflow: @mutable bool8
+)
+    reaches none
+{
+    let he_total: u32 = ha.tcount *| 3u32;
+    walk(he_total, hea, whole_he, i_vert, va2r, face_offset, fhe, fhe_cnt, overflow, 0u32)
+
+    machine emit_dup(
+        fl: u32,
+        fr: u32,
+        u0: u32,
+        v0: u32,
+        mult: u32,
+        fhe: @mutable [FaceHalfEdge],
+        cnt: @mutable u32,
+        ovf: @mutable bool8,
+        j: u32
+    )
+        reaches none
+        terminates by mult -| j
+    {
+        let act: bool8 = j < mult;
+        match act {
+            true -> {
+                let c: u32 = $cnt;
+                let c0: u64 = c as u64;
+                let c1: u64 = c0 +| 1u64;
+                match c0 < fhe.length && c1 < fhe.length {
+                    true -> {
+                        fhe[c0] = FaceHalfEdge { face_key: fl, u: u0 +| j, v: v0 +| j };
+                        fhe[c1] = FaceHalfEdge { face_key: fr, u: v0 +| j, v: u0 +| j };
+                        $cnt = c +| 2u32;
+                    },
+                    false -> {
+                        $ovf = true;
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> emit_dup(fl, fr, u0, v0, mult, fhe, cnt, ovf, j + 1u32),
+            false -> {}
+        }
+    }
+
+    machine walk(
+        he_total: u32,
+        hea: @[|ty|::HalfEdge],
+        whole: @[u8],
+        iv: @[i32],
+        va2r: @[u32],
+        foff: u32,
+        fhe: @mutable [FaceHalfEdge],
+        cnt: @mutable u32,
+        ovf: @mutable bool8,
+        e: u32
+    )
+        reaches none
+        terminates by he_total -| e
+    {
+        let act: bool8 = e < he_total && (e as u64) < hea.length && (e as u64) < whole.length;
+        match act && whole[e as u64] != 0u8 && |core|::he_is_forward(hea, e) {
+            true -> {
+                let u_orig: u32 = |core|::he_start_vert(hea, e);
+                let v_orig: u32 = |core|::he_end_vert(hea, e);
+                let pair: u32 = hea[e as u64].pair;
+                match pair != |ty|::INVALID_U32 && (u_orig as u64) < iv.length && (u_orig as u64) < va2r.length && (v_orig as u64) < va2r.length {
+                    true -> {
+                        let inc: i32 = iv[u_orig as u64];
+                        match inc != 0 {
+                            true -> {
+                                let ru: u32 = va2r[u_orig as u64];
+                                let rv: u32 = va2r[v_orig as u64];
+                                let s_v: u32 = match inc < 0 {
+                                    true -> rv,
+                                    false -> ru
+                                };
+                                let e_v: u32 = match inc < 0 {
+                                    true -> ru,
+                                    false -> rv
+                                };
+                                emit_dup(foff +| (e / 3u32), foff +| (pair / 3u32), s_v, e_v, abs_i32(inc), fhe, cnt, ovf, 0u32);
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> walk(he_total, hea, whole, iv, va2r, foff, fhe, cnt, ovf, e + 1u32),
+            false -> {}
+        }
+    }
+}

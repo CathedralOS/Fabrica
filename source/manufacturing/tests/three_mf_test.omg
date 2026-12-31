@@ -1,0 +1,606 @@
+use {strings}/operations/search.omg as strings_search;
+use {geometry}/core/turning.omg;
+use {geometry}/core/solid.omg;
+use {geometry}/core/sketch.omg;
+use {geometry}/core/mesh.omg;
+use {geometry}/loft/loft.omg;
+use {geometry}/mechanics/enclosure/hinge.omg;
+use {fabrica_pcb}/core/board.omg as pcb;
+use {fabrica_pcb}/core/layouts.omg;
+use {fabrica_pcb}/router/router.omg;
+use archive/crc32.omg;
+use archive/zip32.omg;
+use three_mf/three_mf.omg;
+use archive/fab_pack.omg;
+use mesh/stl.omg;
+use mesh/obj.omg;
+use three_mf/plate_3mf.omg;
+
+public trait ThreeMfTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+
+machine read_u16_le(
+    buf: @[u8],
+    off: u64
+) -> u16 {
+    let val: u16 = match buf.length >= 2u64 && off <= buf.length - 2u64 {
+        true -> (buf[off] as u16) | ((buf[off + 1u64] as u16) << 8u16),
+        false -> 0u16
+    };
+    val
+}
+
+machine read_u32_le(
+    buf: @[u8],
+    off: u64
+) -> u32 {
+    let val: u32 = match buf.length >= 4u64 && off <= buf.length - 4u64 {
+        true -> (buf[off] as u32) | ((buf[off + 1u64] as u32) << 8u32) | ((buf[off + 2u64] as u32) << 16u32) | ((buf[off + 3u64] as u32) << 24u32),
+        false -> 0u32
+    };
+    val
+}
+
+machine contains_bytes(
+    haystack: @[u8],
+    needle: @[u8]
+) -> bool8 {
+    needle.length == 0u64 || |strings_search|::find_bytes(haystack, needle, 0u64) < haystack.length
+}
+
+public machine crc32_vectors()
+    satisfies ThreeMfTests::run
+    crashes? Trap
+{
+    check(|crc32|::checksum("") == 0x00000000u32);
+    check(|crc32|::checksum("123456789") == 0xcbf43926u32);
+    // Streaming matches one-shot.
+    let s1: u32 = |crc32|::update(|crc32|::INIT, "1234");
+    let s2: u32 = |crc32|::update(s1, "56789");
+    check(|crc32|::finalize(s2) == 0xcbf43926u32);
+}
+
+public machine zip32_structure()
+    satisfies ThreeMfTests::run
+    crashes? Trap
+{
+    mutable buf: [u8; 512];
+    mutable w: |zip32|::Writer = |zip32|::open();
+    check(|zip32|::add_entry(@mutable w, @mutable buf[..], "a.txt", "hello"));
+    let h: |zip32|::EntryHandle = |zip32|::begin_entry(@mutable w, @mutable buf[..], "b.txt");
+    check(h.ok);
+    |zip32|::write_bytes(@mutable w, @mutable buf[..], "123456789");
+    check(|zip32|::end_entry(@mutable w, @mutable buf[..], h));
+    let total: u64 = |zip32|::finish(@mutable w, @mutable buf[..]);
+    // 2 entries: (30+46+2*5+5) + (30+46+2*5+9) + 22 = 91 + 95 + 22 = 208 bytes.
+    check(total == 208u64);
+    check(read_u32_le(@buf[..], 0u64) == 0x04034b50u32);
+    // Check DOS date = 33 (1980-01-01) at local header offset 12.
+    check(read_u16_le(@buf[..], 12u64) == 33u16);
+    // Check EOCD at total - 22.
+    let eocd: u64 = total -| 22u64;
+    check(read_u32_le(@buf[..], eocd) == 0x06054b50u32);
+    check(read_u16_le(@buf[..], eocd +| 8u64) == 2u16);
+    check(read_u16_le(@buf[..], eocd +| 10u64) == 2u16);
+    let cd_off: u64 = read_u32_le(@buf[..], eocd +| 16u64) as u64;
+    check(cd_off <= total -| 4u64);
+    check(read_u32_le(@buf[..], cd_off) == 0x02014b50u32);
+}
+
+public machine export_flashlight_parts()
+    satisfies ThreeMfTests::run
+    crashes? Trap
+{
+    let barrel: |turning|::Turning = |turning|::Turning {
+        height: 108400,
+        seat: 2400,
+        hole: 4000,
+        bore: 7800,
+        base_radius: 12400,
+        rim_radius: 10200,
+        taper_start: 9000,
+        taper_end: 12000
+    };
+    let cap: |turning|::Turning = |turning|::Turning {
+        height: 14400,
+        seat: 2400,
+        hole: 2000,
+        bore: 10600,
+        base_radius: 12800,
+        rim_radius: 12800,
+        ..
+    };
+    // 24 sides fits cleanly and runs fast under Psi comparison while exercising
+    // the full 96-sided code path; verify exact counts and XML structure.
+    mutable buf: [u8; 65536];
+    let res: |three_mf|::ExportResult = |three_mf|::export_turning_pair("Barrel", barrel, "Cap", cap, 24u32, @mutable buf[..]);
+    check(res.ok);
+    check(res.part_count == 2u64);
+    check(res.vertex_count == (8u64 + 6u64) * 24u64);
+    check(res.triangle_count == 2u64 * (8u64 + 6u64) * 24u64);
+    check(res.bytes_written > 1000u64 && res.bytes_written <= 65536u64);
+    let written: u64 = match res.bytes_written <= 65536u64 {
+        true -> res.bytes_written,
+        false -> 0u64
+    };
+    let archive: @[u8] = @buf[..written];
+    check(read_u32_le(archive, 0u64) == 0x04034b50u32);
+    check(read_u32_le(archive, written -| 22u64) == 0x06054b50u32);
+    check(read_u16_le(archive, written -| 12u64) == 3u16);
+    check(contains_bytes(archive, "[Content_Types].xml"));
+    check(contains_bytes(archive, "_rels/.rels"));
+    check(contains_bytes(archive, "3D/3dmodel.model"));
+    check(contains_bytes(archive, "name=\"Barrel\""));
+    check(contains_bytes(archive, "name=\"Cap\""));
+    check(contains_bytes(archive, "application/vnd.ms-package.3dmanufacturing-3dmodel+xml"));
+}
+
+public machine export_box_and_handheld_shell()
+    satisfies ThreeMfTests::run
+    crashes? Trap
+{
+    // 1. Export a simple box.
+    let bx: |solid|::Box = |solid|::Box { x: 0, y: 0, z: 0, sx: 20000, sy: 15000, sz: 10000 };
+    mutable small_buf: [u8; 4096];
+    let box_res: |three_mf|::ExportResult = |three_mf|::export_box("Block", bx, @mutable small_buf[..]);
+    check(box_res.ok);
+    check(box_res.part_count == 1u64);
+    check(box_res.vertex_count == 8u64);
+    check(box_res.triangle_count == 12u64);
+    check(box_res.bytes_written <= 4096u64);
+    let box_len: u64 = match box_res.bytes_written <= 4096u64 {
+        true -> box_res.bytes_written,
+        false -> 0u64
+    };
+    check(contains_bytes(@small_buf[..box_len], "name=\"Block\""));
+
+    // 2. Export a handheld clamshell half with screen window, D-pad, A/B buttons,
+    //    and L/R shoulder notches.
+    mutable shell: |solid|::Shell = |solid|::Shell { sx: 144500, sy: 82000, sz: 12000, wall: 2000, floor: 2000, .. };
+    shell = |solid|::add_cutout(shell, |solid|::Cutout { face: |solid|::FACE_BOTTOM, u: 41750, v: 22000, su: 61000, sv: 41000 });
+    shell = |solid|::add_cutout(shell, |solid|::Cutout { face: |solid|::FACE_BOTTOM, u: 10000, v: 36000, su: 20000, sv: 20000 });
+    shell = |solid|::add_cutout(shell, |solid|::Cutout { face: |solid|::FACE_BOTTOM, u: 111000, v: 34000, su: 10000, sv: 10000 });
+    shell = |solid|::add_cutout(shell, |solid|::Cutout { face: |solid|::FACE_BOTTOM, u: 125000, v: 42000, su: 10000, sv: 10000 });
+    shell = |solid|::add_cutout(shell, |solid|::Cutout { face: |solid|::FACE_FRONT, u: 8000, v: 6000, su: 22000, sv: 6000 });
+    shell = |solid|::add_cutout(shell, |solid|::Cutout { face: |solid|::FACE_FRONT, u: 114500, v: 6000, su: 22000, sv: 6000 });
+    check(|solid|::valid_shell(shell));
+
+    mutable shell_buf: [u8; 131072];
+    let sh_res: |three_mf|::ExportResult = |three_mf|::export_shell("Front & Face", shell, @mutable shell_buf[..]);
+    check(sh_res.ok);
+    check(sh_res.part_count == 1u64);
+    check(sh_res.vertex_count > 32u64);
+    check(sh_res.triangle_count > 64u64 && sh_res.triangle_count % 2u64 == 0u64);
+    check(sh_res.bytes_written > 2000u64 && sh_res.bytes_written <= 131072u64);
+    let sh_len: u64 = match sh_res.bytes_written <= 131072u64 {
+        true -> sh_res.bytes_written,
+        false -> 0u64
+    };
+    let sh_bytes: @[u8] = @shell_buf[..sh_len];
+    check(read_u32_le(sh_bytes, 0u64) == 0x04034b50u32);
+    check(read_u32_le(sh_bytes, sh_len -| 22u64) == 0x06054b50u32);
+    // XML escaping check on part name.
+    check(contains_bytes(sh_bytes, "name=\"Front &amp; Face\""));
+
+    // 3. Reject tiny buffer overflow cleanly.
+    mutable tiny: [u8; 64];
+    let fail_res: |three_mf|::ExportResult = |three_mf|::export_box("Block", bx, @mutable tiny[..]);
+    check(!fail_res.ok && fail_res.bytes_written == 0u64);
+
+    // 4. Reject empty part name cleanly.
+    let bad_name: |three_mf|::ExportResult = |three_mf|::export_box("   ", bx, @mutable small_buf[..]);
+    check(!bad_name.ok);
+}
+
+public machine export_extruded_dpad_and_rounded_plate()
+    satisfies ThreeMfTests::run
+    crashes? Trap
+{
+    // 1. Export a single extruded D-pad cross cap.
+    let dpad: |sketch|::Extrusion = |sketch|::Extrusion {
+        profile: |sketch|::dpad_cross_profile(10000, 10000, 9000, 6000),
+        height: 4000,
+        z_base: 500,
+        ..
+    };
+    mutable dpad_buf: [u8; 16384];
+    let dpad_res: |three_mf|::ExportResult = |three_mf|::export_extrusion("D-Pad Cross", dpad, @mutable dpad_buf[..]);
+    check(dpad_res.ok);
+    check(dpad_res.part_count == 1u64);
+    check(dpad_res.vertex_count == 24u64);
+    check(dpad_res.triangle_count == 44u64);
+    check(dpad_res.bytes_written > 1000u64 && dpad_res.bytes_written <= 16384u64);
+    let dpad_len: u64 = match dpad_res.bytes_written <= 16384u64 {
+        true -> dpad_res.bytes_written,
+        false -> 0u64
+    };
+    let dpad_bytes: @[u8] = @dpad_buf[..dpad_len];
+    check(read_u32_le(dpad_bytes, 0u64) == 0x04034b50u32);
+    check(read_u32_le(dpad_bytes, dpad_len -| 22u64) == 0x06054b50u32);
+    check(contains_bytes(dpad_bytes, "name=\"D-Pad Cross\""));
+
+    // 2. Multi-part print plate: D-pad cross + rounded-rect PCB tray with a screw boss.
+    mutable tray: |sketch|::Extrusion = |sketch|::Extrusion {
+        profile: |sketch|::rounded_rect_profile(0, 0, 48000, 32000, 4000),
+        height: 2000,
+        z_base: 0,
+        ..
+    };
+    tray = |sketch|::add_boss(tray, |sketch|::Boss { cx: 6000, cy: 6000, outer_r: 2500, hole_r: 1000, height: 4000 });
+    mutable plate: |three_mf|::Plate = |three_mf|::new_plate();
+    check(|three_mf|::add_extrusion(@mutable plate, "D-Pad", dpad));
+    check(|three_mf|::add_extrusion(@mutable plate, "PCB Tray", tray));
+    mutable plate_buf: [u8; 65536];
+    let plate_res: |three_mf|::ExportResult = |three_mf|::export_plate(@plate, @mutable plate_buf[..]);
+    check(plate_res.ok);
+    check(plate_res.part_count == 2u64);
+    // D-Pad (24v, 44t) + Rounded Rect (32v, 60t) + 1 Hollow Boss (48v, 96t) = 104v, 200t.
+    check(plate_res.vertex_count == 104u64);
+    check(plate_res.triangle_count == 200u64);
+    check(plate_res.bytes_written > 2000u64 && plate_res.bytes_written <= 65536u64);
+    let plate_len: u64 = match plate_res.bytes_written <= 65536u64 {
+        true -> plate_res.bytes_written,
+        false -> 0u64
+    };
+    let plate_bytes: @[u8] = @plate_buf[..plate_len];
+    check(read_u32_le(plate_bytes, 0u64) == 0x04034b50u32);
+    check(read_u32_le(plate_bytes, plate_len -| 22u64) == 0x06054b50u32);
+    check(contains_bytes(plate_bytes, "name=\"D-Pad\""));
+    check(contains_bytes(plate_bytes, "name=\"PCB Tray\""));
+    // Verify second item placed at x = margin(6) + dpad_width(18) + margin(6) = 30 mm.
+    check(contains_bytes(plate_bytes, "1 0 0 0 1 0 0 0 1 30 6 0"));
+}
+
+// Walk every local file header in a stored ZIP32 archive and verify signature,
+// non-zero payload length, and exact CRC-32 checksum on every entry.
+machine verify_zip_entries_crc32(
+    archive: @[u8],
+    expected_entries: u64
+)
+    crashes? Trap
+{
+    check(archive.length >= 22u64);
+    check(read_u32_le(archive, 0u64) == 0x04034b50u32);
+    let eocd: u64 = archive.length -| 22u64;
+    check(read_u32_le(archive, eocd) == 0x06054b50u32);
+    check((read_u16_le(archive, eocd +| 8u64) as u64) == expected_entries);
+    check((read_u16_le(archive, eocd +| 10u64) as u64) == expected_entries);
+    let cd_off: u64 = read_u32_le(archive, eocd +| 16u64) as u64;
+    check(cd_off <= eocd && read_u32_le(archive, cd_off) == 0x02014b50u32);
+    walk(archive, 0u64, cd_off, 0u64, expected_entries);
+
+    machine walk(
+        archive: @[u8],
+        pos: u64,
+        cd_off: u64,
+        seen: u64,
+        expected: u64
+    )
+        requires seen <= expected
+        crashes? Trap
+        terminates by expected - seen
+    {
+        let active: bool8 = seen < expected;
+        let next_pos: u64 = match active {
+            true -> {
+                check(pos +| 30u64 <= cd_off);
+                check(read_u32_le(archive, pos) == 0x04034b50u32);
+                let stored_crc: u32 = read_u32_le(archive, pos +| 14u64);
+                let comp_sz: u64 = read_u32_le(archive, pos +| 18u64) as u64;
+                let uncomp_sz: u64 = read_u32_le(archive, pos +| 22u64) as u64;
+                let name_len: u64 = read_u16_le(archive, pos +| 26u64) as u64;
+                let extra_len: u64 = read_u16_le(archive, pos +| 28u64) as u64;
+                check(comp_sz == uncomp_sz && uncomp_sz > 0u64 && name_len > 0u64);
+                let data_start: u64 = pos +| 30u64 +| name_len +| extra_len;
+                let data_end: u64 = data_start +| uncomp_sz;
+                check(data_start <= data_end && data_end <= cd_off);
+                let actual_crc: u32 = match data_start <= data_end && data_end <= archive.length {
+                    true -> |crc32|::checksum(@archive[data_start..data_end]),
+                    false -> 0u32
+                };
+                check(actual_crc == stored_crc);
+                data_end
+            },
+            false -> pos
+        };
+        match !active {
+            true -> check(pos == cd_off),
+            false -> {}
+        };
+        transition active {
+            true -> walk(archive, next_pos, cd_off, seen + 1u64, expected),
+            false -> {}
+        }
+    }
+}
+
+public machine export_jlcpcb_gerber_zip_handheld_and_cartridge()
+    satisfies ThreeMfTests::run
+    crashes? Trap
+{
+    // 1. Handheld AGB-CPU-01 4-layer motherboard 13-file JLCPCB fab archive.
+    let hh: |pcb|::Board = |layouts|::handheld_pcb();
+    mutable hh_zip: [u8; 131072];
+    let hh_len: u64 = |fab_pack|::write_gerber_zip(@hh, @mutable hh_zip[..]);
+    check(hh_len > 8000u64 && hh_len <= hh_zip.length);
+    let safe_hh: u64 = match hh_len <= hh_zip.length {
+        true -> hh_len,
+        false -> 0u64
+    };
+    let hh_arc: @[u8] = @hh_zip[..safe_hh];
+    verify_zip_entries_crc32(hh_arc, 13u64);
+    check(contains_bytes(hh_arc, "top_copper.gtl"));
+    check(contains_bytes(hh_arc, "inner1_gnd.g2l"));
+    check(contains_bytes(hh_arc, "inner2_pwr.g3l"));
+    check(contains_bytes(hh_arc, "bottom_copper.gbl"));
+    check(contains_bytes(hh_arc, "top_mask.gts"));
+    check(contains_bytes(hh_arc, "bottom_mask.gbs"));
+    check(contains_bytes(hh_arc, "top_silk.gto"));
+    check(contains_bytes(hh_arc, "bottom_silk.gbo"));
+    check(contains_bytes(hh_arc, "top_paste.gtp"));
+    check(contains_bytes(hh_arc, "outline.gko"));
+    check(contains_bytes(hh_arc, "drill.drl"));
+    check(contains_bytes(hh_arc, "bom.csv"));
+    check(contains_bytes(hh_arc, "cpl.csv"));
+    check(contains_bytes(hh_arc, "Comment,Designator,Footprint,LCSC Part #\n"));
+    check(contains_bytes(hh_arc, "Designator,Mid X,Mid Y,Layer,Rotation\n"));
+    check(contains_bytes(hh_arc, "X42000Y12000D01*"));
+    check(contains_bytes(hh_arc, "X134000Y70000D01*"));
+
+    // 2. GBA Game Pak Cartridge (FLASH128 + RTC) 11-file JLCPCB fab archive.
+    let cart: |pcb|::Board = |layouts|::cartridge_pcb(|layouts|::CART_SAVE_FLASH128, true);
+    mutable cart_zip: [u8; 65536];
+    let cart_len: u64 = |fab_pack|::write_gerber_zip(@cart, @mutable cart_zip[..]);
+    check(cart_len > 3000u64 && cart_len <= cart_zip.length);
+    let safe_cart: u64 = match cart_len <= cart_zip.length {
+        true -> cart_len,
+        false -> 0u64
+    };
+    let cart_arc: @[u8] = @cart_zip[..safe_cart];
+    verify_zip_entries_crc32(cart_arc, 11u64);
+    check(contains_bytes(cart_arc, ",EDGE1,EDGE-32,DNP\n"));
+    check(contains_bytes(cart_arc, ",BT1,CR1616,C70377\n"));
+    check(contains_bytes(cart_arc, "X52000Y30000D01*"));
+
+    // 3. Small buffer returns 0 safely.
+    mutable tiny: [u8; 256];
+    check(|fab_pack|::write_gerber_zip(@cart, @mutable tiny[..]) == 0u64);
+}
+
+public machine export_trimesh_and_large_indexed_mesh_3mf()
+    satisfies ThreeMfTests::run
+    crashes? Trap
+{
+    // 1. Export a fixed-capacity |mesh|::TriMesh via write_trimesh_3mf.
+    mutable tm: |mesh|::TriMesh;
+    let bx: |solid|::Box = |solid|::Box { x: 1000, y: 2000, z: 3000, sx: 14000, sy: 10000, sz: 5000 };
+    check(|mesh|::mesh_box(bx, @mutable tm));
+    mutable tm_buf: [u8; 8192];
+    let tm_len: u64 = |three_mf|::write_trimesh_3mf(@tm, "Cart Shell Half", @mutable tm_buf[..]);
+    check(tm_len > 800u64 && tm_len <= tm_buf.length);
+    let safe_tm: u64 = match tm_len <= tm_buf.length {
+        true -> tm_len,
+        false -> 0u64
+    };
+    let tm_arc: @[u8] = @tm_buf[..safe_tm];
+    verify_zip_entries_crc32(tm_arc, 3u64);
+    check(contains_bytes(tm_arc, "name=\"Cart Shell Half\""));
+    check(contains_bytes(tm_arc, "<vertex x=\"0\" y=\"0\" z=\"0\"/>"));
+    check(contains_bytes(tm_arc, "<vertex x=\"14\" y=\"10\" z=\"5\"/>"));
+
+    // 2. Export a raw indexed mesh exceeding MAX_MESH_TRIS (1,200 triangles > 1,024!).
+    // 600-segment strip of 1,202 vertices -> 600 quads -> 1,200 triangles.
+    mutable verts: [|mesh|::Vec3Um; 1202];
+    mutable tris: [|mesh|::Tri; 1200];
+    fill_strip_verts(@mutable verts, 0u64);
+    fill_strip_tris(@mutable tris, 0u64);
+
+    mutable big_buf: [u8; 196608];
+    let big_len: u64 = |three_mf|::write_indexed_mesh_3mf(@verts[..], @tris[..], "Sculpted Grip >1024", @mutable big_buf[..]);
+    check(big_len > 60000u64 && big_len <= big_buf.length);
+    let safe_big: u64 = match big_len <= big_buf.length {
+        true -> big_len,
+        false -> 0u64
+    };
+    let big_arc: @[u8] = @big_buf[..safe_big];
+    verify_zip_entries_crc32(big_arc, 3u64);
+    check(contains_bytes(big_arc, "name=\"Sculpted Grip &gt;1024\""));
+    check(contains_bytes(big_arc, "<triangle v1=\"1198\" v2=\"1200\" v3=\"1201\"/>"));
+
+    // 3. Reject out-of-bounds triangle index cleanly.
+    tris[0] = |mesh|::Tri { v0: 0u32, v1: 1u32, v2: 9999u32 };
+    check(|three_mf|::write_indexed_mesh_3mf(@verts[..], @tris[..], "Bad Mesh", @mutable big_buf[..]) == 0u64);
+
+    machine fill_strip_verts(
+        verts: @mutable [|mesh|::Vec3Um; 1202],
+        i: u64
+    )
+        requires i <= 601u64
+        terminates by 601u64 - i
+    {
+        match i < 601u64 {
+            true -> {
+                let x: i32 = (i as i32) *| 200;
+                verts[i *| 2u64] = |mesh|::Vec3Um { x: x, y: 0, z: 1000 };
+                verts[(i *| 2u64) +| 1u64] = |mesh|::Vec3Um { x: x, y: 5000, z: 2000 };
+            },
+            false -> {}
+        };
+        transition i == 601u64 {
+            true -> {},
+            false -> fill_strip_verts(verts, i + 1u64)
+        }
+    }
+
+    machine fill_strip_tris(
+        tris: @mutable [|mesh|::Tri; 1200],
+        i: u64
+    )
+        requires i <= 1200u64
+        terminates by 1200u64 - i
+    {
+        match i < 1200u64 {
+            true -> {
+                let seg: u32 = (i / 2u64) as u32;
+                let base: u32 = seg *| 2u32;
+                let is_second: bool8 = (i % 2u64) == 1u64;
+                tris[i] = match is_second {
+                    false -> |mesh|::Tri { v0: base, v1: base +| 2u32, v2: base +| 3u32 },
+                    true -> |mesh|::Tri { v0: base, v1: base +| 3u32, v2: base +| 1u32 }
+                };
+            },
+            false -> {}
+        };
+        transition i == 1200u64 {
+            true -> {},
+            false -> fill_strip_tris(tris, i + 1u64)
+        }
+    }
+}
+
+public machine export_binary_stl_and_wavefront_obj()
+    satisfies ThreeMfTests::run
+    crashes? Trap
+{
+    // Build a 40 x 30 x 20 mm chamfered box (44 triangles, 132 indices).
+    mutable verts: [|loft|::LoftVertex; 128];
+    mutable indices: [u32; 256];
+    mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+    check(|loft|::append_beveled_box(0, 0, 10000, 40000, 30000, 20000, 3000, @mutable verts[..], @mutable indices[..], @mutable cur));
+    check(cur.icount == 132u32);
+
+    // 1. Binary STL export & verification: exact length = 84 + 50 * 44 = 2284 bytes!
+    mutable stl_buf: [u8; 4096];
+    let stl_len: u64 = |stl|::write_binary_stl(@verts[..], cur.vcount, @indices[..], cur.icount, "Fabrica Beveled Box STL (mm)", @mutable stl_buf[..]);
+    check(stl_len == 2284u64);
+    let safe_stl: u64 = match stl_len <= stl_buf.length {
+        true -> stl_len,
+        false -> 0u64
+    };
+    let stl_slice: @[u8] = @stl_buf[..safe_stl];
+    check(|stl|::verify_binary_stl(stl_slice));
+    check(contains_bytes(stl_slice, "Fabrica Beveled Box STL (mm)"));
+    check(read_u32_le(stl_slice, 80u64) == 44u32);
+
+    // Reject truncated binary STL and undersized output buffer.
+    check(!|stl|::verify_binary_stl(@stl_buf[..1000]));
+    mutable tiny_stl: [u8; 100];
+    check(|stl|::write_binary_stl(@verts[..], cur.vcount, @indices[..], cur.icount, "Tiny", @mutable tiny_stl[..]) == 0u64);
+
+    // 2. Wavefront OBJ export in mm.
+    mutable obj_buf: [u8; 8192];
+    let obj_len: u64 = |obj|::write_obj(@verts[..], cur.vcount, @indices[..], cur.icount, "beveled_enclosure", @mutable obj_buf[..]);
+    check(obj_len > 1500u64 && obj_len <= obj_buf.length);
+    let safe_obj: u64 = match obj_len <= obj_buf.length {
+        true -> obj_len,
+        false -> 0u64
+    };
+    let obj_slice: @[u8] = @obj_buf[..safe_obj];
+    check(contains_bytes(obj_slice, "# Fabrica OBJ (units: mm)\no beveled_enclosure\n"));
+    check(contains_bytes(obj_slice, "v -17 -12 20\n"));
+    check(contains_bytes(obj_slice, "vn 0 0 1\n"));
+    check(contains_bytes(obj_slice, "f 1//1 2//2 3//3\n"));
+    mutable tiny_obj: [u8; 64];
+    check(|obj|::write_obj(@verts[..], cur.vcount, @indices[..], cur.icount, "tiny", @mutable tiny_obj[..]) == 0u64);
+}
+
+public machine export_multi_part_plate_3mf()
+    satisfies ThreeMfTests::run
+    crashes? Trap
+{
+    // Assemble 3 printable CAD parts into one shared vertex/index pool:
+    //   Part 1: Clamshell Base (30 x 20 x 8 mm centered at z = -10 mm -> normalized to z = 0)
+    //   Part 2: Clamshell Lid (30 x 20 x 6 mm centered at z = +20 mm -> normalized to z = 0)
+    //   Part 3: Heat-Set Boss (dia 8 mm x 6 mm tall)
+    mutable verts: [|loft|::LoftVertex; 1024];
+    mutable indices: [u32; 4096];
+    mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+
+    let v0_p1: u32 = cur.vcount;
+    let i0_p1: u32 = cur.icount;
+    check(|loft|::append_beveled_box(0, 0, -10000, 30000, 20000, 8000, 0, @mutable verts[..], @mutable indices[..], @mutable cur));
+    let p1: |plate_3mf|::PrintPartSpec = |plate_3mf|::make_part_spec(v0_p1, cur.vcount -| v0_p1, i0_p1, cur.icount -| i0_p1, "Clamshell Base");
+
+    let v0_p2: u32 = cur.vcount;
+    let i0_p2: u32 = cur.icount;
+    check(|loft|::append_beveled_box(0, 0, 20000, 30000, 20000, 6000, 0, @mutable verts[..], @mutable indices[..], @mutable cur));
+    let p2: |plate_3mf|::PrintPartSpec = |plate_3mf|::make_part_spec(v0_p2, cur.vcount -| v0_p2, i0_p2, cur.icount -| i0_p2, "Clamshell Lid");
+
+    let v0_p3: u32 = cur.vcount;
+    let i0_p3: u32 = cur.icount;
+    check(|hinge|::append_heat_set_boss(5000, -5000, 12000, 6000, 4000, 2000, 500, 12u32, @mutable verts[..], @mutable indices[..], @mutable cur));
+    let p3: |plate_3mf|::PrintPartSpec = |plate_3mf|::make_part_spec(v0_p3, cur.vcount -| v0_p3, i0_p3, cur.icount -| i0_p3, "M2.5 Boss & Insert");
+
+    let parts: [|plate_3mf|::PrintPartSpec; 3] = [p1, p2, p3];
+    mutable plate_buf: [u8; 65536];
+    // Pack with 4000 um (4 mm) spacing:
+    //   Part 1 at tx=4, ty=4 (width 30 -> next tx=38)
+    //   Part 2 at tx=38, ty=4 (width 30 -> next tx=72)
+    //   Part 3 at tx=72, ty=4
+    let plate_len: u64 = |plate_3mf|::write_multi_part_plate_3mf(@verts[..], @indices[..], @parts[..], 4000, @mutable plate_buf[..]);
+    check(plate_len > 2000u64 && plate_len <= plate_buf.length);
+    let safe_pl: u64 = match plate_len <= plate_buf.length {
+        true -> plate_len,
+        false -> 0u64
+    };
+    let pl_arc: @[u8] = @plate_buf[..safe_pl];
+    verify_zip_entries_crc32(pl_arc, 3u64);
+    check(contains_bytes(pl_arc, "object id=\"1\" type=\"model\" name=\"Clamshell Base\""));
+    check(contains_bytes(pl_arc, "object id=\"2\" type=\"model\" name=\"Clamshell Lid\""));
+    check(contains_bytes(pl_arc, "object id=\"3\" type=\"model\" name=\"M2.5 Boss &amp; Insert\""));
+    check(contains_bytes(pl_arc, "<item objectid=\"1\" transform=\"1 0 0 0 1 0 0 0 1 4 4 0\"/>"));
+    check(contains_bytes(pl_arc, "<item objectid=\"2\" transform=\"1 0 0 0 1 0 0 0 1 38 4 0\"/>"));
+    check(contains_bytes(pl_arc, "<item objectid=\"3\" transform=\"1 0 0 0 1 0 0 0 1 72 4 0\"/>"));
+    check(contains_bytes(pl_arc, "<vertex x=\"0\" y=\"0\" z=\"0\"/>"));
+    check(contains_bytes(pl_arc, "<vertex x=\"30\" y=\"20\" z=\"8\"/>"));
+
+    // Undersized buffer returns 0 safely.
+    mutable tiny: [u8; 256];
+    check(|plate_3mf|::write_multi_part_plate_3mf(@verts[..], @indices[..], @parts[..], 4000, @mutable tiny[..]) == 0u64);
+}
+
+public machine export_jlcpcb_4layer_gerber_zip_ags_sp()
+    satisfies ThreeMfTests::run
+    crashes? Trap
+{
+    mutable board: |pcb|::Board = |layouts|::ags_sp_unrouted_pcb();
+    let cfg: |router|::RouteConfig = |router|::default_route_config();
+    let rep: |router|::RouteReport = |router|::route_board(@mutable board, cfg);
+    check(rep.all_connected && rep.drc_clean);
+    check(|pcb|::effective_layer_count(board.outline) == 4u8);
+
+    mutable zip_buf: [u8; 98304];
+    let zlen: u64 = |fab_pack|::write_gerber_zip(@board, @mutable zip_buf[..]);
+    check(zlen > 4096u64 && zlen <= zip_buf.length);
+    let safe_len: u64 = match zlen <= zip_buf.length {
+        true -> zlen,
+        false -> 0u64
+    };
+    let arc: @[u8] = @zip_buf[..safe_len];
+    verify_zip_entries_crc32(arc, 13u64);
+    check(contains_bytes(arc, "top_copper.gtl"));
+    check(contains_bytes(arc, "inner1_gnd.g2l"));
+    check(contains_bytes(arc, "inner2_pwr.g3l"));
+    check(contains_bytes(arc, "bottom_copper.gbl"));
+    check(contains_bytes(arc, "Copper,L2,Inr"));
+    check(contains_bytes(arc, "Copper,L3,Inr"));
+    check(contains_bytes(arc, "G36*"));
+    check(contains_bytes(arc, "drill.drl"));
+    check(contains_bytes(arc, "bom.csv"));
+    check(contains_bytes(arc, "cpl.csv"));
+}

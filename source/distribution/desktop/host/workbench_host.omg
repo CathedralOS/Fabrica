@@ -1,0 +1,1194 @@
+// Shared Pure-Omega Metal / Wasm Workbench Host Helpers (`workbench_host.omg`).
+//
+// Hoists the device-agnostic viewport, HiDPI scaling, GPU backend selection,
+// orbit/pan pointer drag state machine, wheel zoom, camera preset hotkeys,
+// mesh/PCB texture generation upload guards, USB/Wasm input mappings, and
+// in-memory export download metadata shared across all CathedralOS/Nostalgia
+// desktop (`desktop_main.omg`) and browser (`wasm_main.omg`) workbenches.
+//
+// Strictly `reaches none`, zero heap allocation, `wasm32_freestanding`-compatible.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use {gui}/ui.omg;
+use {gui_software}/painter.omg;
+use {illumination}/draw.omg;
+use {fabrica_inspection}/catalog.omg;
+use chrome/chrome_core.omg as core;
+use chrome/chrome.omg;
+
+// Active GPU backend identifiers (aligned with `wasm.html.in` & native Metal hosts).
+public const HOST_GPU_CPU: u32 = 0u32;
+public const HOST_GPU_WEBGPU: u32 = 1u32;
+public const HOST_GPU_METAL: u32 = 2u32;
+public const HOST_GPU_WEBGL2: u32 = 3u32;
+
+// Viewport dimension defaults & bounds.
+public const HOST_DEFAULT_WIDTH: u32 = 1120u32;
+public const HOST_DEFAULT_HEIGHT: u32 = 700u32;
+public const HOST_MIN_WIDTH: u32 = 640u32;
+public const HOST_MIN_HEIGHT: u32 = 480u32;
+public const HOST_MAX_WIDTH: u32 = 2560u32;
+public const HOST_MAX_HEIGHT: u32 = 1440u32;
+public const HOST_MAX_PHYS_DIM: u32 = 4096u32;
+
+// Pointer button identifiers.
+public const HOST_BTN_NONE: u32 = 0u32;
+public const HOST_BTN_LEFT: u32 = 1u32;
+public const HOST_BTN_RIGHT: u32 = 2u32;
+public const HOST_BTN_MIDDLE: u32 = 3u32;
+
+// Pointer drag modes & tuning constants.
+public const HOST_DRAG_NONE: u32 = 0u32;
+public const HOST_DRAG_ORBIT: u32 = 1u32;
+public const HOST_DRAG_PAN: u32 = 2u32;
+public const HOST_CLICK_THRESHOLD_PX: f64 = 4.0;
+public const HOST_ORBIT_MDEG_PER_PX: i32 = 450;
+
+public const HOST_EXPORT_NAME_CAP: u64 = 64u64;
+
+public data ExportSlot [copy] {
+    active: bool8;
+    name: [u8; 64];
+    name_len: u64;
+    data_len: u64;
+}
+
+public data DragDelta [copy] {
+    orbit_dyaw_mdeg: i32;
+    orbit_dpitch_mdeg: i32;
+    pan_dx: f32;
+    pan_dy: f32;
+    is_click: bool8;
+}
+
+public data HostDragState [copy] {
+    active: bool8;
+    mode: u32;
+    button: u32;
+    shift: bool8;
+    moved: bool8;
+    start_x: f64;
+    start_y: f64;
+    last_x: f64;
+    last_y: f64;
+    total_dist_px: f64;
+}
+
+public data HostViewportState [copy] {
+    logical_w: u32;
+    logical_h: u32;
+    physical_w: u32;
+    physical_h: u32;
+    scale_milli: u32;
+    gpu_backend: u32;
+    gpu_active: bool8;
+    active_preset: i32;
+    drag: HostDragState;
+    mesh_gen: u32;
+    uploaded_mesh_gen: u32;
+    pcb_tex_gen: u32;
+    uploaded_pcb_tex_gen: u32;
+    dirty: bool8;
+    ui_dirty: bool8;
+    export_slot: ExportSlot;
+}
+
+machine f32_of(
+    v: f64
+) -> f32
+    reaches none
+{
+    |floats|::F32::from_f64(v)
+}
+
+machine f64_of(
+    v: f32
+) -> f64
+    reaches none
+{
+    |floats|::F64::from_f32(v)
+}
+
+machine round_i32(
+    v: f64
+) -> i32
+    reaches none
+{
+    let biased: f64 = match v >= 0.0 {
+        true -> v + 0.5,
+        false -> v - 0.5
+    };
+    let sat: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(biased);
+    let n: i64 = sat as - |numeric_policy|::Saturating;
+    |cv|::narrow_i64_to_i32_saturating(n)
+}
+
+machine clamp_u32(
+    v: u32,
+    lo: u32,
+    hi: u32
+) -> u32
+    reaches none
+{
+    transition {
+        v < lo -> lo,
+        v > hi -> hi,
+        _ -> v
+    }
+}
+
+machine scale_dim(
+    logical: u32,
+    scale_milli: u32
+) -> u32
+    reaches none
+{
+    let scaled: u64 = ((logical as u64) *| (scale_milli as u64) +| 500u64) / 1000u64;
+    let clamped: u64 = match {
+        scaled < 1u64 -> 1u64,
+        scaled >(HOST_MAX_PHYS_DIM as u64) -> HOST_MAX_PHYS_DIM as u64,
+        _ -> scaled
+    };
+    clamped as u32
+}
+
+machine zero_drag_state(
+) -> HostDragState
+    reaches none
+{
+    HostDragState {
+        active: false,
+        mode: HOST_DRAG_NONE,
+        button: HOST_BTN_NONE,
+        shift: false,
+        moved: false,
+        start_x: 0.0,
+        start_y: 0.0,
+        last_x: 0.0,
+        last_y: 0.0,
+        total_dist_px: 0.0
+    }
+}
+
+machine zero_drag_delta(
+) -> DragDelta
+    reaches none
+{
+    DragDelta {
+        orbit_dyaw_mdeg: 0,
+        orbit_dpitch_mdeg: 0,
+        pan_dx: f32_of(0.0),
+        pan_dy: f32_of(0.0),
+        is_click: false
+    }
+}
+
+// --- Viewport Lifecycle & GPU Backend State ---
+
+public machine host_init_viewport(
+    w: u32,
+    h: u32
+) -> HostViewportState
+    reaches none
+{
+    let cw: u32 = match w == 0u32 {
+        true -> HOST_DEFAULT_WIDTH,
+        false -> clamp_u32(w, HOST_MIN_WIDTH, HOST_MAX_WIDTH)
+    };
+    let ch: u32 = match h == 0u32 {
+        true -> HOST_DEFAULT_HEIGHT,
+        false -> clamp_u32(h, HOST_MIN_HEIGHT, HOST_MAX_HEIGHT)
+    };
+    mutable empty_export: ExportSlot;
+    HostViewportState {
+        logical_w: cw,
+        logical_h: ch,
+        physical_w: cw,
+        physical_h: ch,
+        scale_milli: 1000u32,
+        gpu_backend: HOST_GPU_CPU,
+        gpu_active: false,
+        active_preset: |chrome|::CAM_PRESET_ISO as i32,
+        drag: zero_drag_state(),
+        mesh_gen: 1u32,
+        uploaded_mesh_gen: 0u32,
+        pcb_tex_gen: 1u32,
+        uploaded_pcb_tex_gen: 0u32,
+        dirty: true,
+        ui_dirty: true,
+        export_slot: empty_export
+    }
+}
+
+public machine host_resize_viewport(
+    st: @mutable HostViewportState,
+    logical_w: u32,
+    logical_h: u32,
+    scale_milli: u32
+)
+    reaches none
+{
+    let cw: u32 = match logical_w == 0u32 {
+        true -> HOST_DEFAULT_WIDTH,
+        false -> clamp_u32(logical_w, HOST_MIN_WIDTH, HOST_MAX_WIDTH)
+    };
+    let ch: u32 = match logical_h == 0u32 {
+        true -> HOST_DEFAULT_HEIGHT,
+        false -> clamp_u32(logical_h, HOST_MIN_HEIGHT, HOST_MAX_HEIGHT)
+    };
+    let cs: u32 = match scale_milli == 0u32 {
+        true -> 1000u32,
+        false -> clamp_u32(scale_milli, 500u32, 4000u32)
+    };
+    st.logical_w = cw;
+    st.logical_h = ch;
+    st.scale_milli = cs;
+    st.physical_w = scale_dim(cw, cs);
+    st.physical_h = scale_dim(ch, cs);
+    st.dirty = true;
+    st.ui_dirty = true;
+}
+
+public machine host_set_gpu_backend(
+    st: @mutable HostViewportState,
+    backend: u32
+)
+    reaches none
+{
+    let norm: u32 = match backend {
+        0u32 -> HOST_GPU_CPU,
+        2u32 -> HOST_GPU_METAL,
+        3u32 -> HOST_GPU_WEBGL2,
+        _ -> HOST_GPU_WEBGPU
+    };
+    st.gpu_backend = norm;
+    st.gpu_active = norm != HOST_GPU_CPU;
+    st.dirty = true;
+    st.ui_dirty = true;
+}
+
+// --- Pointer Drag State Machine (Orbit Left-Drag, Pan Right/Shift-Drag, Click Threshold) ---
+
+public machine host_begin_drag(
+    st: @mutable HostViewportState,
+    button: u32,
+    shift: bool8,
+    x: f64,
+    y: f64
+)
+    reaches none
+{
+    let mode: u32 = match {
+        button == HOST_BTN_RIGHT || button == HOST_BTN_MIDDLE || (button == HOST_BTN_LEFT && shift) -> HOST_DRAG_PAN,
+        button == HOST_BTN_LEFT -> HOST_DRAG_ORBIT,
+        _ -> HOST_DRAG_NONE
+    };
+    st.drag = HostDragState {
+        active: mode != HOST_DRAG_NONE,
+        mode: mode,
+        button: button,
+        shift: shift,
+        moved: false,
+        start_x: x,
+        start_y: y,
+        last_x: x,
+        last_y: y,
+        total_dist_px: 0.0
+    };
+}
+
+public machine host_update_drag(
+    st: @mutable HostViewportState,
+    x: f64,
+    y: f64
+) -> DragDelta
+    reaches none
+{
+    let res: DragDelta = match st.drag.active {
+        false -> zero_drag_delta(),
+        true -> {
+            let dx: f64 = x - st.drag.last_x;
+            let dy: f64 = y - st.drag.last_y;
+            let step_dist: f64 = |math|::sqrt_f64(dx * dx + dy * dy);
+            let sx: f64 = x - st.drag.start_x;
+            let sy: f64 = y - st.drag.start_y;
+            let start_dist: f64 = |math|::sqrt_f64(sx * sx + sy * sy);
+
+            st.drag.total_dist_px = st.drag.total_dist_px + step_dist;
+            st.drag.last_x = x;
+            st.drag.last_y = y;
+            match st.drag.total_dist_px >= HOST_CLICK_THRESHOLD_PX || start_dist >= HOST_CLICK_THRESHOLD_PX {
+                true -> {
+                    st.drag.moved = true;
+                },
+                false -> {}
+            };
+
+            let delta: DragDelta = match {
+                st.drag.mode == HOST_DRAG_ORBIT -> {
+                    let scale: f64 = |floats|::F64::from_i32(HOST_ORBIT_MDEG_PER_PX);
+                    let dyaw: i32 = round_i32((0.0 - dx) * scale);
+                    let dpitch: i32 = round_i32(dy * scale);
+                    match dyaw != 0 || dpitch != 0 {
+                        true -> {
+                            st.active_preset = -1;
+                            st.dirty = true;
+                        },
+                        false -> {}
+                    };
+                    DragDelta {
+                        orbit_dyaw_mdeg: dyaw,
+                        orbit_dpitch_mdeg: dpitch,
+                        pan_dx: f32_of(0.0),
+                        pan_dy: f32_of(0.0),
+                        is_click: false
+                    }
+                },
+                st.drag.mode == HOST_DRAG_PAN -> {
+                    match dx != 0.0 || dy != 0.0 {
+                        true -> {
+                            st.active_preset = -1;
+                            st.dirty = true;
+                        },
+                        false -> {}
+                    };
+                    DragDelta {
+                        orbit_dyaw_mdeg: 0,
+                        orbit_dpitch_mdeg: 0,
+                        pan_dx: f32_of(dx),
+                        pan_dy: f32_of(dy),
+                        is_click: false
+                    }
+                },
+                _ -> zero_drag_delta()
+            };
+            delta
+        }
+    };
+    res
+}
+
+public machine host_end_drag(
+    st: @mutable HostViewportState,
+    x: f64,
+    y: f64
+) -> DragDelta
+    reaches none
+{
+    let sx: f64 = x - st.drag.start_x;
+    let sy: f64 = y - st.drag.start_y;
+    let end_dist: f64 = |math|::sqrt_f64(sx * sx + sy * sy);
+    let was_click: bool8 = st.drag.active && st.drag.button == HOST_BTN_LEFT && !st.drag.shift && !st.drag.moved && end_dist < HOST_CLICK_THRESHOLD_PX;
+    st.drag = zero_drag_state();
+    DragDelta {
+        orbit_dyaw_mdeg: 0,
+        orbit_dpitch_mdeg: 0,
+        pan_dx: f32_of(0.0),
+        pan_dy: f32_of(0.0),
+        is_click: was_click
+    }
+}
+
+public machine host_cancel_drag(
+    st: @mutable HostViewportState
+)
+    reaches none
+{
+    st.drag = zero_drag_state();
+}
+
+// --- Wheel Zoom & Input / Camera Preset Mappings ---
+
+public machine host_apply_wheel_zoom(
+    dist_mm: f32,
+    delta_y: f64,
+    min_mm: f32,
+    max_mm: f32
+) -> f32
+    reaches none
+{
+    let raw_lo: f64 = f64_of(min_mm);
+    let raw_hi: f64 = f64_of(max_mm);
+    let lo: f64 = match raw_lo <= raw_hi {
+        true -> raw_lo,
+        false -> raw_hi
+    };
+    let hi: f64 = match raw_lo <= raw_hi {
+        true -> raw_hi,
+        false -> raw_lo
+    };
+    let cur: f64 = f64_of(dist_mm);
+    let clamped_w: f64 = |math|::clamp_f64(delta_y, -240.0, 240.0);
+    let factor: f64 = |math|::clamp_f64(1.0 + clamped_w * 0.002, 0.65, 1.5);
+    let scaled: f64 = cur * factor;
+    let clamped: f64 = match lo <= hi {
+        true -> |math|::clamp_f64(scaled, lo, hi),
+        false -> scaled
+    };
+    f32_of(clamped)
+}
+
+public machine host_key_to_camera_preset(
+    keycode: u32
+) -> i32
+    reaches none
+{
+    transition keycode {
+        49u32 -> |chrome|::CAM_PRESET_ISO as i32,
+        50u32 -> |chrome|::CAM_PRESET_FRONT as i32,
+        51u32 -> |chrome|::CAM_PRESET_BACK as i32,
+        52u32 -> |chrome|::CAM_PRESET_TOP as i32,
+        53u32 -> |chrome|::CAM_PRESET_BOTTOM as i32,
+        54u32 -> |chrome|::CAM_PRESET_PCB as i32,
+        _ -> -1
+    }
+}
+
+public machine host_usb_to_key(
+    physical: u32
+) -> u32
+    reaches none
+{
+    let letter: bool8 = physical >= 4u32 && physical <= 29u32;
+    let digit: bool8 = physical >= 30u32 && physical <= 38u32;
+    transition {
+        letter -> 65u32 +| (physical -| 4u32),
+        digit -> 49u32 +| (physical -| 30u32),
+        physical == 39u32 -> 48u32,
+        physical == 40u32 -> 13u32,
+        physical == 41u32 -> 27u32,
+        physical == 42u32 -> 8u32,
+        physical == 43u32 -> 9u32,
+        physical == 44u32 -> 32u32,
+        physical == 79u32 -> 39u32,
+        physical == 80u32 -> 37u32,
+        physical == 81u32 -> 40u32,
+        physical == 82u32 -> 38u32,
+        _ -> 0u32
+    }
+}
+
+public machine host_wasm_button_to_host(
+    js_button: u32
+) -> u32
+    reaches none
+{
+    transition js_button {
+        0u32 -> HOST_BTN_LEFT,
+        1u32 -> HOST_BTN_MIDDLE,
+        2u32 -> HOST_BTN_RIGHT,
+        _ -> HOST_BTN_NONE
+    }
+}
+
+// --- In-Memory Export Download Slot Metadata ---
+
+public machine host_clear_export(
+    slot: @mutable ExportSlot
+)
+    reaches none
+{
+    slot.active = false;
+    slot.name_len = 0u64;
+    slot.data_len = 0u64;
+}
+
+public machine host_pack_export_meta(
+    slot: @mutable ExportSlot,
+    name: @[u8],
+    data_len: u64
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = name.length > 0u64 && data_len > 0u64;
+    match valid {
+        false -> host_clear_export(slot),
+        true -> {
+            let n: u64 = match name.length <= HOST_EXPORT_NAME_CAP {
+                true -> name.length,
+                false -> HOST_EXPORT_NAME_CAP
+            };
+            _ = |slice|::copy_range::<u8>(name, @mutable slot.name[..], 0u64, 0u64, n);
+            zero_tail(@mutable slot.name[..], n);
+            slot.name_len = n;
+            slot.data_len = data_len;
+            slot.active = true;
+        }
+    };
+    valid
+
+    machine zero_tail(
+        buf: @mutable [u8],
+        i: u64
+    )
+        requires i <= buf.length
+        terminates by buf.length - i
+        reaches none
+    {
+        let active: bool8 = i < buf.length;
+        match active {
+            true -> {
+                buf[i] = 0u8;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> zero_tail(buf, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+// --- Mesh & PCB Texture Upload Generation Guards ---
+
+public machine host_should_upload_mesh(
+    last_gen: u32,
+    cur_gen: u32
+) -> bool8
+    reaches none
+{
+    cur_gen != 0u32 && last_gen != cur_gen
+}
+
+public machine host_should_upload_pcb_tex(
+    last_gen: u32,
+    cur_gen: u32
+) -> bool8
+    reaches none
+{
+    cur_gen != 0u32 && last_gen != cur_gen
+}
+
+public machine host_bump_mesh_gen(
+    st: @mutable HostViewportState
+)
+    reaches none
+{
+    let next: u32 = st.mesh_gen +% 1u32;
+    st.mesh_gen = match next == 0u32 {
+        true -> 1u32,
+        false -> next
+    };
+    st.dirty = true;
+}
+
+public machine host_bump_pcb_tex_gen(
+    st: @mutable HostViewportState
+)
+    reaches none
+{
+    let next: u32 = st.pcb_tex_gen +% 1u32;
+    st.pcb_tex_gen = match next == 0u32 {
+        true -> 1u32,
+        false -> next
+    };
+    st.dirty = true;
+}
+
+// =========================================================================
+// Unified Studio Workbench Zero-Overlap Layout & Declarative Chrome Engine
+// =========================================================================
+
+public const UNIFIED_TOP_BAR_H: i32 = |core|::UNIFIED_TOP_BAR_H;
+public const UNIFIED_BOTTOM_BAR_H: i32 = |core|::UNIFIED_BOTTOM_BAR_H;
+public const UNIFIED_SIDEBAR_W: i32 = |core|::UNIFIED_SIDEBAR_W;
+public const UNIFIED_SECTION_HEADER_H: i32 = |core|::UNIFIED_SECTION_HEADER_H;
+public const UNIFIED_DETAIL_ACTIONS_H: i32 = |core|::UNIFIED_DETAIL_ACTIONS_H;
+public const UNIFIED_MODE_TAB_COUNT: u64 = |core|::UNIFIED_MODE_TAB_COUNT;
+public const UNIFIED_MAX_SLIDERS: u64 = |core|::UNIFIED_MAX_SLIDERS;
+public const UNIFIED_MAX_DETAIL_ACTIONS: u64 = |core|::UNIFIED_MAX_DETAIL_ACTIONS;
+
+public const UNIFIED_VIEW_3D: u32 = |core|::UNIFIED_VIEW_3D;
+public const UNIFIED_VIEW_PCB: u32 = |core|::UNIFIED_VIEW_PCB;
+public const UNIFIED_VIEW_POWER: u32 = |core|::UNIFIED_VIEW_POWER;
+
+public const UNIFIED_HIT_NONE: u32 = |core|::UNIFIED_HIT_NONE;
+public const UNIFIED_HIT_TOGGLE: u32 = |core|::UNIFIED_HIT_TOGGLE;
+public const UNIFIED_HIT_ACTION: u32 = |core|::UNIFIED_HIT_ACTION;
+public const UNIFIED_HIT_TAB: u32 = |core|::UNIFIED_HIT_TAB;
+public const UNIFIED_HIT_DETAIL_ACTION: u32 = |core|::UNIFIED_HIT_DETAIL_ACTION;
+
+public data UnifiedControl = |core|::UnifiedControl;
+public data UnifiedToolbarSpec = |core|::UnifiedToolbarSpec;
+public data UnifiedHit = |core|::UnifiedHit;
+public data UnifiedWorkbenchLayout = |core|::UnifiedWorkbenchLayout;
+
+public machine unified_toggle(
+    label: @[u8],
+    on: bool8,
+    enabled: bool8,
+    command_id: u32
+) -> UnifiedControl {
+    |chrome|::unified_toggle(label, on, enabled, command_id)
+}
+
+public machine unified_action(
+    label: @[u8],
+    primary: bool8,
+    enabled: bool8,
+    command_id: u32
+) -> UnifiedControl {
+    |chrome|::unified_action(label, primary, enabled, command_id)
+}
+
+public machine empty_unified_toolbar(
+) -> UnifiedToolbarSpec {
+    |chrome|::empty_unified_toolbar()
+}
+
+public machine push_unified_toggle(
+    spec: @mutable UnifiedToolbarSpec,
+    label: @[u8],
+    on: bool8,
+    enabled: bool8,
+    command_id: u32
+) -> bool8 {
+    |chrome|::push_unified_toggle(spec, label, on, enabled, command_id)
+}
+
+public machine push_unified_action(
+    spec: @mutable UnifiedToolbarSpec,
+    label: @[u8],
+    primary: bool8,
+    enabled: bool8,
+    command_id: u32
+) -> bool8 {
+    |chrome|::push_unified_action(spec, label, primary, enabled, command_id)
+}
+
+machine clamp_i32_u(
+    v: i32,
+    lo: i32,
+    hi: i32
+) -> i32
+    reaches none
+{
+    transition {
+        v < lo -> lo,
+        v > hi -> hi,
+        _ -> v
+    }
+}
+
+machine max_i32_u(
+    a: i32,
+    b: i32
+) -> i32
+    reaches none
+{
+    transition a > b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine min_i32_u(
+    a: i32,
+    b: i32
+) -> i32
+    reaches none
+{
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+public machine rects_overlap(
+    a: |ui|::Rect,
+    b: |ui|::Rect
+) -> bool8
+    reaches none
+{
+    let inter: |ui|::Rect = |ui|::intersect(a, b);
+    inter.w > 0 && inter.h > 0
+}
+
+public machine rect_contains_rect(
+    outer: |ui|::Rect,
+    inner: |ui|::Rect
+) -> bool8
+    reaches none
+{
+    let empty: bool8 = inner.w == 0 || inner.h == 0;
+    empty || (inner.x >= outer.x && inner.y >= outer.y && |ui|::right(inner) <= |ui|::right(outer) && |ui|::bottom(inner) <= |ui|::bottom(outer))
+}
+
+public machine compute_workbench_layout(
+    width: i32,
+    height: i32,
+    slider_count: u64,
+    detail_action_count: u64
+) -> UnifiedWorkbenchLayout
+    reaches none
+{
+    let w: i32 = max_i32_u(width, 0);
+    let h: i32 = max_i32_u(height, 0);
+    let root: |ui|::Rect = |ui|::rect(0, 0, w, h);
+    let top_h: i32 = min_i32_u(UNIFIED_TOP_BAR_H, h);
+    let top_bar: |ui|::Rect = |ui|::rect(0, 0, w, top_h);
+    let body_h: i32 = max_i32_u(0, h -% top_h);
+    let sb_w: i32 = min_i32_u(UNIFIED_SIDEBAR_W, w);
+    let left_w: i32 = max_i32_u(0, w -% sb_w);
+    let bot_h: i32 = min_i32_u(UNIFIED_BOTTOM_BAR_H, body_h);
+    let vp_h: i32 = max_i32_u(0, body_h -% bot_h);
+
+    let viewport_3d: |ui|::Rect = |ui|::rect(0, top_h, left_w, vp_h);
+    let bottom_bar: |ui|::Rect = |ui|::rect(0, top_h +% vp_h, left_w, bot_h);
+    let sidebar: |ui|::Rect = |ui|::rect(left_w, top_h, sb_w, body_h);
+
+    // Top bar: title (left), 3 high-signal mode tabs (3D | PCB | Power), status pill (right).
+    let tab_w: i32 = 64;
+    let tab_h: i32 = min_i32_u(28, max_i32_u(0, top_h -% 8));
+    let tab_gap: i32 = 6;
+    let tabs_total_w: i32 = tab_w *% 3 +% tab_gap *% 2;
+    let tab_y: i32 = (top_h -% tab_h) / 2;
+    let status_w: i32 = clamp_i32_u(w / 4, min_i32_u(140, w), 240);
+    let status_x: i32 = max_i32_u(0, w -% status_w -% 12);
+    let status_pill: |ui|::Rect = |ui|::rect(status_x, tab_y, min_i32_u(status_w, max_i32_u(0, w -% status_x)), tab_h);
+    let title_max_w: i32 = max_i32_u(80, status_x -% tabs_total_w -% 44);
+    let title_w: i32 = min_i32_u(240, title_max_w);
+    let title_rect: |ui|::Rect = |ui|::rect(12, tab_y, title_w, tab_h);
+    let min_tabs_x: i32 = |ui|::right(title_rect) +% 16;
+    let max_tabs_x: i32 = max_i32_u(min_tabs_x, status_x -% tabs_total_w -% 16);
+    let ideal_tabs_x: i32 = (left_w -% tabs_total_w) / 2;
+    let tabs_x: i32 = clamp_i32_u(ideal_tabs_x, min_tabs_x, max_tabs_x);
+    let mode_tabs: [|ui|::Rect; 3] = [
+        |ui|::rect(tabs_x, tab_y, tab_w, tab_h),
+        |ui|::rect(tabs_x +% tab_w +% tab_gap, tab_y, tab_w, tab_h),
+        |ui|::rect(tabs_x +% (tab_w +% tab_gap) *% 2, tab_y, tab_w, tab_h)
+    ];
+
+    // Camera presets bar (top-left inside viewport_3d, aligned with chrome::draw_camera_presets).
+    let cam_w: i32 = min_i32_u(270, max_i32_u(0, viewport_3d.w -% 20));
+    let cam_h: i32 = min_i32_u(30, max_i32_u(0, viewport_3d.h -% 16));
+    let cam_presets_bar: |ui|::Rect = |ui|::rect(viewport_3d.x +% 10, viewport_3d.y +% 8, cam_w, cam_h);
+
+    // Dynamic sliders card (bottom-left inside viewport_3d; zero dead space when slider_count == 0).
+    let sc: u64 = match slider_count <= UNIFIED_MAX_SLIDERS {
+        true -> slider_count,
+        false -> UNIFIED_MAX_SLIDERS
+    };
+    let max_sl_h: i32 = max_i32_u(0, |ui|::bottom(viewport_3d) -% |ui|::bottom(cam_presets_bar) -% 18);
+    let raw_sl_h: i32 = match sc > 0u64 {
+        true -> |cv|::narrow_u64_to_i32_saturating(sc) *% 38 +% 12,
+        false -> 0
+    };
+    let sl_h: i32 = min_i32_u(raw_sl_h, max_sl_h);
+    let sl_w: i32 = match sl_h > 0 {
+        true -> min_i32_u(224, max_i32_u(0, viewport_3d.w -% 24)),
+        false -> 0
+    };
+    let sliders_card: |ui|::Rect = |ui|::rect(viewport_3d.x +% 12, |ui|::bottom(viewport_3d) -% sl_h -% 10, sl_w, sl_h);
+
+    // Right sidebar: top 44% Outliner, bottom 56% Details with strict bottom_actions_h reservation.
+    let out_total_h: i32 = (sidebar.h *% 44) / 100;
+    let out_hdr_h: i32 = min_i32_u(UNIFIED_SECTION_HEADER_H, out_total_h);
+    let outliner_header: |ui|::Rect = |ui|::rect(sidebar.x, sidebar.y, sidebar.w, out_hdr_h);
+    let outliner: |ui|::Rect = |ui|::rect(sidebar.x, sidebar.y +% out_hdr_h, sidebar.w, max_i32_u(0, out_total_h -% out_hdr_h));
+
+    let det_y: i32 = sidebar.y +% out_total_h;
+    let det_total_h: i32 = max_i32_u(0, sidebar.h -% out_total_h);
+    let det_hdr_h: i32 = min_i32_u(UNIFIED_SECTION_HEADER_H, det_total_h);
+    let details_header: |ui|::Rect = |ui|::rect(sidebar.x, det_y, sidebar.w, det_hdr_h);
+    let details_body: |ui|::Rect = |ui|::rect(sidebar.x, det_y +% det_hdr_h, sidebar.w, max_i32_u(0, det_total_h -% det_hdr_h));
+
+    let has_det_acts: bool8 = detail_action_count > 0u64;
+    let bottom_actions_h: i32 = match has_det_acts {
+        true -> min_i32_u(UNIFIED_DETAIL_ACTIONS_H, details_body.h),
+        false -> 0
+    };
+    let det_rows_h: i32 = max_i32_u(0, details_body.h -% bottom_actions_h);
+    let details_rows: |ui|::Rect = |ui|::rect(details_body.x, details_body.y, details_body.w, det_rows_h);
+    let details_actions: |ui|::Rect = match bottom_actions_h > 0 {
+        true -> |ui|::rect(details_body.x, details_body.y +% det_rows_h, details_body.w, bottom_actions_h),
+        false -> |ui|::rect(details_body.x, |ui|::bottom(details_body), 0, 0)
+    };
+
+    UnifiedWorkbenchLayout {
+        root: root,
+        top_bar: top_bar,
+        title_rect: title_rect,
+        mode_tabs: mode_tabs,
+        status_pill: status_pill,
+        viewport_3d: viewport_3d,
+        cam_presets_bar: cam_presets_bar,
+        sliders_card: sliders_card,
+        bottom_bar: bottom_bar,
+        sidebar: sidebar,
+        outliner_header: outliner_header,
+        outliner: outliner,
+        details_header: details_header,
+        details_body: details_body,
+        details_rows: details_rows,
+        details_actions: details_actions,
+        bottom_actions_h: bottom_actions_h
+    }
+}
+
+public machine layout_rects_disjoint(
+    lay: @UnifiedWorkbenchLayout
+) -> bool8
+    reaches none
+{
+    let primary_ok: bool8 = rect_contains_rect(lay.root, lay.top_bar) && rect_contains_rect(lay.root, lay.viewport_3d) && rect_contains_rect(
+        lay.root,
+        lay.bottom_bar
+    ) && rect_contains_rect(lay.root, lay.sidebar) && !rects_overlap(lay.top_bar, lay.viewport_3d) && !rects_overlap(lay.top_bar, lay.bottom_bar)
+        && !rects_overlap(lay.top_bar, lay.sidebar) && !rects_overlap(lay.viewport_3d, lay.bottom_bar) && !rects_overlap(lay.viewport_3d, lay.sidebar)
+        && !rects_overlap(lay.bottom_bar, lay.sidebar);
+
+    let sidebar_ok: bool8 = rect_contains_rect(lay.sidebar, lay.outliner_header) && rect_contains_rect(lay.sidebar, lay.outliner) && rect_contains_rect(
+        lay.sidebar,
+        lay.details_header
+    ) && rect_contains_rect(lay.sidebar, lay.details_rows) && rect_contains_rect(lay.sidebar, lay.details_actions) && !rects_overlap(
+        lay.outliner_header,
+        lay.outliner
+    ) && !rects_overlap(lay.outliner, lay.details_header) && !rects_overlap(lay.outliner, lay.details_rows) && !rects_overlap(lay.outliner, lay.details_actions)
+        && !rects_overlap(lay.details_header, lay.details_rows) && !rects_overlap(lay.details_rows, lay.details_actions);
+
+    let vp_overlays_ok: bool8 = rect_contains_rect(lay.viewport_3d, lay.cam_presets_bar) && rect_contains_rect(lay.viewport_3d, lay.sliders_card)
+        && !rects_overlap(lay.cam_presets_bar, lay.sliders_card) && !rects_overlap(lay.cam_presets_bar, lay.bottom_bar) && !rects_overlap(
+        lay.cam_presets_bar,
+        lay.sidebar
+    ) && !rects_overlap(lay.sliders_card, lay.bottom_bar) && !rects_overlap(lay.sliders_card, lay.sidebar);
+
+    let top_sub_ok: bool8 = rect_contains_rect(lay.top_bar, lay.title_rect) && rect_contains_rect(lay.top_bar, lay.mode_tabs[0]) && rect_contains_rect(
+        lay.top_bar,
+        lay.mode_tabs[1]
+    ) && rect_contains_rect(lay.top_bar, lay.mode_tabs[2]) && rect_contains_rect(lay.top_bar, lay.status_pill) && !rects_overlap(
+        lay.title_rect,
+        lay.mode_tabs[0]
+    ) && !rects_overlap(lay.mode_tabs[0], lay.mode_tabs[1]) && !rects_overlap(lay.mode_tabs[1], lay.mode_tabs[2]) && !rects_overlap(
+        lay.mode_tabs[2],
+        lay.status_pill
+    ) && !rects_overlap(lay.title_rect, lay.status_pill);
+
+    primary_ok && sidebar_ok && vp_overlays_ok && top_sub_ok
+}
+
+// --- Unified Bar Geometry, Hit Testing & Bottom Bar Forwarders ---
+
+public machine unified_toggle_rect(
+    bar: |ui|::Rect,
+    spec: @UnifiedToolbarSpec,
+    index: u64
+) -> |ui|::Rect
+    reaches none
+{
+    |core|::unified_toggle_rect(bar, spec, index)
+}
+
+public machine unified_action_rect(
+    bar: |ui|::Rect,
+    spec: @UnifiedToolbarSpec,
+    index: u64
+) -> |ui|::Rect
+    reaches none
+{
+    |core|::unified_action_rect(bar, spec, index)
+}
+
+public machine unified_divider_x(
+    bar: |ui|::Rect,
+    spec: @UnifiedToolbarSpec
+) -> i32
+    reaches none
+{
+    |core|::unified_divider_x(bar, spec)
+}
+
+public machine unified_detail_action_rect(
+    details_actions: |ui|::Rect,
+    count: u64,
+    index: u64
+) -> |ui|::Rect
+    reaches none
+{
+    |core|::unified_detail_action_rect(details_actions, count, index)
+}
+
+public machine hit_test_unified_top_bar(
+    lay: @UnifiedWorkbenchLayout,
+    x: i32,
+    y: i32
+) -> UnifiedHit
+    reaches none
+{
+    |core|::hit_test_unified_top_bar(lay, x, y)
+}
+
+public machine hit_test_unified_bottom_bar(
+    bar: |ui|::Rect,
+    spec: @UnifiedToolbarSpec,
+    x: i32,
+    y: i32
+) -> UnifiedHit
+    reaches none
+{
+    |core|::hit_test_unified_bottom_bar(bar, spec, x, y)
+}
+
+public machine hit_test_unified_detail_actions(
+    lay: @UnifiedWorkbenchLayout,
+    detail_actions: @[UnifiedControl],
+    x: i32,
+    y: i32
+) -> UnifiedHit
+    reaches none
+{
+    |core|::hit_test_unified_detail_actions(lay, detail_actions, x, y)
+}
+
+public machine draw_unified_bottom_bar(
+    p: @mutable |painter|::Painter,
+    surf: |draw|::Surface,
+    bar: |ui|::Rect,
+    spec: @UnifiedToolbarSpec,
+    hover_x: i32,
+    hover_y: i32,
+    pointer_down: bool8
+) -> bool8
+    terminates?
+{
+    |chrome|::draw_unified_bottom_bar(p, surf, bar, spec, hover_x, hover_y, pointer_down)
+}
+
+// --- Declarative Unified Top Bar, Sidebar Details & Sliders Painters ---
+
+machine unified_tab_label(
+    index: u64
+) -> @[u8]
+    reaches none
+{
+    transition index {
+        0u64 -> "3D",
+        1u64 -> "PCB",
+        _ -> "Power"
+    }
+}
+
+public machine draw_unified_top_bar(
+    p: @mutable |painter|::Painter,
+    surf: |draw|::Surface,
+    lay: @UnifiedWorkbenchLayout,
+    title: @[u8],
+    status: @[u8],
+    status_ok: bool8,
+    active_view: u32,
+    hover_x: i32,
+    hover_y: i32
+) -> bool8
+    terminates?
+{
+    let s: |draw|::Surface = |painter|::clip(surf, lay.top_bar);
+    let bg_ok: bool8 = |painter|::fill(p, s, lay.top_bar, 0, |chrome|::COL_PANEL) && |draw|::rect(
+        p.pixels,
+        s,
+        lay.top_bar.x,
+        |ui|::bottom(lay.top_bar) -% 1,
+        lay.top_bar.w,
+        1,
+        0,
+        |chrome|::COL_BORDER
+    ) && |draw|::rect(p.pixels, s, lay.title_rect.x, lay.title_rect.y +% 5, 4, 18, 2, |chrome|::COL_ACCENT) && |draw|::rect(
+        p.pixels,
+        s,
+        lay.title_rect.x +% 7,
+        lay.title_rect.y +% 8,
+        4,
+        12,
+        2,
+        |chrome|::COL_ACCENT
+    );
+    let title_s: |draw|::Surface = |painter|::clip(s, lay.title_rect);
+    let title_ok: bool8 = bg_ok && |chrome|::draw_text(p, title_s, title, lay.title_rect.x +% 18, lay.title_rect.y +% 19, 15u64, |chrome|::COL_TEXT);
+    let tabs_ok: bool8 = title_ok && paint_tabs(p, s, lay, active_view, hover_x, hover_y, 0u64);
+    let st_bg: u32 = match status_ok {
+        true -> |chrome|::COL_PASS_BG,
+        false -> |chrome|::COL_PANEL_ALT
+    };
+    let st_bd: u32 = match status_ok {
+        true -> |chrome|::COL_PASS,
+        false -> |chrome|::COL_BORDER
+    };
+    let st_fg: u32 = match status_ok {
+        true -> |chrome|::COL_PASS,
+        false -> |chrome|::COL_CYAN
+    };
+    tabs_ok && |chrome|::pill(p, s, lay.status_pill, status, 12u64, st_bg, st_bd, st_fg)
+
+    machine paint_tabs(
+        p: @mutable |painter|::Painter,
+        s: |draw|::Surface,
+        lay: @UnifiedWorkbenchLayout,
+        active_view: u32,
+        hx: i32,
+        hy: i32,
+        i: u64
+    ) -> bool8
+        terminates?
+    {
+        let active: bool8 = i < UNIFIED_MODE_TAB_COUNT;
+        let ok: bool8 = match active {
+            false -> true,
+            true -> |chrome|::draw_mode_tab(p, s, lay.mode_tabs[i], unified_tab_label(i), active_view == (i as u32), |ui|::contains (lay.mode_tabs[i], hx, hy))
+        };
+        transition active && ok {
+            true -> paint_tabs(p, s, lay, active_view, hx, hy, i +| 1u64),
+            false -> ok
+        }
+    }
+}
+
+public machine draw_unified_sidebar_details(
+    p: @mutable |painter|::Painter,
+    surf: |draw|::Surface,
+    lay: @UnifiedWorkbenchLayout,
+    selected_label: @[u8],
+    owner: @|catalog|::Text,
+    properties: @[|catalog|::Property],
+    values: @[|catalog|::Text],
+    scroll_offset: u64,
+    detail_actions: @[UnifiedControl],
+    hover_x: i32,
+    hover_y: i32,
+    pointer_down: bool8
+) -> bool8
+    terminates?
+{
+    let sb_s: |draw|::Surface = |painter|::clip(surf, lay.sidebar);
+    let hdr_ok: bool8 = |painter|::fill(p, sb_s, lay.details_header, 0, |chrome|::COL_PANEL_ALT) && |draw|::rect(
+        p.pixels,
+        sb_s,
+        lay.details_header.x,
+        lay.details_header.y,
+        lay.details_header.w,
+        1,
+        0,
+        |chrome|::COL_BORDER
+    ) && |draw|::rect(p.pixels, sb_s, lay.details_header.x, |ui|::bottom(lay.details_header) -% 1, lay.details_header.w, 1, 0, |chrome|::COL_BORDER)
+        && |chrome|::draw_text(p, sb_s, "DETAILS", lay.details_header.x +% 14, lay.details_header.y +% 19, 12u64, |chrome|::COL_MUTED);
+
+    let rows_s: |draw|::Surface = |painter|::clip(surf, lay.details_rows);
+    let title_ok: bool8 = hdr_ok && |painter|::fill(p, rows_s, lay.details_rows, 0, |chrome|::COL_PANEL) && |chrome|::draw_text(
+        p,
+        rows_s,
+        selected_label,
+        lay.details_rows.x +% 14,
+        lay.details_rows.y +% 22,
+        14u64,
+        |chrome|::COL_ACCENT
+    );
+
+    let props_y0: i32 = lay.details_rows.y +% 30;
+    let props_h: i32 = max_i32_u(0, |ui|::bottom(lay.details_rows) -% props_y0);
+    let props_rect: |ui|::Rect = |ui|::rect(lay.details_rows.x, props_y0, lay.details_rows.w, props_h);
+    let props_s: |draw|::Surface = |painter|::clip(surf, props_rect);
+    let prop_cnt: u64 = |chrome|::count_owner_properties(owner, properties);
+    let total_h: i32 = |cv|::narrow_u64_to_i32_saturating(prop_cnt) *% 24 +% 8;
+    let has_sb: bool8 = total_h > props_h && props_h > 12;
+    let rpad: i32 = match has_sb {
+        true -> 18,
+        false -> 14
+    };
+    let off_i32: i32 = |cv|::narrow_u64_to_i32_saturating(scroll_offset);
+    let props_ok: bool8 = title_ok && |chrome|::paint_properties(
+        p,
+        props_s,
+        lay.details_rows,
+        owner,
+        properties,
+        values,
+        props_y0 +% 2 -% off_i32,
+        props_y0,
+        |ui|::bottom(props_rect),
+        rpad
+    ) && |chrome|::paint_scrollbar(p, props_s, props_rect, total_h, scroll_offset);
+
+    let limit: u64 = match detail_actions.length <= UNIFIED_MAX_DETAIL_ACTIONS {
+        true -> detail_actions.length,
+        false -> UNIFIED_MAX_DETAIL_ACTIONS
+    };
+    let act_ok: bool8 = props_ok && match limit > 0u64 && lay.details_actions.h > 0 {
+        false -> true,
+        true -> {
+            let act_s: |draw|::Surface = |painter|::clip(surf, lay.details_actions);
+            |painter|::fill(p, act_s, lay.details_actions, 0, |chrome|::COL_PANEL) && |draw|::rect(
+                p.pixels,
+                act_s,
+                lay.details_actions.x +% 12,
+                lay.details_actions.y,
+                max_i32_u(0, lay.details_actions.w -% 24),
+                1,
+                0,
+                |chrome|::COL_DIVIDER
+            ) && paint_det_acts(p, act_s, lay.details_actions, detail_actions, limit, hover_x, hover_y, pointer_down, 0u64)
+        }
+    };
+    act_ok
+
+    machine paint_det_acts(
+        p: @mutable |painter|::Painter,
+        s: |draw|::Surface,
+        area: |ui|::Rect,
+        acts: @[UnifiedControl],
+        limit: u64,
+        hx: i32,
+        hy: i32,
+        down: bool8,
+        i: u64
+    ) -> bool8
+        terminates?
+    {
+        let active: bool8 = i < limit && i < acts.length;
+        let ok: bool8 = match active {
+            false -> true,
+            true -> {
+                let c: UnifiedControl = acts[i];
+                let r: |ui|::Rect = unified_detail_action_rect(area, limit, i);
+                let hov: bool8 = |ui|::contains (r, hx, hy);
+                let len: u64 = match (c.used as u64) <= c.label.length {
+                    true -> c.used as u64,
+                    false -> c.label.length
+                };
+                match c.kind == |chrome|::CHROME_CTRL_TOGGLE {
+                    true -> |chrome|::draw_toggle_pill(p, s, r, @c.label[..len], c.active, c.enabled, hov),
+                    false -> |chrome|::draw_action_button(p, s, r, @c.label[..len], c.active, c.enabled, hov, hov && down)
+                }
+            }
+        };
+        transition active && ok {
+            true -> paint_det_acts(p, s, area, acts, limit, hx, hy, down, i +| 1u64),
+            false -> ok
+        }
+    }
+}
+
+public machine draw_unified_sliders_card(
+    p: @mutable |painter|::Painter,
+    surf: |draw|::Surface,
+    wb: @|chrome|::WorkbenchUi,
+    lay: @UnifiedWorkbenchLayout,
+    sliders: @[|chrome|::SliderSpec]
+) -> bool8
+    terminates?
+{
+    let ok: bool8 = match sliders.length > 0u64 && lay.sliders_card.w > 0 && lay.sliders_card.h > 0 {
+        false -> true,
+        true -> {
+            let s: |draw|::Surface = |painter|::clip(surf, lay.viewport_3d);
+            |chrome|::bordered_rect(p, s, lay.sliders_card, 8, 0x161b24e8u32, |chrome|::COL_BORDER) && |chrome|::paint_sliders(
+                p,
+                surf,
+                wb,
+                lay.sliders_card,
+                sliders
+            )
+        }
+    };
+    ok
+}

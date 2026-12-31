@@ -1,0 +1,818 @@
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use loft/loft.omg;
+use loft/loft_core.omg as core;
+use mechanics/structural/dfm_print.omg as dfm;
+use core/tessellate.omg;
+use subd/subd.omg;
+use loft/sculpt.omg;
+use loft/contour_shell.omg as cshell;
+
+public trait SmoothCadTests {
+    machine run()
+        crashes? Trap;
+}
+
+const EDGE_CAP: u64 = 4096u64;
+
+data EdgeSlot [copy] {
+    lo: u64;
+    hi: u64;
+    bal: i32;
+    used: bool8;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+
+machine abs_f(
+    v: f64
+) -> f64 {
+    transition v < 0.0 {
+        true -> 0.0 - v,
+        false -> v
+    }
+}
+
+// Verify every vertex in `verts[0..vc)` has finite coordinates and unit normal.
+machine all_normals_unit(
+    verts: @[|loft|::LoftVertex],
+    vc: u64,
+    i: u64
+) -> bool8
+    requires i <= vc
+    terminates by vc - i
+{
+    let ok: bool8 = match i < vc && i < verts.length {
+        true -> {
+            let v: |loft|::LoftVertex = verts[i];
+            let fin: bool8 = |floats|::F32::is_finite(v.px) && |floats|::F32::is_finite(v.py) && |floats|::F32::is_finite(v.pz) && |floats|::F32::is_finite(v.nx)
+                && |floats|::F32::is_finite(v.ny) && |floats|::F32::is_finite(v.nz);
+            let nx: f64 = |floats|::F64::from_f32(v.nx);
+            let ny: f64 = |floats|::F64::from_f32(v.ny);
+            let nz: f64 = |floats|::F64::from_f32(v.nz);
+            let lsq: f64 = nx * nx + ny * ny + nz * nz;
+            fin && lsq >= 0.97 && lsq <= 1.03
+        },
+        false -> true
+    };
+    transition {
+        !ok -> false,
+        i == vc -> true,
+        _ -> all_normals_unit(verts, vc, i + 1u64)
+    }
+}
+
+// Pack a LoftVertex position (cm) quantized to 10 um (0.01 mm) into a unique u64.
+machine quant_pos_key(
+    v: |loft|::LoftVertex
+) -> u64 {
+    let qx: i64 = (|core|::round_i32(|floats|::F64::from_f32(v.px) * 1000.0) as i64) +| 524288i64;
+    let qy: i64 = (|core|::round_i32(|floats|::F64::from_f32(v.py) * 1000.0) as i64) +| 524288i64;
+    let qz: i64 = (|core|::round_i32(|floats|::F64::from_f32(v.pz) * 1000.0) as i64) +| 524288i64;
+    let ux: u64 = (
+        match {
+            qx < 0i64 -> 0i64,
+            qx > 1048575i64 -> 1048575i64,
+            _ -> qx
+        }
+    ) as u64;
+    let uy: u64 = (
+        match {
+            qy < 0i64 -> 0i64,
+            qy > 1048575i64 -> 1048575i64,
+            _ -> qy
+        }
+    ) as u64;
+    let uz: u64 = (
+        match {
+            qz < 0i64 -> 0i64,
+            qz > 1048575i64 -> 1048575i64,
+            _ -> qz
+        }
+    ) as u64;
+    ux | (uy << 20u64) | (uz << 40u64)
+}
+
+machine insert_half_edge(
+    a: u64,
+    b: u64,
+    tbl: @mutable [EdgeSlot; 4096]
+) -> bool8 {
+    let lo: u64 = match a < b {
+        true -> a,
+        false -> b
+    };
+    let hi: u64 = match a < b {
+        true -> b,
+        false -> a
+    };
+    let delta: i32 = match a < b {
+        true -> 1,
+        false -> -1
+    };
+    let fl: u64 = (lo ^ (lo >> 20u64) ^ (lo >> 40u64)) & 0xfffffu64;
+    let fh: u64 = (hi ^ (hi >> 20u64) ^ (hi >> 40u64)) & 0xfffffu64;
+    let start: u64 = ((fl *| 2654435761u64) ^ (fh *| 40503u64)) % EDGE_CAP;
+    probe(lo, hi, delta, tbl, start, 0u64)
+
+    machine probe(
+        lo: u64,
+        hi: u64,
+        delta: i32,
+        tbl: @mutable [EdgeSlot; 4096],
+        slot: u64,
+        steps: u64
+    ) -> bool8
+        requires slot < EDGE_CAP && steps <= EDGE_CAP
+        terminates by EDGE_CAP - steps
+    {
+        let full: bool8 = steps == EDGE_CAP;
+        let cur: EdgeSlot = match full {
+            true -> EdgeSlot { .. },
+            false -> tbl[slot]
+        };
+        let empty: bool8 = !full && !cur.used;
+        let hit: bool8 = !full && cur.used && cur.lo == lo && cur.hi == hi;
+        match empty {
+            true -> {
+                tbl[slot] = EdgeSlot { lo: lo, hi: hi, bal: delta, used: true };
+            },
+            false -> {}
+        };
+        match hit {
+            true -> {
+                tbl[slot] = EdgeSlot { lo: cur.lo, hi: cur.hi, bal: cur.bal +| delta, used: true };
+            },
+            false -> {}
+        };
+        transition {
+            empty || hit -> true,
+            full -> false,
+            _ -> probe(lo, hi, delta, tbl, (slot + 1u64) % EDGE_CAP, steps + 1u64)
+        }
+    }
+}
+
+machine tally_unmatched(
+    tbl: @[EdgeSlot; 4096],
+    i: u64,
+    acc: u32
+) -> u32
+    requires i <= EDGE_CAP
+    terminates by EDGE_CAP - i
+{
+    let next: u32 = match i < EDGE_CAP && tbl[i].used && tbl[i].bal != 0 {
+        true -> acc +| 1u32,
+        false -> acc
+    };
+    transition i == EDGE_CAP {
+        true -> acc,
+        false -> tally_unmatched(tbl, i + 1u64, next)
+    }
+}
+
+// Count boundary/unmatched directed half-edges.
+// When `weld == false`, matches by exact vertex index; when `weld == true`,
+// welds split-normal seams by 10 um quantized position key.
+machine count_boundary_edges(
+    verts: @[|loft|::LoftVertex],
+    vc: u32,
+    indices: @[u32],
+    ic: u32,
+    weld: bool8
+) -> u32 {
+    mutable tbl: [EdgeSlot; 4096];
+    let tc: u64 = (ic as u64) / 3u64;
+    let ok: bool8 = (ic % 3u32) == 0u32 && tc > 0u64 && (ic as u64) <= indices.length && (vc as u64) <= verts.length && feed(
+        verts,
+        vc as u64,
+        indices,
+        tc,
+        weld,
+        @mutable tbl,
+        0u64
+    );
+    transition !ok {
+        true -> 999999u32,
+        false -> tally_unmatched(@tbl, 0u64, 0u32)
+    }
+
+    machine key_of(
+        verts: @[|loft|::LoftVertex],
+        vc: u64,
+        idx: u32,
+        weld: bool8
+    ) -> u64 {
+        let i: u64 = idx as u64;
+        transition weld && i < vc && i < verts.length {
+            true -> quant_pos_key(verts[i]),
+            false -> i
+        }
+    }
+
+    machine feed(
+        verts: @[|loft|::LoftVertex],
+        vc: u64,
+        indices: @[u32],
+        tc: u64,
+        weld: bool8,
+        tbl: @mutable [EdgeSlot; 4096],
+        t: u64
+    ) -> bool8
+        requires t <= tc
+        terminates by tc - t
+    {
+        let ok: bool8 = match t < tc {
+            true -> {
+                let b: u64 = t *| 3u64;
+                let b1: u64 = b +| 1u64;
+                let b2: u64 = b +| 2u64;
+                match b < indices.length && b1 < indices.length && b2 < indices.length {
+                    true -> {
+                        let k0: u64 = key_of(verts, vc, indices[b], weld);
+                        let k1: u64 = key_of(verts, vc, indices[b1], weld);
+                        let k2: u64 = key_of(verts, vc, indices[b2], weld);
+                        insert_half_edge(k0, k1, tbl) && insert_half_edge(k1, k2, tbl) && insert_half_edge(k2, k0, tbl)
+                    },
+                    false -> false
+                }
+            },
+            false -> true
+        };
+        transition {
+            t == tc -> true,
+            !ok -> false,
+            _ -> feed(verts, vc, indices, tc, weld, tbl, t + 1u64)
+        }
+    }
+}
+
+// ============================================================================
+// Test 1: Chordal Tessellator, Smooth Streaming Solids & Smooth Sculpt Wrappers
+// ============================================================================
+
+public machine test_tessellate_solids()
+    satisfies SmoothCadTests::run
+    crashes? Trap
+{
+    // 1a. Curvature-adaptive chordal segment counts
+    let s_conn: u32 = |tessellate|::chordal_circle_segments(3.0, |tessellate|::SAGITTA_CAD_MM);
+    let s_large: u32 = |tessellate|::chordal_circle_segments(16.0, |tessellate|::SAGITTA_CAD_MM);
+    let s_prev: u32 = |tessellate|::chordal_circle_segments(20.0, |tessellate|::SAGITTA_PREVIEW_MM);
+    let s_fil90: u32 = |tessellate|::chordal_arc_segments(10.0, 1.57079632679489662, |tessellate|::SAGITTA_CAD_MM);
+    check(s_conn >= 36u32);
+    check(s_large >= 48u32 && s_large <= 96u32);
+    check(s_prev >= 36u32);
+    check(s_fil90 >= 8u32 && s_fil90 <= 20u32);
+
+    mutable verts: [|loft|::LoftVertex; 4096];
+    mutable indices: [u32; 24576];
+    let rules: |dfm|::PrintDfmRules = |dfm|::fdm_rules();
+
+    // 1b. Smooth cylinder: analytical radial wall normals + split flat cap normals
+    mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+    let ok_cyl: bool8 = |tessellate|::emit_smooth_cylinder(
+        0,
+        0,
+        0,
+        16000,
+        16000,
+        25000,
+        2u32,
+        |tessellate|::SAGITTA_CAD_MM,
+        true,
+        true,
+        @mutable verts[..],
+        @mutable indices[..],
+        @mutable cur
+    );
+    check(ok_cyl);
+    check(cur.vcount >= 192u32);
+    check(all_normals_unit(@verts[..], cur.vcount as u64, 0u64));
+    // First ring (wall) has nz == 0; cap center vertex has nz == +-1 (zero bleed!).
+    check(abs_f(|floats|::F64::from_f32(verts[0].nz)) < 0.001);
+    let last_cyl: u64 = (cur.vcount -| 1u32) as u64;
+    match last_cyl < 4096u64 {
+        true -> check(abs_f(|floats|::F64::from_f32(verts[last_cyl].nz) - 1.0) < 0.001),
+        false -> check(false)
+    };
+    check(count_boundary_edges(@verts[..], cur.vcount, @indices[..], cur.icount, true) == 0u32);
+    let rep_cyl: |dfm|::PrintDfmReport = |dfm|::check_print_dfm(@verts[..], cur.vcount, @indices[..], cur.icount, rules);
+    check(rep_cyl.manifold_ok);
+    check(abs_f(rep_cyl.volume_mm3 - 20106.19) < 250.0);
+
+    // 1c. Smooth hollow tube / barrel
+    cur = |loft|::empty_cursor();
+    let ok_tube: bool8 = |tessellate|::emit_smooth_tube(
+        0,
+        0,
+        0,
+        14000,
+        10000,
+        20000,
+        2u32,
+        |tessellate|::SAGITTA_CAD_MM,
+        @mutable verts[..],
+        @mutable indices[..],
+        @mutable cur
+    );
+    check(ok_tube);
+    check(cur.vcount >= 384u32);
+    check(all_normals_unit(@verts[..], cur.vcount as u64, 0u64));
+    check(count_boundary_edges(@verts[..], cur.vcount, @indices[..], cur.icount, true) == 0u32);
+    let rep_tube: |dfm|::PrintDfmReport = |dfm|::check_print_dfm(@verts[..], cur.vcount, @indices[..], cur.icount, rules);
+    check(rep_tube.manifold_ok);
+    check(abs_f(rep_tube.volume_mm3 - 6031.86) < 120.0);
+
+    // 1d. Smooth 3D filleted box (> 512 vertices, bypassing TriMesh ceiling!)
+    cur = |loft|::empty_cursor();
+    let ok_fbox: bool8 = |tessellate|::emit_smooth_filleted_box(
+        0,
+        0,
+        15000,
+        80000,
+        50000,
+        30000,
+        10000,
+        |tessellate|::SAGITTA_CAD_MM,
+        @mutable verts[..],
+        @mutable indices[..],
+        @mutable cur
+    );
+    check(ok_fbox);
+    check(cur.vcount > 512u32);
+    check(all_normals_unit(@verts[..], cur.vcount as u64, 0u64));
+    check(count_boundary_edges(@verts[..], cur.vcount, @indices[..], cur.icount, false) == 0u32);
+    let rep_fb: |dfm|::PrintDfmReport = |dfm|::check_print_dfm(@verts[..], cur.vcount, @indices[..], cur.icount, rules);
+    check(rep_fb.manifold_ok);
+    check(rep_fb.min_x_um >= -40100 && rep_fb.max_x_um <= 40100);
+    check(rep_fb.min_z_um >= -100 && rep_fb.max_z_um <= 30100);
+}
+
+public machine test_tessellate_torus_and_slab()
+    satisfies SmoothCadTests::run
+    crashes? Trap
+{
+    mutable verts: [|loft|::LoftVertex; 4096];
+    mutable indices: [u32; 24576];
+    let rules: |dfm|::PrintDfmRules = |dfm|::fdm_rules();
+
+    // 1e. Smooth torus ring (> 512 vertices, exact analytical torus normals)
+    mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+    let ok_tor: bool8 = |tessellate|::emit_smooth_torus_ring(
+        0,
+        0,
+        10000,
+        18000,
+        4000,
+        2u32,
+        |tessellate|::SAGITTA_PREVIEW_MM,
+        @mutable verts[..],
+        @mutable indices[..],
+        @mutable cur
+    );
+    check(ok_tor);
+    check(cur.vcount > 512u32);
+    check(all_normals_unit(@verts[..], cur.vcount as u64, 0u64));
+    check(count_boundary_edges(@verts[..], cur.vcount, @indices[..], cur.icount, false) == 0u32);
+    let rep_tor: |dfm|::PrintDfmReport = |dfm|::check_print_dfm(@verts[..], cur.vcount, @indices[..], cur.icount, rules);
+    check(rep_tor.manifold_ok);
+    check(abs_f(rep_tor.volume_mm3 - 5684.89) < 180.0);
+
+    // 1f. Smooth streaming filleted slab wrapper (`emit_filleted_slab_smooth`)
+    cur = |loft|::empty_cursor();
+    let ok_slab: bool8 = |sculpt|::emit_filleted_slab_smooth(
+        0.0,
+        0.0,
+        13.0,
+        60.0,
+        40.0,
+        26.0,
+        9.0,
+        |tessellate|::SAGITTA_CAD_MM,
+        @mutable verts[..],
+        @mutable indices[..],
+        @mutable cur
+    );
+    check(ok_slab && cur.vcount > 512u32);
+    check(count_boundary_edges(@verts[..], cur.vcount, @indices[..], cur.icount, false) == 0u32);
+    check(|dfm|::check_print_dfm(@verts[..], cur.vcount, @indices[..], cur.icount, rules).manifold_ok);
+}
+
+public machine test_sculpt_smooth_loft()
+    satisfies SmoothCadTests::run
+    crashes? Trap
+{
+    mutable verts: [|loft|::LoftVertex; 4096];
+    mutable indices: [u32; 24576];
+    let rules: |dfm|::PrintDfmRules = |dfm|::fdm_rules();
+    mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+    let st: [|sculpt|::SculptStation; 3] = [
+        |sculpt|::SculptStation {
+            spine_mm: 0.0,
+            x0: -25.0,
+            x1: 25.0,
+            y0: 0.0,
+            y1: 16.0,
+            r_bl: 2.0,
+            r_br: 2.0,
+            r_tr: 5.0,
+            r_tl: 5.0,
+            top_arch_mm: 1.5,
+            side_taper_mm: 1.5,
+            super_exp: 0.0,
+            transition_kind: |sculpt|::TRANS_COSINE,
+            sub_steps: 3u32
+        },
+        |sculpt|::SculptStation {
+            spine_mm: 30.0,
+            x0: -28.0,
+            x1: 28.0,
+            y0: 0.0,
+            y1: 20.0,
+            r_bl: 2.0,
+            r_br: 2.0,
+            r_tr: 6.0,
+            r_tl: 6.0,
+            top_arch_mm: 2.0,
+            side_taper_mm: 2.0,
+            super_exp: 0.0,
+            transition_kind: |sculpt|::TRANS_COSINE,
+            sub_steps: 3u32
+        },
+        |sculpt|::SculptStation {
+            spine_mm: 60.0,
+            x0: -24.0,
+            x1: 24.0,
+            y0: 0.0,
+            y1: 14.0,
+            r_bl: 2.0,
+            r_br: 2.0,
+            r_tr: 4.0,
+            r_tl: 4.0,
+            top_arch_mm: 1.0,
+            side_taper_mm: 1.0,
+            super_exp: 0.0,
+            transition_kind: |sculpt|::TRANS_LINEAR,
+            sub_steps: 0u32
+        }
+    ];
+    let ok_loft: bool8 = |sculpt|::loft_multi_station_smooth(
+        @st[..],
+        3u32,
+        56u32,
+        |tessellate|::SAGITTA_CAD_MM,
+        true,
+        true,
+        @mutable verts[..],
+        @mutable indices[..],
+        @mutable cur
+    );
+    check(ok_loft && cur.vcount > 512u32);
+    check(all_normals_unit(@verts[..], cur.vcount as u64, 0u64));
+    check(count_boundary_edges(@verts[..], cur.vcount, @indices[..], cur.icount, true) == 0u32);
+    check(|dfm|::check_print_dfm(@verts[..], cur.vcount, @indices[..], cur.icount, rules).manifold_ok);
+}
+
+// ============================================================================
+// Test 2: Creased Catmull-Clark Subdivision Surfaces
+// ============================================================================
+
+public machine test_creased_subd()
+    satisfies SmoothCadTests::run
+    crashes? Trap
+{
+    mutable verts: [|loft|::LoftVertex; 4096];
+    mutable indices: [u32; 24576];
+    let rules: |dfm|::PrintDfmRules = |dfm|::fdm_rules();
+
+    // 2-level box cage: razor-sharp bottom seam (w=10), silky smooth G2 dome top (w=0)
+    let cage: |subd|::SubdCage = |subd|::make_subd_box_cage(60.0, 40.0, 20.0, |subd|::CREASE_SHARP, 0u8);
+    mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+    let ok2: bool8 = |subd|::subd_eval_to_loft(@cage, 2u32, 0.707f32, @mutable verts[..], @mutable indices[..], @mutable cur);
+    check(ok2);
+    check(cur.icount == 576u32);
+    check(all_normals_unit(@verts[..], cur.vcount as u64, 0u64));
+    check(count_boundary_edges(@verts[..], cur.vcount, @indices[..], cur.icount, true) == 0u32);
+
+    let rep: |dfm|::PrintDfmReport = |dfm|::check_print_dfm(@verts[..], cur.vcount, @indices[..], cur.icount, rules);
+    check(rep.manifold_ok);
+    // Flat bottom resting cleanly on z == 0 (2-crease loop rounds XY corners smoothly).
+    check(rep.min_z_um >= -50 && rep.min_z_um <= 50);
+    check(rep.min_x_um >= -30100 && rep.min_x_um <= -24000);
+    check(rep.max_x_um >= 24000 && rep.max_x_um <= 30100);
+    // Smooth dome top: center apex smoothly rounded below 20 mm, strictly above mid-height.
+    check(rep.max_z_um > 12000 && rep.max_z_um < 19500);
+
+    // Verify bottom face retains crisp downward normal (0, 0, -1) and top curves as a dome.
+    let z_stats: [f64; 3] = scan_dome_and_bottom(@verts[..], cur.vcount as u64, 0u64, 0.0, 0.0, 0.0);
+    check(z_stats[0] >= 4.0);
+    check(z_stats[1] > z_stats[2] + 0.15);
+
+    // Semi-sharp crease (w=1) at level 2 + 1-level cage also watertight!
+    let semi: |subd|::SubdCage = |subd|::make_subd_box_cage(60.0, 40.0, 20.0, 1u8, 0u8);
+    cur = |loft|::empty_cursor();
+    check(|subd|::subd_eval_to_loft(@semi, 2u32, 0.707f32, @mutable verts[..], @mutable indices[..], @mutable cur));
+    check(cur.icount == 576u32);
+    check(count_boundary_edges(@verts[..], cur.vcount, @indices[..], cur.icount, true) == 0u32);
+    check(|dfm|::check_print_dfm(@verts[..], cur.vcount, @indices[..], cur.icount, rules).manifold_ok);
+    cur = |loft|::empty_cursor();
+    check(|subd|::subd_eval_to_loft(@cage, 1u32, 0.707f32, @mutable verts[..], @mutable indices[..], @mutable cur));
+    check(cur.icount == 144u32);
+    check(count_boundary_edges(@verts[..], cur.vcount, @indices[..], cur.icount, true) == 0u32);
+
+    // Returns [flat_bottom_count, center_max_z_cm, perimeter_max_z_cm].
+    machine scan_dome_and_bottom(
+        verts: @[|loft|::LoftVertex],
+        vc: u64,
+        i: u64,
+        bot_cnt: f64,
+        ctr_z: f64,
+        rim_z: f64
+    ) -> [f64; 3]
+        requires i <= vc
+        terminates by vc - i
+    {
+        let next: [f64; 3] = match i < vc && i < verts.length {
+            true -> {
+                let v: |loft|::LoftVertex = verts[i];
+                let px: f64 = |floats|::F64::from_f32(v.px);
+                let py: f64 = |floats|::F64::from_f32(v.py);
+                let pz: f64 = |floats|::F64::from_f32(v.pz);
+                let nz: f64 = |floats|::F64::from_f32(v.nz);
+                let nb: f64 = match abs_f(pz) < 0.005 && nz < -0.99 {
+                    true -> bot_cnt + 1.0,
+                    false -> bot_cnt
+                };
+                let r2: f64 = px * px + py * py;
+                let nc: f64 = match r2 < 0.25 && pz > ctr_z {
+                    true -> pz,
+                    false -> ctr_z
+                };
+                let nr: f64 = match r2 > 3.5 && pz > rim_z {
+                    true -> pz,
+                    false -> rim_z
+                };
+                [nb, nc, nr]
+            },
+            false -> [bot_cnt, ctr_z, rim_z]
+        };
+        transition i == vc {
+            true -> [bot_cnt, ctr_z, rim_z],
+            false -> scan_dome_and_bottom(verts, vc, i + 1u64, next[0], next[1], next[2])
+        }
+    }
+}
+
+public machine test_creased_subd_level3()
+    satisfies SmoothCadTests::run
+    crashes? Trap
+{
+    // 4-quad creased arched hood canopy evaluated at level 3 (256 quads = 512 tris).
+    mutable c: |subd|::SubdCage = |subd|::empty_cage();
+    let v0: u32 = |subd|::add_cage_vert(@mutable c, -30.0, -20.0, 0.0);
+    let v1: u32 = |subd|::add_cage_vert(@mutable c, 0.0, -20.0, 12.0);
+    let v2: u32 = |subd|::add_cage_vert(@mutable c, 30.0, -20.0, 0.0);
+    let v3: u32 = |subd|::add_cage_vert(@mutable c, -30.0, 0.0, 4.0);
+    let v4: u32 = |subd|::add_cage_vert(@mutable c, 0.0, 0.0, 18.0);
+    let v5: u32 = |subd|::add_cage_vert(@mutable c, 30.0, 0.0, 4.0);
+    let v6: u32 = |subd|::add_cage_vert(@mutable c, -30.0, 20.0, 0.0);
+    let v7: u32 = |subd|::add_cage_vert(@mutable c, 0.0, 20.0, 12.0);
+    let v8: u32 = |subd|::add_cage_vert(@mutable c, 30.0, 20.0, 0.0);
+    check(|subd|::add_cage_quad(@mutable c, v0, v1, v4, v3));
+    check(|subd|::add_cage_quad(@mutable c, v1, v2, v5, v4));
+    check(|subd|::add_cage_quad(@mutable c, v3, v4, v7, v6));
+    check(|subd|::add_cage_quad(@mutable c, v4, v5, v8, v7));
+    check(|subd|::set_edge_crease(@mutable c, v1, v4, |subd|::CREASE_SHARP));
+    check(|subd|::set_edge_crease(@mutable c, v4, v7, |subd|::CREASE_SHARP));
+
+    mutable verts: [|loft|::LoftVertex; 2048];
+    mutable indices: [u32; 8192];
+    mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+    check(|subd|::subd_eval_to_loft(@c, 3u32, 0.707f32, @mutable verts[..], @mutable indices[..], @mutable cur));
+    check(cur.icount == 1536u32);
+    check(all_normals_unit(@verts[..], cur.vcount as u64, 0u64));
+}
+
+// ============================================================================
+// Test 6: Organic Loft-From-Contours Hollow Clamshell, Tapered Bezel & Louvers
+// ============================================================================
+
+machine has_bevel_normal(
+    verts: @[|loft|::LoftVertex],
+    vc: u64,
+    i: u64
+) -> bool8
+    requires i <= vc
+    terminates by vc - i
+{
+    let hit: bool8 = match i < vc && i < verts.length {
+        true -> {
+            let nz: f64 = abs_f(|floats|::F64::from_f32(verts[i].nz));
+            nz > 0.35 && nz < 0.90
+        },
+        false -> false
+    };
+    transition {
+        hit -> true,
+        i == vc -> false,
+        _ -> has_bevel_normal(verts, vc, i + 1u64)
+    }
+}
+
+public machine test_contour_shell_clamshell()
+    satisfies SmoothCadTests::run
+    crashes? Trap
+{
+    mutable verts: [|loft|::LoftVertex; 1536];
+    mutable indices: [u32; 8192];
+    let rules: |dfm|::PrintDfmRules = |dfm|::fdm_rules();
+
+    // 6a. Contour helpers: tapered shield, CCW orientation, resampling, miter-clamped inset
+    let shield: |cshell|::ContourLoop = |cshell|::make_tapered_shield_contour(0.0, 0.0, 144.0, 134.0, 82.0, 3.2, 14.0, 18.0, 2u64);
+    check(shield.count == 16u64);
+    check(|cshell|::contour_signed_area(@shield) > 9500.0);
+    let resamp: |cshell|::ContourLoop = |cshell|::resample_contour_loop(@shield, 24u64);
+    check(resamp.count == 24u64 && |cshell|::contour_signed_area(@resamp) > 9400.0);
+    let inner_lp: |cshell|::ContourLoop = |cshell|::inset_contour_loop(@shield, 2.2);
+    check(inner_lp.count == 16u64 && |cshell|::contour_signed_area(@inner_lp) < |cshell|::contour_signed_area(@shield) - 800.0);
+
+    // Gate 10 smooth curvature check around 80-pt shield contour (max turn step <= 12 deg -> cos >= 0.978)
+    let shield_hi: |cshell|::ContourLoop = |cshell|::make_tapered_shield_contour(0.0, 0.0, 144.0, 134.0, 82.0, 3.2, 14.0, 18.0, 10u64);
+    check(shield_hi.count == 80u64 && max_loop_step_cos(@shield_hi, 80u64, 0u64, 1.0) >= 0.978);
+
+    // 6b. Multi-station contour loft solid with smooth curve + sharp crease + crowned top cap
+    let lp_lo: |cshell|::ContourLoop = |cshell|::inset_contour_loop(@shield, 1.5);
+    let lp_hi: |cshell|::ContourLoop = |cshell|::inset_contour_loop(@shield, 2.0);
+    let sl_loft: [|cshell|::ContourSlice; 4] = [
+        |cshell|::ContourSlice { z_mm: 0.0, loop: lp_lo, crease_after: false },
+        |cshell|::ContourSlice { z_mm: 4.0, loop: shield, crease_after: false },
+        |cshell|::ContourSlice { z_mm: 11.0, loop: shield, crease_after: true },
+        |cshell|::ContourSlice { z_mm: 13.0, loop: lp_hi, crease_after: false }
+    ];
+    mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+    check(|cshell|::emit_contour_loft_solid(@sl_loft[..], 4u64, 0.0, 1.4, true, true, @mutable verts[..], @mutable indices[..], @mutable cur));
+    check(cur.vcount > 120u32 && cur.icount > 500u32);
+    check(all_normals_unit(@verts[..], cur.vcount as u64, 0u64));
+    check(count_boundary_edges(@verts[..], cur.vcount, @indices[..], cur.icount, true) == 0u32);
+    let rep_loft: |dfm|::PrintDfmReport = |dfm|::check_print_dfm(@verts[..], cur.vcount, @indices[..], cur.icount, rules);
+    check(rep_loft.manifold_ok && rep_loft.max_z_um > 14200 && rep_loft.max_z_um < 14600);
+
+    // 6c. Hollow thin-walled clamshell halves (upper groove + lower tongue + perimeter chamfer)
+    cur = |loft|::empty_cursor();
+    check(|cshell|::emit_contour_clamshell_half(
+        @shield,
+        0.0,
+        12.0,
+        2.2,
+        1.4,
+        1.2,
+        1.0,
+        1.2,
+        1.1,
+        false,
+        true,
+        @mutable verts[..],
+        @mutable indices[..],
+        @mutable cur
+    ));
+    check(cur.vcount > 200u32 && cur.icount > 900u32);
+    check(all_normals_unit(@verts[..], cur.vcount as u64, 0u64));
+    check(count_boundary_edges(@verts[..], cur.vcount, @indices[..], cur.icount, true) == 0u32);
+    let rep_up: |dfm|::PrintDfmReport = |dfm|::check_print_dfm(@verts[..], cur.vcount, @indices[..], cur.icount, rules);
+    // Hollow shell volume is much smaller than solid envelope (~130,000 mm3)
+    check(rep_up.manifold_ok && rep_up.volume_mm3 > 20000.0 && rep_up.volume_mm3 < 65000.0);
+    check(has_bevel_normal(@verts[..], cur.vcount as u64, 0u64));
+
+    cur = |loft|::empty_cursor();
+    check(|cshell|::emit_contour_clamshell_half(
+        @shield,
+        0.0,
+        12.0,
+        2.2,
+        1.4,
+        1.2,
+        0.8,
+        1.2,
+        1.1,
+        true,
+        false,
+        @mutable verts[..],
+        @mutable indices[..],
+        @mutable cur
+    ));
+    check(cur.vcount > 200u32 && cur.icount > 900u32);
+    check(all_normals_unit(@verts[..], cur.vcount as u64, 0u64));
+    check(count_boundary_edges(@verts[..], cur.vcount, @indices[..], cur.icount, true) == 0u32);
+    let rep_lo: |dfm|::PrintDfmReport = |dfm|::check_print_dfm(@verts[..], cur.vcount, @indices[..], cur.icount, rules);
+    check(rep_lo.manifold_ok && rep_lo.min_z_um < -12500 && rep_lo.max_z_um > 1000);
+    check(rep_lo.volume_mm3 > 20000.0 && rep_lo.volume_mm3 < 65000.0);
+
+    machine max_loop_step_cos(
+        lp: @|cshell|::ContourLoop,
+        n: u64,
+        i: u64,
+        worst: f64
+    ) -> f64
+        requires n >= 3u64 && n <= 96u64 && i <= n
+        terminates by n - i
+    {
+        let next: f64 = match i < n {
+            true -> {
+                let p0: |cshell|::ContourPoint2D = lp.pts[(i + n - 1u64) % n];
+                let p1: |cshell|::ContourPoint2D = lp.pts[i];
+                let p2: |cshell|::ContourPoint2D = lp.pts[(i + 1u64) % n];
+                let d0x: f64 = p1.x_mm - p0.x_mm;
+                let d0y: f64 = p1.y_mm - p0.y_mm;
+                let d1x: f64 = p2.x_mm - p1.x_mm;
+                let d1y: f64 = p2.y_mm - p1.y_mm;
+                let l0: f64 = |math|::max_f64(|math|::sqrt_f64(d0x * d0x + d0y * d0y), 0.0001);
+                let l1: f64 = |math|::max_f64(|math|::sqrt_f64(d1x * d1x + d1y * d1y), 0.0001);
+                let c: f64 = (d0x * d1x + d0y * d1y) / (l0 * l1);
+                |math|::min_f64(worst, c)
+            },
+            false -> worst
+        };
+        transition i == n {
+            true -> worst,
+            false -> max_loop_step_cos(lp, n, i + 1u64, next)
+        }
+    }
+}
+
+public machine test_contour_shell_bezel_and_louvers()
+    satisfies SmoothCadTests::run
+    crashes? Trap
+{
+    mutable verts: [|loft|::LoftVertex; 1536];
+    mutable indices: [u32; 8192];
+    let rules: |dfm|::PrintDfmRules = |dfm|::fdm_rules();
+
+    // 6d. GBA-style curved-flank tapered shield bezel with recessed inner LCD lip step
+    mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+    check(|cshell|::emit_tapered_recessed_bezel(
+        0.0,
+        2.0,
+        12.0,
+        3.2,
+        78.0,
+        70.0,
+        58.0,
+        1.8,
+        7.5,
+        9.0,
+        61.2,
+        40.8,
+        1.2,
+        1.0,
+        0.8,
+        1.3,
+        1.8,
+        2u64,
+        @mutable verts[..],
+        @mutable indices[..],
+        @mutable cur
+    ));
+    check(cur.vcount > 160u32 && cur.icount > 600u32);
+    check(all_normals_unit(@verts[..], cur.vcount as u64, 0u64));
+    check(count_boundary_edges(@verts[..], cur.vcount, @indices[..], cur.icount, true) == 0u32);
+    let rep_bz: |dfm|::PrintDfmReport = |dfm|::check_print_dfm(@verts[..], cur.vcount, @indices[..], cur.icount, rules);
+    check(rep_bz.manifold_ok && rep_bz.volume_mm3 > 2500.0 && rep_bz.volume_mm3 < 15000.0);
+    check(rep_bz.min_z_um >= 11900 && rep_bz.max_z_um <= 15300);
+
+    // 6e. Carved recessed molded speaker louvers (watertight, 45-deg beveled walls + recessed floor)
+    cur = |loft|::empty_cursor();
+    check(|cshell|::emit_carved_molded_louvers(
+        42.0,
+        -18.0,
+        12.0,
+        11.0,
+        1.6,
+        3.2,
+        2u64,
+        0.38,
+        1.1,
+        0.35,
+        0.45,
+        0.8,
+        @mutable verts[..],
+        @mutable indices[..],
+        @mutable cur
+    ));
+    check(cur.vcount > 350u32 && cur.icount > 1200u32);
+    check(all_normals_unit(@verts[..], cur.vcount as u64, 0u64));
+    check(count_boundary_edges(@verts[..], cur.vcount, @indices[..], cur.icount, true) == 0u32);
+    let rep_lv: |dfm|::PrintDfmReport = |dfm|::check_print_dfm(@verts[..], cur.vcount, @indices[..], cur.icount, rules);
+    check(rep_lv.manifold_ok && rep_lv.volume_mm3 > 50.0 && has_bevel_normal(@verts[..], cur.vcount as u64, 0u64));
+}

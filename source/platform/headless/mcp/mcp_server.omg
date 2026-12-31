@@ -1,0 +1,797 @@
+// Pure-Omega stdio JSON-RPC 2.0 MCP server (`fabrica-mcp`) exposing 4 compact
+// engineering CAD tools (`eval`, `inspect`, `render`, `export`) over a
+// persistent transactional `part_dsl::DslScene` session.
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {strings}/encodings/ascii.omg as strings_ascii;
+use {strings}/operations/integer.omg as strings_integer;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg as err;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {fabrica_design}/lint/visual_lint.omg as vlint;
+use {fabrica_manufacturing}/mesh/obj.omg;
+use {fabrica_manufacturing}/cad/step_ap214.omg as step;
+use {fabrica_manufacturing}/mesh/stl.omg;
+use {fabrica_manufacturing}/cad/svg_blueprint.omg as bp;
+use {fabrica_manufacturing}/three_mf/three_mf.omg as tmf;
+use {geometry}/mechanics/fasteners/fits.omg;
+use {geometry}/loft/loft.omg;
+use {geometry}/core/mesh.omg;
+use {geometry}/mold/part_dsl.omg as dsl;
+use {geometry}/core/solid.omg;
+use cli/commands_cad.omg as cad;
+use cli/devices.omg as devm;
+use mcp/mcp_json.omg as mj;
+
+const WORK_BUF_BYTES: u64 = 1048576u64;
+const EXPORT_SPLIT: u64 = 786432u64;
+const MAX_LINE_BYTES: u64 = 65536u64;
+
+data ToolReply [copy] {
+    len: u64;
+    is_error: bool8;
+}
+
+machine min_u64(
+    a: u64,
+    b: u64
+) -> u64
+    ensures result <= a && result <= b
+{
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine put_bytes(
+    output: @mutable [u8],
+    start_offset: u64,
+    source: @[u8]
+) -> u64
+    ensures result <= output.length
+{
+    let clamped_offset: u64 = min_u64(start_offset, output.length);
+    let copy_length: u64 = min_u64(source.length, output.length - clamped_offset);
+    _ = |slice|::copy_bytes_range(source, output, 0u64, clamped_offset, copy_length);
+    clamped_offset + copy_length
+}
+
+machine put_u64(
+    output: @mutable [u8],
+    start_offset: u64,
+    value: u64
+) -> u64
+    ensures result <= output.length
+{
+    mutable digits: [u8; 20];
+    let formatted: |strings_integer|::FormatResult = |strings_integer|::format_u64(value, @mutable digits[..]);
+    let written_length: u64 = match formatted {
+        |strings_integer|::FormatResult::Ok { length } -> length,
+        |strings_integer|::FormatResult::BufferTooSmall -> 0u64
+    };
+    transition written_length > 0u64 && written_length <= digits.length {
+        true -> put_bytes(output, start_offset, @digits[..written_length]),
+        false -> min_u64(start_offset, output.length)
+    }
+}
+
+machine put_mm2(
+    out: @mutable [u8],
+    pos: u64,
+    um: i32
+) -> u64
+    ensures result <= out.length
+{
+    let neg: bool8 = um < 0;
+    let p0: u64 = match neg {
+        true -> put_bytes(out, pos, "-"),
+        false -> min_u64(pos, out.length)
+    };
+    let mag: u64 = match neg {
+        true -> (0i64 -| (um as i64)) as u64,
+        false -> um as u64
+    };
+    let sc: u64 = (mag +| 5u64) / 10u64;
+    let p1: u64 = put_u64(out, p0, sc / 100u64);
+    let frac: [u8; 3] = [
+        46u8,
+        (48u64 + ((sc % 100u64) / 10u64)) as u8,
+        (48u64 + (sc % 10u64)) as u8
+    ];
+    put_bytes(out, p1, @frac[..])
+}
+
+machine mm_f64_to_um(
+    v: f64
+) -> i32 {
+    let scaled: f64 = v * 1000.0;
+    let shifted: f64 = match scaled >= 0.0 {
+        true -> scaled + 0.5,
+        false -> scaled - 0.5
+    };
+    let sat: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(shifted);
+    let raw: i64 = sat as - |numeric_policy|::Saturating;
+    transition {
+        raw > 2147483647i64 -> 2147483647,
+        raw < -2147483648i64 -> -2147483648,
+        _ -> raw as i32
+    }
+}
+
+machine starts_with_ci(
+    line: @[u8],
+    prefix_lower: @[u8]
+) -> bool8 {
+    transition line.length < prefix_lower.length {
+        true -> false,
+        false -> |strings_ascii|::ascii_equal_ignore_case(@line[..prefix_lower.length], prefix_lower)
+    }
+}
+
+// === Tool 1: eval({ code, strict? }) ===
+
+machine tool_eval(
+    scene: @mutable |dsl|::DslScene,
+    args: @[u8],
+    text_out: @mutable [u8]
+) -> ToolReply {
+    mutable code_buf: [u8; 32768];
+    let code: |mj|::JsonString = |mj|::get_string_field(args, "code", @mutable code_buf[..]);
+    let strict_arg: |mj|::JsonBool = |mj|::get_bool_field(args, "strict");
+    match strict_arg.found {
+        true -> {
+            scene.strict = strict_arg.value;
+        },
+        false -> {}
+    };
+    let reply: ToolReply = match code.found && !code.overflow {
+        false -> ToolReply {
+                len: put_bytes(text_out, 0u64, "ERR missing 'code' string; fix: pass {\"code\":\"p = box(20,20,4)\"}"),
+                is_error: true
+            },
+        true -> {
+            let clen: u64 = min_u64(code.len, code_buf.length);
+            let res: |dsl|::EvalResult = |dsl|::eval_script(scene, @code_buf[..clen]);
+            let obs_len: u64 = |dsl|::observe_dsl_scene(scene, text_out);
+            match !res.ok {
+                true -> {
+                    scene.last_ok = true;
+                    scene.rolled_back = false;
+                    scene.last_error.used = 0u32;
+                },
+                false -> {}
+            };
+            ToolReply { len: obs_len, is_error: !res.ok }
+        }
+    };
+    reply
+}
+
+// === Tool 2: inspect({ target? }) ===
+
+machine tool_inspect(
+    scene: @|dsl|::DslScene,
+    args: @[u8],
+    text_out: @mutable [u8]
+) -> ToolReply {
+    mutable tgt_buf: [u8; 128];
+    let tgt: |mj|::JsonString = |mj|::get_string_field(args, "target", @mutable tgt_buf[..]);
+    let tlen: u64 = match tgt.found {
+        true -> min_u64(tgt.len, tgt_buf.length),
+        false -> 0u64
+    };
+    let target: @[u8] = @tgt_buf[..tlen];
+    let is_live: bool8 = tlen == 0u64 || |slice|::bytes_equal(target, "scene") || |slice|::bytes_equal(target, "live");
+    let reply: ToolReply = match is_live {
+        true -> {
+            let res: |cad|::LintOut = |cad|::lint_dsl_scene(scene, text_out);
+            ToolReply { len: res.len, is_error: !res.passed }
+        },
+        false -> {
+            let dev: u32 = |cad|::parse_cad_device(target);
+            match dev != |devm|::DEV_UNKNOWN {
+                true -> {
+                    let res: |cad|::LintOut = |cad|::lint_device_compact(dev, text_out);
+                    ToolReply { len: res.len, is_error: !res.passed }
+                },
+                false -> {
+                    let pidx: i32 = |dsl|::find_part_index(scene, target);
+                    match pidx >= 0 {
+                        true -> {
+                            let sl: u64 = |dsl|::part_slot(scene, pidx as u32) as u64;
+                            let bb: |solid|::Bounds = |cad|::mesh_bbox_um(@scene.pool[sl].mesh);
+                            mutable p: u64 = put_bytes(text_out, 0u64, "PART ");
+                            p = put_bytes(text_out, p, target);
+                            p = put_bytes(text_out, p, " V=");
+                            p = put_u64(text_out, p, scene.pool[sl].mesh.vcount as u64);
+                            p = put_bytes(text_out, p, " T=");
+                            p = put_u64(text_out, p, scene.pool[sl].mesh.tcount as u64);
+                            p = put_bytes(
+                                text_out,
+                                p,
+                                match scene.pool[sl].watertight {
+                                    true -> " WT=ok",
+                                    false -> " WT=BAD"
+                                }
+                            );
+                            p = put_bytes(text_out, p, " bbox=[");
+                            p = put_mm2(text_out, p, bb.max_x -| bb.min_x);
+                            p = put_bytes(text_out, p, "x");
+                            p = put_mm2(text_out, p, bb.max_y -| bb.min_y);
+                            p = put_bytes(text_out, p, "x");
+                            p = put_mm2(text_out, p, bb.max_z -| bb.min_z);
+                            p = put_bytes(text_out, p, "]mm\n");
+                            let vrep: |vlint|::VisualLintReport = |vlint|::check_visual_smoothness_trimesh(
+                                @scene.pool[sl].mesh,
+                                |vlint|::visual_profile_strict()
+                            );
+                            mutable vbuf: [u8; 160];
+                            let vlen: u64 = |vlint|::format_visual_lint_compact(vrep, @mutable vbuf[..]);
+                            p = put_bytes(text_out, p, @vbuf[..min_u64(vlen, vbuf.length)]);
+                            p = put_bytes(text_out, p, "\n");
+                            ToolReply { len: p, is_error: !scene.pool[sl].watertight }
+                        },
+                        false ->
+                            ToolReply {
+                                len: put_bytes(
+                                    text_out,
+                                    0u64,
+                                    "ERR unknown inspect target; fix: omit target for live scene or use flashlight|handheld|ags_sp|concert_piano"
+                                ),
+                                is_error: true
+                            }
+                    }
+                }
+            }
+        }
+    };
+    reply
+}
+
+// === Shared Mesh Selector for render & export ===
+
+machine resolve_part_index(
+    scene: @|dsl|::DslScene,
+    part_name: @[u8]
+) -> i32 {
+    transition {
+        part_name.length > 0u64 -> |dsl|::find_part_index(scene, part_name),
+        scene.part_count > 0u32 -> 0,
+        _ -> -1
+    }
+}
+
+// === Tool 3: render({ out, part?, section_z_mm? }) ===
+
+machine tool_render(
+    scene: @|dsl|::DslScene,
+    args: @[u8],
+    payload_buf: @mutable [u8],
+    text_out: @mutable [u8]
+) -> ToolReply
+    blocks?
+    terminates?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable out_path_buf: [u8; 1024];
+    mutable part_buf: [u8; 128];
+    let out_s: |mj|::JsonString = |mj|::get_string_field(args, "out", @mutable out_path_buf[..]);
+    let part_s: |mj|::JsonString = |mj|::get_string_field(args, "part", @mutable part_buf[..]);
+    let sec_z: |mj|::JsonNumber = |mj|::get_number_field(args, "section_z_mm");
+    let reply: ToolReply = match out_s.found && !out_s.overflow && out_s.len > 0u64 {
+        false -> ToolReply {
+                len: put_bytes(text_out, 0u64, "ERR missing 'out' path; fix: pass {\"out\":\"path/to/blueprint.svg\"}"),
+                is_error: true
+            },
+        true -> {
+            let out_path: @[u8] = @out_path_buf[..min_u64(out_s.len, out_path_buf.length)];
+            let plen: u64 = match part_s.found {
+                true -> min_u64(part_s.len, part_buf.length),
+                false -> 0u64
+            };
+            let part_name: @[u8] = @part_buf[..plen];
+            let dev: u32 = match plen > 0u64 {
+                true -> |cad|::parse_cad_device(part_name),
+                false -> |devm|::DEV_UNKNOWN
+            };
+            mutable bb: |solid|::Bounds = |solid|::Bounds { .. };
+            let written: u64 = match dev != |devm|::DEV_UNKNOWN {
+                true -> {
+                    mutable dm: |mesh|::TriMesh = |mesh|::empty_mesh();
+                    _ = |cad|::build_device_trimesh(dev, @mutable dm);
+                    bb = |cad|::mesh_bbox_um(@dm);
+                    |cad|::emit_device_blueprint_svg(dev, payload_buf)
+                },
+                false -> {
+                    let pidx: i32 = resolve_part_index(scene, part_name);
+                    match pidx >= 0 {
+                        false -> 0u64,
+                        true -> {
+                            let sl: u64 = |dsl|::part_slot(scene, pidx as u32) as u64;
+                            let nlen: u64 = min_u64(scene.pool[sl].name.used as u64, 16u64);
+                            bb = |cad|::mesh_bbox_um(@scene.pool[sl].mesh);
+                            |cad|::emit_trimesh_blueprint_svg(
+                                @scene.pool[sl].mesh,
+                                @scene.pool[sl].name.bytes[..nlen],
+                                sec_z.found,
+                                mm_f64_to_um(sec_z.value),
+                                payload_buf
+                            )
+                        }
+                    }
+                }
+            };
+            let safe_n: u64 = min_u64(written, payload_buf.length);
+            let verified: bool8 = safe_n > 0u64 && |bp|::verify_svg_blueprint(@payload_buf[..safe_n]);
+            match !verified {
+                true ->
+                    ToolReply {
+                        len: put_bytes(text_out, 0u64, "ERR render failed; fix: eval a part first or pass part=\"flashlight|handheld|ags_sp|concert_piano\""),
+                        is_error: true
+                    },
+                false ->
+                    match blocks? |cad|::write_file_bytes(out_path, @payload_buf[..safe_n]) {
+                        false ->
+                            ToolReply {
+                                len: put_bytes(text_out, 0u64, "ERR failed to write SVG file; fix: ensure parent directory exists"),
+                                is_error: true
+                            },
+                        true -> {
+                            mutable p: u64 = put_bytes(text_out, 0u64, "OK svg=");
+                            p = put_bytes(text_out, p, out_path);
+                            p = put_bytes(text_out, p, " bytes=");
+                            p = put_u64(text_out, p, safe_n);
+                            p = put_bytes(text_out, p, " verified=ok bbox=[");
+                            p = put_mm2(text_out, p, bb.max_x -| bb.min_x);
+                            p = put_bytes(text_out, p, "x");
+                            p = put_mm2(text_out, p, bb.max_y -| bb.min_y);
+                            p = put_bytes(text_out, p, "x");
+                            p = put_mm2(text_out, p, bb.max_z -| bb.min_z);
+                            p = put_bytes(text_out, p, "]mm");
+                            ToolReply { len: p, is_error: false }
+                        }
+                    }
+            }
+        }
+    };
+    reply
+}
+
+// === Tool 4: export({ out, format, part? }) ===
+
+machine emit_stl_from_trimesh(
+    m: @|mesh|::TriMesh,
+    out: @mutable [u8]
+) -> u64 {
+    mutable verts: [|loft|::LoftVertex; 512];
+    mutable indices: [u32; 3072];
+    mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+    let ok: bool8 = |cad|::trimesh_to_loft(m, @mutable verts[..], @mutable indices[..], @mutable cur);
+    transition ok {
+        true -> |stl|::write_binary_stl(@verts[..], cur.vcount, @indices[..], cur.icount, "Fabrica MCP binary STL (mm)", out),
+        false -> 0u64
+    }
+}
+
+machine emit_obj_from_trimesh(
+    m: @|mesh|::TriMesh,
+    name: @[u8],
+    out: @mutable [u8]
+) -> u64 {
+    mutable verts: [|loft|::LoftVertex; 512];
+    mutable indices: [u32; 3072];
+    mutable cur: |loft|::MeshCursor = |loft|::empty_cursor();
+    let ok: bool8 = |cad|::trimesh_to_loft(m, @mutable verts[..], @mutable indices[..], @mutable cur);
+    transition ok {
+        true -> |obj|::write_obj(@verts[..], cur.vcount, @indices[..], cur.icount, name, out),
+        false -> 0u64
+    }
+}
+
+machine tool_export(
+    scene: @|dsl|::DslScene,
+    args: @[u8],
+    payload_buf: @mutable [u8],
+    text_out: @mutable [u8]
+) -> ToolReply
+    blocks?
+    terminates?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable out_path_buf: [u8; 1024];
+    mutable fmt_buf: [u8; 32];
+    mutable part_buf: [u8; 128];
+    let out_s: |mj|::JsonString = |mj|::get_string_field(args, "out", @mutable out_path_buf[..]);
+    let fmt_s: |mj|::JsonString = |mj|::get_string_field(args, "format", @mutable fmt_buf[..]);
+    let part_s: |mj|::JsonString = |mj|::get_string_field(args, "part", @mutable part_buf[..]);
+    let reply: ToolReply = match out_s.found && !out_s.overflow && out_s.len > 0u64 && fmt_s.found && !fmt_s.overflow && fmt_s.len > 0u64 {
+        false ->
+            ToolReply {
+                len: put_bytes(text_out, 0u64, "ERR missing 'out' or 'format'; fix: pass {\"out\":\"part.step\",\"format\":\"step\"}"),
+                is_error: true
+            },
+        true -> {
+            let out_path: @[u8] = @out_path_buf[..min_u64(out_s.len, out_path_buf.length)];
+            let fmt: @[u8] = @fmt_buf[..min_u64(fmt_s.len, fmt_buf.length)];
+            let plen: u64 = match part_s.found {
+                true -> min_u64(part_s.len, part_buf.length),
+                false -> 0u64
+            };
+            let part_name: @[u8] = @part_buf[..plen];
+
+            match |slice|::bytes_equal(fmt, "coupon") {
+                true -> {
+                    let pid_raw: u32 = match plen > 0u64 {
+                        true -> |cad|::parse_process_id(part_name),
+                        false -> scene.prof.process_id
+                    };
+                    let pid: u32 = match pid_raw == |cad|::PROC_UNKNOWN {
+                        true -> |fits|::PROCESS_FDM,
+                        false -> pid_raw
+                    };
+                    let n: u64 = |cad|::emit_coupon_3mf(pid, payload_buf);
+                    let safe_n: u64 = min_u64(n, payload_buf.length);
+                    let ok: bool8 = safe_n > 22u64 && payload_buf[0] == 0x50u8 && payload_buf[1] == 0x4bu8 && payload_buf[2] == 0x03u8 && payload_buf[3] == 0x04u8;
+                    match ok && (blocks? |cad|::write_file_bytes(out_path, @payload_buf[..safe_n])) {
+                        false -> ToolReply {
+                                len: put_bytes(text_out, 0u64, "ERR coupon 3MF export failed; fix: check output path"),
+                                is_error: true
+                            },
+                        true -> {
+                            mutable p: u64 = put_bytes(text_out, 0u64, "OK format=coupon proc=");
+                            p = put_bytes(text_out, p, |cad|::process_name(pid));
+                            p = put_bytes(text_out, p, " out=");
+                            p = put_bytes(text_out, p, out_path);
+                            p = put_bytes(text_out, p, " bytes=");
+                            p = put_u64(text_out, p, safe_n);
+                            p = put_bytes(text_out, p, " verified=ok");
+                            ToolReply { len: p, is_error: false }
+                        }
+                    }
+                },
+                false -> {
+                    let dev: u32 = match plen > 0u64 {
+                        true -> |cad|::parse_cad_device(part_name),
+                        false -> |devm|::DEV_UNKNOWN
+                    };
+                    mutable tm: |mesh|::TriMesh = |mesh|::empty_mesh();
+                    mutable mesh_ok: bool8 = false;
+                    mutable label_buf: [u8; 32];
+                    mutable label_len: u64 = 0u64;
+                    match dev != |devm|::DEV_UNKNOWN {
+                        true -> {
+                            mesh_ok = |cad|::build_device_trimesh(dev, @mutable tm);
+                            label_len = put_bytes(@mutable label_buf[..], 0u64, |cad|::cad_device_name(dev));
+                        },
+                        false -> {
+                            let pidx: i32 = resolve_part_index(scene, part_name);
+                            match pidx >= 0 {
+                                true -> {
+                                    let sl: u64 = |dsl|::part_slot(scene, pidx as u32) as u64;
+                                    tm = scene.pool[sl].mesh;
+                                    mesh_ok = !tm.overflow && tm.vcount >= 3u32 && tm.tcount >= 1u32;
+                                    let nlen: u64 = min_u64(scene.pool[sl].name.used as u64, 16u64);
+                                    label_len = put_bytes(@mutable label_buf[..], 0u64, @scene.pool[sl].name.bytes[..nlen]);
+                                },
+                                false -> {}
+                            };
+                        }
+                    };
+                    match label_len == 0u64 {
+                        true -> {
+                            label_len = put_bytes(@mutable label_buf[..], 0u64, "FabricaPart");
+                        },
+                        false -> {}
+                    };
+                    let pname: @[u8] = @label_buf[..min_u64(label_len, label_buf.length)];
+
+                    mutable written: u64 = 0u64;
+                    mutable verified: bool8 = false;
+                    match {
+                        !mesh_ok -> {},
+                        |slice|::bytes_equal(fmt, "step") -> {
+                            written = match dev != |devm|::DEV_UNKNOWN {
+                                true -> |cad|::emit_device_step(dev, payload_buf),
+                                false -> |step|::write_trimesh_step_ap214(@tm, pname, payload_buf)
+                            };
+                            let sn: u64 = min_u64(written, payload_buf.length);
+                            let ar: |step|::StepAuditReport = match sn > 0u64 {
+                                true -> |step|::verify_step_ap214(@payload_buf[..sn]),
+                                false -> |step|::StepAuditReport { .. }
+                            };
+                            verified = sn > 0u64 && ar.valid && ar.dangling_ref_count == 0u32;
+                        },
+                        |slice|::bytes_equal(fmt, "3mf") -> {
+                            written = |tmf|::write_trimesh_3mf(@tm, pname, payload_buf);
+                            let sn: u64 = min_u64(written, payload_buf.length);
+                            verified = sn > 22u64 && payload_buf[0] == 0x50u8 && payload_buf[1] == 0x4bu8 && payload_buf[2] == 0x03u8 && payload_buf[3] == 0x04u8;
+                        },
+                        |slice|::bytes_equal(fmt, "stl") -> {
+                            written = emit_stl_from_trimesh(@tm, payload_buf);
+                            let sn: u64 = min_u64(written, payload_buf.length);
+                            verified = sn > 84u64 && |stl|::verify_binary_stl(@payload_buf[..sn]);
+                        },
+                        |slice|::bytes_equal(fmt, "obj") -> {
+                            written = emit_obj_from_trimesh(@tm, pname, payload_buf);
+                            verified = written > 24u64 && written <= payload_buf.length;
+                        },
+                        |slice|::bytes_equal(fmt, "svg") -> {
+                            written = match dev != |devm|::DEV_UNKNOWN {
+                                true -> |cad|::emit_device_blueprint_svg(dev, payload_buf),
+                                false -> |cad|::emit_trimesh_blueprint_svg(@tm, pname, false, 0, payload_buf)
+                            };
+                            let sn: u64 = min_u64(written, payload_buf.length);
+                            verified = sn > 0u64 && |bp|::verify_svg_blueprint(@payload_buf[..sn]);
+                        },
+                        _ -> {}
+                    };
+
+                    let safe_n: u64 = min_u64(written, payload_buf.length);
+                    match !mesh_ok || !verified {
+                        true ->
+                            ToolReply {
+                                len: put_bytes(
+                                    text_out,
+                                    0u64,
+                                    "ERR export failed or unsupported format; fix: eval a part and use format step|3mf|stl|obj|svg|coupon"
+                                ),
+                                is_error: true
+                            },
+                        false ->
+                            match blocks? |cad|::write_file_bytes(out_path, @payload_buf[..safe_n]) {
+                                false ->
+                                    ToolReply {
+                                        len: put_bytes(text_out, 0u64, "ERR failed to write exported file; fix: ensure parent directory exists"),
+                                        is_error: true
+                                    },
+                                true -> {
+                                    mutable p: u64 = put_bytes(text_out, 0u64, "OK format=");
+                                    p = put_bytes(text_out, p, fmt);
+                                    p = put_bytes(text_out, p, " part=");
+                                    p = put_bytes(text_out, p, pname);
+                                    p = put_bytes(text_out, p, " out=");
+                                    p = put_bytes(text_out, p, out_path);
+                                    p = put_bytes(text_out, p, " bytes=");
+                                    p = put_u64(text_out, p, safe_n);
+                                    p = put_bytes(text_out, p, " verified=ok");
+                                    ToolReply { len: p, is_error: false }
+                                }
+                            }
+                    }
+                }
+            }
+        }
+    };
+    reply
+}
+
+// === JSON-RPC 2.0 Dispatcher ===
+
+machine dispatch_request(
+    scene: @mutable |dsl|::DslScene,
+    req: @[u8],
+    work: @mutable [u8]
+)
+    requires work.length >= WORK_BUF_BYTES
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let s: u64 = |mj|::skip_ws(req, 0u64);
+    let e: u64 = |mj|::trim_ws_end(req, req.length);
+    match s < e {
+        false -> {},
+        true -> {
+            let msg: @[u8] = @req[s..e];
+            let id_r: |mj|::JsonRange = |mj|::find_field(msg, "id");
+            let id_raw: @[u8] = @msg[id_r.start..id_r.end];
+            mutable meth_buf: [u8; 64];
+            let meth_s: |mj|::JsonString = |mj|::get_string_field(msg, "method", @mutable meth_buf[..]);
+            let mlen: u64 = match meth_s.found {
+                true -> min_u64(meth_s.len, meth_buf.length),
+                false -> 0u64
+            };
+            let method: @[u8] = @meth_buf[..mlen];
+            let is_notif: bool8 = !id_r.found || |slice|::bytes_equal(method, "notifications/initialized") || starts_with_ci(method, "notifications/");
+            match is_notif {
+                true -> {},
+                false -> {
+                    let resp_len: u64 = match {
+                        |slice|::bytes_equal(method, "initialize") -> |mj|::write_initialize_result(@mutable work[EXPORT_SPLIT..], id_raw),
+                        |slice|::bytes_equal(method, "ping") -> |mj|::write_ping_result(@mutable work[EXPORT_SPLIT..], id_raw),
+                        |slice|::bytes_equal(method, "tools/list") -> |mj|::write_tools_list_result(@mutable work[EXPORT_SPLIT..], id_raw),
+                        |slice|::bytes_equal(method, "tools/call") -> {
+                            let params_r: |mj|::JsonRange = |mj|::get_object_field(msg, "params");
+                            let params: @[u8] = @msg[params_r.start..params_r.end];
+                            mutable tname_buf: [u8; 64];
+                            let tname_s: |mj|::JsonString = |mj|::get_string_field(params, "name", @mutable tname_buf[..]);
+                            let tnlen: u64 = match tname_s.found {
+                                true -> min_u64(tname_s.len, tname_buf.length),
+                                false -> 0u64
+                            };
+                            let tname: @[u8] = @tname_buf[..tnlen];
+                            let args_r: |mj|::JsonRange = |mj|::get_object_field(params, "arguments");
+                            let args: @[u8] = @params[args_r.start..args_r.end];
+                            mutable text_buf: [u8; 4096];
+                            let rep: ToolReply = match {
+                                |slice|::bytes_equal(tname, "eval") -> tool_eval(scene, args, @mutable text_buf[..]),
+                                |slice|::bytes_equal(tname, "inspect") -> tool_inspect(scene, args, @mutable text_buf[..]),
+                                |slice|::bytes_equal(tname, "render") -> blocks? tool_render(scene, args, @mutable work[..EXPORT_SPLIT], @mutable text_buf[..]),
+                                |slice|::bytes_equal(tname, "export") -> blocks? tool_export(scene, args, @mutable work[..EXPORT_SPLIT], @mutable text_buf[..]),
+                                _ ->
+                                    ToolReply {
+                                        len: put_bytes(@mutable text_buf[..], 0u64, "ERR unknown tool; fix: use eval, inspect, render, or export"),
+                                        is_error: true
+                                    }
+                            };
+                            |mj|::write_tool_result(@mutable work[EXPORT_SPLIT..], id_raw, @text_buf[..min_u64(rep.len, text_buf.length)], rep.is_error)
+                        },
+                        _ -> |mj|::write_rpc_error(@mutable work[EXPORT_SPLIT..], id_raw, -32601i64, "Method not found")
+                    };
+                    let resp_cap: u64 = work.length - EXPORT_SPLIT;
+                    match resp_len > 0u64 && resp_len <= resp_cap {
+                        true -> |console|::Console::write_line(@work[EXPORT_SPLIT..(EXPORT_SPLIT + resp_len)]),
+                        false -> {}
+                    };
+                }
+            };
+        }
+    };
+}
+
+// === Stdio Framing Loop (Line-Delimited NDJSON + Optional Content-Length Headers) ===
+
+machine read_exact_stdin(
+    dst: @mutable [u8],
+    pos: u64,
+    target: u64
+) -> u64
+    requires target <= dst.length && pos <= target
+    blocks?
+    terminates by target -pos
+    reaches |process|::StandardInput
+{
+    transition pos == target {
+        true -> pos,
+        false -> blocks? read_chunk(dst, pos, target)
+    }
+
+    machine read_chunk(
+        dst: @mutable [u8],
+        pos: u64,
+        target: u64
+    ) -> u64
+        requires target <= dst.length && pos < target
+        blocks?
+        terminates by target -pos
+        reaches |process|::StandardInput
+    {
+        let rd: |fs|::IoResult = blocks? |console|::Console::read_stdin_bytes(@mutable dst[pos..target]);
+        transition rd {
+            |fs|::IoResult::Ok { count } if count > 0u64 && count <= target -pos -> blocks? read_exact_stdin(dst, pos + count, target),
+            _ -> pos
+        }
+    }
+}
+
+machine skip_lsp_headers(
+    line_buf: @mutable [u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |process|::StandardInput
+{
+    let lr: |console|::LineReadResult = blocks? |console|::Console::read_line(line_buf);
+    transition lr {
+        |console|::LineReadResult::LineComplete { count } if count <= line_buf.length -> blocks? check_hdr_line(line_buf, count),
+        _ -> false
+    }
+
+    machine check_hdr_line(
+        line_buf: @mutable [u8],
+        count: u64
+    ) -> bool8
+        requires count <= line_buf.length
+        blocks?
+        terminates?
+        reaches |process|::StandardInput
+    {
+        let s: u64 = |mj|::skip_ws(@line_buf[..count], 0u64);
+        let e: u64 = |mj|::trim_ws_end(@line_buf[..count], count);
+        transition s >= e {
+            true -> true,
+            false -> blocks? skip_lsp_headers(line_buf)
+        }
+    }
+}
+
+machine serve_loop(
+    scene: @mutable |dsl|::DslScene,
+    work: @mutable [u8],
+    line_buf: @mutable [u8]
+)
+    requires work.length >= WORK_BUF_BYTES && line_buf.length >= MAX_LINE_BYTES
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let lr: |console|::LineReadResult = blocks? |console|::Console::read_line(line_buf);
+    let cont: bool8 = match lr {
+        |console|::LineReadResult::LineComplete { count } if count <= line_buf.length -> {
+            let line: @[u8] = @line_buf[..count];
+            let s: u64 = |mj|::skip_ws(line, 0u64);
+            let e: u64 = |mj|::trim_ws_end(line, count);
+            match s < e {
+                false -> {},
+                true -> {
+                    let trimmed: @[u8] = @line[s..e];
+                    match trimmed.length >= 15u64 && starts_with_ci(trimmed, "content-length:") {
+                        true -> {
+                            let parsed: [u64; 2] = |mj|::parse_u64_ascii(@trimmed[15u64..]);
+                            let ok_hdr: bool8 = parsed[0] == 1u64 && parsed[1] > 0u64 && parsed[1] <= line_buf.length && (blocks? skip_lsp_headers(line_buf));
+                            match ok_hdr {
+                                true -> {
+                                    let body_len: u64 = min_u64(parsed[1], line_buf.length);
+                                    let got: u64 = blocks? read_exact_stdin(line_buf, 0u64, body_len);
+                                    match got == body_len {
+                                        true -> blocks? dispatch_request(scene, @line_buf[..got], work),
+                                        false -> {}
+                                    };
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> blocks? dispatch_request(scene, trimmed, work)
+                    };
+                }
+            };
+            true
+        },
+        |console|::LineReadResult::EndOfInput { count } if count <= line_buf.length -> {
+            match count > 0u64 {
+                true -> blocks? dispatch_request(scene, @line_buf[..count], work),
+                false -> {}
+            };
+            false
+        },
+        _ -> false
+    };
+    transition cont {
+        true -> blocks? serve_loop(scene, work, line_buf),
+        false -> {}
+    }
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_zeroed::<u8>(WORK_BUF_BYTES);
+    let status: i32 = match alloc {
+        |pages|::ZeroedAllocation::Failed -> {
+            |err|::ErrorConsole::write_line("fabrica-mcp: failed to allocate page buffer");
+            2i32
+        },
+        |pages|::ZeroedAllocation::Ready { storage as owned } -> {
+            mutable page: |pages|::PageBuffer<u8> = move owned;
+            mutable scene: |dsl|::DslScene = |dsl|::empty_scene(true);
+            mutable line_buf: [u8; 65536];
+            let slice_w: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable page);
+            match slice_w.length >= WORK_BUF_BYTES {
+                true -> blocks? serve_loop(@mutable scene, slice_w, @mutable line_buf[..]),
+                false -> {}
+            };
+            |pages|::release_plain::<u8>(move page);
+            0i32
+        }
+    };
+    |exit|::ProcessExit::exit_process(status);
+}

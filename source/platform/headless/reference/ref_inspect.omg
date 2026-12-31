@@ -1,0 +1,1181 @@
+// Pure-Omega Reference Geometry Loader & Inspector (`.stl`, `.3mf`, `.kicad_pcb`).
+// Exports `load_file_as_mesh` (with transparent ZIP+XML `.3mf` -> binary STL unpacking),
+// `run_ref_stl`, `run_ref_kicad`, and shared stdout/number formatting helpers.
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/float/float.omg as fbits;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use {strings}/operations/integer.omg as strings_integer;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg as err;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {geometry}/reference/ref_diff.omg as refd;
+use {geometry}/reference/ref_extract.omg as refx;
+use media/png.omg;
+use reference/ref_obj.omg as robj;
+
+const MAX_REF_FILE_BYTES: u64 = 536870912u64;
+const MAX_3MF_XML_BYTES: u64 = 134217728u64;
+const MAX_SLICE_SEGS: u64 = 8192u64;
+const MAX_KICAD_EDGES: u64 = 8192u64;
+const MAX_KICAD_FPS: u64 = 1024u64;
+
+public machine write_u64(
+    value: u64
+)
+    reaches |process|::StandardOutput
+{
+    mutable digits: [u8; 20];
+    match |strings_integer|::format_u64(value, @mutable digits[..]) {
+        |strings_integer|::FormatResult::Ok { length } ->
+            match length <= digits.length {
+                true -> |console|::Console::write(@digits[..length]),
+                false -> {}
+            },
+        |strings_integer|::FormatResult::BufferTooSmall -> {}
+    };
+}
+
+public machine write_f64_n(
+    v: f64,
+    decimals: u32
+)
+    reaches |process|::StandardOutput
+{
+    let neg: bool8 = v < 0.0;
+    let mag: f64 = match neg {
+        true -> 0.0 - v,
+        false -> v
+    };
+    let two: bool8 = decimals == 2u32;
+    let div: u64 = match two {
+        true -> 100u64,
+        false -> 1000u64
+    };
+    let sat: u64 in |numeric_policy|::Saturating = |floats|::U64::from_f64(mag * |floats|::F64::from_u64(div) + 0.5);
+    let sc: u64 = sat as - |numeric_policy|::Saturating;
+    match neg && sc > 0u64 {
+        true -> |console|::Console::write("-"),
+        false -> {}
+    };
+    write_u64(sc / div);
+    let rem: u64 = sc % div;
+    let d0: u8 = (48u64 + (rem / 100u64)) as u8;
+    let d1: u8 = (48u64 + ((rem / 10u64) % 10u64)) as u8;
+    let d2: u8 = (48u64 + (rem % 10u64)) as u8;
+    let f2: [u8; 3] = [46u8, (48u64 + (rem / 10u64)) as u8, d2];
+    let f3: [u8; 4] = [46u8, d0, d1, d2];
+    |console|::Console::write(
+        match two {
+            true -> @f2[..],
+            false -> @f3[..]
+        }
+    );
+}
+
+public machine write_f64_3(
+    v: f64
+)
+    reaches |process|::StandardOutput
+{
+    write_f64_n(v, 3u32);
+}
+
+public machine write_f64_2(
+    v: f64
+)
+    reaches |process|::StandardOutput
+{
+    write_f64_n(v, 2u32);
+}
+
+machine sel_u64(
+    c: bool8,
+    a: u64,
+    b: u64
+) -> u64 {
+    transition c {
+        true -> a,
+        false -> b
+    }
+}
+
+machine w_kv(
+    k: @[u8],
+    v: f64
+)
+    reaches |process|::StandardOutput
+{
+    |console|::Console::write(k);
+    write_f64_3(v);
+}
+
+machine write_range_line(
+    ax: @[u8],
+    lo: f64,
+    hi: f64,
+    dim: @[u8],
+    span: f64
+)
+    reaches |process|::StandardOutput
+{
+    |console|::Console::write("  ");
+    |console|::Console::write(ax);
+    w_kv("=[", lo);
+    w_kv("..", hi);
+    |console|::Console::write("] ");
+    |console|::Console::write(dim);
+    w_kv("=", span);
+    |console|::Console::write_line("mm");
+}
+
+public machine ax_lbl(
+    axis: u32,
+    slot: u32
+) -> @[u8] {
+    transition {
+        slot == 0u32 && axis == |refx|::AXIS_X -> "X",
+        slot == 0u32 && axis == |refx|::AXIS_Y -> "Y",
+        slot == 0u32 -> "Z",
+        slot == 1u32 && axis == |refx|::AXIS_X -> "Y",
+        slot == 1u32 -> "X",
+        axis == |refx|::AXIS_Z -> "Y",
+        _ -> "Z"
+    }
+}
+
+machine read_u16_le(
+    b: @[u8],
+    o: u64
+) -> u32 {
+    transition b.length >= 2u64 && o <= b.length - 2u64 {
+        true -> (b[o] as u32) | ((b[o + 1u64] as u32) << 8u32),
+        false -> 0u32
+    }
+}
+
+machine read_u32_le(
+    b: @[u8],
+    o: u64
+) -> u32 {
+    transition b.length >= 4u64 && o <= b.length - 4u64 {
+        true -> (b[o] as u32) | ((b[o + 1u64] as u32) << 8u32) | ((b[o + 2u64] as u32) << 16u32) | ((b[o + 3u64] as u32) << 24u32),
+        false -> 0u32
+    }
+}
+
+machine put_u32_le(
+    out: @mutable [u8],
+    o: u64,
+    v: u32
+) {
+    match out.length >= 4u64 && o <= out.length - 4u64 {
+        true -> {
+            out[o] = (v & 255u32) as u8;
+            out[o + 1u64] = ((v >> 8u32) & 255u32) as u8;
+            out[o + 2u64] = ((v >> 16u32) & 255u32) as u8;
+            out[o + 3u64] = ((v >> 24u32) & 255u32) as u8;
+        },
+        false -> {}
+    };
+}
+
+public machine parse_u64_dec(
+    bytes: @[u8],
+    ok: @mutable bool8
+) -> u64 {
+    let parsed: |strings_integer|::ParseUnsignedResult = |strings_integer|::parse_u64(bytes);
+    let resolved: u64 = match parsed {
+        |strings_integer|::ParseUnsignedResult::Ok { value } -> {
+            $ok = true;
+            value
+        },
+        |strings_integer|::ParseUnsignedResult::Empty -> {
+            $ok = false;
+            0u64
+        },
+        |strings_integer|::ParseUnsignedResult::InvalidDigit { .. } -> {
+            $ok = false;
+            0u64
+        },
+        |strings_integer|::ParseUnsignedResult::Overflow -> {
+            $ok = false;
+            0u64
+        },
+        |strings_integer|::ParseUnsignedResult::InvalidRadix -> {
+            $ok = false;
+            0u64
+        }
+    };
+    resolved
+}
+
+machine read_exact_file(
+    path: @[u8],
+    out: @mutable [u8],
+    goal: u64
+) -> u64
+    blocks?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let ok_p: bool8 = path.length > 0u64 && |bytes|::no_nul(path) && goal <= out.length;
+    let got: u64 = match ok_p {
+        false -> 0u64,
+        true ->
+            match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
+                |fs|::OpenResult::Ok { file } -> {
+                    let n: u64 = blocks? read_loop(file, out, goal, 0u64);
+                    _ = blocks? |fs|::Filesystem::close(file);
+                    n
+                },
+                _ -> 0u64
+            }
+    };
+    got
+
+    machine read_loop(
+        file: |fs|::File,
+        buf: @mutable [u8],
+        goal: u64,
+        off: u64
+    ) -> u64
+        requires off <= goal && goal <= buf.length
+        blocks?
+        terminates by goal - off
+        reaches |files|::FilesystemContentRead
+    {
+        let rem: u64 = goal - off;
+        let got: u64 = match rem == 0u64 {
+            true -> 0u64,
+            false ->
+                match blocks? |fs|::Filesystem::read(file, @mutable buf[off..goal], rem) {
+                    |fs|::IoResult::Ok { count } if count <= rem -> count,
+                    _ -> 0u64
+                }
+        };
+        transition rem == 0u64 || got == 0u64 {
+            true -> off,
+            false -> blocks? read_loop(file, buf, goal, off + got)
+        }
+    }
+}
+
+// === Pure-Omega `.3mf` ZIP + XML `<vertex>`/`<triangle>` -> Binary STL Unpacker ===
+
+machine find_3mf_zip_entry(
+    raw: @[u8],
+    meta: @mutable [u64]
+) -> bool8
+    requires meta.length >= 4u64
+{
+    let min_p: u64 = sel_u64(raw.length > 65560u64, raw.length -| 65560u64, 0u64);
+    let eocd: u64 = match raw.length >= 22u64 {
+        true -> find_eocd(raw, raw.length - 22u64, min_p),
+        false -> raw.length
+    };
+    let found: bool8 = match eocd +| 22u64 <= raw.length {
+        true -> {
+            let cd_raw: u64 = read_u32_le(raw, eocd +| 16u64) as u64;
+            let z64_loc: bool8 = cd_raw == 0xffffffffu64 && eocd >= 20u64 && read_u32_le(raw, eocd - 20u64) == 0x07064b50u32;
+            let z64_o: u64 = sel_u64(z64_loc, read_u32_le(raw, eocd -| 12u64) as u64, 0u64);
+            let cd_off: u64 = sel_u64(
+                z64_loc && z64_o +| 56u64 <= raw.length && read_u32_le(raw, z64_o) == 0x06064b50u32,
+                read_u32_le(raw, z64_o +| 48u64) as u64,
+                cd_raw
+            );
+            scan_cd(raw, cd_off, read_u16_le(raw, eocd +| 10u64), meta)
+        },
+        false -> false
+    };
+    found
+
+    machine find_eocd(
+        b: @[u8],
+        p: u64,
+        lo: u64
+    ) -> u64
+        terminates by p -| lo
+    {
+        let hit: bool8 = p +| 22u64 <= b.length && read_u32_le(b, p) == 0x06054b50u32;
+        let stop_v: u64 = match hit {
+            true -> p,
+            false -> b.length
+        };
+        transition hit || p <= lo {
+            true -> stop_v,
+            false -> find_eocd(b, p - 1u64, lo)
+        }
+    }
+
+    machine scan_cd(
+        b: @[u8],
+        pos: u64,
+        rem: u32,
+        meta: @mutable [u64]
+    ) -> bool8
+        requires meta.length >= 4u64
+        terminates by rem
+    {
+        let ok_h: bool8 = rem > 0u32 && pos +| 46u64 <= b.length && read_u32_le(b, pos) == 0x02014b50u32;
+        let nlen: u64 = sel_u64(ok_h, read_u16_le(b, pos +| 28u64) as u64, 0u64);
+        let elen: u64 = sel_u64(ok_h, read_u16_le(b, pos +| 30u64) as u64, 0u64);
+        let clen: u64 = sel_u64(ok_h, read_u16_le(b, pos +| 32u64) as u64, 0u64);
+        let nend: u64 = pos +| 46u64 +| nlen;
+        let hit: bool8 = ok_h && nlen >= 6u64 && nend <= b.length && |slice|::bytes_equal(@b[(nend - 6u64)..nend], ".model");
+        let lh_ok: bool8 = match hit {
+            true -> {
+                let lh0: u64 = read_u32_le(b, pos +| 42u64) as u64;
+                let meth: u64 = read_u16_le(b, pos +| 10u64) as u64;
+                let csz0: u64 = read_u32_le(b, pos +| 20u64) as u64;
+                let usz0: u64 = read_u32_le(b, pos +| 24u64) as u64;
+                let z64: bool8 = elen >= 4u64 && read_u16_le(b, nend) == 1u32;
+                let z0: u64 = nend +| 4u64;
+                let usz: u64 = sel_u64(z64 && usz0 == 0xffffffffu64, read_u32_le(b, z0) as u64, usz0);
+                let z1: u64 = z0 +| sel_u64(usz0 == 0xffffffffu64, 8u64, 0u64);
+                let csz: u64 = sel_u64(z64 && csz0 == 0xffffffffu64, read_u32_le(b, z1) as u64, csz0);
+                let z2: u64 = z1 +| sel_u64(csz0 == 0xffffffffu64, 8u64, 0u64);
+                let lh: u64 = sel_u64(z64 && lh0 == 0xffffffffu64, read_u32_le(b, z2) as u64, lh0);
+                let doff: u64 = lh +| 30u64 +| (read_u16_le(b, lh +| 26u64) as u64) +| (read_u16_le(b, lh +| 28u64) as u64);
+                match lh +| 30u64 <= b.length && read_u32_le(b, lh) == 0x04034b50u32 && (meth == 0u64 || meth == 8u64) && doff +| csz <= b.length
+                        && usz > 0u64 && usz <= MAX_3MF_XML_BYTES {
+                    true -> {
+                        meta[0u64] = meth;
+                        meta[1u64] = doff;
+                        meta[2u64] = csz;
+                        meta[3u64] = usz;
+                        true
+                    },
+                    false -> false
+                }
+            },
+            false -> false
+        };
+        transition !ok_h || lh_ok {
+            true -> lh_ok,
+            false -> scan_cd(b, nend +| elen +| clen, rem - 1u32, meta)
+        }
+    }
+}
+
+machine xml_find_ch(
+    bytes: @[u8],
+    start_offset: u64,
+    end_offset: u64,
+    target: u8
+) -> u64 {
+    let clamped_end: u64 = match end_offset <= bytes.length {
+        true -> end_offset,
+        false -> bytes.length
+    };
+    transition start_offset < clamped_end {
+        true -> |slice|::find_byte(@bytes[..clamped_end], target, start_offset),
+        false -> start_offset
+    }
+}
+
+machine xml_attr_scan(
+    b: @[u8],
+    p: u64,
+    te: u64,
+    key: @[u8],
+    out_s: @mutable u64,
+    out_e: @mutable u64
+) -> bool8
+    terminates by te -| p
+{
+    let kl: u64 = key.length;
+    let ke: u64 = p +| kl;
+    let qp: u64 = ke +| 1u64;
+    let vs: u64 = ke +| 2u64;
+    let act: bool8 = p < te && p < b.length;
+    let prev_ws: bool8 = act && p > 0u64 && (b[p - 1u64] == 32u8 || b[p - 1u64] == 9u8 || b[p - 1u64] == 10u8 || b[p - 1u64] == 13u8);
+    let in_b: bool8 = prev_ws && p <= ke && ke < b.length && qp < b.length && vs <= te;
+    let hit: bool8 = in_b && |slice|::bytes_equal(@b[p..ke], key) && b[ke] == 61u8 && (b[qp] == 34u8 || b[qp] == 39u8);
+    match hit && qp < b.length {
+        true -> {
+            $out_s = vs;
+            $out_e = xml_find_ch(b, vs, te, b[qp]);
+        },
+        false -> {}
+    };
+    transition !act || hit {
+        true -> hit,
+        false -> xml_attr_scan(b, p + 1u64, te, key, out_s, out_e)
+    }
+}
+
+machine xml_attr_val(
+    b: @[u8],
+    ts: u64,
+    te: u64,
+    key: @[u8],
+    out_s: @mutable u64,
+    out_e: @mutable u64
+) -> bool8 {
+    $out_s = 0u64;
+    $out_e = 0u64;
+    let found: bool8 = xml_attr_scan(b, ts, te, key, out_s, out_e);
+    found
+}
+
+machine xml_tag_is(
+    b: @[u8],
+    p: u64,
+    te: u64,
+    name: @[u8]
+) -> bool8 {
+    let e: u64 = p +| name.length;
+    let ok: bool8 = p <= e && e <= te && e <= b.length && |slice|::bytes_equal(@b[p..e], name);
+    ok && (e == te || e >= b.length || b[e] == 32u8 || b[e] == 9u8 || b[e] == 62u8 || b[e] == 47u8 || b[e] == 10u8 || b[e] == 13u8)
+}
+
+machine xml_3mf_count(
+    xml: @[u8],
+    counts: @mutable [u64],
+    scale_out: @mutable f64
+)
+    requires counts.length >= 2u64
+{
+    counts[0u64] = 0u64;
+    counts[1u64] = 0u64;
+    $scale_out = 1.0;
+    walk(xml, 0u64, counts, scale_out);
+
+    machine walk(
+        b: @[u8],
+        pos: u64,
+        counts: @mutable [u64],
+        sc: @mutable f64
+    )
+        requires counts.length >= 2u64
+        terminates by b.length -| pos
+    {
+        let lt: u64 = xml_find_ch(b, pos, b.length, 60u8);
+        let has_tag: bool8 = lt +| 2u64 < b.length;
+        let gt: u64 = match has_tag {
+            true -> xml_find_ch(b, lt +| 1u64, b.length, 62u8),
+            false -> b.length
+        };
+        let ok: bool8 = has_tag && gt < b.length;
+        match ok {
+            true -> {
+                let ts: u64 = lt +| 1u64;
+                match {
+                    xml_tag_is(b, ts, gt, "vertex") -> {
+                        counts[0u64] = counts[0u64] +| 1u64;
+                    },
+                    xml_tag_is(b, ts, gt, "triangle") -> {
+                        counts[1u64] = counts[1u64] +| 1u64;
+                    },
+                    xml_tag_is(b, ts, gt, "model") -> {
+                        mutable us: u64 = 0u64;
+                        mutable ue: u64 = 0u64;
+                        match xml_attr_val(b, ts, gt, "unit", @mutable us, @mutable ue) && us <= ue && ue <= b.length {
+                            true -> {
+                                let u: @[u8] = @b[us..ue];
+                                $sc = match {
+                                    |slice|::bytes_equal(u, "centimeter") -> 10.0,
+                                    |slice|::bytes_equal(u, "meter") -> 1000.0,
+                                    |slice|::bytes_equal(u, "inch") -> 25.4,
+                                    |slice|::bytes_equal(u, "foot") -> 304.8,
+                                    |slice|::bytes_equal(u, "micron") -> 0.001,
+                                    _ -> 1.0
+                                };
+                            },
+                            false -> {}
+                        };
+                    },
+                    _ -> {}
+                };
+            },
+            false -> {}
+        };
+        transition ok && pos < b.length && gt < b.length && gt + 1u64 > pos {
+            true -> walk(b, gt + 1u64, counts, sc),
+            false -> {}
+        }
+    }
+}
+
+machine xml_3mf_to_bin_stl(
+    xml: @[u8],
+    sc: f64,
+    verts: @mutable [|refd|::Pt3],
+    stl_out: @mutable [u8]
+) -> u64 {
+    mutable st: [u64; 3] = [0u64, 0u64, 0u64];
+    walk(xml, 0u64, sc, verts, stl_out, @mutable st[..]);
+    let t_cnt: u64 = st[2u64];
+    let ok: bool8 = t_cnt > 0u64 && t_cnt <= 4294967295u64 && 84u64 +| t_cnt *| 50u64 <= stl_out.length;
+    match ok {
+        true -> put_u32_le(stl_out, 80u64, (t_cnt & 4294967295u64) as u32),
+        false -> {}
+    };
+    transition ok {
+        true -> 84u64 +| t_cnt *| 50u64,
+        false -> 0u64
+    }
+
+    machine attr_f(
+        b: @[u8],
+        ts: u64,
+        gt: u64,
+        k: @[u8],
+        ok: @mutable bool8
+    ) -> f64 {
+        mutable vs: u64 = 0u64;
+        mutable ve: u64 = 0u64;
+        let v: f64 = match xml_attr_val(b, ts, gt, k, @mutable vs, @mutable ve) && vs <= ve && ve <= b.length {
+            true -> |refx|::parse_f64_slice(@b[vs..ve], ok),
+            false -> {
+                $ok = false;
+                0.0
+            }
+        };
+        v
+    }
+
+    machine attr_u(
+        b: @[u8],
+        ts: u64,
+        gt: u64,
+        k: @[u8],
+        ok: @mutable bool8
+    ) -> u64 {
+        mutable vs: u64 = 0u64;
+        mutable ve: u64 = 0u64;
+        let v: u64 = match xml_attr_val(b, ts, gt, k, @mutable vs, @mutable ve) && vs <= ve && ve <= b.length {
+            true -> parse_u64_dec(@b[vs..ve], ok),
+            false -> {
+                $ok = false;
+                0u64
+            }
+        };
+        v
+    }
+
+    machine put_pt(
+        out: @mutable [u8],
+        off: u64,
+        p: |refd|::Pt3
+    ) {
+        put_u32_le(out, off, |fbits|::to_bits(|floats|::F32::from_f64(p.x)));
+        put_u32_le(out, off +| 4u64, |fbits|::to_bits(|floats|::F32::from_f64(p.y)));
+        put_u32_le(out, off +| 8u64, |fbits|::to_bits(|floats|::F32::from_f64(p.z)));
+    }
+
+    machine walk(
+        b: @[u8],
+        pos: u64,
+        sc: f64,
+        verts: @mutable [|refd|::Pt3],
+        out: @mutable [u8],
+        st: @mutable [u64]
+    )
+        requires st.length >= 3u64
+        terminates by b.length -| pos
+    {
+        let lt: u64 = xml_find_ch(b, pos, b.length, 60u8);
+        let has_tag: bool8 = lt +| 2u64 < b.length;
+        let gt: u64 = match has_tag {
+            true -> xml_find_ch(b, lt +| 1u64, b.length, 62u8),
+            false -> b.length
+        };
+        let ok: bool8 = has_tag && gt < b.length;
+        match ok {
+            true -> {
+                let ts: u64 = lt +| 1u64;
+                match {
+                    xml_tag_is(b, ts, gt, "mesh") -> {
+                        st[0u64] = st[1u64];
+                    },
+                    xml_tag_is(b, ts, gt, "vertex") -> {
+                        mutable okx: bool8 = false;
+                        mutable oky: bool8 = false;
+                        mutable okz: bool8 = false;
+                        let vx: f64 = attr_f(b, ts, gt, "x", @mutable okx);
+                        let vy: f64 = attr_f(b, ts, gt, "y", @mutable oky);
+                        let vz: f64 = attr_f(b, ts, gt, "z", @mutable okz);
+                        match okx && oky && okz && st[1u64] < verts.length {
+                            true -> {
+                                verts[st[1u64]] = |refd|::Pt3 { x: vx * sc, y: vy * sc, z: vz * sc, .. };
+                                st[1u64] = st[1u64] +| 1u64;
+                            },
+                            false -> {}
+                        };
+                    },
+                    xml_tag_is(b, ts, gt, "triangle") -> {
+                        mutable o1: bool8 = false;
+                        mutable o2: bool8 = false;
+                        mutable o3: bool8 = false;
+                        let i1: u64 = st[0u64] +| attr_u(b, ts, gt, "v1", @mutable o1);
+                        let i2: u64 = st[0u64] +| attr_u(b, ts, gt, "v2", @mutable o2);
+                        let i3: u64 = st[0u64] +| attr_u(b, ts, gt, "v3", @mutable o3);
+                        let off: u64 = 84u64 +| st[2u64] *| 50u64;
+                        match o1 && o2 && o3 && i1 < st[1u64] && i2 < st[1u64] && i3 < st[1u64] && i1 < verts.length && i2 < verts.length && i3 < verts.length
+                                && off +| 50u64 <= out.length {
+                            true -> {
+                                put_pt(out, off +| 12u64, verts[i1]);
+                                put_pt(out, off +| 24u64, verts[i2]);
+                                put_pt(out, off +| 36u64, verts[i3]);
+                                st[2u64] = st[2u64] +| 1u64;
+                            },
+                            false -> {}
+                        };
+                    },
+                    _ -> {}
+                };
+            },
+            false -> {}
+        };
+        transition ok && pos < b.length && gt < b.length && gt + 1u64 > pos {
+            true -> walk(b, gt + 1u64, sc, verts, out, st),
+            false -> {}
+        }
+    }
+}
+
+machine unpack_3mf_into(
+    raw: @[u8],
+    dst: @mutable [u8],
+    probe_only: bool8
+) -> u64
+    reaches |vm|::OsPageMemory
+{
+    mutable meta: [u64; 4];
+    let res: u64 = match find_3mf_zip_entry(raw, @mutable meta[..]) {
+        false -> 0u64,
+        true -> {
+            let doff: u64 = meta[1u64];
+            let csz: u64 = meta[2u64];
+            match |pages|::allocate_zeroed::<u8>(meta[3u64]) {
+                |pages|::ZeroedAllocation::Failed -> 0u64,
+                |pages|::ZeroedAllocation::Ready { storage as own_xml } -> {
+                    mutable xp: |pages|::PageBuffer<u8> = move own_xml;
+                    let xb: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable xp);
+                    let dend: u64 = doff +| csz;
+                    let got: u64 = match meta[0u64] == 0u64 && csz <= meta[3u64] && doff <= dend && dend <= raw.length && csz <= xb.length {
+                        true -> {
+                            _ = |slice|::copy_range::<u8>(raw, xb, doff, 0u64, csz);
+                            csz
+                        },
+                        false ->
+                            match meta[0u64] == 8u64 && doff <= dend && dend <= raw.length {
+                                true -> {
+                                    let ir: |png|::InflateResult = |png|::deflate_inflate(@raw[doff..dend], xb);
+                                    match ir.ok {
+                                        true -> ir.out_len,
+                                        false -> 0u64
+                                    }
+                                },
+                                false -> 0u64
+                            }
+                    };
+                    let out_n: u64 = match got > 0u64 && got <= xb.length {
+                        false -> 0u64,
+                        true -> {
+                            mutable counts: [u64; 2];
+                            mutable sc: f64 = 1.0;
+                            xml_3mf_count(@xb[..got], @mutable counts[..], @mutable sc);
+                            let stl_sz: u64 = 84u64 +| counts[1u64] *| 50u64;
+                            match {
+                                counts[0u64] < 3u64 || counts[1u64] == 0u64 || counts[0u64] > 8388608u64 || stl_sz > MAX_REF_FILE_BYTES -> 0u64,
+                                probe_only -> stl_sz,
+                                dst.length < stl_sz -> 0u64,
+                                _ ->
+                                    match |pages|::allocate_zeroed::<|refd|::Pt3>(counts[0u64]) {
+                                        |pages|::ZeroedAllocation::Failed -> 0u64,
+                                        |pages|::ZeroedAllocation::Ready { storage as own_v } -> {
+                                            mutable vp: |pages|::PageBuffer<|refd|::Pt3> = move own_v;
+                                            let vb: @mutable [|refd|::Pt3] = |pages|::as_mut_slice::<|refd|::Pt3>(@mutable vp);
+                                            let slen: u64 = xml_3mf_to_bin_stl(@xb[..got], sc, vb, dst);
+                                            |pages|::release_plain::<|refd|::Pt3>(move vp);
+                                            match slen > 84u64 {
+                                                true -> slen,
+                                                false -> 0u64
+                                            }
+                                        }
+                                    }
+                            }
+                        }
+                    };
+                    |pages|::release_plain::<u8>(move xp);
+                    out_n
+                }
+            }
+        }
+    };
+    res
+}
+
+public machine file_byte_len(
+    path: @[u8]
+) -> u64
+    blocks?
+    reaches |files|::FilesystemMetadataQuery
+{
+    let sz: u64 = match path.length > 0u64 && |bytes|::no_nul(path) {
+        false -> 0u64,
+        true ->
+            match blocks? |fs|::Filesystem::metadata_path(path as + |paths|::Path) {
+                |fs|::MetadataResult::Ok { meta } if meta.length > 0i64 && (meta.length as u64) <= MAX_REF_FILE_BYTES -> meta.length as u64,
+                _ -> 0u64
+            }
+    };
+    sz
+}
+
+public machine load_or_probe_mesh(
+    path: @[u8],
+    unpack_3mf: bool8,
+    probe_only: bool8,
+    dst: @mutable [u8]
+) -> u64
+    blocks?
+    terminates?
+    reaches |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let sz: u64 = blocks? file_byte_len(path);
+    mutable hdr: [u8; 4];
+    let hgot: u64 = match unpack_3mf && sz >= 30u64 {
+        true -> blocks? read_exact_file(path, @mutable hdr[..], 4u64),
+        false -> 0u64
+    };
+    let is_zip: bool8 = hgot == 4u64 && read_u32_le(@hdr[..], 0u64) == 0x04034b50u32;
+    let is_obj: bool8 = unpack_3mf && !is_zip && |robj|::is_obj_path(path);
+    let out: u64 = match {
+        sz == 0u64 -> 0u64,
+        !is_zip && !is_obj && probe_only -> sz,
+        !is_zip && !is_obj && sz <= dst.length -> blocks? read_exact_file(path, dst, sz),
+        !is_zip && !is_obj -> 0u64,
+        _ ->
+            match |pages|::allocate_zeroed::<u8>(sz) {
+                |pages|::ZeroedAllocation::Failed -> 0u64,
+                |pages|::ZeroedAllocation::Ready { storage as own_buf } -> {
+                    mutable page: |pages|::PageBuffer<u8> = move own_buf;
+                    let buf: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable page);
+                    let rg: u64 = blocks? read_exact_file(path, buf, sz);
+                    let n: u64 = match rg == sz && rg <= buf.length {
+                        true ->
+                            match is_obj {
+                                true -> |robj|::unpack_obj_into(@buf[..rg], dst, probe_only),
+                                false -> unpack_3mf_into(@buf[..rg], dst, probe_only)
+                            },
+                        false -> 0u64
+                    };
+                    |pages|::release_plain::<u8>(move page);
+                    n
+                }
+            }
+    };
+    out
+}
+
+// === `ref-stl` & `ref-kicad` Subcommands ===
+
+machine print_slice(
+    rep: @|refx|::StlSliceReport,
+    verbose: bool8
+)
+    reaches |process|::StandardOutput
+{
+    |console|::Console::write("SLICE ");
+    |console|::Console::write(ax_lbl(rep.axis, 0u32));
+    w_kv("=", rep.coord_mm);
+    |console|::Console::write("mm hits=");
+    write_u64(rep.hit_count as u64);
+    |console|::Console::write(" ");
+    |console|::Console::write(ax_lbl(rep.axis, 1u32));
+    w_kv("=[", rep.u_min);
+    w_kv("..", rep.u_max);
+    |console|::Console::write("] ");
+    |console|::Console::write(ax_lbl(rep.axis, 2u32));
+    w_kv("=[", rep.v_min);
+    w_kv("..", rep.v_max);
+    w_kv("] size=", rep.width_mm);
+    w_kv("x", rep.height_mm);
+    |console|::Console::write("mm hull=");
+    write_u64(rep.hull_valid_bins as u64);
+    |console|::Console::write_line("/64");
+    let step: u32 = match verbose {
+        true -> 1u32,
+        false -> 4u32
+    };
+    p_st(rep, 0u32, step);
+    p_hl(rep, 0u32, step);
+
+    machine p_st(
+        rep: @|refx|::StlSliceReport,
+        k: u32,
+        step: u32
+    )
+        requires k <= |refx|::STATION_BINS && step > 0u32
+        terminates by |refx|::STATION_BINS - k
+        reaches |process|::StandardOutput
+    {
+        match k < |refx|::STATION_BINS && (k % step) == 0u32 && rep.stations[k as u64].valid {
+            true -> {
+                let st: |refx|::SliceStation = rep.stations[k as u64];
+                |console|::Console::write("  st ");
+                |console|::Console::write(ax_lbl(rep.axis, 2u32));
+                w_kv("=", st.v_mm);
+                |console|::Console::write("mm -> ");
+                |console|::Console::write(ax_lbl(rep.axis, 1u32));
+                w_kv("=[", st.u_min);
+                w_kv("..", st.u_max);
+                w_kv("] w=", st.width_mm);
+                |console|::Console::write_line("mm");
+            },
+            false -> {}
+        };
+        transition k == |refx|::STATION_BINS {
+            true -> {},
+            false -> p_st(rep, k + 1u32, step)
+        }
+    }
+
+    machine p_hl(
+        rep: @|refx|::StlSliceReport,
+        i: u32,
+        step: u32
+    )
+        requires i <= |refx|::HULL_BINS && step > 0u32
+        terminates by |refx|::HULL_BINS - i
+        reaches |process|::StandardOutput
+    {
+        match i < |refx|::HULL_BINS && (i % step) == 0u32 && rep.hull_pts[i as u64].valid {
+            true -> {
+                let pt: |refx|::SlicePt2d = rep.hull_pts[i as u64];
+                w_kv("  hull ", (|floats|::F64::from_u32(i) + 0.5) * 5.625);
+                w_kv("deg (", pt.u);
+                w_kv(", ", pt.v);
+                w_kv(") r=", |math|::sqrt_f64(rep.hull_r2[i as u64]));
+                |console|::Console::write_line("mm");
+            },
+            false -> {}
+        };
+        transition i == |refx|::HULL_BINS {
+            true -> {},
+            false -> p_hl(rep, i + 1u32, step)
+        }
+    }
+}
+
+public machine run_ref_stl(
+    path: @[u8],
+    axis_arg: @[u8],
+    coord_arg: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable dummy: [u8; 1];
+    let need: u64 = blocks? load_or_probe_mesh(path, true, true, @mutable dummy[..]);
+    let rc: i32 = match need == 0u64 {
+        true -> {
+            |err|::ErrorConsole::write("fabrica-headless: cannot read reference mesh: ");
+            |err|::ErrorConsole::write_line(path);
+            2i32
+        },
+        false ->
+            match |pages|::allocate_zeroed::<u8>(need) {
+                |pages|::ZeroedAllocation::Failed -> 2i32,
+                |pages|::ZeroedAllocation::Ready { storage as own_p } -> {
+                    mutable pg: |pages|::PageBuffer<u8> = move own_p;
+                    let mb: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable pg);
+                    let len: u64 = blocks? load_or_probe_mesh(path, true, false, mb);
+                    let data: @[u8] = match len <= mb.length {
+                        true -> @mb[..len],
+                        false -> @mb[..0u64]
+                    };
+                    let b: |refx|::StlBoundsReport = |refx|::stl_measure_bounds(data);
+                    let r: i32 = match !b.ok {
+                        true -> {
+                            |err|::ErrorConsole::write_line("fabrica-headless: invalid STL/3MF mesh");
+                            2i32
+                        },
+                        false -> {
+                            |console|::Console::write("STL ");
+                            |console|::Console::write_line(path);
+                            |console|::Console::write(
+                                match b.is_binary {
+                                    true -> "  format=binary bytes=",
+                                    false -> "  format=ascii bytes="
+                                }
+                            );
+                            write_u64(data.length);
+                            |console|::Console::write(" triangles=");
+                            write_u64(b.tri_count as u64);
+                            |console|::Console::write_line("");
+                            write_range_line("X", b.min_x, b.max_x, "W", b.width_mm);
+                            write_range_line("Y", b.min_y, b.max_y, "D", b.depth_mm);
+                            write_range_line("Z", b.min_z, b.max_z, "H", b.height_mm);
+                            match |pages|::allocate_zeroed::<|refx|::SliceSeg2d>(MAX_SLICE_SEGS) {
+                                |pages|::ZeroedAllocation::Failed -> 2i32,
+                                |pages|::ZeroedAllocation::Ready { storage as own_segs } -> {
+                                    mutable sp: |pages|::PageBuffer<|refx|::SliceSeg2d> = move own_segs;
+                                    let segs: @mutable [|refx|::SliceSeg2d] = |pages|::as_mut_slice::<|refx|::SliceSeg2d>(@mutable sp);
+                                    let sc: i32 = match axis_arg.length > 0u64 {
+                                        true -> {
+                                            let ox: bool8 = |slice|::bytes_equal(axis_arg, "x") || |slice|::bytes_equal(axis_arg, "X");
+                                            let oy: bool8 = |slice|::bytes_equal(axis_arg, "y") || |slice|::bytes_equal(axis_arg, "Y");
+                                            let oz: bool8 = |slice|::bytes_equal(axis_arg, "z") || |slice|::bytes_equal(axis_arg, "Z");
+                                            let ax: u32 = match {
+                                                ox -> |refx|::AXIS_X,
+                                                oy -> |refx|::AXIS_Y,
+                                                _ -> |refx|::AXIS_Z
+                                            };
+                                            mutable cok: bool8 = false;
+                                            let coord: f64 = |refx|::parse_f64_slice(coord_arg, @mutable cok);
+                                            match (ox || oy || oz) && cok {
+                                                true -> {
+                                                    let sr: |refx|::StlSliceReport = |refx|::stl_slice_plane(data, ax, coord, segs, MAX_SLICE_SEGS as u32);
+                                                    print_slice(@sr, true);
+                                                    0i32
+                                                },
+                                                false -> {
+                                                    |err|::ErrorConsole::write_line("fabrica-headless: invalid slice axis/coord");
+                                                    1i32
+                                                }
+                                            }
+                                        },
+                                        false -> {
+                                            let s25: |refx|::StlSliceReport = |refx|::stl_slice_plane(
+                                                data,
+                                                |refx|::AXIS_Z,
+                                                b.min_z + 0.25 * b.height_mm,
+                                                segs,
+                                                MAX_SLICE_SEGS as u32
+                                            );
+                                            let s50: |refx|::StlSliceReport = |refx|::stl_slice_plane(
+                                                data,
+                                                |refx|::AXIS_Z,
+                                                b.min_z + 0.50 * b.height_mm,
+                                                segs,
+                                                MAX_SLICE_SEGS as u32
+                                            );
+                                            let s75: |refx|::StlSliceReport = |refx|::stl_slice_plane(
+                                                data,
+                                                |refx|::AXIS_Z,
+                                                b.min_z + 0.75 * b.height_mm,
+                                                segs,
+                                                MAX_SLICE_SEGS as u32
+                                            );
+                                            print_slice(@s25, false);
+                                            print_slice(@s50, false);
+                                            print_slice(@s75, false);
+                                            0i32
+                                        }
+                                    };
+                                    |pages|::release_plain::<|refx|::SliceSeg2d>(move sp);
+                                    sc
+                                }
+                            }
+                        }
+                    };
+                    |pages|::release_plain::<u8>(move pg);
+                    r
+                }
+            }
+    };
+    rc
+}
+
+public machine run_ref_kicad(
+    path: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataQuery + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let need: u64 = blocks? file_byte_len(path);
+    let code: i32 = match need == 0u64 {
+        true -> {
+            |err|::ErrorConsole::write("fabrica-headless: cannot read reference file: ");
+            |err|::ErrorConsole::write_line(path);
+            2i32
+        },
+        false ->
+            match |pages|::allocate_zeroed::<u8>(need) {
+                |pages|::ZeroedAllocation::Failed -> 2i32,
+                |pages|::ZeroedAllocation::Ready { storage as own_p } -> {
+                    mutable pg: |pages|::PageBuffer<u8> = move own_p;
+                    let mb: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable pg);
+                    let len: u64 = blocks? load_or_probe_mesh(path, false, false, mb);
+                    let data: @[u8] = match len <= mb.length {
+                        true -> @mb[..len],
+                        false -> @mb[..0u64]
+                    };
+                    let r: i32 = match |pages|::allocate_zeroed::<|refx|::KicadEdge2d>(MAX_KICAD_EDGES) {
+                        |pages|::ZeroedAllocation::Failed -> 2i32,
+                        |pages|::ZeroedAllocation::Ready { storage as own_e } -> {
+                            mutable ep: |pages|::PageBuffer<|refx|::KicadEdge2d> = move own_e;
+                            let r2: i32 = match |pages|::allocate_zeroed::<|refx|::KicadFpRef>(MAX_KICAD_FPS) {
+                                |pages|::ZeroedAllocation::Failed -> 2i32,
+                                |pages|::ZeroedAllocation::Ready { storage as own_f } -> {
+                                    mutable fp: |pages|::PageBuffer<|refx|::KicadFpRef> = move own_f;
+                                    let eb: @mutable [|refx|::KicadEdge2d] = |pages|::as_mut_slice::<|refx|::KicadEdge2d>(@mutable ep);
+                                    let fb: @mutable [|refx|::KicadFpRef] = |pages|::as_mut_slice::<|refx|::KicadFpRef>(@mutable fp);
+                                    let rep: |refx|::KicadRefReport = |refx|::extract_kicad_reference(data, eb, fb);
+                                    let r3: i32 = match rep.ok {
+                                        true -> {
+                                            print_kicad(path, data.length, @rep, @eb[..], @fb[..]);
+                                            0i32
+                                        },
+                                        false -> {
+                                            |err|::ErrorConsole::write_line("fabrica-headless: no Edge.Cuts or invalid .kicad_pcb");
+                                            2i32
+                                        }
+                                    };
+                                    |pages|::release_plain::<|refx|::KicadFpRef>(move fp);
+                                    r3
+                                }
+                            };
+                            |pages|::release_plain::<|refx|::KicadEdge2d>(move ep);
+                            r2
+                        }
+                    };
+                    |pages|::release_plain::<u8>(move pg);
+                    r
+                }
+            }
+    };
+    code
+
+    machine print_kicad(
+        path: @[u8],
+        blen: u64,
+        rep: @|refx|::KicadRefReport,
+        edges: @[|refx|::KicadEdge2d],
+        fps: @[|refx|::KicadFpRef]
+    )
+        reaches |process|::StandardOutput
+    {
+        |console|::Console::write("KICAD ");
+        |console|::Console::write_line(path);
+        |console|::Console::write("  bytes=");
+        write_u64(blen);
+        |console|::Console::write(" edge_cuts=");
+        write_u64(rep.total_edge_count as u64);
+        |console|::Console::write(" (arcs=");
+        write_u64(rep.arc_count as u64);
+        |console|::Console::write(") footprints=");
+        write_u64(rep.total_fp_count as u64);
+        |console|::Console::write_line("");
+        write_range_line("X", rep.min_x, rep.max_x, "W", rep.width_mm);
+        write_range_line("Y", rep.min_y, rep.max_y, "H", rep.height_mm);
+        w_kv("  Center=(", rep.center_x);
+        w_kv(", ", rep.center_y);
+        |console|::Console::write_line(")mm");
+        let es: u32 = match rep.edge_count > 40u32 {
+            true -> (rep.edge_count / 32u32) +| 1u32,
+            false -> 1u32
+        };
+        |console|::Console::write_line("EDGE_CUTS (rel board center):");
+        p_edges(edges, rep.edge_count, rep.center_x, rep.center_y, 0u32, es);
+        |console|::Console::write("FOOTPRINTS (");
+        write_u64(rep.fp_count as u64);
+        |console|::Console::write_line(" rel board center):");
+        p_fps(fps, rep.fp_count, 0u32);
+    }
+
+    machine p_edges(
+        edges: @[|refx|::KicadEdge2d],
+        cnt: u32,
+        cx: f64,
+        cy: f64,
+        i: u32,
+        step: u32
+    )
+        requires i <= cnt && step > 0u32
+        terminates by cnt - i
+        reaches |process|::StandardOutput
+    {
+        let idx: u64 = i as u64;
+        match i < cnt && (i % step) == 0u32 && idx < edges.length {
+            true -> {
+                let e: |refx|::KicadEdge2d = edges[idx];
+                |console|::Console::write("  edge[");
+                write_u64(idx);
+                w_kv("] (", e.x0 - cx);
+                w_kv(", ", e.y0 - cy);
+                w_kv(") -> (", e.x1 - cx);
+                w_kv(", ", e.y1 - cy);
+                |console|::Console::write(")");
+                match e.has_mid {
+                    true -> {
+                        w_kv(" mid=(", e.mx - cx);
+                        w_kv(", ", e.my - cy);
+                        |console|::Console::write(")");
+                    },
+                    false -> {}
+                };
+                |console|::Console::write_line("");
+            },
+            false -> {}
+        };
+        transition i == cnt {
+            true -> {},
+            false -> p_edges(edges, cnt, cx, cy, i + 1u32, step)
+        }
+    }
+
+    machine p_fps(
+        fps: @[|refx|::KicadFpRef],
+        cnt: u32,
+        i: u32
+    )
+        requires i <= cnt
+        terminates by cnt - i
+        reaches |process|::StandardOutput
+    {
+        let idx: u64 = i as u64;
+        match i < cnt && idx < fps.length {
+            true -> {
+                let rl: u64 = sel_u64((fps[idx].ref_len as u64) <= 32u64, fps[idx].ref_len as u64, 32u64);
+                let ll: u64 = sel_u64((fps[idx].lib_len as u64) <= 48u64, fps[idx].lib_len as u64, 48u64);
+                |console|::Console::write("  fp ");
+                |console|::Console::write(
+                    match rl > 0u64 && rl <= 32u64 {
+                        true -> @fps[idx].ref_bytes[..rl],
+                        false -> "?"
+                    }
+                );
+                w_kv(" x=", fps[idx].x_mm);
+                w_kv(" y=", fps[idx].y_mm);
+                w_kv(" rot=", fps[idx].rot_deg);
+                |console|::Console::write(
+                    match fps[idx].is_back {
+                        true -> " B",
+                        false -> " F"
+                    }
+                );
+                match fps[idx].is_mount_hole {
+                    true -> |console|::Console::write(" [HOLE]"),
+                    false -> {}
+                };
+                match ll > 0u64 && ll <= 48u64 {
+                    true -> {
+                        |console|::Console::write(" ");
+                        |console|::Console::write(@fps[idx].lib_bytes[..ll]);
+                    },
+                    false -> {}
+                };
+                |console|::Console::write_line("");
+            },
+            false -> {}
+        };
+        transition i == cnt {
+            true -> {},
+            false -> p_fps(fps, cnt, i + 1u32)
+        }
+    }
+}

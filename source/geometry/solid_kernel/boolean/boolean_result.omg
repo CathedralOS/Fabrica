@@ -1,0 +1,1041 @@
+// Guaranteed-2-manifold Boolean3 result assembly (`solid_boolean`: Union, Subtract, Intersect).
+// Ports elalish/manifold/src/boolean_result.cpp: inclusion numbers, face triangulation via
+// Shewchuk ExactCCW, vertex compaction, coplanar diagonal-collision resolution, and SurfaceSpec inheritance.
+// Zero heap allocation (`reaches none`), double-precision f64 mm, u32 halfedge indices.
+use {omega}/language/core/math/math.omg;
+use solid_kernel/core/types.omg as ty;
+use solid_kernel/core/solid_core.omg as core;
+use solid_kernel/core/solid_xform.omg as xform;
+use solid_kernel/core/collider.omg as bvh;
+use solid_kernel/boolean/exact_tri2d.omg as tri2d;
+use solid_kernel/boolean/boolean_geom.omg as bg;
+use solid_kernel/boolean/boolean3.omg as b3;
+use solid_kernel/boolean/boolean_edges.omg as be;
+
+// === Triangulate Sorted FaceHalfEdges & Emit Final Output Solid ===
+
+machine triangulate_all_faces(
+    fhe: @[|be|::FaceHalfEdge],
+    n_fhe: u32,
+    ph: @|ty|::SolidHeader,
+    pt: @[|ty|::TriMeta],
+    qt: @[|ty|::TriMeta],
+    invert_q: bool8,
+    surf_off_q: u16,
+    group_off_q: u32,
+    op_new: u32,
+    out_hdr: @mutable |ty|::SolidHeader,
+    out_v: @[|ty|::Vec3],
+    out_he: @mutable [|ty|::HalfEdge],
+    out_t: @mutable [|ty|::TriMeta]
+)
+    reaches none
+{
+    walk(fhe, n_fhe, ph.tcount, pt, qt, invert_q, surf_off_q, group_off_q, op_new, out_hdr, out_v, out_he, out_t, 0u32, n_fhe +| 1u32)
+
+    machine find_or_add_local(
+        orig_v: @mutable [u32],
+        pts2d: @mutable [|ty|::Vec2],
+        n_loc: @mutable u32,
+        out_v: @[|ty|::Vec3],
+        fnorm: |ty|::Vec3,
+        v3d: u32
+    ) -> u32
+        reaches none
+    {
+        let found: u32 = scan(@orig_v[..], $n_loc, v3d, 0u32);
+        let res: u32 = match found != |ty|::INVALID_U32 {
+            true -> found,
+            false -> {
+                let c: u32 = $n_loc;
+                match (c as u64) < orig_v.length && (c as u64) < pts2d.length && (v3d as u64) < out_v.length {
+                    true -> {
+                        orig_v[c as u64] = v3d;
+                        pts2d[c as u64] = |be|::project_2d(out_v[v3d as u64], fnorm);
+                        $n_loc = c +| 1u32;
+                        c
+                    },
+                    false -> 0u32
+                }
+            }
+        };
+        res
+
+        machine scan(
+            ov: @[u32],
+            n: u32,
+            target: u32,
+            i: u32
+        ) -> u32
+            reaches none
+            terminates by n -| i
+        {
+            let act: bool8 = i < n && (i as u64) < ov.length;
+            let hit: bool8 = act && ov[i as u64] == target;
+            transition {
+                hit -> i,
+                act -> scan(ov, n, target, i + 1u32),
+                _ -> |ty|::INVALID_U32
+            }
+        }
+    }
+
+    machine run_end(
+        fhe: @[|be|::FaceHalfEdge],
+        n_fhe: u32,
+        fk: u32,
+        k: u32
+    ) -> u32
+        reaches none
+        terminates by n_fhe -| k
+    {
+        let act: bool8 = k < n_fhe && (k as u64) < fhe.length && fhe[k as u64].face_key == fk;
+        transition act {
+            true -> run_end(fhe, n_fhe, fk, k + 1u32),
+            false -> k
+        }
+    }
+
+    machine build_local_edges(
+        fhe: @[|be|::FaceHalfEdge],
+        start_k: u32,
+        end_k: u32,
+        out_v: @[|ty|::Vec3],
+        fnorm: |ty|::Vec3,
+        orig_v: @mutable [u32],
+        pts2d: @mutable [|ty|::Vec2],
+        n_loc: @mutable u32,
+        eu: @mutable [u32],
+        ev: @mutable [u32],
+        ne: @mutable u32,
+        k: u32
+    )
+        reaches none
+        terminates by end_k -| k
+    {
+        let act: bool8 = k < end_k && (k as u64) < fhe.length;
+        match act {
+            true -> {
+                let lu: u32 = find_or_add_local(orig_v, pts2d, n_loc, out_v, fnorm, fhe[k as u64].u);
+                let lv: u32 = find_or_add_local(orig_v, pts2d, n_loc, out_v, fnorm, fhe[k as u64].v);
+                let c: u32 = $ne;
+                match lu != lv && (c as u64) < eu.length && (c as u64) < ev.length {
+                    true -> {
+                        eu[c as u64] = lu;
+                        ev[c as u64] = lv;
+                        $ne = c +| 1u32;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> build_local_edges(fhe, start_k, end_k, out_v, fnorm, orig_v, pts2d, n_loc, eu, ev, ne, k + 1u32),
+            false -> {}
+        }
+    }
+
+    machine emit_tris3(
+        ot: @[|tri2d|::OutTri3],
+        nt: u32,
+        fg: u32,
+        fop: u32,
+        ftag: u32,
+        fsid: u16,
+        fmat: u16,
+        out_hdr: @mutable |ty|::SolidHeader,
+        out_v: @[|ty|::Vec3],
+        out_he: @mutable [|ty|::HalfEdge],
+        out_t: @mutable [|ty|::TriMeta],
+        i: u32
+    )
+        reaches none
+        terminates by nt -| i
+    {
+        let act: bool8 = i < nt && (i as u64) < ot.length;
+        match act {
+            true -> {
+                let tr: |tri2d|::OutTri3 = ot[i as u64];
+                _ = |core|::add_tri(out_hdr, out_v, out_he, out_t, tr.v0, tr.v1, tr.v2, fg, fop, ftag, fsid, fmat);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> emit_tris3(ot, nt, fg, fop, ftag, fsid, fmat, out_hdr, out_v, out_he, out_t, i + 1u32),
+            false -> {}
+        }
+    }
+
+    machine walk(
+        fhe: @[|be|::FaceHalfEdge],
+        n_fhe: u32,
+        nfp: u32,
+        pt: @[|ty|::TriMeta],
+        qt: @[|ty|::TriMeta],
+        invert_q: bool8,
+        surf_off_q: u16,
+        group_off_q: u32,
+        op_new: u32,
+        out_hdr: @mutable |ty|::SolidHeader,
+        out_v: @[|ty|::Vec3],
+        out_he: @mutable [|ty|::HalfEdge],
+        out_t: @mutable [|ty|::TriMeta],
+        idx: u32,
+        budget: u32
+    )
+        reaches none
+        terminates by budget
+    {
+        let act: bool8 = budget > 0u32 && idx < n_fhe && (idx as u64) < fhe.length;
+        let next_idx: u32 = match act {
+            true -> {
+                let fk: u32 = fhe[idx as u64].face_key;
+                let end_k: u32 = run_end(fhe, n_fhe, fk, idx);
+                let is_p: bool8 = fk < nfp;
+                let src_f: u32 = match is_p {
+                    true -> fk,
+                    false -> fk -| nfp
+                };
+                let tm: |ty|::TriMeta = match is_p {
+                    true ->
+                        match (src_f as u64) < pt.length {
+                            true -> pt[src_f as u64],
+                            false -> |ty|::TriMeta { .. }
+                        },
+                    false ->
+                        match (src_f as u64) < qt.length {
+                            true -> qt[src_f as u64],
+                            false -> |ty|::TriMeta { .. }
+                        }
+                };
+                let fnorm: |ty|::Vec3 = match !is_p && invert_q {
+                    true -> |ty|::v3_neg(tm.normal),
+                    false -> tm.normal
+                };
+                let fg: u32 = match is_p {
+                    true -> tm.face_group,
+                    false -> tm.face_group +| group_off_q
+                };
+                let fop: u32 = match is_p {
+                    true -> tm.face_op_id,
+                    false -> op_new
+                };
+                let ftag: u32 = match !is_p && invert_q {
+                    true -> (tm.face_tags & (~|ty|::TAG_OUTER)) | |ty|::TAG_CAVITY,
+                    false -> tm.face_tags
+                };
+                let fsid: u16 = match is_p || tm.surf_id == 0u16 {
+                    true -> tm.surf_id,
+                    false -> tm.surf_id +| surf_off_q
+                };
+                let fmat: u16 = tm.mat_id;
+                let run_len: u32 = end_k -| idx;
+                // Fast path for uncut single triangle (3 halfedges forming a single 3-cycle)
+                let i0: u64 = idx as u64;
+                let i1: u64 = i0 + 1u64;
+                let i2: u64 = i0 + 2u64;
+                let fast_ok: bool8 = run_len == 3u32 && i0 < fhe.length && i1 < fhe.length && i2 < fhe.length;
+                let did_fast: bool8 = match fast_ok {
+                    true -> {
+                        let e0: |be|::FaceHalfEdge = fhe[i0];
+                        let e1: |be|::FaceHalfEdge = fhe[i1];
+                        let e2: |be|::FaceHalfEdge = fhe[i2];
+                        match {
+                            e0.v == e1.u && e1.v == e2.u && e2.v == e0.u -> {
+                                _ = |core|::add_tri(out_hdr, out_v, out_he, out_t, e0.u, e0.v, e1.v, fg, fop, ftag, fsid, fmat);
+                                true
+                            },
+                            e0.v == e2.u && e2.v == e1.u && e1.v == e0.u -> {
+                                _ = |core|::add_tri(out_hdr, out_v, out_he, out_t, e0.u, e0.v, e2.v, fg, fop, ftag, fsid, fmat);
+                                true
+                            },
+                            _ -> false
+                        }
+                    },
+                    false -> false
+                };
+                match !did_fast && run_len >= 3u32 {
+                    true -> {
+                        mutable orig_v: [u32; 256];
+                        mutable pts2d: [|ty|::Vec2; 256];
+                        mutable eu: [u32; 256];
+                        mutable ev: [u32; 256];
+                        mutable n_loc: u32 = 0u32;
+                        mutable ne: u32 = 0u32;
+                        build_local_edges(
+                            fhe,
+                            idx,
+                            end_k,
+                            out_v,
+                            fnorm,
+                            @mutable orig_v[..],
+                            @mutable pts2d[..],
+                            @mutable n_loc,
+                            @mutable eu[..],
+                            @mutable ev[..],
+                            @mutable ne,
+                            idx
+                        );
+                        mutable out_tris: [|tri2d|::OutTri3; 256];
+                        let nt: u32 = |tri2d|::triangulate_face_loops_2d(@pts2d[..], @orig_v[..], @eu[..], @ev[..], ne, @mutable out_tris[..]);
+                        emit_tris3(@out_tris[..], nt, fg, fop, ftag, fsid, fmat, out_hdr, out_v, out_he, out_t, 0u32);
+                    },
+                    false -> {}
+                };
+                end_k
+            },
+            false -> n_fhe
+        };
+        transition act {
+            true -> walk(fhe, n_fhe, nfp, pt, qt, invert_q, surf_off_q, group_off_q, op_new, out_hdr, out_v, out_he, out_t, next_idx, budget - 1u32),
+            false -> {}
+        }
+    }
+}
+
+// === Public Entry Point: Guaranteed-2-Manifold `solid_boolean` ===
+// Caller supplies scratch slices sized to the operands (no fixed 512-vert cap, zero heap alloc!).
+
+public machine solid_boolean(
+    ph: @|ty|::SolidHeader,
+    pv: @[|ty|::Vec3],
+    phe: @[|ty|::HalfEdge],
+    pt: @[|ty|::TriMeta],
+    ps: @[|ty|::SurfaceSpec],
+    qh: @|ty|::SolidHeader,
+    qv: @[|ty|::Vec3],
+    qhe: @[|ty|::HalfEdge],
+    qt: @[|ty|::TriMeta],
+    qs: @[|ty|::SurfaceSpec],
+    op: u32,
+    out_hdr: @mutable |ty|::SolidHeader,
+    out_v: @mutable [|ty|::Vec3],
+    out_he: @mutable [|ty|::HalfEdge],
+    out_t: @mutable [|ty|::TriMeta],
+    out_s: @mutable [|ty|::SurfaceSpec],
+    // Caller-owned scratch buffers (e.g. sized to max_v / max_t / max_ix)
+    dp: @mutable [|ty|::Vec3],
+    dq: @mutable [|ty|::Vec3],
+    pn0: @mutable [|ty|::Vec3],
+    pn1: @mutable [|ty|::Vec3],
+    pn2: @mutable [|ty|::Vec3],
+    pcnt: @mutable [i8],
+    la: @mutable [|bvh|::BvhLeaf],
+    na: @mutable [|bvh|::BvhNode],
+    lb: @mutable [|bvh|::BvhLeaf],
+    nb: @mutable [|bvh|::BvhNode],
+    ix12: @mutable [|b3|::Ix12],
+    ix21: @mutable [|b3|::Ix12],
+    uf_par: @mutable [u32],
+    w03: @mutable [i32],
+    w30: @mutable [i32],
+    vp2r: @mutable [u32],
+    vq2r: @mutable [u32],
+    whole_p: @mutable [u8],
+    whole_q: @mutable [u8],
+    nev: @mutable [|be|::NewEdgeVert],
+    fhe: @mutable [|be|::FaceHalfEdge],
+    ht: @mutable [|ty|::EdgeHashSlot]
+) -> |ty|::SolidVerifyReport
+    reaches none
+{
+    |core|::init_solid(out_hdr, out_s);
+    let expand_p: bool8 = op == |b3|::BOOL_UNION;
+    let invert_q: bool8 = op == |b3|::BOOL_SUBTRACT;
+    let c1: i32 = match op == |b3|::BOOL_INTERSECT {
+        true -> 0,
+        false -> 1
+    };
+    let c2: i32 = match op == |b3|::BOOL_UNION {
+        true -> 1,
+        false -> 0
+    };
+    let c3: i32 = match op == |b3|::BOOL_INTERSECT {
+        true -> 1,
+        false -> -1
+    };
+    let tol: f64 = |math|::max_f64(1.0e-6, |math|::min_f64(ph.tol_mm, qh.tol_mm));
+
+    // Fast path: disjoint AABBs (padded by 4*tol)
+    let disjoint: bool8 = !|ty|::aabb_overlaps(|ty|::aabb_expand(ph.bounds, 4.0 * tol), qh.bounds);
+    let rep: |ty|::SolidVerifyReport = match disjoint {
+        true ->
+            match {
+                op == |b3|::BOOL_INTERSECT -> |ty|::SolidVerifyReport { ok: true, .. },
+                op == |b3|::BOOL_SUBTRACT -> {
+                    _ = |xform|::copy_solid(ph, pv, phe, pt, ps, out_hdr, out_v, out_he, out_t, out_s);
+                    |core|::build_halfedge_pairs(out_hdr, @out_v[..], out_he, out_t, ht)
+                },
+                _ -> {
+                    // Disjoint union: copy P then append Q
+                    _ = |xform|::copy_solid(ph, pv, phe, pt, ps, out_hdr, out_v, out_he, out_t, out_s);
+                    let s_off: u16 = copy_surfs(qh, qs, false, out_hdr, out_s);
+                    let v_off: u32 = out_hdr.vcount;
+                    let g_off: u32 = out_hdr.next_group_id;
+                    let op_new: u32 = |core|::alloc_op(out_hdr);
+                    append_disjoint_q(qh, qv, qhe, qt, v_off, s_off, g_off, op_new, out_hdr, out_v, out_he, out_t);
+                    |core|::build_halfedge_pairs(out_hdr, @out_v[..], out_he, out_t, ht)
+                }
+            },
+        false -> {
+            // 1. Displacements & BVHs
+            |bg|::compute_displacements(ph, pv, phe, pt, dp, pn0, pn1, pn2, pcnt);
+            |bg|::compute_displacements(qh, qv, qhe, qt, dq, pn0, pn1, pn2, pcnt);
+            let tree_p: |bvh|::BvhTree = |bvh|::build_solid_bvh(ph, pv, phe, la, na);
+            let tree_q: |bvh|::BvhTree = |bvh|::build_solid_bvh(qh, qv, qhe, lb, nb);
+
+            // 2. Intersect12 (P->Q and Q->P)
+            mutable ovf: bool8 = tree_p.overflow || tree_q.overflow;
+            let n12: u32 = |b3|::intersect12_pass(ph, pv, @dp[..], phe, qv, @dq[..], qhe, @tree_q, @lb[..], @nb[..], tol, expand_p, true, ix12, @mutable ovf);
+            let n21: u32 = |b3|::intersect12_pass(qh, qv, @dq[..], qhe, pv, @dp[..], phe, @tree_p, @la[..], @na[..], tol, expand_p, false, ix21, @mutable ovf);
+
+            // 3. Winding03 (P in Q and Q in P)
+            |b3|::winding03_pass(ph, pv, @dp[..], phe, qv, @dq[..], qhe, @tree_q, @lb[..], @nb[..], @ix12[..], n12, tol, expand_p, true, uf_par, w03);
+            |b3|::winding03_pass(qh, qv, @dq[..], qhe, pv, @dp[..], phe, @tree_p, @la[..], @na[..], @ix21[..], n21, tol, expand_p, false, uf_par, w30);
+
+            // 4. Convert winding to inclusion numbers (in-place in w03/w30)
+            apply_inc(w03, ph.vcount, c1, c3, 0u32);
+            apply_inc(w30, qh.vcount, c2, c3, 0u32);
+
+            // 5. Copy surfaces & allocate output vertices (retained P, retained Q, ix12, ix21)
+            _ = copy_surfs(ph, ps, false, out_hdr, out_s);
+            let surf_off_q: u16 = copy_surfs(qh, qs, invert_q, out_hdr, out_s);
+            out_hdr.next_group_id = ph.next_group_id +| qh.next_group_id;
+            let op_new: u32 = |ty|::max_u32(ph.next_op_id, qh.next_op_id) +| 1u32;
+            out_hdr.next_op_id = op_new +| 1u32;
+
+            alloc_retained_verts(ph.vcount, pv, @w03[..], vp2r, out_hdr, out_v, 0u32);
+            alloc_retained_verts(qh.vcount, qv, @w30[..], vq2r, out_hdr, out_v, 0u32);
+            alloc_ix_verts(ix12, n12, c3, out_hdr, out_v, 0u32);
+            alloc_ix_verts(ix21, n21, c3, out_hdr, out_v, 0u32);
+
+            match out_hdr.vcount == 0u32 || ovf || out_hdr.overflow {
+                true -> {
+                    out_hdr.overflow = ovf || out_hdr.overflow;
+                    |ty|::SolidVerifyReport { ok: !(ovf || out_hdr.overflow), .. }
+                },
+                false -> {
+                    // 6. Emit Partial, New, and Whole halfedges into flat fhe[]
+                    fill_ones(whole_p, ph.tcount *| 3u32, 0u32);
+                    fill_ones(whole_q, qh.tcount *| 3u32, 0u32);
+                    mutable fhe_cnt: u32 = 0u32;
+                    |be|::append_partial_edges(
+                        ph,
+                        pv,
+                        phe,
+                        @ix12[..],
+                        n12,
+                        @w03[..],
+                        @vp2r[..],
+                        0u32,
+                        c3,
+                        @out_v[..],
+                        whole_p,
+                        fhe,
+                        @mutable fhe_cnt,
+                        @mutable ovf
+                    );
+                    |be|::append_partial_edges(
+                        qh,
+                        qv,
+                        qhe,
+                        @ix21[..],
+                        n21,
+                        @w30[..],
+                        @vq2r[..],
+                        ph.tcount,
+                        c3,
+                        @out_v[..],
+                        whole_q,
+                        fhe,
+                        @mutable fhe_cnt,
+                        @mutable ovf
+                    );
+
+                    mutable nev_cnt: u32 = 0u32;
+                    |be|::collect_new_edge_verts(@ix12[..], n12, phe, c3, true, 0u32, nev, @mutable nev_cnt, @mutable ovf);
+                    |be|::collect_new_edge_verts(@ix21[..], n21, qhe, c3, false, n12, nev, @mutable nev_cnt, @mutable ovf);
+                    |be|::sort_nev(nev, nev_cnt);
+                    |be|::append_new_edges(@nev[..], nev_cnt, ph.tcount, @out_v[..], fhe, @mutable fhe_cnt, @mutable ovf);
+
+                    |be|::append_whole_edges(ph, phe, @whole_p[..], @w03[..], @vp2r[..], 0u32, fhe, @mutable fhe_cnt, @mutable ovf);
+                    |be|::append_whole_edges(qh, qhe, @whole_q[..], @w30[..], @vq2r[..], ph.tcount, fhe, @mutable fhe_cnt, @mutable ovf);
+
+                    // 7. Sort halfedges by face_key, triangulate surviving faces, compact unreferenced verts!
+                    |be|::sort_fhe(fhe, fhe_cnt);
+                    triangulate_all_faces(@fhe[..], fhe_cnt, ph, pt, qt, invert_q, surf_off_q, ph.next_group_id, op_new, out_hdr, @out_v[..], out_he, out_t);
+                    compact_verts(out_hdr, out_v, out_he, uf_par);
+                    out_hdr.overflow = out_hdr.overflow || ovf;
+                    let r0: |ty|::SolidVerifyReport = |core|::build_halfedge_pairs(out_hdr, @out_v[..], out_he, out_t, ht);
+                    match r0.non_manifold_edges > 0u32 && r0.open_edges == 0u32 && !out_hdr.overflow {
+                        true -> {
+                            resolve_nm_diagonals(out_hdr, @out_v[..], out_he, out_t, ht, 8u32)
+                        },
+                        false -> r0
+                    }
+                }
+            }
+        }
+    };
+    rep
+
+    // Resolves rare coplanar internal-diagonal collisions (two coplanar cut faces sharing the exact
+    // same internal quad chord {u,v}) by flipping one coplanar pair (u,v,w1)+(v,u,w2) -> (u,w2,w1)+(v,w1,w2).
+    machine resolve_nm_diagonals(
+        dh: @mutable |ty|::SolidHeader,
+        dv: @[|ty|::Vec3],
+        dhe: @mutable [|ty|::HalfEdge],
+        dt: @mutable [|ty|::TriMeta],
+        ht: @mutable [|ty|::EdgeHashSlot],
+        passes: u32
+    ) -> |ty|::SolidVerifyReport
+        reaches none
+        terminates by passes
+    {
+        let flipped_any: bool8 = scan_slots(@ht[..], dh.tcount, dv, dhe, dt, 0u64, false);
+        let r: |ty|::SolidVerifyReport = |core|::build_halfedge_pairs(dh, dv, dhe, dt, ht);
+        let go: bool8 = passes > 1u32 && flipped_any && r.non_manifold_edges > 0u32 && r.open_edges == 0u32;
+        transition go {
+            true -> resolve_nm_diagonals(dh, dv, dhe, dt, ht, passes - 1u32),
+            false -> r
+        }
+
+        machine tri_third(
+            dhe: @[|ty|::HalfEdge],
+            t: u32,
+            u: u32,
+            v: u32
+        ) -> u32
+            reaches none
+        {
+            let h0: u64 = (t as u64) *| 3u64;
+            let h1: u64 = h0 +| 1u64;
+            let h2: u64 = h0 +| 2u64;
+            let res: u32 = match h0 < dhe.length && h1 < dhe.length && h2 < dhe.length {
+                true -> {
+                    let a: u32 = dhe[h0].start_vert;
+                    let b: u32 = dhe[h1].start_vert;
+                    let c: u32 = dhe[h2].start_vert;
+                    match {
+                        a == u && b == v -> c,
+                        b == u && c == v -> a,
+                        c == u && a == v -> b,
+                        _ -> |ty|::INVALID_U32
+                    }
+                },
+                false -> |ty|::INVALID_U32
+            };
+            res
+        }
+
+        machine find_dir_tri(
+            dhe: @[|ty|::HalfEdge],
+            nt: u32,
+            u: u32,
+            v: u32,
+            start_t: u32
+        ) -> u32
+            reaches none
+            terminates by nt -| start_t
+        {
+            let act: bool8 = start_t < nt;
+            let hit: bool8 = act && tri_third(dhe, start_t, u, v) != |ty|::INVALID_U32;
+            transition {
+                hit -> start_t,
+                act -> find_dir_tri(dhe, nt, u, v, start_t + 1u32),
+                _ -> |ty|::INVALID_U32
+            }
+        }
+
+        machine find_mate_tri(
+            dhe: @[|ty|::HalfEdge],
+            dt: @[|ty|::TriMeta],
+            nt: u32,
+            t1: u32,
+            u: u32,
+            v: u32,
+            w1: u32,
+            fg: u32,
+            fop: u32,
+            k: u32
+        ) -> u32
+            reaches none
+            terminates by nt -| k
+        {
+            let act: bool8 = k < nt && (k as u64) < dt.length;
+            let w2: u32 = match act && k != t1 && dt[k as u64].face_group == fg && dt[k as u64].face_op_id == fop {
+                true -> tri_third(dhe, k, v, u),
+                false -> |ty|::INVALID_U32
+            };
+            let hit: bool8 = w2 != |ty|::INVALID_U32 && w2 != w1;
+            transition {
+                hit -> k,
+                act -> find_mate_tri(dhe, dt, nt, t1, u, v, w1, fg, fop, k + 1u32),
+                _ -> |ty|::INVALID_U32
+            }
+        }
+
+        machine try_flip_edge(
+            nt: u32,
+            dv: @[|ty|::Vec3],
+            dhe: @mutable [|ty|::HalfEdge],
+            dt: @mutable [|ty|::TriMeta],
+            u: u32,
+            v: u32
+        ) -> bool8
+            reaches none
+        {
+            let t1: u32 = find_dir_tri(@dhe[..], nt, u, v, 0u32);
+            let res: bool8 = match t1 != |ty|::INVALID_U32 && (t1 as u64) < dt.length {
+                true -> {
+                    let w1: u32 = tri_third(@dhe[..], t1, u, v);
+                    let t2: u32 = find_mate_tri(@dhe[..], @dt[..], nt, t1, u, v, w1, dt[t1 as u64].face_group, dt[t1 as u64].face_op_id, 0u32);
+                    match t2 != |ty|::INVALID_U32 {
+                        true -> {
+                            let w2: u32 = tri_third(@dhe[..], t2, v, u);
+                            let h10: u64 = (t1 as u64) *| 3u64;
+                            let h11: u64 = h10 +| 1u64;
+                            let h12: u64 = h10 +| 2u64;
+                            let h20: u64 = (t2 as u64) *| 3u64;
+                            let h21: u64 = h20 +| 1u64;
+                            let h22: u64 = h20 +| 2u64;
+                            match w1 != |ty|::INVALID_U32 && w2 != |ty|::INVALID_U32 && h10 < dhe.length && h11 < dhe.length && h12 < dhe.length
+                                    && h20 < dhe.length && h21 < dhe.length && h22 < dhe.length {
+                                true -> {
+                                    // Flip (u, v, w1) + (v, u, w2) -> (u, w2, w1) + (v, w1, w2)
+                                    dhe[h10].start_vert = u;
+                                    dhe[h11].start_vert = w2;
+                                    dhe[h12].start_vert = w1;
+                                    dhe[h20].start_vert = v;
+                                    dhe[h21].start_vert = w1;
+                                    dhe[h22].start_vert = w2;
+                                    true
+                                },
+                                false -> false
+                            }
+                        },
+                        false -> false
+                    }
+                },
+                false -> false
+            };
+            let _unused: u64 = dv.length;
+            res
+        }
+
+        machine scan_slots(
+            ht: @[|ty|::EdgeHashSlot],
+            nt: u32,
+            dv: @[|ty|::Vec3],
+            dhe: @mutable [|ty|::HalfEdge],
+            dt: @mutable [|ty|::TriMeta],
+            i: u64,
+            did_any: bool8
+        ) -> bool8
+            reaches none
+            terminates by ht.length -| i
+        {
+            let act: bool8 = i < ht.length && !did_any;
+            let nxt: bool8 = match act && ht[i].count > 2u16 {
+                true -> {
+                    let u: u32 = (ht[i].key >> 32u64) as u32;
+                    let v: u32 = (ht[i].key & 0xffffffffu64) as u32;
+                    try_flip_edge(nt, dv, dhe, dt, u, v)
+                },
+                false -> did_any
+            };
+            transition act {
+                true -> scan_slots(ht, nt, dv, dhe, dt, i + 1u64, nxt),
+                false -> nxt
+            }
+        }
+    }
+
+    machine compact_verts(
+        dh: @mutable |ty|::SolidHeader,
+        dv: @mutable [|ty|::Vec3],
+        dhe: @mutable [|ty|::HalfEdge],
+        remap: @mutable [u32]
+    )
+        reaches none
+    {
+        let nv: u32 = dh.vcount;
+        let nhe: u32 = dh.tcount *| 3u32;
+        match nv > 0u32 && (nv as u64) <= remap.length && (nv as u64) <= dv.length && (nhe as u64) <= dhe.length {
+            true -> {
+                init_rm(remap, nv, 0u32);
+                mark_used(@dhe[..], nhe, remap, 0u32);
+                let new_nv: u32 = pack_v(dv, remap, nv, 0u32, 0u32);
+                apply_rm(dhe, nhe, @remap[..], 0u32);
+                dh.vcount = new_nv;
+            },
+            false -> {}
+        };
+
+        machine init_rm(
+            rm: @mutable [u32],
+            nv: u32,
+            i: u32
+        )
+            reaches none
+            terminates by nv -| i
+        {
+            let act: bool8 = i < nv && (i as u64) < rm.length;
+            match act {
+                true -> {
+                    rm[i as u64] = |ty|::INVALID_U32;
+                },
+                false -> {}
+            };
+            transition act {
+                true -> init_rm(rm, nv, i + 1u32),
+                false -> {}
+            }
+        }
+
+        machine mark_used(
+            dhe: @[|ty|::HalfEdge],
+            nhe: u32,
+            rm: @mutable [u32],
+            h: u32
+        )
+            reaches none
+            terminates by nhe -| h
+        {
+            let act: bool8 = h < nhe && (h as u64) < dhe.length;
+            match act {
+                true -> {
+                    let v: u32 = dhe[h as u64].start_vert;
+                    match (v as u64) < rm.length {
+                        true -> {
+                            rm[v as u64] = 0u32;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition act {
+                true -> mark_used(dhe, nhe, rm, h + 1u32),
+                false -> {}
+            }
+        }
+
+        machine pack_v(
+            dv: @mutable [|ty|::Vec3],
+            rm: @mutable [u32],
+            nv: u32,
+            i: u32,
+            w: u32
+        ) -> u32
+            reaches none
+            terminates by nv -| i
+        {
+            let act: bool8 = i < nv && (i as u64) < rm.length && (i as u64) < dv.length;
+            let nw: u32 = match act && rm[i as u64] != |ty|::INVALID_U32 && (w as u64) < dv.length {
+                true -> {
+                    rm[i as u64] = w;
+                    dv[w as u64] = dv[i as u64];
+                    w +| 1u32
+                },
+                false -> w
+            };
+            transition act {
+                true -> pack_v(dv, rm, nv, i + 1u32, nw),
+                false -> nw
+            }
+        }
+
+        machine apply_rm(
+            dhe: @mutable [|ty|::HalfEdge],
+            nhe: u32,
+            rm: @[u32],
+            h: u32
+        )
+            reaches none
+            terminates by nhe -| h
+        {
+            let act: bool8 = h < nhe && (h as u64) < dhe.length;
+            match act {
+                true -> {
+                    let v: u32 = dhe[h as u64].start_vert;
+                    match (v as u64) < rm.length {
+                        true -> {
+                            dhe[h as u64].start_vert = rm[v as u64];
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition act {
+                true -> apply_rm(dhe, nhe, rm, h + 1u32),
+                false -> {}
+            }
+        }
+    }
+
+    machine copy_surfs(
+        sh: @|ty|::SolidHeader,
+        ss: @[|ty|::SurfaceSpec],
+        flip: bool8,
+        dh: @mutable |ty|::SolidHeader,
+        ds: @mutable [|ty|::SurfaceSpec]
+    ) -> u16
+        reaches none
+    {
+        // Offset so src surf_id k >= 1 maps to k + offset; returns offset (= dh.scount - 1)
+        let off: u16 = match dh.scount > 0u32 && dh.scount <= 65536u32 {
+            true -> (dh.scount - 1u32) as u16,
+            false -> 0u16
+        };
+        cp(sh.scount, ss, flip, dh, ds, 1u32);
+        off
+
+        machine cp(
+            n: u32,
+            ss: @[|ty|::SurfaceSpec],
+            flip: bool8,
+            dh: @mutable |ty|::SolidHeader,
+            ds: @mutable [|ty|::SurfaceSpec],
+            i: u32
+        )
+            reaches none
+            terminates by n -| i
+        {
+            let act: bool8 = i < n && (i as u64) < ss.length;
+            match act {
+                true -> {
+                    mutable sp: |ty|::SurfaceSpec = ss[i as u64];
+                    match flip {
+                        true -> {
+                            sp.reversed = !sp.reversed;
+                        },
+                        false -> {}
+                    };
+                    _ = |core|::add_surface(dh, ds, sp);
+                },
+                false -> {}
+            };
+            transition act {
+                true -> cp(n, ss, flip, dh, ds, i + 1u32),
+                false -> {}
+            }
+        }
+    }
+
+    machine append_disjoint_q(
+        qh: @|ty|::SolidHeader,
+        qv: @[|ty|::Vec3],
+        qhe: @[|ty|::HalfEdge],
+        qt: @[|ty|::TriMeta],
+        v_off: u32,
+        s_off: u16,
+        g_off: u32,
+        op_new: u32,
+        dh: @mutable |ty|::SolidHeader,
+        dv: @mutable [|ty|::Vec3],
+        dhe: @mutable [|ty|::HalfEdge],
+        dt: @mutable [|ty|::TriMeta]
+    )
+        reaches none
+    {
+        add_vs(qh.vcount, qv, dh, dv, 0u32);
+        add_ts(qh.tcount, qhe, qt, v_off, s_off, g_off, op_new, dh, @dv[..], dhe, dt, 0u32);
+
+        machine add_vs(
+            n: u32,
+            qv: @[|ty|::Vec3],
+            dh: @mutable |ty|::SolidHeader,
+            dv: @mutable [|ty|::Vec3],
+            i: u32
+        )
+            reaches none
+            terminates by n -| i
+        {
+            let act: bool8 = i < n && (i as u64) < qv.length;
+            match act {
+                true -> {
+                    _ = |core|::add_vert(dh, dv, qv[i as u64]);
+                },
+                false -> {}
+            };
+            transition act {
+                true -> add_vs(n, qv, dh, dv, i + 1u32),
+                false -> {}
+            }
+        }
+
+        machine add_ts(
+            n: u32,
+            qhe: @[|ty|::HalfEdge],
+            qt: @[|ty|::TriMeta],
+            vo: u32,
+            so: u16,
+            go: u32,
+            opn: u32,
+            dh: @mutable |ty|::SolidHeader,
+            dv: @[|ty|::Vec3],
+            dhe: @mutable [|ty|::HalfEdge],
+            dt: @mutable [|ty|::TriMeta],
+            t: u32
+        )
+            reaches none
+            terminates by n -| t
+        {
+            let h0: u64 = (t as u64) *| 3u64;
+            let h1: u64 = h0 +| 1u64;
+            let h2: u64 = h0 +| 2u64;
+            let act: bool8 = t < n && (t as u64) < qt.length && h0 < qhe.length && h1 < qhe.length && h2 < qhe.length;
+            match act {
+                true -> {
+                    let tm: |ty|::TriMeta = qt[t as u64];
+                    let sid: u16 = match tm.surf_id == 0u16 {
+                        true -> 0u16,
+                        false -> tm.surf_id +| so
+                    };
+                    _ = |core|::add_tri(
+                        dh,
+                        dv,
+                        dhe,
+                        dt,
+                        qhe[h0].start_vert +| vo,
+                        qhe[h1].start_vert +| vo,
+                        qhe[h2].start_vert +| vo,
+                        tm.face_group +| go,
+                        opn,
+                        tm.face_tags,
+                        sid,
+                        tm.mat_id
+                    );
+                },
+                false -> {}
+            };
+            transition act {
+                true -> add_ts(n, qhe, qt, vo, so, go, opn, dh, dv, dhe, dt, t + 1u32),
+                false -> {}
+            }
+        }
+    }
+
+    machine apply_inc(
+        w: @mutable [i32],
+        n: u32,
+        c_base: i32,
+        c3: i32,
+        i: u32
+    )
+        reaches none
+        terminates by n -| i
+    {
+        let act: bool8 = i < n && (i as u64) < w.length;
+        match act {
+            true -> {
+                w[i as u64] = c_base +| c3 *| w[i as u64];
+            },
+            false -> {}
+        };
+        transition act {
+            true -> apply_inc(w, n, c_base, c3, i + 1u32),
+            false -> {}
+        }
+    }
+
+    machine push_v_copies(
+        dh: @mutable |ty|::SolidHeader,
+        dv: @mutable [|ty|::Vec3],
+        p: |ty|::Vec3,
+        n: u32,
+        j: u32
+    )
+        reaches none
+        terminates by n -| j
+    {
+        let act: bool8 = j < n;
+        match act {
+            true -> {
+                _ = |core|::add_vert(dh, dv, p);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> push_v_copies(dh, dv, p, n, j + 1u32),
+            false -> {}
+        }
+    }
+
+    machine alloc_retained_verts(
+        nv: u32,
+        src_v: @[|ty|::Vec3],
+        inc: @[i32],
+        map_out: @mutable [u32],
+        dh: @mutable |ty|::SolidHeader,
+        dv: @mutable [|ty|::Vec3],
+        i: u32
+    )
+        reaches none
+        terminates by nv -| i
+    {
+        let act: bool8 = i < nv && (i as u64) < src_v.length && (i as u64) < inc.length && (i as u64) < map_out.length;
+        match act {
+            true -> {
+                map_out[i as u64] = dh.vcount;
+                let mult: u32 = |be|::abs_i32(inc[i as u64]);
+                push_v_copies(dh, dv, src_v[i as u64], mult, 0u32);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> alloc_retained_verts(nv, src_v, inc, map_out, dh, dv, i + 1u32),
+            false -> {}
+        }
+    }
+
+    machine alloc_ix_verts(
+        ix: @mutable [|b3|::Ix12],
+        n: u32,
+        c3: i32,
+        dh: @mutable |ty|::SolidHeader,
+        dv: @mutable [|ty|::Vec3],
+        i: u32
+    )
+        reaches none
+        terminates by n -| i
+    {
+        let act: bool8 = i < n && (i as u64) < ix.length;
+        match act {
+            true -> {
+                ix[i as u64].out_v = dh.vcount;
+                let mult: u32 = |be|::abs_i32(c3 *| ix[i as u64].x12);
+                push_v_copies(dh, dv, ix[i as u64].pos, mult, 0u32);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> alloc_ix_verts(ix, n, c3, dh, dv, i + 1u32),
+            false -> {}
+        }
+    }
+
+    machine fill_ones(
+        arr: @mutable [u8],
+        n: u32,
+        i: u32
+    )
+        reaches none
+        terminates by n -| i
+    {
+        let act: bool8 = i < n && (i as u64) < arr.length;
+        match act {
+            true -> {
+                arr[i as u64] = 1u8;
+            },
+            false -> {}
+        };
+        transition act {
+            true -> fill_ones(arr, n, i + 1u32),
+            false -> {}
+        }
+    }
+}

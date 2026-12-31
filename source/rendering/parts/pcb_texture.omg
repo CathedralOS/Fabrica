@@ -1,0 +1,1183 @@
+// Pure-Omega 3D PCB Surface Texture Baker (`reaches none`, zero heap alloc).
+//
+// Rasterizes a genuine dimensioned `pcb::Board` into an RGBA8 texture (e.g.
+// 512x256) with:
+//   1. FR-4 solder mask base color + fiberglass weave + board notches
+//   2. Copper traces (solder-mask-covered sheen, glowing amber-gold when net high)
+//   3. Vias (ENIG gold annular ring + dark plated drill hole)
+//   4. Exposed ENIG gold pads, interdigitated button comb fingers & card-edge fingers
+//   5. Mounting through-holes with gold rings + crisp white silkscreen courtyards,
+//      pin-1 dots, and miniature 3x5 bitmap refdes labels
+//
+// Alpha channel convention (smoothly linear-filterable & opaque-preview friendly):
+//   - 255: dielectric FR-4 solder mask / silkscreen / drill hole (metallic ~0.00)
+//   - 232: solder-mask-covered copper trace                      (metallic ~0.29)
+//   - 210: energized net trace glow                              (metallic ~0.55)
+//   - 178: exposed ENIG gold pads / rings / fingers              (metallic ~0.95)
+use {omega}/language/core/collections/slice.omg;
+use {fabrica_pcb}/core/board.omg as pcb;
+use {fabrica_pcb}/core/signal_mask.omg as sm;
+
+const ALPHA_DIELECTRIC: u8 = 255u8;
+const ALPHA_MASKED_COPPER: u8 = 232u8;
+const ALPHA_NET_HIGH: u8 = 210u8;
+const ALPHA_GOLD_ENIG: u8 = 178u8;
+
+machine clamp_u8_i32(
+    v: i32
+) -> u8 {
+    transition {
+        v <= 0 -> 0u8,
+        v >= 255 -> 255u8,
+        _ -> v as u8
+    }
+}
+
+machine min_i32(
+    a: i32,
+    b: i32
+) -> i32 {
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine max_i32(
+    a: i32,
+    b: i32
+) -> i32 {
+    transition a > b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine net_is_high(
+    mask: u64,
+    net_id: u32
+) -> bool8 {
+    transition net_id > 0u32 && net_id < 64u32 {
+        true -> ((mask >>(net_id as u8)) & 1u64) != 0u64,
+        false -> false
+    }
+}
+
+machine put_px(
+    out: @mutable [u8],
+    tw: i32,
+    th: i32,
+    x: i32,
+    y: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8
+) {
+    match x >= 0 && x < tw && y >= 0 && y < th {
+        true -> {
+            let idx: u64 = ((y as u64) *| (tw as u64) +| (x as u64)) *| 4u64;
+            let i1: u64 = idx +| 1u64;
+            let i2: u64 = idx +| 2u64;
+            let i3: u64 = idx +| 3u64;
+            match idx < out.length && i1 < out.length && i2 < out.length && i3 < out.length {
+                true -> {
+                    out[idx] = r;
+                    out[i1] = g;
+                    out[i2] = b;
+                    out[i3] = a;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine clamp_i32_i64(
+    v: i64
+) -> i32 {
+    transition {
+        v < -1000000i64 -> -1000000,
+        v > 1000000i64 -> 1000000,
+        _ -> v as i32
+    }
+}
+
+machine um_to_px_x(
+    x_um: i32,
+    bw: i32,
+    tw: i32
+) -> i32 {
+    let num: i64 = (x_um as i64) *| ((tw -| 1) as i64);
+    let den: i64 = match bw > 0 {
+        true -> bw as i64,
+        false -> 1i64
+    };
+    clamp_i32_i64(num / den)
+}
+
+machine um_to_px_y(
+    y_um: i32,
+    bh: i32,
+    th: i32
+) -> i32 {
+    let inv_y: i64 = (bh as i64) -| (y_um as i64);
+    let num: i64 = inv_y *| ((th -| 1) as i64);
+    let den: i64 = match bh > 0 {
+        true -> bh as i64,
+        false -> 1i64
+    };
+    clamp_i32_i64(num / den)
+}
+
+machine scale_um_x(
+    w_um: i32,
+    bw: i32,
+    tw: i32
+) -> i32 {
+    let num: i64 = (w_um as i64) *| (tw as i64);
+    let den: i64 = match bw > 0 {
+        true -> bw as i64,
+        false -> 1i64
+    };
+    clamp_i32_i64(num / den)
+}
+
+machine scale_um_y(
+    h_um: i32,
+    bh: i32,
+    th: i32
+) -> i32 {
+    let num: i64 = (h_um as i64) *| (th as i64);
+    let den: i64 = match bh > 0 {
+        true -> bh as i64,
+        false -> 1i64
+    };
+    clamp_i32_i64(num / den)
+}
+
+machine fill_rect(
+    out: @mutable [u8],
+    tw: i32,
+    th: i32,
+    x0_in: i32,
+    y0_in: i32,
+    x1_in: i32,
+    y1_in: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8
+) {
+    let x0: i32 = max_i32(0, min_i32(x0_in, x1_in));
+    let x1: i32 = min_i32(min_i32(tw -| 1, 16383), max_i32(x0_in, x1_in));
+    let y0: i32 = max_i32(0, min_i32(y0_in, y1_in));
+    let y1: i32 = min_i32(min_i32(th -| 1, 16383), max_i32(y0_in, y1_in));
+    match x0 >= 0 && x0 <= x1 && x1 < 16384 && y0 >= 0 && y0 <= y1 && y1 < 16384 {
+        true -> {
+            let x0u: u64 = x0 as u64;
+            let xeu: u64 = (x1 as u64) + 1u64;
+            let y0u: u64 = y0 as u64;
+            let yeu: u64 = (y1 as u64) + 1u64;
+            row_loop(out, tw, th, x0u, xeu, y0u, yeu, r, g, b, a);
+        },
+        false -> {}
+    };
+
+    machine row_loop(
+        out: @mutable [u8],
+        tw: i32,
+        th: i32,
+        x0: u64,
+        x_end: u64,
+        y: u64,
+        y_end: u64,
+        r: u8,
+        g: u8,
+        b: u8,
+        a: u8
+    )
+        requires x0 <= x_end && x_end <= 16384u64 && y <= y_end && y_end <= 16384u64
+        terminates by y_end - y
+    {
+        match y < y_end {
+            true -> col_loop(out, tw, th, x0, x_end, y as i32, r, g, b, a),
+            false -> {}
+        };
+        transition y < y_end {
+            true -> row_loop(out, tw, th, x0, x_end, y + 1u64, y_end, r, g, b, a),
+            false -> {}
+        }
+    }
+
+    machine col_loop(
+        out: @mutable [u8],
+        tw: i32,
+        th: i32,
+        x: u64,
+        x_end: u64,
+        y: i32,
+        r: u8,
+        g: u8,
+        b: u8,
+        a: u8
+    )
+        requires x <= x_end && x_end <= 16384u64
+        terminates by x_end - x
+    {
+        match x < x_end {
+            true -> put_px(out, tw, th, x as i32, y, r, g, b, a),
+            false -> {}
+        };
+        transition x < x_end {
+            true -> col_loop(out, tw, th, x + 1u64, x_end, y, r, g, b, a),
+            false -> {}
+        }
+    }
+}
+
+machine stroke_rect(
+    out: @mutable [u8],
+    tw: i32,
+    th: i32,
+    x0_in: i32,
+    y0_in: i32,
+    x1_in: i32,
+    y1_in: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8
+) {
+    let x0: i32 = min_i32(x0_in, x1_in);
+    let x1: i32 = max_i32(x0_in, x1_in);
+    let y0: i32 = min_i32(y0_in, y1_in);
+    let y1: i32 = max_i32(y0_in, y1_in);
+    fill_rect(out, tw, th, x0, y0, x1, y0, r, g, b, a);
+    fill_rect(out, tw, th, x0, y1, x1, y1, r, g, b, a);
+    fill_rect(out, tw, th, x0, y0, x0, y1, r, g, b, a);
+    fill_rect(out, tw, th, x1, y0, x1, y1, r, g, b, a);
+}
+
+machine fill_disc(
+    out: @mutable [u8],
+    tw: i32,
+    th: i32,
+    cx: i32,
+    cy: i32,
+    rad_in: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8
+) {
+    let rad: i32 = max_i32(1, rad_in);
+    let r2: i64 = (rad as i64) *| (rad as i64);
+    let x0: i32 = max_i32(0, cx -| rad);
+    let x1: i32 = min_i32(min_i32(tw -| 1, 16383), cx +| rad);
+    let y0: i32 = max_i32(0, cy -| rad);
+    let y1: i32 = min_i32(min_i32(th -| 1, 16383), cy +| rad);
+    match x0 >= 0 && x0 <= x1 && x1 < 16384 && y0 >= 0 && y0 <= y1 && y1 < 16384 {
+        true -> {
+            let x0u: u64 = x0 as u64;
+            let xeu: u64 = (x1 as u64) + 1u64;
+            let y0u: u64 = y0 as u64;
+            let yeu: u64 = (y1 as u64) + 1u64;
+            row_loop(out, tw, th, cx, cy, r2, x0u, xeu, y0u, yeu, r, g, b, a);
+        },
+        false -> {}
+    };
+
+    machine row_loop(
+        out: @mutable [u8],
+        tw: i32,
+        th: i32,
+        cx: i32,
+        cy: i32,
+        r2: i64,
+        x0: u64,
+        x_end: u64,
+        y: u64,
+        y_end: u64,
+        r: u8,
+        g: u8,
+        b: u8,
+        a: u8
+    )
+        requires x0 <= x_end && x_end <= 16384u64 && y <= y_end && y_end <= 16384u64
+        terminates by y_end - y
+    {
+        match y < y_end {
+            true -> {
+                let yi: i32 = y as i32;
+                let dy: i64 = (yi as i64) -| (cy as i64);
+                col_loop(out, tw, th, cx, dy *| dy, r2, x0, x_end, yi, r, g, b, a);
+            },
+            false -> {}
+        };
+        transition y < y_end {
+            true -> row_loop(out, tw, th, cx, cy, r2, x0, x_end, y + 1u64, y_end, r, g, b, a),
+            false -> {}
+        }
+    }
+
+    machine col_loop(
+        out: @mutable [u8],
+        tw: i32,
+        th: i32,
+        cx: i32,
+        dy2: i64,
+        r2: i64,
+        x: u64,
+        x_end: u64,
+        y: i32,
+        r: u8,
+        g: u8,
+        b: u8,
+        a: u8
+    )
+        requires x <= x_end && x_end <= 16384u64
+        terminates by x_end - x
+    {
+        match x < x_end {
+            true -> {
+                let xi: i32 = x as i32;
+                let dx: i64 = (xi as i64) -| (cx as i64);
+                match dx *| dx +| dy2 <= r2 {
+                    true -> put_px(out, tw, th, xi, y, r, g, b, a),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition x < x_end {
+            true -> col_loop(out, tw, th, cx, dy2, r2, x + 1u64, x_end, y, r, g, b, a),
+            false -> {}
+        }
+    }
+}
+
+// Rasterize a copper trace segment (ax, ay) -> (bx, by) with radius `rad`.
+machine draw_capsule(
+    out: @mutable [u8],
+    tw: i32,
+    th: i32,
+    ax: i32,
+    ay: i32,
+    bx: i32,
+    by: i32,
+    rad_in: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8
+) {
+    let rad: i32 = max_i32(1, rad_in);
+    let r2: i64 = (rad as i64) *| (rad as i64);
+    let x0: i32 = max_i32(0, min_i32(ax, bx) -| rad);
+    let x1: i32 = min_i32(min_i32(tw -| 1, 16383), max_i32(ax, bx) +| rad);
+    let y0: i32 = max_i32(0, min_i32(ay, by) -| rad);
+    let y1: i32 = min_i32(min_i32(th -| 1, 16383), max_i32(ay, by) +| rad);
+    let vx: i64 = (bx as i64) -| (ax as i64);
+    let vy: i64 = (by as i64) -| (ay as i64);
+    let vlen2: i64 = vx *| vx +| vy *| vy;
+    match x0 >= 0 && x0 <= x1 && x1 < 16384 && y0 >= 0 && y0 <= y1 && y1 < 16384 {
+        true -> {
+            let x0u: u64 = x0 as u64;
+            let xeu: u64 = (x1 as u64) + 1u64;
+            let y0u: u64 = y0 as u64;
+            let yeu: u64 = (y1 as u64) + 1u64;
+            row_loop(out, tw, th, ax as i64, ay as i64, vx, vy, vlen2, r2, x0u, xeu, y0u, yeu, r, g, b, a);
+        },
+        false -> {}
+    };
+
+    machine row_loop(
+        out: @mutable [u8],
+        tw: i32,
+        th: i32,
+        ax: i64,
+        ay: i64,
+        vx: i64,
+        vy: i64,
+        vlen2: i64,
+        r2: i64,
+        x0: u64,
+        x_end: u64,
+        y: u64,
+        y_end: u64,
+        r: u8,
+        g: u8,
+        b: u8,
+        a: u8
+    )
+        requires x0 <= x_end && x_end <= 16384u64 && y <= y_end && y_end <= 16384u64
+        terminates by y_end - y
+    {
+        match y < y_end {
+            true -> col_loop(out, tw, th, ax, ay, vx, vy, vlen2, r2, x0, x_end, y as i32, r, g, b, a),
+            false -> {}
+        };
+        transition y < y_end {
+            true -> row_loop(out, tw, th, ax, ay, vx, vy, vlen2, r2, x0, x_end, y + 1u64, y_end, r, g, b, a),
+            false -> {}
+        }
+    }
+
+    machine col_loop(
+        out: @mutable [u8],
+        tw: i32,
+        th: i32,
+        ax: i64,
+        ay: i64,
+        vx: i64,
+        vy: i64,
+        vlen2: i64,
+        r2: i64,
+        x: u64,
+        x_end: u64,
+        y: i32,
+        r: u8,
+        g: u8,
+        b: u8,
+        a: u8
+    )
+        requires x <= x_end && x_end <= 16384u64
+        terminates by x_end - x
+    {
+        match x < x_end {
+            true -> {
+                let xi: i32 = x as i32;
+                let wx: i64 = (xi as i64) -| ax;
+                let wy: i64 = (y as i64) -| ay;
+                let hit: bool8 = match vlen2 <= 0i64 {
+                    true -> wx *| wx +| wy *| wy <= r2,
+                    false -> {
+                        let dot_w: i64 = wx *| vx +| wy *| vy;
+                        let clamped: i64 = match {
+                            dot_w <= 0i64 -> 0i64,
+                            dot_w >= vlen2 -> vlen2,
+                            _ -> dot_w
+                        };
+                        let dx_s: i64 = wx *| vlen2 -| vx *| clamped;
+                        let dy_s: i64 = wy *| vlen2 -| vy *| clamped;
+                        // Avoid i64 overflow on long traces by dividing scaled delta by vlen2.
+                        let dx: i64 = dx_s / vlen2;
+                        let dy: i64 = dy_s / vlen2;
+                        dx *| dx +| dy *| dy <= r2
+                    }
+                };
+                match hit {
+                    true -> put_px(out, tw, th, xi, y, r, g, b, a),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition x < x_end {
+            true -> col_loop(out, tw, th, ax, ay, vx, vy, vlen2, r2, x + 1u64, x_end, y, r, g, b, a),
+            false -> {}
+        }
+    }
+}
+
+// 3x5 miniature silkscreen glyph bitmask (15 bits, row-major top-left MSB bit 14).
+machine glyph_3x5(
+    ch: u8
+) -> u32 {
+    transition ch {
+        48u8 -> 0x7b6fu32,
+        49u8 -> 0x2492u32,
+        50u8 -> 0x73e7u32,
+        51u8 -> 0x72cfu32,
+        52u8 -> 0x5bc9u32,
+        53u8 -> 0x79cfu32,
+        54u8 -> 0x79efu32,
+        55u8 -> 0x7249u32,
+        56u8 -> 0x7befu32,
+        57u8 -> 0x7bcfu32,
+        65u8 -> 0x2beau32,
+        66u8 -> 0x6beeu32,
+        67u8 -> 0x7927u32,
+        68u8 -> 0x6b6eu32,
+        69u8 -> 0x79e7u32,
+        70u8 -> 0x79e4u32,
+        71u8 -> 0x796fu32,
+        72u8 -> 0x5beau32,
+        73u8 -> 0x7497u32,
+        74u8 -> 0x124eu32,
+        75u8 -> 0x5b6au32,
+        76u8 -> 0x4927u32,
+        77u8 -> 0x5feau32,
+        78u8 -> 0x7b6au32,
+        79u8 -> 0x7b6fu32,
+        80u8 -> 0x7be4u32,
+        81u8 -> 0x7b6bu32,
+        82u8 -> 0x7beau32,
+        83u8 -> 0x79cfu32,
+        84u8 -> 0x7492u32,
+        85u8 -> 0x5b6fu32,
+        86u8 -> 0x5b6au32,
+        87u8 -> 0x5bfeu32,
+        88u8 -> 0x5aaau32,
+        89u8 -> 0x5aa2u32,
+        90u8 -> 0x72a7u32,
+        95u8 -> 0x0007u32,
+        _ -> 0u32
+    }
+}
+
+machine draw_label_silk(
+    out: @mutable [u8],
+    tw: i32,
+    th: i32,
+    lbl: @|pcb|::Label,
+    x0: i32,
+    y0: i32
+) {
+    let n: u64 = match (lbl.used as u64) > 5u64 {
+        true -> 5u64,
+        false -> lbl.used as u64
+    };
+    char_loop(out, tw, th, lbl, x0, y0, n, 0u64);
+
+    machine char_loop(
+        out: @mutable [u8],
+        tw: i32,
+        th: i32,
+        lbl: @|pcb|::Label,
+        x0: i32,
+        y0: i32,
+        n: u64,
+        i: u64
+    )
+        requires i <= n && n <= lbl.bytes.length
+        terminates by n - i
+    {
+        match i < n {
+            true -> {
+                let bits: u32 = glyph_3x5(lbl.bytes[i]);
+                draw_bits(out, tw, th, x0 +| ((i as i32) *| 4), y0, bits, 0u32);
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> char_loop(out, tw, th, lbl, x0, y0, n, i + 1u64)
+        }
+    }
+
+    machine draw_bits(
+        out: @mutable [u8],
+        tw: i32,
+        th: i32,
+        gx: i32,
+        gy: i32,
+        bits: u32,
+        k: u32
+    )
+        requires k <= 15u32
+        terminates by 15u32 - k
+    {
+        match k < 15u32 {
+            true -> {
+                let shift: u8 = (14u32 - k) as u8;
+                match ((bits >> shift) & 1u32) != 0u32 {
+                    true -> {
+                        let dx: i32 = (k % 3u32) as i32;
+                        let dy: i32 = (k / 3u32) as i32;
+                        put_px(out, tw, th, gx +| dx, gy +| dy, 234u8, 240u8, 246u8, ALPHA_DIELECTRIC);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition k == 15u32 {
+            true -> {},
+            false -> draw_bits(out, tw, th, gx, gy, bits, k + 1u32)
+        }
+    }
+}
+
+machine label_starts_with_pad(
+    label: @|pcb|::Label
+) -> bool8 {
+    let used_length: u64 = label.used as u64;
+    transition used_length <= label.bytes.length {
+        true -> |slice|::bytes_starts_with(@label.bytes[..used_length], "PAD_"),
+        false -> false
+    }
+}
+
+machine label_starts_with_edge(
+    label: @|pcb|::Label
+) -> bool8 {
+    let used_length: u64 = label.used as u64;
+    transition used_length <= label.bytes.length {
+        true -> |slice|::bytes_starts_with(@label.bytes[..used_length], "EDGE"),
+        false -> false
+    }
+}
+
+// Rasterize the FR-4 solder mask base + fiberglass weave + board edge notches.
+machine fill_fr4_base(
+    board: @|pcb|::Board,
+    out: @mutable [u8],
+    tw: i32,
+    th: i32
+) {
+    let hex: u32 = match board.outline.solder_mask_color == 0u32 {
+        true -> 0x165e3du32,
+        false -> board.outline.solder_mask_color
+    };
+    let br: i32 = ((hex >> 16u8) & 0xffu32) as i32;
+    let bg: i32 = ((hex >> 8u8) & 0xffu32) as i32;
+    let bb: i32 = (hex & 0xffu32) as i32;
+    match tw > 0 && tw <= 16384 && th > 0 && th <= 16384 {
+        true -> row_loop(out, tw, th, tw as u64, th as u64, br, bg, bb, 0u64),
+        false -> {}
+    };
+    let nc: u64 = match (board.outline.notch_count as u64) > board.outline.notches.length {
+        true -> board.outline.notches.length,
+        false -> board.outline.notch_count as u64
+    };
+    notch_loop(board, out, tw, th, nc, 0u64);
+
+    machine row_loop(
+        out: @mutable [u8],
+        tw: i32,
+        th: i32,
+        tw_u: u64,
+        th_u: u64,
+        br: i32,
+        bg: i32,
+        bb: i32,
+        y: u64
+    )
+        requires tw_u <= 16384u64 && th_u <= 16384u64 && y <= th_u
+        terminates by th_u - y
+    {
+        match y < th_u {
+            true -> col_loop(out, tw, th, tw_u, br, bg, bb, 0u64, y as i32),
+            false -> {}
+        };
+        transition y == th_u {
+            true -> {},
+            false -> row_loop(out, tw, th, tw_u, th_u, br, bg, bb, y + 1u64)
+        }
+    }
+
+    machine col_loop(
+        out: @mutable [u8],
+        tw: i32,
+        th: i32,
+        tw_u: u64,
+        br: i32,
+        bg: i32,
+        bb: i32,
+        x: u64,
+        y: i32
+    )
+        requires tw_u <= 16384u64 && x <= tw_u
+        terminates by tw_u - x
+    {
+        match x < tw_u {
+            true -> {
+                let xi: i32 = x as i32;
+                let border: bool8 = xi < 2 || y < 2 || xi >= tw -| 2 || y >= th -| 2;
+                let weave_a: bool8 = ((xi +| y) & 3) == 0;
+                let weave_b: bool8 = ((xi -| y) & 3) == 0;
+                let delta: i32 = match {
+                    border -> -10,
+                    weave_a -> 4,
+                    weave_b -> -3,
+                    _ -> 0
+                };
+                put_px(out, tw, th, xi, y, clamp_u8_i32(br +| delta), clamp_u8_i32(bg +| delta), clamp_u8_i32(bb +| delta), ALPHA_DIELECTRIC);
+            },
+            false -> {}
+        };
+        transition x == tw_u {
+            true -> {},
+            false -> col_loop(out, tw, th, tw_u, br, bg, bb, x + 1u64, y)
+        }
+    }
+
+    machine notch_loop(
+        board: @|pcb|::Board,
+        out: @mutable [u8],
+        tw: i32,
+        th: i32,
+        nc: u64,
+        i: u64
+    )
+        requires nc <= board.outline.notches.length && i <= nc
+        terminates by nc - i
+    {
+        match i < nc {
+            true -> {
+                let n: |pcb|::BoardNotch = board.outline.notches[i];
+                let x0: i32 = um_to_px_x(n.x_um, board.outline.width_um, tw);
+                let x1: i32 = um_to_px_x(n.x_um +| n.w_um, board.outline.width_um, tw);
+                let y0: i32 = um_to_px_y(n.y_um +| n.h_um, board.outline.height_um, th);
+                let y1: i32 = um_to_px_y(n.y_um, board.outline.height_um, th);
+                fill_rect(out, tw, th, x0, y0, x1, y1, 16u8, 20u8, 24u8, ALPHA_DIELECTRIC);
+            },
+            false -> {}
+        };
+        transition i == nc {
+            true -> {},
+            false -> notch_loop(board, out, tw, th, nc, i + 1u64)
+        }
+    }
+}
+
+machine draw_traces(
+    board: @|pcb|::Board,
+    layer: u32,
+    net_high_mask: u64,
+    out: @mutable [u8],
+    tw: i32,
+    th: i32
+) {
+    let hex: u32 = match board.outline.solder_mask_color == 0u32 {
+        true -> 0x165e3du32,
+        false -> board.outline.solder_mask_color
+    };
+    let cr: u8 = clamp_u8_i32((((hex >> 16u8) & 0xffu32) as i32) +| 22);
+    let cg: u8 = clamp_u8_i32((((hex >> 8u8) & 0xffu32) as i32) +| 34);
+    let cb: u8 = clamp_u8_i32(((hex & 0xffu32) as i32) +| 16);
+    let tc: u64 = match (board.trace_count as u64) > board.traces.length {
+        true -> board.traces.length,
+        false -> board.trace_count as u64
+    };
+    loop_t(board, layer, net_high_mask, cr, cg, cb, out, tw, th, tc, 0u64);
+
+    machine loop_t(
+        board: @|pcb|::Board,
+        layer: u32,
+        mask: u64,
+        cr: u8,
+        cg: u8,
+        cb: u8,
+        out: @mutable [u8],
+        tw: i32,
+        th: i32,
+        tc: u64,
+        i: u64
+    )
+        requires tc <= board.traces.length && i <= tc
+        terminates by tc - i
+    {
+        match i < tc {
+            true -> {
+                let t: |pcb|::Trace = board.traces[i];
+                match t.layer == layer {
+                    true -> {
+                        let ax: i32 = um_to_px_x(t.x0_um, board.outline.width_um, tw);
+                        let ay: i32 = um_to_px_y(t.y0_um, board.outline.height_um, th);
+                        let bx: i32 = um_to_px_x(t.x1_um, board.outline.width_um, tw);
+                        let by: i32 = um_to_px_y(t.y1_um, board.outline.height_um, th);
+                        let rad: i32 = max_i32(1, scale_um_x(t.width_um, board.outline.width_um, tw) / 2);
+                        match net_is_high(mask, t.net_id) {
+                            true -> draw_capsule(out, tw, th, ax, ay, bx, by, rad, 245u8, 192u8, 62u8, ALPHA_NET_HIGH),
+                            false -> draw_capsule(out, tw, th, ax, ay, bx, by, rad, cr, cg, cb, ALPHA_MASKED_COPPER)
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == tc {
+            true -> {},
+            false -> loop_t(board, layer, mask, cr, cg, cb, out, tw, th, tc, i + 1u64)
+        }
+    }
+}
+
+machine draw_vias_and_holes(
+    board: @|pcb|::Board,
+    net_high_mask: u64,
+    out: @mutable [u8],
+    tw: i32,
+    th: i32
+) {
+    let vc: u64 = match (board.via_count as u64) > board.vias.length {
+        true -> board.vias.length,
+        false -> board.via_count as u64
+    };
+    let hc: u64 = match (board.hole_count as u64) > board.holes.length {
+        true -> board.holes.length,
+        false -> board.hole_count as u64
+    };
+    loop_v(board, net_high_mask, out, tw, th, vc, 0u64);
+    loop_h(board, out, tw, th, hc, 0u64);
+
+    machine loop_v(
+        board: @|pcb|::Board,
+        mask: u64,
+        out: @mutable [u8],
+        tw: i32,
+        th: i32,
+        vc: u64,
+        i: u64
+    )
+        requires vc <= board.vias.length && i <= vc
+        terminates by vc - i
+    {
+        match i < vc {
+            true -> {
+                let v: |pcb|::Via = board.vias[i];
+                let cx: i32 = um_to_px_x(v.x_um, board.outline.width_um, tw);
+                let cy: i32 = um_to_px_y(v.y_um, board.outline.height_um, th);
+                let r_out: i32 = max_i32(2, scale_um_x((v.drill_um / 2) +| v.annular_um, board.outline.width_um, tw));
+                let r_in: i32 = max_i32(1, r_out -| 1);
+                let hi: bool8 = net_is_high(mask, v.net_id);
+                let gr: u8 = match hi {
+                    true -> 255u8,
+                    false -> 232u8
+                };
+                let gg: u8 = match hi {
+                    true -> 222u8,
+                    false -> 193u8
+                };
+                let gb: u8 = match hi {
+                    true -> 98u8,
+                    false -> 90u8
+                };
+                fill_disc(out, tw, th, cx, cy, r_out, gr, gg, gb, ALPHA_GOLD_ENIG);
+                fill_disc(out, tw, th, cx, cy, r_in, 20u8, 22u8, 26u8, ALPHA_DIELECTRIC);
+            },
+            false -> {}
+        };
+        transition i == vc {
+            true -> {},
+            false -> loop_v(board, mask, out, tw, th, vc, i + 1u64)
+        }
+    }
+
+    machine loop_h(
+        board: @|pcb|::Board,
+        out: @mutable [u8],
+        tw: i32,
+        th: i32,
+        hc: u64,
+        i: u64
+    )
+        requires hc <= board.holes.length && i <= hc
+        terminates by hc - i
+    {
+        match i < hc {
+            true -> {
+                let h: |pcb|::Hole = board.holes[i];
+                let cx: i32 = um_to_px_x(h.x_um, board.outline.width_um, tw);
+                let cy: i32 = um_to_px_y(h.y_um, board.outline.height_um, th);
+                let r_drill: i32 = max_i32(2, scale_um_x(h.diameter_um / 2, board.outline.width_um, tw));
+                let r_ring: i32 = r_drill +| max_i32(1, r_drill / 3);
+                fill_disc(out, tw, th, cx, cy, r_ring, 224u8, 186u8, 86u8, ALPHA_GOLD_ENIG);
+                fill_disc(out, tw, th, cx, cy, r_drill, 16u8, 18u8, 22u8, ALPHA_DIELECTRIC);
+            },
+            false -> {}
+        };
+        transition i == hc {
+            true -> {},
+            false -> loop_h(board, out, tw, th, hc, i + 1u64)
+        }
+    }
+}
+
+machine draw_pads(
+    board: @|pcb|::Board,
+    layer: u32,
+    net_high_mask: u64,
+    out: @mutable [u8],
+    tw: i32,
+    th: i32
+) {
+    let pc: u64 = match (board.pad_count as u64) > board.pads.length {
+        true -> board.pads.length,
+        false -> board.pad_count as u64
+    };
+    loop_p(board, layer, net_high_mask, out, tw, th, pc, 0u64);
+
+    machine loop_p(
+        board: @|pcb|::Board,
+        layer: u32,
+        mask: u64,
+        out: @mutable [u8],
+        tw: i32,
+        th: i32,
+        pc: u64,
+        i: u64
+    )
+        requires pc <= board.pads.length && i <= pc
+        terminates by pc - i
+    {
+        match i < pc {
+            true -> {
+                let p: |pcb|::Pad = board.pads[i];
+                match p.layer == layer {
+                    true -> {
+                        let cx: i32 = um_to_px_x(p.x_um, board.outline.width_um, tw);
+                        let cy: i32 = um_to_px_y(p.y_um, board.outline.height_um, th);
+                        let hw: i32 = max_i32(1, scale_um_x(p.w_um, board.outline.width_um, tw) / 2);
+                        let hh: i32 = max_i32(1, scale_um_y(p.h_um, board.outline.height_um, th) / 2);
+                        let hi: bool8 = net_is_high(mask, p.net_id);
+                        let r: u8 = match hi {
+                            true -> 255u8,
+                            false -> 232u8
+                        };
+                        let g: u8 = match hi {
+                            true -> 224u8,
+                            false -> 193u8
+                        };
+                        let b: u8 = match hi {
+                            true -> 102u8,
+                            false -> 90u8
+                        };
+                        fill_rect(out, tw, th, cx -| hw, cy -| hh, cx +| hw, cy +| hh, r, g, b, ALPHA_GOLD_ENIG);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == pc {
+            true -> {},
+            false -> loop_p(board, layer, mask, out, tw, th, pc, i + 1u64)
+        }
+    }
+}
+
+// Draw authentic interdigitated ENIG gold button comb fingers, 32-pin card-edge
+// fingers, white silkscreen courtyards, pin-1 dots, and miniature refdes labels.
+machine draw_footprints_and_silkscreen(
+    board: @|pcb|::Board,
+    layer: u32,
+    net_high_mask: u64,
+    out: @mutable [u8],
+    tw: i32,
+    th: i32
+) {
+    let fc: u64 = match (board.footprint_count as u64) > board.footprints.length {
+        true -> board.footprints.length,
+        false -> board.footprint_count as u64
+    };
+    loop_f(board, layer, net_high_mask, out, tw, th, fc, 0u64);
+
+    machine draw_comb(
+        out: @mutable [u8],
+        tw: i32,
+        th: i32,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        active: bool8
+    ) {
+        let h: i32 = y1 -| y0;
+        let step: i32 = max_i32(2, h / 5);
+        let br: u8 = match active {
+            true -> 255u8,
+            false -> 232u8
+        };
+        let bg: u8 = match active {
+            true -> 236u8,
+            false -> 193u8
+        };
+        let bb: u8 = match active {
+            true -> 74u8,
+            false -> 90u8
+        };
+        let ba: u8 = match active {
+            true -> ALPHA_NET_HIGH,
+            false -> ALPHA_GOLD_ENIG
+        };
+        // Energized backdrop glow when button carbon pad is actively pressed!
+        match active {
+            true -> fill_rect(out, tw, th, x0, y0, x1, y1, 148u8, 122u8, 28u8, ALPHA_NET_HIGH),
+            false -> {}
+        };
+        // Left & right collector buses + alternating interlocking fingers.
+        fill_rect(out, tw, th, x0, y0, x0 +| 1, y1, br, bg, bb, ba);
+        fill_rect(out, tw, th, x1 -| 1, y0, x1, y1, br, bg, bb, ba);
+        comb_loop(out, tw, th, x0, x1, y0, y1, step, br, bg, bb, ba, 0u64);
+
+        machine comb_loop(
+            out: @mutable [u8],
+            tw: i32,
+            th: i32,
+            x0: i32,
+            x1: i32,
+            y0: i32,
+            y1: i32,
+            step: i32,
+            r: u8,
+            g: u8,
+            b: u8,
+            a: u8,
+            k: u64
+        )
+            requires k <= 6u64
+            terminates by 6u64 - k
+        {
+            let ki: i32 = k as i32;
+            let yy: i32 = y0 +| ki *| step;
+            match k < 6u64 && yy <= y1 {
+                true -> {
+                    let from_left: bool8 = (k & 1u64) == 0u64;
+                    let fx0: i32 = match from_left {
+                        true -> x0,
+                        false -> x0 +| 2
+                    };
+                    let fx1: i32 = match from_left {
+                        true -> x1 -| 2,
+                        false -> x1
+                    };
+                    fill_rect(out, tw, th, fx0, yy, fx1, yy, r, g, b, a);
+                },
+                false -> {}
+            };
+            transition k == 6u64 {
+                true -> {},
+                false -> comb_loop(out, tw, th, x0, x1, y0, y1, step, r, g, b, a, k + 1u64)
+            }
+        }
+    }
+
+    machine draw_edge_fingers(
+        out: @mutable [u8],
+        tw: i32,
+        th: i32,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32
+    ) {
+        let span: i32 = max_i32(1, x1 -| x0);
+        finger_loop(out, tw, th, x0, y0, y1, span, 0u64);
+
+        machine finger_loop(
+            out: @mutable [u8],
+            tw: i32,
+            th: i32,
+            x0: i32,
+            y0: i32,
+            y1: i32,
+            span: i32,
+            k: u64
+        )
+            requires k <= 32u64
+            terminates by 32u64 - k
+        {
+            match k < 32u64 {
+                true -> {
+                    let ki: i32 = k as i32;
+                    let fx0: i32 = x0 +| (ki *| span) / 32;
+                    let fx1: i32 = max_i32(fx0, x0 +| ((ki *| span +| (span *| 6) / 10) / 32));
+                    fill_rect(out, tw, th, fx0, y0, fx1, y1, 236u8, 198u8, 92u8, ALPHA_GOLD_ENIG);
+                },
+                false -> {}
+            };
+            transition k == 32u64 {
+                true -> {},
+                false -> finger_loop(out, tw, th, x0, y0, y1, span, k + 1u64)
+            }
+        }
+    }
+
+    machine loop_f(
+        board: @|pcb|::Board,
+        layer: u32,
+        net_high_mask: u64,
+        out: @mutable [u8],
+        tw: i32,
+        th: i32,
+        fc: u64,
+        i: u64
+    )
+        requires fc <= board.footprints.length && i <= fc
+        terminates by fc - i
+    {
+        match i < fc {
+            true -> {
+                let fp: |pcb|::Footprint = board.footprints[i];
+                match fp.layer == layer {
+                    true -> {
+                        let x0: i32 = um_to_px_x(fp.x_um -| (fp.w_um / 2), board.outline.width_um, tw);
+                        let x1: i32 = um_to_px_x(fp.x_um +| (fp.w_um / 2), board.outline.width_um, tw);
+                        let y0: i32 = um_to_px_y(fp.y_um +| (fp.h_um / 2), board.outline.height_um, th);
+                        let y1: i32 = um_to_px_y(fp.y_um -| (fp.h_um / 2), board.outline.height_um, th);
+                        let is_comb: bool8 = label_starts_with_pad(@fp.ref_des) || (fp.kind == |pcb|::TACTILE_SWITCH && fp.z_height_um <= 300);
+                        let is_edge: bool8 = label_starts_with_edge(@fp.ref_des) || fp.kind == |pcb|::CART_CONNECTOR;
+                        match {
+                            is_comb -> draw_comb(out, tw, th, x0 +| 1, y0 +| 1, x1 -| 1, y1 -| 1, |sm|::footprint_has_high_pad(board, fp, net_high_mask)),
+                            is_edge -> draw_edge_fingers(out, tw, th, x0 +| 1, y0 +| 1, x1 -| 1, y1 -| 1),
+                            _ -> {}
+                        };
+                        // Crisp white silkscreen courtyard outline.
+                        stroke_rect(out, tw, th, x0, y0, x1, y1, 226u8, 232u8, 238u8, ALPHA_DIELECTRIC);
+                        // Pin-1 silkscreen dot for ICs and connectors.
+                        let has_p1: bool8 = fp.kind == |pcb|::IC_QFP || fp.kind == |pcb|::IC_SOIC || fp.kind == |pcb|::CART_CONNECTOR || fp.kind == |pcb|::LCD_HEADER;
+                        match has_p1 {
+                            true -> fill_rect(out, tw, th, x0 +| 2, y0 +| 2, x0 +| 3, y0 +| 3, 245u8, 248u8, 252u8, ALPHA_DIELECTRIC),
+                            false -> {}
+                        };
+                        // Miniature silkscreen refdes label offset clear of the Pin-1 dot.
+                        let fw: i32 = x1 -| x0;
+                        let fh: i32 = y1 -| y0;
+                        let lx: i32 = match has_p1 {
+                            true -> x0 +| 6,
+                            false -> x0 +| 2
+                        };
+                        match fw >= 12 && fh >= 8 {
+                            true -> draw_label_silk(out, tw, th, @fp.ref_des, lx, y0 +| 2),
+                            false -> draw_label_silk(out, tw, th, @fp.ref_des, x0, max_i32(2, y0 -| 6))
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == fc {
+            true -> {},
+            false -> loop_f(board, layer, net_high_mask, out, tw, th, fc, i + 1u64)
+        }
+    }
+}
+
+// Bake a complete RGBA8 3D PCB surface texture (e.g. 512x256) directly from a
+// dimensioned `pcb::Board`.
+public machine bake_pcb_texture(
+    board: @|pcb|::Board,
+    top_layer: bool8,
+    net_high_mask: u64,
+    out_rgba: @mutable [u8],
+    tex_w: u32,
+    tex_h: u32
+) -> bool8 {
+    let expected: u64 = (tex_w as u64) *| (tex_h as u64) *| 4u64;
+    let valid: bool8 = tex_w >= 16u32 && tex_w <= 4096u32 && tex_h >= 16u32 && tex_h <= 4096u32 && board.outline.width_um > 0 && board.outline.height_um > 0
+        && out_rgba.length >= expected;
+    match valid {
+        true -> {
+            let tw: i32 = tex_w as i32;
+            let th: i32 = tex_h as i32;
+            let layer: u32 = match top_layer {
+                true -> |pcb|::LAYER_TOP,
+                false -> |pcb|::LAYER_BOTTOM
+            };
+            fill_fr4_base(board, out_rgba, tw, th);
+            draw_traces(board, layer, net_high_mask, out_rgba, tw, th);
+            draw_vias_and_holes(board, net_high_mask, out_rgba, tw, th);
+            draw_pads(board, layer, net_high_mask, out_rgba, tw, th);
+            draw_footprints_and_silkscreen(board, layer, net_high_mask, out_rgba, tw, th);
+        },
+        false -> {}
+    };
+    valid
+}

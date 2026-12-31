@@ -1,0 +1,465 @@
+// Pure-Omega KiCad 8 (.kicad_pcb) S-expression parser & round-trip loader (2-layer & 4-layer + copper zones).
+// Zero heap allocation, zero floating point; converts decimal mm -> integer um.
+//
+// Implementation is cleanly factored across an acyclic module group:
+//   - `kicad_lex.omg`             : cursor, whitespace skipping, atoms, mm->um/u32 parsing, list skipping, parser state
+//   - `kicad_parse_footprint.omg` : footprint, pad, courtyard rectangle, rotation & staged commit parsers
+//   - `kicad_parse_items.omg`     : general, layers, nets, edge-cut graphics, segments, vias, copper zones
+//   - `kicad_parse.omg` (this file): top-level `parse_kicad_pcb` orchestrator, edge notch reconstruction, origin normalization & public facade
+use core/board.omg as pcb;
+use kicad/kicad_lex.omg as lex;
+use kicad/kicad_parse_items.omg as items;
+
+public const KICAD_OK: u32 = |lex|::KICAD_OK;
+public const KICAD_ERR_SYNTAX: u32 = |lex|::KICAD_ERR_SYNTAX;
+public const KICAD_ERR_OVERFLOW: u32 = |lex|::KICAD_ERR_OVERFLOW;
+public const KICAD_ERR_INVALID_NUMBER: u32 = |lex|::KICAD_ERR_INVALID_NUMBER;
+public const KICAD_ERR_NO_OUTLINE: u32 = |lex|::KICAD_ERR_NO_OUTLINE;
+
+public data KicadParseReport = |lex|::KicadParseReport;
+
+machine parse_top_children(
+    src: @[u8],
+    st: @mutable |lex|::ParseState,
+    out: @mutable |pcb|::Board,
+    fuel: u64
+)
+    terminates by fuel
+{
+    let p: u64 = |lex|::skip_ws(src, st.pos);
+    let at_close: bool8 = p < src.length && src[p] == 41u8;
+    let cont: bool8 = st.error_code == KICAD_OK && fuel > 0 && p < src.length && !at_close;
+    match {
+        st.error_code != KICAD_OK -> {},
+        at_close -> {
+            st.pos = p + 1;
+        },
+        !cont -> |lex|::fail_state(st, KICAD_ERR_SYNTAX),
+        src[p] == 40u8 -> {
+            let head: |lex|::TokSpan = |lex|::read_atom(src, p + 1);
+            match {
+                |lex|::span_eq(src, head, "general") -> {
+                    st.pos = head.next_pos;
+                    |items|::parse_general(src, st, out, src.length);
+                },
+                |lex|::span_eq(src, head, "layers") -> {
+                    st.pos = head.next_pos;
+                    |items|::parse_layers_form(src, st, out, src.length);
+                },
+                |lex|::span_eq(src, head, "net") -> {
+                    st.pos = head.next_pos;
+                    |items|::parse_net_form(src, st, out);
+                },
+                |lex|::span_eq(src, head, "gr_rect") -> {
+                    st.pos = head.next_pos;
+                    |items|::parse_gr_edge(src, st, false);
+                },
+                |lex|::span_eq(src, head, "gr_line") -> {
+                    st.pos = head.next_pos;
+                    |items|::parse_gr_edge(src, st, true);
+                },
+                |lex|::span_eq(src, head, "footprint") || |lex|::span_eq(src, head, "module") -> {
+                    st.pos = head.next_pos;
+                    |items|::parse_footprint_form(src, st, out);
+                },
+                |lex|::span_eq(src, head, "segment") -> {
+                    st.pos = head.next_pos;
+                    |items|::parse_segment_form(src, st, out);
+                },
+                |lex|::span_eq(src, head, "via") -> {
+                    st.pos = head.next_pos;
+                    |items|::parse_via_form(src, st, out);
+                },
+                |lex|::span_eq(src, head, "zone") -> {
+                    st.pos = head.next_pos;
+                    |items|::parse_zone_form(src, st, out);
+                },
+                _ -> {
+                    let sk: |lex|::SkipResult = |lex|::skip_rest_of_list(src, p + 1);
+                    match sk.ok {
+                        true -> {
+                            st.pos = sk.pos;
+                        },
+                        false -> |lex|::fail_state(st, KICAD_ERR_SYNTAX)
+                    };
+                }
+            };
+        },
+        _ -> {
+            let sk: |lex|::SkipResult = |lex|::skip_sexp(src, p);
+            match sk.ok {
+                true -> {
+                    st.pos = sk.pos;
+                },
+                false -> |lex|::fail_state(st, KICAD_ERR_SYNTAX)
+            };
+        }
+    };
+    transition cont && st.error_code == KICAD_OK {
+        true -> parse_top_children(src, st, out, fuel - 1),
+        false -> {}
+    }
+}
+
+machine shift_board_origin(
+    board: @mutable |pcb|::Board,
+    dx: i32,
+    dy: i32
+) {
+    shift_fps(board, dx, dy, 0);
+    shift_pads(board, dx, dy, 0);
+    shift_traces(board, dx, dy, 0);
+    shift_vias(board, dx, dy, 0);
+    shift_holes(board, dx, dy, 0);
+    shift_zones(board, dx, dy, 0);
+
+    machine shift_fps(
+        b: @mutable |pcb|::Board,
+        dx: i32,
+        dy: i32,
+        i: u64
+    )
+        terminates by b.footprints.length -| i
+    {
+        let active: bool8 = i < (b.footprint_count as u64) && i < b.footprints.length;
+        match active {
+            true -> {
+                b.footprints[i].x_um = b.footprints[i].x_um -| dx;
+                b.footprints[i].y_um = b.footprints[i].y_um -| dy;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> shift_fps(b, dx, dy, i + 1),
+            false -> {}
+        }
+    }
+
+    machine shift_pads(
+        b: @mutable |pcb|::Board,
+        dx: i32,
+        dy: i32,
+        i: u64
+    )
+        terminates by b.pads.length -| i
+    {
+        let active: bool8 = i < (b.pad_count as u64) && i < b.pads.length;
+        match active {
+            true -> {
+                b.pads[i].x_um = b.pads[i].x_um -| dx;
+                b.pads[i].y_um = b.pads[i].y_um -| dy;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> shift_pads(b, dx, dy, i + 1),
+            false -> {}
+        }
+    }
+
+    machine shift_traces(
+        b: @mutable |pcb|::Board,
+        dx: i32,
+        dy: i32,
+        i: u64
+    )
+        terminates by b.traces.length -| i
+    {
+        let active: bool8 = i < (b.trace_count as u64) && i < b.traces.length;
+        match active {
+            true -> {
+                b.traces[i].x0_um = b.traces[i].x0_um -| dx;
+                b.traces[i].y0_um = b.traces[i].y0_um -| dy;
+                b.traces[i].x1_um = b.traces[i].x1_um -| dx;
+                b.traces[i].y1_um = b.traces[i].y1_um -| dy;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> shift_traces(b, dx, dy, i + 1),
+            false -> {}
+        }
+    }
+
+    machine shift_vias(
+        b: @mutable |pcb|::Board,
+        dx: i32,
+        dy: i32,
+        i: u64
+    )
+        terminates by b.vias.length -| i
+    {
+        let active: bool8 = i < (b.via_count as u64) && i < b.vias.length;
+        match active {
+            true -> {
+                b.vias[i].x_um = b.vias[i].x_um -| dx;
+                b.vias[i].y_um = b.vias[i].y_um -| dy;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> shift_vias(b, dx, dy, i + 1),
+            false -> {}
+        }
+    }
+
+    machine shift_holes(
+        b: @mutable |pcb|::Board,
+        dx: i32,
+        dy: i32,
+        i: u64
+    )
+        terminates by b.holes.length -| i
+    {
+        let active: bool8 = i < (b.hole_count as u64) && i < b.holes.length;
+        match active {
+            true -> {
+                b.holes[i].x_um = b.holes[i].x_um -| dx;
+                b.holes[i].y_um = b.holes[i].y_um -| dy;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> shift_holes(b, dx, dy, i + 1),
+            false -> {}
+        }
+    }
+
+    machine shift_zones(
+        b: @mutable |pcb|::Board,
+        dx: i32,
+        dy: i32,
+        i: u64
+    )
+        terminates by b.zones.length -| i
+    {
+        let active: bool8 = i < (b.zone_count as u64) && i < b.zones.length;
+        match active {
+            true -> {
+                b.zones[i].x_um = b.zones[i].x_um -| dx;
+                b.zones[i].y_um = b.zones[i].y_um -| dy;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> shift_zones(b, dx, dy, i + 1),
+            false -> {}
+        }
+    }
+}
+
+machine has_edge_seg(
+    acc: @|lex|::OutlineAcc,
+    ax: i32,
+    ay: i32,
+    bx: i32,
+    by: i32
+) -> bool8 {
+    scan(acc, ax, ay, bx, by, 0u64)
+
+    machine scan(
+        acc: @|lex|::OutlineAcc,
+        ax: i32,
+        ay: i32,
+        bx: i32,
+        by: i32,
+        i: u64
+    ) -> bool8
+        terminates by acc.segs.length -| i
+    {
+        let count: u64 = acc.seg_count as u64;
+        let active: bool8 = i < count && i < acc.segs.length;
+        let hit: bool8 = match active {
+            true -> {
+                let s: |lex|::EdgeSeg = acc.segs[i];
+                (s.x0 == ax && s.y0 == ay && s.x1 == bx && s.y1 == by) || (s.x0 == bx && s.y0 == by && s.x1 == ax && s.y1 == ay)
+            },
+            false -> false
+        };
+        transition {
+            hit -> true,
+            !active -> false,
+            _ -> scan(acc, ax, ay, bx, by, i + 1u64)
+        }
+    }
+}
+
+machine reconstruct_edge_notches(
+    acc: @|lex|::OutlineAcc,
+    out: @mutable |pcb|::Board,
+    i: u64
+)
+    terminates by acc.segs.length -| i
+{
+    let count: u64 = acc.seg_count as u64;
+    let active: bool8 = i < count && i < acc.segs.length;
+    match active {
+        true -> {
+            let s: |lex|::EdgeSeg = acc.segs[i];
+            match s.y0 == s.y1 && s.y0 > acc.min_y && s.y0 < acc.max_y {
+                true -> {
+                    let x_lo: i32 = match s.x0 < s.x1 {
+                        true -> s.x0,
+                        false -> s.x1
+                    };
+                    let x_hi: i32 = match s.x0 > s.x1 {
+                        true -> s.x0,
+                        false -> s.x1
+                    };
+                    let is_bot: bool8 = x_lo > acc.min_x && x_hi < acc.max_x && has_edge_seg(acc, x_lo, acc.min_y, x_lo, s.y0) && has_edge_seg(
+                        acc,
+                        x_hi,
+                        acc.min_y,
+                        x_hi,
+                        s.y0
+                    );
+                    let is_top: bool8 = !is_bot && x_lo > acc.min_x && x_hi < acc.max_x && has_edge_seg(acc, x_lo, s.y0, x_lo, acc.max_y) && has_edge_seg(
+                        acc,
+                        x_hi,
+                        s.y0,
+                        x_hi,
+                        acc.max_y
+                    );
+                    match {
+                        is_bot -> {
+                            _ = |pcb|::add_notch(out, |pcb|::BoardNotch { x_um: x_lo -| acc.min_x, y_um: 0, w_um: x_hi -| x_lo, h_um: s.y0 -| acc.min_y });
+                        },
+                        is_top -> {
+                            _ = |pcb|::add_notch(
+                                out,
+                                |pcb|::BoardNotch {
+                                    x_um: x_lo -| acc.min_x,
+                                    y_um: s.y0 -| acc.min_y,
+                                    w_um: x_hi -| x_lo,
+                                    h_um: acc.max_y -| s.y0
+                                }
+                            );
+                        },
+                        _ -> {}
+                    };
+                },
+                false -> {}
+            };
+            match s.x0 == s.x1 && s.x0 > acc.min_x && s.x0 < acc.max_x {
+                true -> {
+                    let y_lo: i32 = match s.y0 < s.y1 {
+                        true -> s.y0,
+                        false -> s.y1
+                    };
+                    let y_hi: i32 = match s.y0 > s.y1 {
+                        true -> s.y0,
+                        false -> s.y1
+                    };
+                    let is_lt: bool8 = y_lo > acc.min_y && y_hi < acc.max_y && has_edge_seg(acc, acc.min_x, y_lo, s.x0, y_lo) && has_edge_seg(
+                        acc,
+                        acc.min_x,
+                        y_hi,
+                        s.x0,
+                        y_hi
+                    );
+                    let is_rt: bool8 = !is_lt && y_lo > acc.min_y && y_hi < acc.max_y && has_edge_seg(acc, s.x0, y_lo, acc.max_x, y_lo) && has_edge_seg(
+                        acc,
+                        s.x0,
+                        y_hi,
+                        acc.max_x,
+                        y_hi
+                    );
+                    match {
+                        is_lt -> {
+                            _ = |pcb|::add_notch(out, |pcb|::BoardNotch { x_um: 0, y_um: y_lo -| acc.min_y, w_um: s.x0 -| acc.min_x, h_um: y_hi -| y_lo });
+                        },
+                        is_rt -> {
+                            _ = |pcb|::add_notch(
+                                out,
+                                |pcb|::BoardNotch {
+                                    x_um: s.x0 -| acc.min_x,
+                                    y_um: y_lo -| acc.min_y,
+                                    w_um: acc.max_x -| s.x0,
+                                    h_um: y_hi -| y_lo
+                                }
+                            );
+                        },
+                        _ -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> reconstruct_edge_notches(acc, out, i + 1u64),
+        false -> {}
+    }
+}
+
+// Parse a KiCad .kicad_pcb S-expression document into out.
+public machine parse_kicad_pcb(
+    src: @[u8],
+    out: @mutable |pcb|::Board
+) -> KicadParseReport {
+    let default_outline: |pcb|::BoardOutline = |pcb|::BoardOutline {
+        width_um: 0,
+        height_um: 0,
+        thickness_um: 1600,
+        solder_mask_color: 0x165e3du32,
+        min_trace_um: 200,
+        min_clearance_um: 200,
+        ..
+    };
+    out.outline = default_outline;
+    out.footprint_count = 0u32;
+    out.pad_count = 0u32;
+    out.trace_count = 0u32;
+    out.via_count = 0u32;
+    out.hole_count = 0u32;
+    out.net_count = 0u32;
+    out.zone_count = 0u32;
+    out.overflow = false;
+    mutable st: |lex|::ParseState;
+    st.next_fp_id = 1u32;
+
+    let p0: u64 = |lex|::skip_ws(src, 0);
+    match p0 < src.length && src[p0] == 40u8 {
+        true -> {
+            let head: |lex|::TokSpan = |lex|::read_atom(src, p0 + 1);
+            match |lex|::span_eq(src, head, "kicad_pcb") {
+                true -> {
+                    st.pos = head.next_pos;
+                    parse_top_children(src, @mutable st, out, src.length);
+                },
+                false -> |lex|::fail_state(@mutable st, KICAD_ERR_SYNTAX)
+            };
+        },
+        false -> |lex|::fail_state(@mutable st, KICAD_ERR_SYNTAX)
+    };
+
+    match st.error_code == KICAD_OK {
+        true -> {
+            let w: i32 = st.outline.max_x -| st.outline.min_x;
+            let h: i32 = st.outline.max_y -| st.outline.min_y;
+            match st.outline.has_edge && w > 0 && h > 0 {
+                true -> {
+                    out.outline.width_um = w;
+                    out.outline.height_um = h;
+                    reconstruct_edge_notches(@st.outline, out, 0u64);
+                    match st.outline.min_x != 0 || st.outline.min_y != 0 {
+                        true -> shift_board_origin(out, st.outline.min_x, st.outline.min_y),
+                        false -> {}
+                    };
+                },
+                false -> |lex|::fail_state(@mutable st, KICAD_ERR_NO_OUTLINE)
+            };
+        },
+        false -> {}
+    };
+
+    match out.overflow {
+        true -> |lex|::fail_state(@mutable st, KICAD_ERR_OVERFLOW),
+        false -> {}
+    };
+
+    st.report.error_code = st.error_code;
+    st.report.ok = st.error_code == KICAD_OK;
+    st.report
+}

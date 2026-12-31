@@ -1,0 +1,1121 @@
+use {viewport}/camera.omg;
+use {geometry}/core/sketch.omg;
+use {geometry}/loft/loft.omg;
+use {fabrica_pcb}/core/board.omg as pcb;
+use {fabrica_pcb}/core/layouts.omg;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use core/math3d.omg as m3;
+use mesh/primitives.omg as prim;
+use mesh/mesh_packet.omg as mp;
+use mesh/mesh_scene.omg as ms;
+use mesh/mesh_render.omg as mr;
+use core/kinematics.omg as kin;
+use parts/pcb_texture.omg as ptex;
+use studio/decal_mesh.omg as decal;
+use studio/studio_crt.omg as crt;
+
+public trait MeshTests {
+    machine run()
+        crashes? Trap;
+}
+
+public trait KinematicsTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+
+public machine binary_layout_sizes_and_packing()
+    satisfies MeshTests::run
+    crashes? Trap
+{
+    check(|mp|::mesh_vertex_bytes() == 40u64);
+    check(|mp|::part_matrix_bytes() == 80u64);
+    check(|mp|::mesh_parts_bytes() == 10240u64);
+    check(|mp|::MAX_MESH_PARTS == 128u64);
+    check(|mp|::MESH_PARTS_WORDS == 2560u64);
+    check(|mp|::mesh_uniforms_bytes() == 320u64);
+
+    let meta: u32 = |mp|::pack_meta(42u32, |prim|::MAT_ABS_PLASTIC | |prim|::MAT_PCB_TEXTURED, 7u32);
+    check(|mp|::meta_part_id(meta) == 42u32);
+    check(|mp|::meta_mat_flags(meta) == (|prim|::MAT_ABS_PLASTIC | |prim|::MAT_PCB_TEXTURED));
+    check(|mp|::meta_group_id(meta) == 7u32);
+
+    mutable s: |ms|::MeshScene;
+    |ms|::init_scene(@mutable s);
+    |ms|::set_screen_state(@mutable s, 240u32, 160u32, true, 1.0, 0.35);
+    |ms|::set_display_profile(@mutable s, |mp|::DISPLAY_DMG_OLIVE);
+    |ms|::set_selection(@mutable s, 5u32, 9u32);
+    |ms|::set_has_pcb_texture(@mutable s, true);
+    let b: |m3|::Bounds = |m3|::bounds_include(|m3|::bounds_empty(), -7.0, -4.0, -1.5, 7.0, 4.0, 1.5);
+    s.bounds = b;
+    let pose: |camera|::Pose = |m3|::default_pose(b, 128u32, 96u32, 0.0, 0.0);
+    mutable u: |mp|::MeshUniforms;
+    check(|ms|::pack_uniforms(@s, pose, 128u32, 96u32, false, @mutable u));
+    check(u.magic == |mp|::MESH_PACKET_MAGIC);
+    check(u.version == 2u32);
+    check(u.selected_part_hover_part[0] == 5u32 && u.selected_part_hover_part[1] == 9u32);
+    check(u.screen_dims[3] == |mp|::DISPLAY_DMG_OLIVE);
+    check((u.flags & |mp|::MESH_UFLAG_HAS_SHADOWS) != 0u32);
+    check((u.flags & |mp|::MESH_UFLAG_HAS_PCB_TEX) != 0u32);
+
+    mutable uwords: [u32; 80];
+    check(|mp|::pack_uniforms_words(@u, @mutable uwords[..]));
+    check(uwords[0] == 0x464d5348u32);
+    check(uwords[1] == 2u32);
+    check(uwords[32] == 5u32 && uwords[33] == 9u32);
+    check(uwords[43] == |mp|::DISPLAY_DMG_OLIVE);
+    // light_vp[15] at word 59 must be 1.0f (0x3f800000).
+    check(uwords[59] == 0x3f800000u32);
+
+    mutable pwords: [u32; 2560];
+    check(|mp|::pack_part_matrices_words(@s.part_mats[..], @mutable pwords[..]));
+    // Identity part 0 and part 127: model[0] = 1.0f, model[5] = 1.0f, model[10] = 1.0f, model[15] = 1.0f.
+    check(pwords[0] == 0x3f800000u32 && pwords[5] == 0x3f800000u32 && pwords[10] == 0x3f800000u32 && pwords[15] == 0x3f800000u32);
+    check(pwords[2540] == 0x3f800000u32 && pwords[2545] == 0x3f800000u32 && pwords[2550] == 0x3f800000u32 && pwords[2555] == 0x3f800000u32);
+}
+
+public machine parent_child_folding_hinge_kinematics()
+    satisfies MeshTests::run
+    crashes? Trap
+{
+    mutable s: |ms|::MeshScene;
+    |ms|::init_scene(@mutable s);
+
+    // Part 1 = Clamshell lid shell pivoting around barrel hinge at (0, 4.0, 0) by +90 deg around X.
+    // Part 2 = LCD screen mounted inside lid (parent_part = 1).
+    // Part 3 = Acrylic lens mounted onto LCD (parent_part = 2, grandchild).
+    let half_pi: f64 = 1.5707963267948966;
+    |ms|::set_part_joint(@mutable s, 1u32, 0u8, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, half_pi, 0.0, 0.0, 0u32);
+    |ms|::set_part_parent(@mutable s, 2u32, 1u8);
+    |ms|::set_part_parent(@mutable s, 3u32, 2u8);
+
+    // Local point (0, 6.0, 0) is +2.0 above hinge along +Y.
+    // Rotating +90 deg around X sends (0, +2, 0) -> (0, 0, +2), so world pos = (0, 4.0, +2.0),
+    // and local normal (0, 0, 1) -> (0, -1, 0)!
+    let mv_lcd: |mp|::MeshVertex = |mp|::MeshVertex {
+        px: |floats|::F32::from_f64(0.0),
+        py: |floats|::F32::from_f64(6.0),
+        pz: |floats|::F32::from_f64(0.0),
+        nx: |floats|::F32::from_f64(0.0),
+        ny: |floats|::F32::from_f64(0.0),
+        nz: |floats|::F32::from_f64(1.0),
+        u: |floats|::F32::from_f64(0.5),
+        v: |floats|::F32::from_f64(0.5),
+        color_rgba: |mp|::pack_rgba(255u8, 255u8, 255u8, 255u8),
+        meta: |mp|::pack_meta(3u32, |prim|::MAT_SCREEN, 0u32)
+    };
+    let xv: |mr|::XformVert = |mr|::transform_vertex(@s, @mv_lcd);
+    check(|m3|::abs_f64(xv.p.x) < 0.001);
+    check(|m3|::abs_f64(xv.p.y - 4.0) < 0.001);
+    check(|m3|::abs_f64(xv.p.z - 2.0) < 0.001);
+    check(|m3|::abs_f64(xv.n.x) < 0.001);
+    check(|m3|::abs_f64(xv.n.y + 1.0) < 0.001);
+    check(|m3|::abs_f64(xv.n.z) < 0.001);
+
+    // Hiding parent 1 automatically propagates PART_STATE_HIDDEN to child 2 & grandchild 3.
+    |ms|::set_part_flags(@mutable s, 1u32, |mp|::PART_STATE_HIDDEN);
+    check((s.part_mats[3].flags_pad[0] & |mp|::PART_STATE_HIDDEN) != 0u32);
+
+    // Cycle safety: 10 -> 11 -> 10 must terminate cleanly.
+    |ms|::set_part_parent(@mutable s, 10u32, 11u8);
+    |ms|::set_part_parent(@mutable s, 11u32, 10u8);
+    check(s.part_mats[10].flags_pad[1] == 11u32);
+
+    // High-index (>64) parent-child kinematics: part 105 parented to part 80 rotating +90 deg around X at pivot (0, 2.0, 0).
+    |ms|::set_part_joint(@mutable s, 80u32, 0u8, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, half_pi, 0.0, 0.0, 0u32);
+    |ms|::set_part_joint(@mutable s, 105u32, 80u8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u32);
+    let mv_key: |mp|::MeshVertex = |mp|::MeshVertex {
+        px: |floats|::F32::from_f64(0.0),
+        py: |floats|::F32::from_f64(5.0),
+        pz: |floats|::F32::from_f64(0.0),
+        nx: |floats|::F32::from_f64(0.0),
+        ny: |floats|::F32::from_f64(0.0),
+        nz: |floats|::F32::from_f64(1.0),
+        u: |floats|::F32::from_f64(0.5),
+        v: |floats|::F32::from_f64(0.5),
+        color_rgba: |mp|::pack_rgba(240u8, 240u8, 240u8, 255u8),
+        meta: |mp|::pack_meta(105u32, |prim|::MAT_WOOD_SATIN, 0u32)
+    };
+    let xv_hi: |mr|::XformVert = |mr|::transform_vertex(@s, @mv_key);
+    check(|m3|::abs_f64(xv_hi.p.x) < 0.001);
+    check(|m3|::abs_f64(xv_hi.p.y - 2.0) < 0.001);
+    check(|m3|::abs_f64(xv_hi.p.z - 3.0) < 0.001);
+    check(|m3|::abs_f64(xv_hi.n.y + 1.0) < 0.001);
+
+    // High-index (>64) hidden inheritance and cycle detection (110 <-> 111) using visited_hi mask.
+    |ms|::set_part_flags(@mutable s, 80u32, |mp|::PART_STATE_HIDDEN);
+    check((s.part_mats[105].flags_pad[0] & |mp|::PART_STATE_HIDDEN) != 0u32);
+    |ms|::set_part_parent(@mutable s, 110u32, 111u8);
+    |ms|::set_part_parent(@mutable s, 111u32, 110u8);
+    check(s.part_mats[110].flags_pad[1] == 111u32);
+    check(s.part_mats[111].flags_pad[1] == 110u32);
+}
+
+data PcbScan [copy] {
+    gold_px: u64;
+    trace_px: u64;
+    high_px: u64;
+    silk_px: u64;
+    mask_px: u64;
+}
+
+machine scan_pcb_tex(
+    buf: @[u8],
+    pix: u64,
+    i: u64,
+    acc: PcbScan
+) -> PcbScan
+    requires i <= pix
+    terminates by pix - i
+{
+    let off: u64 = i *| 4u64;
+    let o1: u64 = off +| 1u64;
+    let o2: u64 = off +| 2u64;
+    let o3: u64 = off +| 3u64;
+    let next: PcbScan = match i < pix && off < buf.length && o1 < buf.length && o2 < buf.length && o3 < buf.length {
+        false -> acc,
+        true -> {
+            let r: u8 = buf[off];
+            let g: u8 = buf[o1];
+            let b: u8 = buf[o2];
+            let a: u8 = buf[o3];
+            PcbScan {
+                gold_px: acc.gold_px +| (
+                    match a == 178u8 {
+                        true -> 1u64,
+                        false -> 0u64
+                    }
+                ),
+                trace_px: acc.trace_px +| (
+                    match a == 232u8 {
+                        true -> 1u64,
+                        false -> 0u64
+                    }
+                ),
+                high_px: acc.high_px +| (
+                    match a == 210u8 {
+                        true -> 1u64,
+                        false -> 0u64
+                    }
+                ),
+                silk_px: acc.silk_px +| (
+                    match a == 255u8 && r > 210u8 && g > 210u8 && b > 210u8 {
+                        true -> 1u64,
+                        false -> 0u64
+                    }
+                ),
+                mask_px: acc.mask_px +| (
+                    match a == 255u8 && g > r && g > 60u8 && r < 60u8 {
+                        true -> 1u64,
+                        false -> 0u64
+                    }
+                )
+            }
+        }
+    };
+    transition i == pix {
+        true -> acc,
+        false -> scan_pcb_tex(buf, pix, i + 1u64, next)
+    }
+}
+
+public machine bake_pcb_texture_on_handheld_pcb()
+    satisfies MeshTests::run
+    crashes? Trap
+{
+    let board: |pcb|::Board = |layouts|::handheld_pcb();
+    mutable rgba: [u8; 131072];
+    // Energize VDD33 (net 3) + KEY_A (net 27) on top layer.
+    let mask: u64 = (1u64 << 3u8) | (1u64 << 27u8);
+    check(|ptex|::bake_pcb_texture(@board, true, mask, @mutable rgba[..], 256u32, 128u32));
+    let st: PcbScan = scan_pcb_tex(@rgba[..], 32768u64, 0u64, PcbScan { .. });
+    check(st.mask_px > 10000u64);
+    check(st.gold_px > 500u64);
+    check(st.trace_px > 400u64);
+    check(st.high_px > 100u64);
+    check(st.silk_px > 400u64);
+}
+
+public machine display_optical_profiles_ips_reflective_dmg_oled()
+    satisfies MeshTests::run
+    crashes? Trap
+{
+    mutable s: |ms|::MeshScene;
+    |ms|::init_scene(@mutable s);
+    |ms|::set_screen_state(@mutable s, 4u32, 4u32, true, 1.0, 0.2);
+    mutable verts: [|mp|::MeshVertex; 32];
+    mutable op_idx: [u32; 32];
+    mutable xr_idx: [u32; 8];
+    mutable tr_idx: [u32; 8];
+    check(|ms|::add_screen_quad(@mutable s, @mutable verts[..], @mutable op_idx[..], -2.0, -2.0, 2.0, 2.0, 0.0, 1u32, 0u32));
+    let pose: |camera|::Pose = |m3|::default_pose(s.bounds, 32u32, 32u32, 0.0, 0.0);
+    // Solid bright red BGR555 screen (0x001f) to contrast IPS vs DMG Olive vs Reflective, and black (0x0000) for OLED.
+    let red_scr: [u16; 16] = [
+        0x001fu16, 0x001fu16, 0x001fu16, 0x001fu16, 0x001fu16, 0x001fu16, 0x001fu16, 0x001fu16, 0x001fu16, 0x001fu16, 0x001fu16, 0x001fu16, 0x001fu16,
+        0x001fu16, 0x001fu16, 0x001fu16
+    ];
+    mutable blk_scr: [u16; 16];
+    mutable rgba_ips: [u8; 4096];
+    mutable rgba_ref: [u8; 4096];
+    mutable rgba_dmg: [u8; 4096];
+    mutable rgba_oled: [u8; 4096];
+    mutable depth: [f32; 1024];
+    let c_off: u64 = (16u64 * 32u64 + 16u64) * 4u64;
+
+    // 0: IPS -> vivid red
+    |ms|::set_display_profile(@mutable s, |mp|::DISPLAY_IPS);
+    check(|mr|::render_mesh_rgba(
+        @s,
+        @verts[..],
+        @op_idx[..],
+        @xr_idx[..],
+        @tr_idx[..],
+        pose,
+        @red_scr[..],
+        @mutable rgba_ips[..],
+        @mutable depth[..],
+        32u32,
+        32u32
+    ));
+    check(rgba_ips[c_off] > 180u8 && rgba_ips[c_off + 1u64] < 60u8);
+
+    // 1: AGB Reflective -> slightly desaturated warm red (more green than IPS!)
+    |ms|::set_display_profile(@mutable s, |mp|::DISPLAY_AGB_REFLECTIVE);
+    check(|mr|::render_mesh_rgba(
+        @s,
+        @verts[..],
+        @op_idx[..],
+        @xr_idx[..],
+        @tr_idx[..],
+        pose,
+        @red_scr[..],
+        @mutable rgba_ref[..],
+        @mutable depth[..],
+        32u32,
+        32u32
+    ));
+    check(rgba_ref[c_off] > rgba_ref[c_off + 1u64] && rgba_ref[c_off + 1u64] > rgba_ips[c_off + 1u64]);
+
+    // 2: DMG Olive -> olive-green palette (G > R, G > B!)
+    |ms|::set_display_profile(@mutable s, |mp|::DISPLAY_DMG_OLIVE);
+    check(|mr|::render_mesh_rgba(
+        @s,
+        @verts[..],
+        @op_idx[..],
+        @xr_idx[..],
+        @tr_idx[..],
+        pose,
+        @red_scr[..],
+        @mutable rgba_dmg[..],
+        @mutable depth[..],
+        32u32,
+        32u32
+    ));
+    check(rgba_dmg[c_off + 1u64] > rgba_dmg[c_off] && rgba_dmg[c_off + 1u64] > rgba_dmg[c_off + 2u64]);
+
+    // 3: OLED on black -> very low emission (true black!)
+    |ms|::set_display_profile(@mutable s, |mp|::DISPLAY_OLED);
+    check(|mr|::render_mesh_rgba(
+        @s,
+        @verts[..],
+        @op_idx[..],
+        @xr_idx[..],
+        @tr_idx[..],
+        pose,
+        @blk_scr[..],
+        @mutable rgba_oled[..],
+        @mutable depth[..],
+        32u32,
+        32u32
+    ));
+    check(rgba_oled[c_off] < 45u8 && rgba_oled[c_off + 1u64] < 45u8 && rgba_oled[c_off + 2u64] < 45u8);
+}
+
+public machine cpu_depth_occlusion_translucent_and_hinge_picking()
+    satisfies MeshTests::run
+    crashes? Trap
+{
+    mutable s: |ms|::MeshScene;
+    |ms|::init_scene(@mutable s);
+    mutable verts: [|mp|::MeshVertex; 512];
+    mutable op_idx: [u32; 1024];
+    mutable xr_idx: [u32; 512];
+    mutable tr_idx: [u32; 512];
+
+    check(|ms|::add_beveled_box(
+        @mutable s,
+        @mutable verts[..],
+        @mutable op_idx[..],
+        @mutable xr_idx[..],
+        @mutable tr_idx[..],
+        0,
+        0,
+        10000,
+        30000,
+        30000,
+        6000,
+        1000,
+        1u32,
+        0x20d050u32,
+        255u8,
+        |prim|::MAT_ABS_PLASTIC,
+        0u32
+    ));
+    check(|ms|::add_beveled_box(
+        @mutable s,
+        @mutable verts[..],
+        @mutable op_idx[..],
+        @mutable xr_idx[..],
+        @mutable tr_idx[..],
+        0,
+        0,
+        -10000,
+        60000,
+        60000,
+        6000,
+        1000,
+        2u32,
+        0xe02828u32,
+        255u8,
+        |prim|::MAT_MATTE,
+        0u32
+    ));
+    let lever: |sketch|::Profile2D = |sketch|::rect_profile(25000, -4000, 18000, 8000);
+    check(|ms|::add_extruded_polygon(
+        @mutable s,
+        @mutable verts[..],
+        @mutable op_idx[..],
+        @mutable xr_idx[..],
+        @mutable tr_idx[..],
+        @lever,
+        5000,
+        12000,
+        600,
+        3u32,
+        0xd0d4dcu32,
+        255u8,
+        |prim|::MAT_ABS_PLASTIC,
+        1u32
+    ));
+
+    let pose: |camera|::Pose = |m3|::default_pose(s.bounds, 64u32, 48u32, 0.0, 0.0);
+    mutable rgba: [u8; 12288];
+    mutable depth: [f32; 3072];
+    let empty_scr: [u16; 1] = [0u16];
+    check(|mr|::render_mesh_rgba(
+        @s,
+        @verts[..],
+        @op_idx[..],
+        @xr_idx[..],
+        @tr_idx[..],
+        pose,
+        @empty_scr[..0u64],
+        @mutable rgba[..],
+        @mutable depth[..],
+        64u32,
+        48u32
+    ));
+
+    let center_pick: u32 = |mr|::pick_mesh(@s, @verts[..], @op_idx[..], @xr_idx[..], @tr_idx[..], pose, 32.0, 24.0, 64u32, 48u32);
+    check(center_pick == 1u32);
+    let c_off: u64 = (24u64 * 64u64 + 32u64) * 4u64;
+    check(rgba[c_off + 1u64] > rgba[c_off] && rgba[c_off + 1u64] > rgba[c_off + 2u64]);
+
+    |ms|::set_part_pose(@mutable s, 3u32, 0.0, 0.0, 0.0, 2.5, 0.0, 0.0, 0.0, 0.0, 0.65, 0u32);
+    |ms|::set_part_pose(@mutable s, 1u32, 0.0, 8.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u32);
+    let after_move: u32 = |mr|::pick_mesh(@s, @verts[..], @op_idx[..], @xr_idx[..], @tr_idx[..], pose, 32.0, 24.0, 64u32, 48u32);
+    check(after_move == 2u32);
+}
+
+public machine baked_ao_stays_opaque_and_modulates_shading()
+    satisfies MeshTests::run
+    crashes? Trap
+{
+    mutable s: |ms|::MeshScene;
+    |ms|::init_scene(@mutable s);
+    mutable verts: [|mp|::MeshVertex; 512];
+    mutable op_idx: [u32; 1024];
+    mutable xr_idx: [u32; 256];
+    mutable tr_idx: [u32; 256];
+    mutable lv: [|loft|::LoftVertex; 128];
+    mutable li: [u32; 256];
+
+    mutable c1: |loft|::MeshCursor = |loft|::empty_cursor();
+    check(|loft|::append_beveled_box(-18000, 0, 0, 24000, 24000, 10000, 1000, @mutable lv[..], @mutable li[..], @mutable c1));
+    check(|ms|::append_loft_mesh_ao(
+        @mutable s,
+        @mutable verts[..],
+        @mutable op_idx[..],
+        @mutable xr_idx[..],
+        @mutable tr_idx[..],
+        @lv[..],
+        c1.vcount,
+        @li[..],
+        c1.icount,
+        1u32,
+        0x5a58b0u32,
+        255u8,
+        |prim|::MAT_ABS_PLASTIC,
+        0u32
+    ));
+
+    mutable c2: |loft|::MeshCursor = |loft|::empty_cursor();
+    check(|loft|::append_beveled_box(18000, 0, 0, 24000, 24000, 10000, 1000, @mutable lv[..], @mutable li[..], @mutable c2));
+    check(|ms|::append_loft_mesh_ao_z(
+        @mutable s,
+        @mutable verts[..],
+        @mutable op_idx[..],
+        @mutable xr_idx[..],
+        @mutable tr_idx[..],
+        @lv[..],
+        c2.vcount,
+        @li[..],
+        c2.icount,
+        2u32,
+        0x5a58b0u32,
+        -0.5,
+        0.5,
+        96u8,
+        96u8,
+        |prim|::MAT_ABS_PLASTIC,
+        0u32
+    ));
+    check(s.opaque_icount == c1.icount +| c2.icount);
+    check(s.trans_icount == 0u32);
+
+    let pose: |camera|::Pose = |m3|::default_pose(s.bounds, 64u32, 48u32, 0.0, 0.0);
+    mutable rgba: [u8; 12288];
+    mutable depth: [f32; 3072];
+    let empty_scr: [u16; 1] = [0u16];
+    check(|mr|::render_mesh_rgba(
+        @s,
+        @verts[..],
+        @op_idx[..],
+        @xr_idx[..],
+        @tr_idx[..],
+        pose,
+        @empty_scr[..0u64],
+        @mutable rgba[..],
+        @mutable depth[..],
+        64u32,
+        48u32
+    ));
+    let loff: u64 = (24u64 * 64u64 + 18u64) * 4u64;
+    let roff: u64 = (24u64 * 64u64 + 46u64) * 4u64;
+    check(rgba[loff + 2u64] > rgba[roff + 2u64] +| 15u8);
+}
+
+public machine wood_satin_material_and_high_part_pick()
+    satisfies MeshTests::run
+    crashes? Trap
+{
+    mutable s: |ms|::MeshScene;
+    |ms|::init_scene(@mutable s);
+    mutable verts: [|mp|::MeshVertex; 256];
+    mutable op_idx: [u32; 512];
+    mutable xr_idx: [u32; 64];
+    mutable tr_idx: [u32; 64];
+
+    // Large walnut satin cabinet slab on part 105 (index > 64) so wood grain bands span multiple pixels.
+    check(|ms|::add_beveled_box(
+        @mutable s,
+        @mutable verts[..],
+        @mutable op_idx[..],
+        @mutable xr_idx[..],
+        @mutable tr_idx[..],
+        0,
+        0,
+        0,
+        80000,
+        60000,
+        12000,
+        1500,
+        105u32,
+        0x7a4b2au32,
+        255u8,
+        |prim|::MAT_WOOD_SATIN,
+        0u32
+    ));
+    let pose: |camera|::Pose = |m3|::default_pose(s.bounds, 64u32, 48u32, 0.0, 0.0);
+    mutable rgba: [u8; 12288];
+    mutable depth: [f32; 3072];
+    let empty_scr: [u16; 1] = [0u16];
+    check(|mr|::render_mesh_rgba(
+        @s,
+        @verts[..],
+        @op_idx[..],
+        @xr_idx[..],
+        @tr_idx[..],
+        pose,
+        @empty_scr[..0u64],
+        @mutable rgba[..],
+        @mutable depth[..],
+        64u32,
+        48u32
+    ));
+    // Picking part 105 at center must succeed.
+    check(|mr|::pick_mesh(@s, @verts[..], @op_idx[..], @xr_idx[..], @tr_idx[..], pose, 32.0, 24.0, 64u32, 48u32) == 105u32);
+
+    // Warm walnut RGB ordering (R > G > B) and subtle organic grain variation across Y on the flat front face.
+    let p_a: u64 = (20u64 * 64u64 + 32u64) * 4u64;
+    let p_b: u64 = (26u64 * 64u64 + 32u64) * 4u64;
+    let p_c: u64 = (31u64 * 64u64 + 32u64) * 4u64;
+    check(rgba[p_a] > rgba[p_a + 1u64] && rgba[p_a + 1u64] > rgba[p_a + 2u64]);
+    check(rgba[p_a] != rgba[p_b] || rgba[p_b] != rgba[p_c]);
+}
+
+public machine dpad_rocker_kinematics_and_socd()
+    satisfies KinematicsTests::run
+    crashes? Trap
+{
+    let tilt: f64 = 0.165;
+    let ins: f64 = 0.155;
+
+    // 1. Neutral idle -> zero tilt, zero inset.
+    let p0: |kin|::DpadRockerPose = |kin|::compute_dpad_rocker_pose(false, false, false, false, tilt, ins);
+    check(p0.rot_x_rad == 0.0 && p0.rot_y_rad == 0.0 && p0.inset_z_cm == 0.0);
+
+    // 2. Single direction (Right) -> positive rot_y (+X arm moves -Z, -X arm rises +Z).
+    let pr: |kin|::DpadRockerPose = |kin|::compute_dpad_rocker_pose(false, false, false, true, tilt, ins);
+    check(pr.rot_y_rad > 0.15 && pr.rot_x_rad == 0.0 && pr.inset_z_cm < 0.0 && pr.inset_z_cm > - 0.08);
+
+    // 3. Diagonal (Up + Right) -> negative rot_x (+Y arm down) and positive rot_y (+X arm down).
+    let pur: |kin|::DpadRockerPose = |kin|::compute_dpad_rocker_pose(true, false, false, true, tilt, ins);
+    check(pur.rot_x_rad < -0.10 && pur.rot_y_rad > 0.10 && pur.inset_z_cm < pr.inset_z_cm);
+
+    // 4. Opposing pair (Left + Right) -> tilt cancels, clean pure downward inset!
+    let plr: |kin|::DpadRockerPose = |kin|::compute_dpad_rocker_pose(false, false, true, true, tilt, ins);
+    check(plr.rot_x_rad == 0.0 && plr.rot_y_rad == 0.0 && plr.inset_z_cm < -0.10);
+
+    // 5. 3 of 4 pressed (Left + Right + Up, Down unpressed) -> strong inset + Up tilt so Down stays elevated!
+    let p3: |kin|::DpadRockerPose = |kin|::compute_dpad_rocker_pose(true, false, true, true, tilt, ins);
+    check(p3.rot_x_rad < -0.08 && p3.rot_y_rad == 0.0 && p3.inset_z_cm < -0.09);
+
+    // 6. All 4 pressed -> full uniform downward inset.
+    let p4: |kin|::DpadRockerPose = |kin|::compute_dpad_rocker_pose(true, true, true, true, tilt, ins);
+    check(p4.rot_x_rad == 0.0 && p4.rot_y_rad == 0.0 && p4.inset_z_cm < plr.inset_z_cm);
+
+    // 7. Neutral SOCD sanitizer strips opposing pairs without affecting valid single/diagonal/face bits.
+    let b_u: u32 = 64u32;
+    let b_d: u32 = 128u32;
+    let b_l: u32 = 32u32;
+    let b_r: u32 = 16u32;
+    let b_a: u32 = 1u32;
+    check(|kin|::sanitize_dpad_socd(b_l | b_r | b_a, b_u, b_d, b_l, b_r) == b_a);
+    check(|kin|::sanitize_dpad_socd(b_l | b_r | b_u, b_u, b_d, b_l, b_r) == b_u);
+    check(|kin|::sanitize_dpad_socd(b_u | b_r | b_a, b_u, b_d, b_l, b_r) == (b_u | b_r | b_a));
+}
+
+data DecalScan [copy] {
+    min_x: f64;
+    max_x: f64;
+    min_y: f64;
+    max_y: f64;
+    min_z: f64;
+    max_z: f64;
+    min_nx: f64;
+    max_nx: f64;
+    min_r: u32;
+    max_r: u32;
+}
+
+machine scan_decal_range(
+    verts: @[|mp|::MeshVertex],
+    i: u64,
+    end: u64,
+    acc: DecalScan
+) -> DecalScan
+    terminates by end -| i
+{
+    let active: bool8 = i < end && i < verts.length;
+    let next: DecalScan = match active {
+        false -> acc,
+        true -> {
+            let v: |mp|::MeshVertex = verts[i];
+            let fx: f64 = |floats|::F64::from_f32(v.px);
+            let fy: f64 = |floats|::F64::from_f32(v.py);
+            let fz: f64 = |floats|::F64::from_f32(v.pz);
+            let fnx: f64 = |floats|::F64::from_f32(v.nx);
+            let cr: u32 = v.color_rgba & 0xffu32;
+            DecalScan {
+                min_x: |m3|::min_f64(acc.min_x, fx),
+                max_x: |m3|::max_f64(acc.max_x, fx),
+                min_y: |m3|::min_f64(acc.min_y, fy),
+                max_y: |m3|::max_f64(acc.max_y, fy),
+                min_z: |m3|::min_f64(acc.min_z, fz),
+                max_z: |m3|::max_f64(acc.max_z, fz),
+                min_nx: |m3|::min_f64(acc.min_nx, fnx),
+                max_nx: |m3|::max_f64(acc.max_nx, fnx),
+                min_r: |math|::min_u32(acc.min_r, cr),
+                max_r: |math|::max_u32(acc.max_r, cr)
+            }
+        }
+    };
+    transition active {
+        false -> acc,
+        true -> scan_decal_range(verts, i + 1u64, end, next)
+    }
+}
+
+machine empty_decal_scan(
+) -> DecalScan {
+    DecalScan {
+        min_x: 1000.0,
+        max_x: -1000.0,
+        min_y: 1000.0,
+        max_y: -1000.0,
+        min_z: 1000.0,
+        max_z: -1000.0,
+        min_nx: 10.0,
+        max_nx: -10.0,
+        min_r: 255u32,
+        max_r: 0u32
+    }
+}
+
+public machine decal_text_badge_cart_label_and_led_lens()
+    satisfies MeshTests::run
+    crashes? Trap
+{
+    mutable s: |ms|::MeshScene;
+    |ms|::init_scene(@mutable s);
+    mutable verts: [|mp|::MeshVertex; 8192];
+    mutable op_idx: [u32; 16384];
+    mutable xr_idx: [u32; 16];
+    mutable tr_idx: [u32; 16];
+
+    // 1. Dark backing shell face at z = 0.0
+    check(|ms|::add_beveled_box(
+        @mutable s,
+        @mutable verts[..],
+        @mutable op_idx[..],
+        @mutable xr_idx[..],
+        @mutable tr_idx[..],
+        0,
+        0,
+        -5000,
+        80000,
+        50000,
+        10000,
+        500,
+        1u32,
+        0x181c24u32,
+        255u8,
+        |prim|::MAT_ABS_PLASTIC,
+        0u32
+    ));
+
+    // 2. Smooth vector-stroke 3D text with rounded backing strip at z = 0.0 (+0.008 cm offset)
+    let v_before_txt: u32 = s.vcount;
+    let f_txt: |decal|::DecalFrame = |decal|::decal_frame_xy(0.0, 1.4, 0.0);
+    check(|decal|::emit_decal_text_3d(
+        @mutable s,
+        @mutable verts[..],
+        @mutable op_idx[..],
+        f_txt,
+        "POWER RESET",
+        0.55,
+        |decal|::DECAL_ALIGN_CENTER,
+        2u32,
+        0xf2f6fcu32,
+        |prim|::MAT_ABS_PLASTIC,
+        true,
+        0x0d1016u32
+    ));
+    check(s.vcount > v_before_txt +| 200u32);
+    // Verify projected text vertices sit strictly in front of host z = 0.0 (zero z-fighting).
+    let vt_idx: u64 = (s.vcount -| 1u32) as u64;
+    let txt_v: |mp|::MeshVertex = match vt_idx < verts.length {
+        true -> verts[vt_idx],
+        false -> |mp|::MeshVertex { .. }
+    };
+    let z_txt: f64 = |floats|::F64::from_f32(txt_v.pz);
+    check(vt_idx < verts.length && z_txt > 0.009 && z_txt < 0.015);
+    check(|floats|::F64::from_f32(txt_v.nz) > 0.99);
+
+    // 3. Industrial console jewel badge with smooth rounded corners on tilted plane
+    let v_before_badge: u32 = s.vcount;
+    let f_badge: |decal|::DecalFrame = |decal|::decal_frame_tilted_x(-1.8, -0.2, 0.0, 0.25);
+    check(|decal|::emit_decal_badge_3d(
+        @mutable s,
+        @mutable verts[..],
+        @mutable op_idx[..],
+        f_badge,
+        3.2,
+        1.1,
+        "NOSTALGIA",
+        3u32,
+        0xb4becbu32,
+        0x141822u32,
+        0x3684f2u32,
+        0xf4f7fcu32
+    ));
+    check(s.vcount > v_before_badge +| 120u32);
+
+    // 4. Multi-layered rounded cartridge label artwork frame
+    let v_before_cart: u32 = s.vcount;
+    let f_cart: |decal|::DecalFrame = |decal|::decal_frame_xy(1.8, -0.2, 0.0);
+    check(|decal|::emit_cart_label_decal_3d(
+        @mutable s,
+        @mutable verts[..],
+        @mutable op_idx[..],
+        f_cart,
+        3.0,
+        2.2,
+        "NOSTALGIA",
+        "SLOT A",
+        4u32,
+        0x1d4ea8u32,
+        0xf27628u32,
+        0xe8ecf2u32
+    ));
+    check(s.vcount > v_before_cart +| 200u32);
+
+    // 5. Smooth 32-side recessed bezel + glowing green convex LED dome (lit vs unlit)
+    let v_before_led: u32 = s.vcount;
+    let f_led_on: |decal|::DecalFrame = |decal|::decal_frame_xy(-2.8, 1.4, 0.0);
+    check(|decal|::emit_led_lens_3d(@mutable s, @mutable verts[..], @mutable op_idx[..], f_led_on, 0.32, 0.22, 5u32, 0xa8b2c0u32, 0x2af068u32, true));
+    check(s.vcount > v_before_led +| 256u32);
+    // Apex vertex of LED dome projects strictly forward along +Z with unit +Z normal.
+    let va_idx: u64 = (s.vcount -| 1u32) as u64;
+    let apex: |mp|::MeshVertex = match va_idx < verts.length {
+        true -> verts[va_idx],
+        false -> |mp|::MeshVertex { .. }
+    };
+    check(va_idx < verts.length && |floats|::F64::from_f32(apex.pz) > 0.22 && |floats|::F64::from_f32(apex.nz) > 0.99);
+
+    let f_led_off: |decal|::DecalFrame = |decal|::decal_frame_xy(2.8, 1.4, 0.0);
+    check(|decal|::emit_led_lens_3d(@mutable s, @mutable verts[..], @mutable op_idx[..], f_led_off, 0.32, 0.22, 6u32, 0xa8b2c0u32, 0x2af068u32, false));
+    check(!s.overflow);
+
+    // CPU software rasterize the lit LED dome directly and verify vivid green glow!
+    mutable s_led: |ms|::MeshScene;
+    |ms|::init_scene(@mutable s_led);
+    mutable lv: [|mp|::MeshVertex; 512];
+    mutable li: [u32; 2048];
+    mutable dummy: [u32; 4];
+    check(|decal|::emit_led_lens_3d(
+        @mutable s_led,
+        @mutable lv[..],
+        @mutable li[..],
+        |decal|::decal_frame_xy(0.0, 0.0, 0.0),
+        1.0,
+        0.7,
+        5u32,
+        0xa8b2c0u32,
+        0x2af068u32,
+        true
+    ));
+    let pose: |camera|::Pose = |m3|::default_pose(s_led.bounds, 16u32, 16u32, 0.0, 0.0);
+    mutable rgba: [u8; 1024];
+    mutable depth: [f32; 256];
+    let empty_scr: [u16; 1] = [0u16];
+    check(|mr|::render_mesh_rgba(
+        @s_led,
+        @lv[..],
+        @li[..],
+        @dummy[..0u64],
+        @dummy[..0u64],
+        pose,
+        @empty_scr[..0u64],
+        @mutable rgba[..],
+        @mutable depth[..],
+        16u32,
+        16u32
+    ));
+    let mid: u64 = (8u64 * 16u64 + 8u64) * 4u64;
+    check(rgba[mid + 1u64] > 220u8);
+}
+
+public machine decal_alignment_proportional_and_molded_relief()
+    satisfies MeshTests::run
+    crashes? Trap
+{
+    // 1. Proportional advance widths: narrow I/1 vs standard A/8 vs wide M/W
+    let w_iii: f64 = |decal|::measure_decal_text_str_width_cm("III", 1.0);
+    let w_aaa: f64 = |decal|::measure_decal_text_str_width_cm("AAA", 1.0);
+    let w_mww: f64 = |decal|::measure_decal_text_str_width_cm("MWW", 1.0);
+    check(w_iii < w_aaa && w_aaa < w_mww && |decal|::measure_decal_text_str_width_cm("111", 1.0) < |decal|::measure_decal_text_str_width_cm("888", 1.0));
+
+    mutable s: |ms|::MeshScene;
+    |ms|::init_scene(@mutable s);
+    mutable v: [|mp|::MeshVertex; 8192];
+    mutable ix: [u32; 20480];
+    let f0: |decal|::DecalFrame = |decal|::decal_frame_xy(0.0, 0.0, 0.0);
+    let tw: f64 = |decal|::measure_decal_text_str_width_cm("POWER", 0.8);
+    let ma: u32 = |prim|::MAT_ABS_PLASTIC;
+    let ac: u32 = |decal|::DECAL_ALIGN_CENTER;
+    let al: u32 = |decal|::DECAL_ALIGN_LEFT;
+    let ar: u32 = |decal|::DECAL_ALIGN_RIGHT;
+
+    // 2. Exact alignment verification (CENTER, LEFT, RIGHT)
+    let c0: u64 = s.vcount as u64;
+    check(|decal|::emit_decal_text_3d(@mutable s, @mutable v[..], @mutable ix[..], f0, "POWER", 0.8, ac, 1u32, 0xf0f4f8u32, ma, false, 0u32));
+    let c1: u64 = |math|::min_u64(s.vcount as u64, v.length);
+    let sc_c: DecalScan = scan_decal_range(@v[..], c0, c1, empty_decal_scan());
+    check(|m3|::abs_f64((sc_c.min_x + sc_c.max_x) * 0.5) < 0.05);
+
+    check(|decal|::emit_decal_text_3d(@mutable s, @mutable v[..], @mutable ix[..], f0, "POWER", 0.8, al, 1u32, 0xf0f4f8u32, ma, false, 0u32));
+    let l1: u64 = |math|::min_u64(s.vcount as u64, v.length);
+    let sc_l: DecalScan = scan_decal_range(@v[..], c1, l1, empty_decal_scan());
+    check(|m3|::abs_f64(sc_l.min_x) < 0.06 && |m3|::abs_f64((sc_l.min_x + sc_l.max_x) * 0.5 - tw * 0.5) < 0.06);
+
+    check(|decal|::emit_decal_text_3d(@mutable s, @mutable v[..], @mutable ix[..], f0, "POWER", 0.8, ar, 1u32, 0xf0f4f8u32, ma, false, 0u32));
+    let r1: u64 = |math|::min_u64(s.vcount as u64, v.length);
+    let sc_r: DecalScan = scan_decal_range(@v[..], l1, r1, empty_decal_scan());
+    check(|m3|::abs_f64(sc_r.max_x) < 0.06 && |m3|::abs_f64((sc_r.min_x + sc_r.max_x) * 0.5 + tw * 0.5) < 0.06);
+
+    // 3. Arrows + punctuation + digits render cleanly
+    check(|decal|::emit_decal_text_3d(@mutable s, @mutable v[..], @mutable ix[..], f0, "▲▼◄► 1 2 3 4/+-.:", 0.5, ac, 1u32, 0xe8edf4u32, ma, false, 0u32));
+    let d0: u64 = |math|::min_u64(s.vcount as u64, v.length);
+    check(d0 > r1 +| 120u64);
+
+    // 4. Debossed & Embossed 3D beveled plastic etching (0.20 mm relief, angled bevel normals, 85%/105% albedo)
+    check(|decal|::emit_molded_etch_text_3d(@mutable s, @mutable v[..], @mutable ix[..], f0, "VOLUME", 0.45, ac, 2u32, 0xa0a0a0u32, ma, 0.020, true));
+    let d1: u64 = |math|::min_u64(s.vcount as u64, v.length);
+    let sc_d: DecalScan = scan_decal_range(@v[..], d0, d1, empty_decal_scan());
+    check(sc_d.max_z - sc_d.min_z > 0.018 && sc_d.min_nx < -0.5 && sc_d.max_nx > 0.5 && sc_d.min_r <= 138u32);
+
+    check(|decal|::emit_molded_etch_text_3d(@mutable s, @mutable v[..], @mutable ix[..], f0, "OPEN", 0.45, ac, 2u32, 0xa0a0a0u32, ma, 0.022, false));
+    let e1: u64 = |math|::min_u64(s.vcount as u64, v.length);
+    let sc_e: DecalScan = scan_decal_range(@v[..], d1, e1, empty_decal_scan());
+    check(sc_e.max_z - sc_e.min_z > 0.020 && sc_e.min_nx < -0.5 && sc_e.max_nx > 0.5 && sc_e.max_r >= 166u32);
+
+    // 5. Smooth 48-side pill/stadium recessed molded oval with centered NOSTALGIA etching
+    check(|decal|::emit_molded_oval_badge_3d(@mutable s, @mutable v[..], @mutable ix[..], f0, 4.2, 1.1, "NOSTALGIA", 3u32, 0x646898u32, ma, true));
+    let o1: u64 = |math|::min_u64(s.vcount as u64, v.length);
+    let sc_o: DecalScan = scan_decal_range(@v[..], e1, o1, empty_decal_scan());
+    check(!s.overflow && o1 > e1 +| 600u64 && sc_o.max_z - sc_o.min_z > 0.022);
+    check(|m3|::abs_f64(sc_o.min_x + 2.1) < 0.02 && |m3|::abs_f64(sc_o.max_x - 2.1) < 0.02);
+    check(|m3|::abs_f64(sc_o.min_y + 0.55) < 0.02 && |m3|::abs_f64(sc_o.max_y - 0.55) < 0.02);
+}
+
+data CrtScreenScan [copy] {
+    count: u64;
+    min_u: f64;
+    max_u: f64;
+    min_v: f64;
+    max_v: f64;
+    min_nx: f64;
+    max_nx: f64;
+}
+
+machine scan_crt_screen_verts(
+    verts: @[|mp|::MeshVertex],
+    vc: u64,
+    i: u64,
+    acc: CrtScreenScan
+) -> CrtScreenScan
+    requires vc <= verts.length && i <= vc
+    terminates by vc - i
+{
+    let next: CrtScreenScan = match i < vc {
+        false -> acc,
+        true -> {
+            let v: |mp|::MeshVertex = verts[i];
+            match (|mp|::meta_mat_flags(v.meta) & |prim|::MAT_SCREEN) != 0u32 {
+                false -> acc,
+                true -> {
+                    let fu: f64 = |floats|::F64::from_f32(v.u);
+                    let fv: f64 = |floats|::F64::from_f32(v.v);
+                    let fnx: f64 = |floats|::F64::from_f32(v.nx);
+                    CrtScreenScan {
+                        count: acc.count +| 1u64,
+                        min_u: |m3|::min_f64(acc.min_u, fu),
+                        max_u: |m3|::max_f64(acc.max_u, fu),
+                        min_v: |m3|::min_f64(acc.min_v, fv),
+                        max_v: |m3|::max_f64(acc.max_v, fv),
+                        min_nx: |m3|::min_f64(acc.min_nx, fnx),
+                        max_nx: |m3|::max_f64(acc.max_nx, fnx)
+                    }
+                }
+            }
+        }
+    };
+    transition i == vc {
+        true -> acc,
+        false -> scan_crt_screen_verts(verts, vc, i + 1u64, next)
+    }
+}
+
+public machine studio_pvm_crt_bench_and_swept_cable()
+    satisfies MeshTests::run
+    crashes? Trap
+{
+    mutable s: |ms|::MeshScene;
+    |ms|::init_scene(@mutable s);
+    |ms|::set_screen_state(@mutable s, 4u32, 4u32, true, 1.0, 0.2);
+    mutable verts: [|mp|::MeshVertex; 16384];
+    mutable op_idx: [u32; 40960];
+    mutable dummy: [u32; 4];
+
+    // 1. Emit grounded 14" Studio Broadcast PVM CRT firmly on y = 0.0 cm (zero floating gap!)
+    check(|crt|::emit_studio_pvm_crt_cm(@mutable s, @mutable verts[..], @mutable op_idx[..], 0.0, 0.0, 0.0, 1.0, 0.0, 10u32, 11u32, 12u32, true));
+    check(!s.overflow && s.vcount > 3000u32 && s.opaque_icount > 10000u32);
+    // Grounding check: rubber feet rest flush on y = 0.0 cm!
+    check(|m3|::abs_f64(s.bounds.min_y) < 0.01);
+    check(s.bounds.max_y > 31.0 && s.bounds.max_y < 32.5);
+
+    // Convex CRT screen UV coverage [0..1] and smooth outward curved normals check!
+    let init_scan: CrtScreenScan = CrtScreenScan {
+        count: 0u64,
+        min_u: 10.0,
+        max_u: -10.0,
+        min_v: 10.0,
+        max_v: -10.0,
+        min_nx: 10.0,
+        max_nx: -10.0
+    };
+    let vc_scan: u64 = |math|::min_u64(s.vcount as u64, verts.length);
+    let sc_res: CrtScreenScan = scan_crt_screen_verts(@verts[..], vc_scan, 0u64, init_scan);
+    check(sc_res.count == 99u64);
+    check(|m3|::abs_f64(sc_res.min_u) < 0.001 && |m3|::abs_f64(sc_res.max_u - 1.0) < 0.001);
+    check(|m3|::abs_f64(sc_res.min_v) < 0.001 && |m3|::abs_f64(sc_res.max_v - 1.0) < 0.001);
+    check(sc_res.min_nx < -0.04 && sc_res.max_nx > 0.04);
+
+    // 2. Emit subtle matte studio bench flush at y = 0.0 cm + smooth 24-side swept AV cable!
+    check(|crt|::emit_studio_bench_cm(@mutable s, @mutable verts[..], @mutable op_idx[..], 0.0, 0.0, 5.0, 90.0, 65.0, 3.2, 13u32, 0x222732u32, 0x181c24u32));
+    let port_vid: |m3|::Vec3 = |crt|::studio_pvm_input_port_cm(0.0, 0.0, 0.0, 1.0, 0.0, 0u32);
+    check(port_vid.z < -20.0 && port_vid.y > 12.0 && port_vid.y < 14.0);
+    let v_before_cable: u32 = s.vcount;
+    check(|crt|::emit_swept_cable_cm(
+        @mutable s,
+        @mutable verts[..],
+        @mutable op_idx[..],
+        |m3|::vec3(-12.0, 2.5, 18.0),
+        |m3|::vec3(-16.0, 1.0, 4.0),
+        |m3|::vec3(-14.0, 6.0, -26.0),
+        port_vid,
+        0.38,
+        24u32,
+        14u32,
+        0x161920u32,
+        |prim|::MAT_RUBBER
+    ));
+    check(!s.overflow && s.vcount >= v_before_cable +| 600u32);
+
+    // 3. CPU software render check of the grounded PVM with a live cyan/green framebuffer (16x16 for fast Psi + native parity)!
+    let pose: |camera|::Pose = |camera|::Pose {
+        x: 0.0,
+        y: 18.85,
+        z: 62.0,
+        yaw: 0.0,
+        pitch: 0.0,
+        distance: 62.0,
+        lens: 1.0,
+        speed: 1.0
+    };
+    let cyan_scr: [u16; 16] = [
+        0x7fe0u16, 0x7fe0u16, 0x7fe0u16, 0x7fe0u16, 0x7fe0u16, 0x7fe0u16, 0x7fe0u16, 0x7fe0u16, 0x7fe0u16, 0x7fe0u16, 0x7fe0u16, 0x7fe0u16, 0x7fe0u16,
+        0x7fe0u16, 0x7fe0u16, 0x7fe0u16
+    ];
+    mutable rgba: [u8; 1024];
+    mutable depth: [f32; 256];
+    check(|mr|::render_mesh_rgba(
+        @s,
+        @verts[..],
+        @op_idx[..],
+        @dummy[..0u64],
+        @dummy[..0u64],
+        pose,
+        @cyan_scr[..],
+        @mutable rgba[..],
+        @mutable depth[..],
+        16u32,
+        16u32
+    ));
+    // Center of PVM screen shows vivid live cyan framebuffer (G > 180 and B > 180).
+    let mid: u64 = (8u64 * 16u64 + 8u64) * 4u64;
+    check(rgba[mid + 1u64] > 180u8 && rgba[mid + 2u64] > 180u8);
+}
+
+public machine studio_abs_micro_grain_and_brushed_gold_materials()
+    satisfies MeshTests::run
+    crashes? Trap
+{
+    mutable s: |ms|::MeshScene;
+    |ms|::init_scene(@mutable s);
+    mutable verts: [|mp|::MeshVertex; 512];
+    mutable op_idx: [u32; 1024];
+    mutable xr_idx: [u32; 64];
+    mutable tr_idx: [u32; 64];
+
+    // Left: Molded ABS plastic slab; Right: Brushed Gold ENIG slab.
+    check(|ms|::add_beveled_box(
+        @mutable s,
+        @mutable verts[..],
+        @mutable op_idx[..],
+        @mutable xr_idx[..],
+        @mutable tr_idx[..],
+        -20000,
+        0,
+        0,
+        32000,
+        32000,
+        8000,
+        1500,
+        1u32,
+        0x5a649cu32,
+        255u8,
+        |prim|::MAT_ABS_PLASTIC,
+        0u32
+    ));
+    check(|ms|::add_beveled_box(
+        @mutable s,
+        @mutable verts[..],
+        @mutable op_idx[..],
+        @mutable xr_idx[..],
+        @mutable tr_idx[..],
+        20000,
+        0,
+        0,
+        32000,
+        32000,
+        8000,
+        1500,
+        2u32,
+        0xe4bc50u32,
+        255u8,
+        |prim|::MAT_GOLD_ENIG | |prim|::MAT_BRUSHED_METAL,
+        0u32
+    ));
+    let pose: |camera|::Pose = |m3|::default_pose(s.bounds, 24u32, 16u32, 0.0, 0.0);
+    mutable rgba: [u8; 1536];
+    mutable depth: [f32; 384];
+    let empty_scr: [u16; 1] = [0u16];
+    check(|mr|::render_mesh_rgba(
+        @s,
+        @verts[..],
+        @op_idx[..],
+        @xr_idx[..],
+        @tr_idx[..],
+        pose,
+        @empty_scr[..0u64],
+        @mutable rgba[..],
+        @mutable depth[..],
+        24u32,
+        16u32
+    ));
+    // ABS slab shows subtle deterministic micro-grain variation across neighboring pixels (not flat clay).
+    let a0: u64 = (6u64 * 24u64 + 6u64) * 4u64;
+    let a1: u64 = (8u64 * 24u64 + 8u64) * 4u64;
+    let a2: u64 = (10u64 * 24u64 + 7u64) * 4u64;
+    check(rgba[a0 + 2u64] > rgba[a0] && (rgba[a0 + 2u64] != rgba[a1 + 2u64] || rgba[a1 + 2u64] != rgba[a2 + 2u64]));
+    // Brushed gold ENIG slab renders with warm golden reflectance (R > G > B).
+    let g0: u64 = (8u64 * 24u64 + 17u64) * 4u64;
+    check(rgba[g0] > rgba[g0 + 1u64] && rgba[g0 + 1u64] > rgba[g0 + 2u64]);
+}

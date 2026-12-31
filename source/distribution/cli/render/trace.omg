@@ -1,0 +1,184 @@
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/slice.omg;
+use {fabrica_circuit}/circuit.omg as ir;
+use {fabrica_circuit}/artifact.omg;
+use {fabrica_simulation}/simulation.omg as sim;
+use {fabrica_session}/session.omg;
+use {fabrica_session}/raster.omg;
+use {fabrica_trace}/record.omg;
+use source/distribution/cli/io/io.omg;
+use source/distribution/cli/io/stream.omg;
+
+public data Panel [copy] {
+    signal: u64;
+    width: u64;
+    height: u64;
+    // Nonzero pin dimensions select a BGR555 raster.
+    pins: |raster|::Pins;
+}
+
+public machine run(
+    board: @|ir|::Circuit,
+    plan: @|ir|::Plan,
+    media: @[u8],
+    inputs: @|session|::Inputs,
+    replay: @mutable |session|::Replay,
+    edges: u64,
+    panel: Panel,
+    pixels: @[u16],
+    embedded: bool8
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    mutable frame: |record|::Frame;
+    mutable sample: |record|::Edge;
+    sample.before.used = board.count;
+    sample.after.used = board.count;
+    let first: u64 = replay.state.edge;
+    let area: u64 = panel.pins.width *| panel.pins.height;
+    let result: i32 = match {
+        first >= edges || edges -| first > 10000 -> |io|::fail("invalid trace range"),
+        area > pixels.length || plan.ram_words > replay.state.ram.length -> |io|::fail("invalid snapshot size"),
+        !header(board, @mutable frame, edges - first, panel, first, embedded) -> |io|::fail("cannot write trace header"),
+        first > 0 && !write_edge(@replay.state, @mutable frame, @mutable sample, embedded) -> |io|::fail("cannot write predecessor"),
+        first > 0 && !snapshot::<u32>(@replay.state.ram[..plan.ram_words], @mutable frame, embedded) -> |io|::fail("cannot write RAM snapshot"),
+        first > 0 && area > 0 && !snapshot::<u16>(@pixels[..area], @mutable frame, embedded) -> |io|::fail("cannot write raster snapshot"),
+        !emit_edges(board, plan, media, inputs, replay, @mutable frame, @mutable sample, edges - first, embedded) ->
+            |io|::fail("simulation or trace write failed"),
+        _ -> 0i32
+    };
+    result
+}
+
+machine header(
+    board: @|ir|::Circuit,
+    frame: @mutable |record|::Frame,
+    edges: u64,
+    panel: Panel,
+    first: u64,
+    embedded: bool8
+) -> bool8
+    reaches |process|::StandardOutput
+{
+    mutable value: |record|::Header;
+    let n: u64 = |artifact|::encode(board, @mutable value.circuit.bytes[..]);
+    value.circuit.used = n;
+    value.edges = edges;
+    value.panel = match panel.width == 0 {
+        true -> 0,
+        false -> panel.signal +| 1
+    };
+    value.width = panel.width;
+    value.height = panel.height;
+    let magic: @[u8] = match {
+        panel.pins.width > 0 -> "FTR3",
+        first > 0 -> "FTR2",
+        _ -> "FTR1"
+    };
+    let encoded: bool8 = n > 0 && |record|::header(@value, frame);
+    let sent: bool8 = encoded && |stream|::write(magic, embedded) && |stream|::send(frame, embedded);
+    let complete: bool8 = match {
+        !sent -> false,
+        panel.pins.width == 0 -> true,
+        _ -> {
+            let descriptor: |record|::Raster = |record|::Raster {
+                x: panel.pins.x,
+                y: panel.pins.y,
+                enable: panel.pins.enable,
+                first: first
+            };
+            |record|::raster(@descriptor, frame) && |stream|::send(frame, embedded)
+        }
+    };
+    complete
+}
+
+// RAM and pixel arrays use 4096-word blocks across bank boundaries.
+// Only the last block can be short. Zero RAM still emits one empty block.
+machine snapshot<Word>(
+    words: @[Word],
+    frame: @mutable |record|::Frame,
+    embedded: bool8
+) -> bool8
+    reaches |process|::StandardOutput
+    requires Word == u16 || Word == u32
+    terminates by words.length
+{
+    mutable value: |record|::Snapshot;
+    let count: u64 = match words.length > value.words.items.length {
+        true -> value.words.items.length,
+        false -> words.length
+    };
+    value.words.used = count;
+    let copied: bool8 = copy(words, @mutable value.words.items[..], count);
+    let sent: bool8 = copied && |record|::snapshot(@value, frame) && |stream|::send(frame, embedded);
+    transition {
+        !sent -> false,
+        count == words.length -> true,
+        _ -> snapshot::<Word>(@words[count..], frame, embedded)
+    }
+
+    machine copy(
+        words: @[Word],
+        out: @mutable [u64],
+        remaining: u64
+    ) -> bool8
+        terminates by remaining
+    {
+        let fits: bool8 = remaining <= words.length && remaining <= out.length;
+        match remaining > 0 && fits {
+            true -> {
+                out[remaining - 1] = words[remaining - 1] as u64;
+            },
+            false -> {}
+        };
+        transition {
+            remaining == 0 -> true,
+            !fits -> false,
+            _ -> copy(words, out, remaining - 1)
+        }
+    }
+}
+
+machine write_edge(
+    state: @|sim|::State,
+    frame: @mutable |record|::Frame,
+    sample: @mutable |record|::Edge,
+    embedded: bool8
+) -> bool8
+    reaches |process|::StandardOutput
+{
+    sample.edge = state.edge -| 1;
+    |slice|::copy_range::<u64>(@state.before[..], @mutable sample.before.items[..], 0, 0, sample.before.used) && |slice|::copy_range::<u64>(
+        @state.values[..],
+        @mutable sample.after.items[..],
+        0,
+        0,
+        sample.after.used
+    ) && |record|::edge(sample, frame) && |stream|::send(frame, embedded)
+}
+
+// This disposable cursor belongs to the whole trace. Applying inputs in
+// place avoids a transactional copy of all RAM on every recorded edge.
+machine emit_edges(
+    board: @|ir|::Circuit,
+    plan: @|ir|::Plan,
+    media: @[u8],
+    inputs: @|session|::Inputs,
+    replay: @mutable |session|::Replay,
+    frame: @mutable |record|::Frame,
+    sample: @mutable |record|::Edge,
+    remaining: u64,
+    embedded: bool8
+) -> bool8
+    reaches |process|::StandardOutput
+    terminates by remaining
+{
+    let advanced: bool8 = remaining > 0 && |session|::replay_step(board, plan, media, inputs, replay);
+    let sent: bool8 = advanced && write_edge(@replay.state, frame, sample, embedded);
+    transition {
+        remaining == 0 -> true,
+        !sent -> false,
+        _ -> emit_edges(board, plan, media, inputs, replay, frame, sample, remaining - 1, embedded)
+    }
+}

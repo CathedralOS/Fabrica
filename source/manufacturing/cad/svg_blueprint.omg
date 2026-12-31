@@ -1,0 +1,1129 @@
+// Pure-Omega 2D Dimensioned Orthographic + Cross-Section Blueprint SVG Exporter.
+// Zero heap allocation (`reaches none`), streaming directly into `@mutable [u8]`.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use {geometry}/core/mesh.omg;
+use {fabrica_pcb}/core/board.omg as pcb;
+use archive/zip32.omg;
+use three_mf/three_mf_xml.omg as xml;
+
+public const DEFAULT_BP_WIDTH_PX: u32 = 1200u32;
+public const DEFAULT_BP_HEIGHT_PX: u32 = 840u32;
+
+const EDGE_HASH_SIZE: u64 = 4096u64;
+const CREASE_COS_LIMIT: f64 = 0.965;
+const MAX_VERTS_U64: u64 = 512u64;
+const MAX_TRIS_U64: u64 = 1024u64;
+
+public data BlueprintDim [copy] {
+    x0_um: i32;
+    y0_um: i32;
+    x1_um: i32;
+    y1_um: i32;
+    offset_mm: f64;
+    label_prefix: [u8; 24];
+    label_prefix_len: u32;
+}
+public data BlueprintCallout [copy] {
+    x_um: i32;
+    y_um: i32;
+    dia_um: i32;
+    label: [u8; 48];
+    label_len: u32;
+}
+public data BlueprintSpec [copy] {
+    title: [u8; 64];
+    title_len: u32;
+    revision: [u8; 16];
+    revision_len: u32;
+    width_px: u32;
+    height_px: u32;
+    section_z_um: i32;
+    show_grid: bool8;
+}
+
+data MeshBounds [copy] {
+    min_x: i32;
+    max_x: i32;
+    min_y: i32;
+    max_y: i32;
+    min_z: i32;
+    max_z: i32;
+}
+data ViewPort [copy] {
+    ox: f64;
+    oy: f64;
+    scale: f64;
+    u_min: f64;
+    v_min: f64;
+}
+data EdgeTable [copy] {
+    keys: [u32; 4096];
+    tris: [u32; 4096];
+    nx: [f64; 1024];
+    ny: [f64; 1024];
+    nz: [f64; 1024];
+}
+data BoardCtx [copy] {
+    ox: i32;
+    oy: i32;
+    sd: i32;
+    vp: ViewPort;
+}
+
+// --- Numeric & Constructor Helpers ---
+
+machine min_u64(
+    a: u64,
+    b: u64
+) -> u64
+    ensures result <= a && result <= b
+{
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine sel_i32(
+    c: bool8,
+    a: i32,
+    b: i32
+) -> i32
+    ensures (c && result == a) || (!c && result == b)
+{
+    transition c {
+        true -> a,
+        false -> b
+    }
+}
+
+machine sel_u32(
+    c: bool8,
+    a: u32,
+    b: u32
+) -> u32
+    ensures (c && result == a) || (!c && result == b)
+{
+    transition c {
+        true -> a,
+        false -> b
+    }
+}
+
+machine sel_f64(
+    c: bool8,
+    a: f64,
+    b: f64
+) -> f64 {
+    transition c {
+        true -> a,
+        false -> b
+    }
+}
+
+machine f64_i32(
+    v: i32
+) -> f64 {
+    |floats|::F64::from_i32(v)
+}
+
+machine f64_i64(
+    v: i64
+) -> f64 {
+    let r: f64 = match v < 0i64 {
+        true -> 0.0 - |floats|::F64::from_u64((0i64 -| v) as u64),
+        false -> |floats|::F64::from_u64(v as u64)
+    };
+    r
+}
+
+machine round_i64(
+    val: f64
+) -> i64 {
+    let sat: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(sel_f64(val >= 0.0, val + 0.5, val - 0.5));
+    sat as - |numeric_policy|::Saturating
+}
+
+machine mk_vp(
+    ox: f64,
+    oy: f64,
+    sc: f64,
+    u: f64,
+    v: f64
+) -> ViewPort {
+    ViewPort { ox: ox, oy: oy, scale: sc, u_min: u, v_min: v }
+}
+
+machine vp_x(
+    vp: ViewPort,
+    u: f64
+) -> f64 {
+    vp.ox + (u - vp.u_min) * vp.scale
+}
+
+machine vp_y(
+    vp: ViewPort,
+    v: f64
+) -> f64 {
+    vp.oy - (v - vp.v_min) * vp.scale
+}
+
+machine copy_text(
+    src: @[u8],
+    dst: @mutable [u8]
+) -> u32
+    requires dst.length <= 64u64
+{
+    let n: u64 = min_u64(src.length, dst.length);
+    _ = |slice|::copy_range::<u8>(src, dst, 0u64, 0u64, n);
+    n as u32
+}
+
+public machine make_dim(
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    off: f64,
+    pre: @[u8]
+) -> BlueprintDim {
+    mutable d: BlueprintDim = BlueprintDim {
+        x0_um: x0,
+        y0_um: y0,
+        x1_um: x1,
+        y1_um: y1,
+        offset_mm: off,
+        ..
+    };
+    d.label_prefix_len = copy_text(pre, @mutable d.label_prefix[..]);
+    d
+}
+
+public machine make_callout(
+    x: i32,
+    y: i32,
+    dia: i32,
+    lbl: @[u8]
+) -> BlueprintCallout {
+    mutable c: BlueprintCallout = BlueprintCallout { x_um: x, y_um: y, dia_um: dia, .. };
+    c.label_len = copy_text(lbl, @mutable c.label[..]);
+    c
+}
+
+public machine make_spec(
+    title: @[u8],
+    rev: @[u8],
+    w: u32,
+    h: u32,
+    sec_z: i32,
+    grid: bool8
+) -> BlueprintSpec {
+    mutable s: BlueprintSpec = BlueprintSpec {
+        width_px: w,
+        height_px: h,
+        section_z_um: sec_z,
+        show_grid: grid,
+        ..
+    };
+    s.title_len = copy_text(title, @mutable s.title[..]);
+    s.revision_len = copy_text(rev, @mutable s.revision[..]);
+    s
+}
+
+// --- Streaming SVG Primitives (reusing zip32::Writer & three_mf_xml) ---
+
+// `is_mm=true`: um -> `XX.XX`; `is_mm=false`: tenths-px -> `X.X`.
+machine put_dec(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    q: i64,
+    is_mm: bool8
+) {
+    match q < 0i64 {
+        true -> |zip32|::write_byte(w, out, 45u8),
+        false -> {}
+    };
+    let mag: u64 = match q < 0i64 {
+        true -> (0i64 -| q) as u64,
+        false -> q as u64
+    };
+    let sc: u64 = match is_mm {
+        true -> (mag +| 5u64) / 10u64,
+        false -> mag *| 10u64
+    };
+    |xml|::write_u64(w, out, sc / 100u64);
+    let f: [u8; 3] = [
+        46u8,
+        (48u64 + ((sc % 100u64) / 10u64)) as u8,
+        (48u64 + (sc % 10u64)) as u8
+    ];
+    |zip32|::write_bytes(
+        w,
+        out,
+        match is_mm {
+            true -> @f[..3],
+            false -> @f[..2]
+        }
+    );
+}
+
+machine put_kv(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    k: @[u8],
+    px: f64
+) {
+    |zip32|::write_bytes(w, out, k);
+    put_dec(w, out, round_i64(px * 10.0), false);
+}
+
+// kind: 0=line, 1=rect, 2=circle
+machine svg_draw(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    kind: u32,
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    cls: @[u8]
+) {
+    match kind {
+        0u32 -> {
+            put_kv(w, out, "<line x1=\"", a);
+            put_kv(w, out, "\" y1=\"", b);
+            put_kv(w, out, "\" x2=\"", c);
+            put_kv(w, out, "\" y2=\"", d);
+        },
+        1u32 -> {
+            put_kv(w, out, "<rect x=\"", a);
+            put_kv(w, out, "\" y=\"", b);
+            put_kv(w, out, "\" width=\"", c);
+            put_kv(w, out, "\" height=\"", d);
+        },
+        _ -> {
+            put_kv(w, out, "<circle cx=\"", a);
+            put_kv(w, out, "\" cy=\"", b);
+            put_kv(w, out, "\" r=\"", c);
+        }
+    };
+    |zip32|::write_bytes(w, out, "\" class=\"");
+    |zip32|::write_bytes(w, out, cls);
+    |zip32|::write_bytes(w, out, "\"/>\n");
+}
+
+machine svg_to(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    x: f64,
+    y: f64,
+    cls: @[u8]
+) {
+    put_kv(w, out, "<text x=\"", x);
+    put_kv(w, out, "\" y=\"", y);
+    |zip32|::write_bytes(w, out, "\" class=\"");
+    |zip32|::write_bytes(w, out, cls);
+    |zip32|::write_bytes(w, out, "\">");
+}
+
+machine svg_text(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    x: f64,
+    y: f64,
+    cls: @[u8],
+    text: @[u8]
+) {
+    svg_to(w, out, x, y, cls);
+    |xml|::write_escaped_xml(w, out, text);
+    |zip32|::write_bytes(w, out, "</text>\n");
+}
+
+machine emit_svg_header(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    w_px: u32,
+    h_px: u32,
+    show_grid: bool8
+) {
+    let wf: f64 = |floats|::F64::from_u64(w_px as u64);
+    let hf: f64 = |floats|::F64::from_u64(h_px as u64);
+    |zip32|::write_bytes(w, out, "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ");
+    |xml|::write_u64(w, out, w_px as u64);
+    |zip32|::write_byte(w, out, 32u8);
+    |xml|::write_u64(w, out, h_px as u64);
+    |zip32|::write_bytes(w, out, "\" width=\"");
+    |xml|::write_u64(w, out, w_px as u64);
+    |zip32|::write_bytes(w, out, "\" height=\"");
+    |xml|::write_u64(w, out, h_px as u64);
+    |zip32|::write_bytes(
+        w,
+        out,
+        "\">\n<defs><marker id=\"as\" viewBox=\"0 0 8 8\" refX=\"0\" refY=\"4\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto\"><path d=\"M8,1 L0,4 L8,7 Z\" fill=\"#38BDF8\"/></marker><marker id=\"ae\" viewBox=\"0 0 8 8\" refX=\"8\" refY=\"4\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto\"><path d=\"M0,1 L8,4 L0,7 Z\" fill=\"#38BDF8\"/></marker><pattern id=\"bg\" width=\"24\" height=\"24\" patternUnits=\"userSpaceOnUse\"><path d=\"M24 0 L0 0 0 24\" fill=\"none\" stroke=\"#12253E\" stroke-width=\"0.6\"/></pattern></defs>\n<style>.bg{fill:#0A1424}.grid{fill:url(#bg)}.frame{fill:none;stroke:#38BDF8;stroke-width:1.4}.div{stroke:#1E3A5F;stroke-width:1}.edge{stroke:#E2F1FF;stroke-width:1.25;stroke-linecap:round}.cut{stroke:#22D3EE;stroke-width:2.2;stroke-linecap:round}.hatch{stroke:#F59E0B;stroke-width:0.9}.sec-line{stroke:#F59E0B;stroke-width:1.1;stroke-dasharray:6,4}.wit{stroke:#38BDF8;stroke-width:0.75;stroke-opacity:0.8}.dim{stroke:#38BDF8;stroke-width:1;marker-start:url(#as);marker-end:url(#ae)}.call{stroke:#FBBF24;stroke-width:1;fill:none}.shell-out{fill:none;stroke:#E2F1FF;stroke-width:1.8}.shell-in{fill:none;stroke:#38BDF8;stroke-width:1;stroke-dasharray:5,3}.pcb{fill:#0D3329;fill-opacity:0.45;stroke:#10B981;stroke-width:1.5}.fp{fill:#1E3A5F;fill-opacity:0.45;stroke:#60A5FA;stroke-width:0.8}.conn{fill:#78350F;fill-opacity:0.65;stroke:#F59E0B;stroke-width:1.3}.hole{fill:#0A1424;stroke:#FBBF24;stroke-width:1.2}.lbl{font:600 11px monospace;fill:#93C5FD;letter-spacing:0.8px}.dim-t{font:600 11px monospace;fill:#F8FAFC;text-anchor:middle}.call-t{font:600 10px monospace;fill:#FDE68A}.call-tr{font:600 10px monospace;fill:#FDE68A;text-anchor:end}.tb-t{font:600 11px monospace;fill:#E2F1FF}.tb-k{font:600 9px monospace;fill:#60A5FA}</style>\n"
+    );
+    svg_draw(w, out, 1u32, 0.0, 0.0, wf, hf, "bg");
+    match show_grid {
+        true -> svg_draw(w, out, 1u32, 14.0, 14.0, wf - 28.0, hf - 28.0, "grid"),
+        false -> {}
+    };
+    svg_draw(w, out, 1u32, 14.0, 14.0, wf - 28.0, hf - 28.0, "frame");
+}
+
+// Linear engineering dimension (`BlueprintDim`) with witness lines, arrows, and `XX.XX mm`.
+machine emit_dim(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    vp: ViewPort,
+    d: BlueprintDim
+) {
+    let x0: f64 = vp_x(vp, f64_i32(d.x0_um));
+    let y0: f64 = vp_y(vp, f64_i32(d.y0_um));
+    let x1: f64 = vp_x(vp, f64_i32(d.x1_um));
+    let y1: f64 = vp_y(vp, f64_i32(d.y1_um));
+    let lp: f64 = |math|::sqrt_f64((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
+    let du: f64 = f64_i64((d.x1_um as i64) -| (d.x0_um as i64));
+    let dv: f64 = f64_i64((d.y1_um as i64) -| (d.y0_um as i64));
+    let dist_um: i64 = round_i64(|math|::sqrt_f64(du * du + dv * dv));
+    match lp > 1.0 && dist_um > 0i64 {
+        true -> {
+            let nx: f64 = (y0 - y1) / lp;
+            let ny: f64 = (x1 - x0) / lp;
+            let off: f64 = d.offset_mm * 2.5;
+            let sgn: f64 = sel_f64(off >= 0.0, 1.0, -1.0);
+            svg_draw(w, out, 0u32, x0 + nx * sgn * 3.0, y0 + ny * sgn * 3.0, x0 + nx * (off + sgn * 4.0), y0 + ny * (off + sgn * 4.0), "wit");
+            svg_draw(w, out, 0u32, x1 + nx * sgn * 3.0, y1 + ny * sgn * 3.0, x1 + nx * (off + sgn * 4.0), y1 + ny * (off + sgn * 4.0), "wit");
+            svg_draw(w, out, 0u32, x0 + nx * off, y0 + ny * off, x1 + nx * off, y1 + ny * off, "dim");
+            let tx: f64 = (x0 + x1) * 0.5 + nx * (off + sgn * 10.0);
+            let ty: f64 = (y0 + y1) * 0.5 + ny * (off + sgn * 10.0);
+            let is_vert: bool8 = |math|::abs_f64(y1 - y0) > |math|::abs_f64(x1 - x0);
+            match is_vert {
+                true -> {
+                    put_kv(w, out, "<text x=\"", tx);
+                    put_kv(w, out, "\" y=\"", ty);
+                    put_kv(w, out, "\" transform=\"rotate(-90 ", tx);
+                    put_kv(w, out, " ", ty);
+                    |zip32|::write_bytes(w, out, ")\" class=\"dim-t\">");
+                },
+                false -> svg_to(w, out, tx, ty + 3.5, "dim-t")
+            };
+            let plen: u64 = min_u64(d.label_prefix_len as u64, 24u64);
+            match plen > 0u64 {
+                true -> {
+                    |xml|::write_escaped_xml(w, out, @d.label_prefix[..plen]);
+                    |zip32|::write_byte(w, out, 32u8);
+                },
+                false -> {}
+            };
+            put_dec(w, out, dist_um, true);
+            |zip32|::write_bytes(w, out, " mm</text>\n");
+        },
+        false -> {}
+    };
+}
+
+machine emit_callouts(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    vp: ViewPort,
+    cs: @[BlueprintCallout],
+    cnt: u64,
+    i: u64
+)
+    requires cnt <= cs.length && i <= cnt
+    terminates by cnt - i
+{
+    match !w.overflow && i < cnt {
+        true -> {
+            let c: BlueprintCallout = cs[i];
+            let cx: f64 = vp_x(vp, f64_i32(c.x_um));
+            let cy: f64 = vp_y(vp, f64_i32(c.y_um));
+            let rad: f64 = |math|::max_f64(3.5, f64_i32(c.dia_um) * 0.5 * vp.scale);
+            svg_draw(w, out, 2u32, cx, cy, rad, 0.0, "call");
+            svg_draw(w, out, 0u32, cx - rad - 3.0, cy, cx + rad + 3.0, cy, "wit");
+            svg_draw(w, out, 0u32, cx, cy - rad - 3.0, cx, cy + rad + 3.0, "wit");
+            let sx: f64 = sel_f64((i % 2u64) == 0u64, 1.0, -1.0);
+            let sy: f64 = sel_f64(((i / 2u64) % 2u64) == 0u64, -1.0, 1.0);
+            let lx: f64 = cx + sx * (rad + 14.0);
+            let ly: f64 = cy + sy * (rad + 12.0);
+            let ex: f64 = lx + sx * 16.0;
+            svg_draw(w, out, 0u32, cx + sx * rad * 0.7, cy + sy * rad * 0.7, lx, ly, "call");
+            svg_draw(w, out, 0u32, lx, ly, ex, ly, "call");
+            let llen: u64 = min_u64(c.label_len as u64, 48u64);
+            let tcls: @[u8] = match sx < 0.0 {
+                true -> "call-tr",
+                false -> "call-t"
+            };
+            svg_to(w, out, ex + sx * 3.0, ly + 3.0, tcls);
+            match llen > 0u64 {
+                true -> |xml|::write_escaped_xml(w, out, @c.label[..llen]),
+                false -> {
+                    |zip32|::write_bytes(w, out, "D ");
+                    put_dec(w, out, c.dia_um as i64, true);
+                    |zip32|::write_bytes(w, out, " mm");
+                }
+            };
+            |zip32|::write_bytes(w, out, "</text>\n");
+        },
+        false -> {}
+    };
+    transition i == cnt || w.overflow {
+        true -> {},
+        false -> emit_callouts(w, out, vp, cs, cnt, i + 1u64)
+    }
+}
+
+// --- Mesh Bounds, O(T) Crease/Silhouette Edges & Cross-Section Slicer ---
+
+machine compute_bounds(
+    m: @|mesh|::TriMesh,
+    vc: u64,
+    i: u64,
+    b: MeshBounds
+) -> MeshBounds
+    requires vc <= MAX_VERTS_U64 && i <= vc
+    terminates by vc - i
+{
+    let nxt: MeshBounds = match i < vc {
+        true -> {
+            let p: |mesh|::Vec3Um = m.verts[i];
+            MeshBounds {
+                min_x: sel_i32(p.x < b.min_x, p.x, b.min_x),
+                max_x: sel_i32(p.x > b.max_x, p.x, b.max_x),
+                min_y: sel_i32(p.y < b.min_y, p.y, b.min_y),
+                max_y: sel_i32(p.y > b.max_y, p.y, b.max_y),
+                min_z: sel_i32(p.z < b.min_z, p.z, b.min_z),
+                max_z: sel_i32(p.z > b.max_z, p.z, b.max_z)
+            }
+        },
+        false -> b
+    };
+    transition i == vc {
+        true -> nxt,
+        false -> compute_bounds(m, vc, i + 1u64, nxt)
+    }
+}
+
+machine build_edge_table(
+    m: @|mesh|::TriMesh,
+    tbl: @mutable EdgeTable
+)
+    requires (m.vcount as u64) <= MAX_VERTS_U64 && (m.tcount as u64) <= MAX_TRIS_U64
+{
+    step(m, tbl, m.vcount as u64, m.tcount as u64, 0u64)
+
+    machine ins(
+        tbl: @mutable EdgeTable,
+        a: u32,
+        b: u32,
+        tid: u32
+    ) {
+        let key: u32 = (((sel_u32(a < b, a, b) & 0xffffu32) +| 1u32) *| 65536u32) | (((sel_u32(a < b, b, a) & 0xffffu32) +| 1u32) & 0xffffu32);
+        probe(tbl, key, tid, (((key as u64) *| 2654435761u64) >> 4u64) % EDGE_HASH_SIZE, 0u64)
+    }
+
+    machine probe(
+        tbl: @mutable EdgeTable,
+        key: u32,
+        tid: u32,
+        slot: u64,
+        steps: u64
+    )
+        requires slot < EDGE_HASH_SIZE && steps <= EDGE_HASH_SIZE
+        terminates by EDGE_HASH_SIZE - steps
+    {
+        let full: bool8 = steps == EDGE_HASH_SIZE;
+        let cur: u32 = match full {
+            true -> 0u32,
+            false -> tbl.keys[slot]
+        };
+        match {
+            !full && cur == 0u32 -> {
+                tbl.keys[slot] = key;
+                tbl.tris[slot] = tid;
+            },
+            !full && cur == key && (tbl.tris[slot] >> 16u32) == 0u32 -> {
+                tbl.tris[slot] = tbl.tris[slot] | ((tid & 0xffffu32) *| 65536u32);
+            },
+            _ -> {}
+        };
+        transition full || cur == 0u32 || cur == key {
+            true -> {},
+            false -> probe(tbl, key, tid, (slot + 1u64) % EDGE_HASH_SIZE, steps + 1u64)
+        }
+    }
+
+    machine step(
+        m: @|mesh|::TriMesh,
+        tbl: @mutable EdgeTable,
+        vc: u64,
+        tc: u64,
+        i: u64
+    )
+        requires vc <= MAX_VERTS_U64 && tc <= MAX_TRIS_U64 && i <= tc
+        terminates by tc - i
+    {
+        match i < tc {
+            true -> {
+                let t: |mesh|::Tri = m.tris[i];
+                match (t.v0 as u64) < vc && (t.v1 as u64) < vc && (t.v2 as u64) < vc {
+                    true -> {
+                        let a: |mesh|::Vec3Um = m.verts[t.v0 as u64];
+                        let b: |mesh|::Vec3Um = m.verts[t.v1 as u64];
+                        let c: |mesh|::Vec3Um = m.verts[t.v2 as u64];
+                        let e1x: f64 = f64_i64((b.x as i64) -| (a.x as i64));
+                        let e1y: f64 = f64_i64((b.y as i64) -| (a.y as i64));
+                        let e1z: f64 = f64_i64((b.z as i64) -| (a.z as i64));
+                        let e2x: f64 = f64_i64((c.x as i64) -| (a.x as i64));
+                        let e2y: f64 = f64_i64((c.y as i64) -| (a.y as i64));
+                        let e2z: f64 = f64_i64((c.z as i64) -| (a.z as i64));
+                        let nx: f64 = e1y * e2z - e1z * e2y;
+                        let ny: f64 = e1z * e2x - e1x * e2z;
+                        let nz: f64 = e1x * e2y - e1y * e2x;
+                        let fl: f64 = |math|::sqrt_f64(nx * nx + ny * ny + nz * nz);
+                        let inv: f64 = sel_f64(fl > 0.000001, 1.0 / sel_f64(fl > 0.000001, fl, 1.0), 0.0);
+                        tbl.nx[i] = nx * inv;
+                        tbl.ny[i] = ny * inv;
+                        tbl.nz[i] = nz * inv;
+                        let tid: u32 = (i + 1u64) as u32;
+                        ins(tbl, t.v0, t.v1, tid);
+                        ins(tbl, t.v1, t.v2, tid);
+                        ins(tbl, t.v2, t.v0, tid);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == tc {
+            true -> {},
+            false -> step(m, tbl, vc, tc, i + 1u64)
+        }
+    }
+}
+
+// Project crease + silhouette edges for vk: 0=TOP(XY), 1=FRONT(XZ), 2=RIGHT(YZ).
+machine emit_ortho_edges(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    m: @|mesh|::TriMesh,
+    tbl: @EdgeTable,
+    vp: ViewPort,
+    vk: u32,
+    slot: u64
+)
+    requires slot <= EDGE_HASH_SIZE
+    terminates by EDGE_HASH_SIZE - slot
+{
+    match !w.overflow && slot < EDGE_HASH_SIZE && tbl.keys[slot] != 0u32 {
+        true -> {
+            let key: u32 = tbl.keys[slot];
+            let tr: u32 = tbl.tris[slot];
+            let a: u64 = ((key >> 16u32) -| 1u32) as u64;
+            let b: u64 = ((key & 0xffffu32) -| 1u32) as u64;
+            let i0: u64 = ((tr & 0xffffu32) -| 1u32) as u64;
+            let t1_r: u32 = tr >> 16u32;
+            let i1: u64 = (t1_r -| 1u32) as u64;
+            let vc: u64 = min_u64(m.vcount as u64, MAX_VERTS_U64);
+            let tc: u64 = min_u64(m.tcount as u64, MAX_TRIS_U64);
+            match a < vc && b < vc && a < MAX_VERTS_U64 && b < MAX_VERTS_U64 && i0 < tc && i0 < MAX_TRIS_U64 {
+                true -> {
+                    let draw: bool8 = match t1_r == 0u32 || i1 >= tc || i1 >= MAX_TRIS_U64 {
+                        true -> true,
+                        false -> {
+                            let v0: f64 = sel_f64(vk == 0u32, tbl.nz[i0], sel_f64(vk == 1u32, 0.0 - tbl.ny[i0], tbl.nx[i0]));
+                            let v1: f64 = sel_f64(vk == 0u32, tbl.nz[i1], sel_f64(vk == 1u32, 0.0 - tbl.ny[i1], tbl.nx[i1]));
+                            (tbl.nx[i0] * tbl.nx[i1] + tbl.ny[i0] * tbl.ny[i1] + tbl.nz[i0] * tbl.nz[i1]) < CREASE_COS_LIMIT || (v0 * v1) <= 0.0
+                        }
+                    };
+                    let pa: |mesh|::Vec3Um = m.verts[a];
+                    let pb: |mesh|::Vec3Um = m.verts[b];
+                    let x1: f64 = vp_x(vp, f64_i32(sel_i32(vk == 2u32, pa.y, pa.x)));
+                    let y1: f64 = vp_y(vp, f64_i32(sel_i32(vk == 0u32, pa.y, pa.z)));
+                    let x2: f64 = vp_x(vp, f64_i32(sel_i32(vk == 2u32, pb.y, pb.x)));
+                    let y2: f64 = vp_y(vp, f64_i32(sel_i32(vk == 0u32, pb.y, pb.z)));
+                    match draw && (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1) > 0.25 {
+                        true -> svg_draw(w, out, 0u32, x1, y1, x2, y2, "edge"),
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition slot == EDGE_HASH_SIZE || w.overflow {
+        true -> {},
+        false -> emit_ortho_edges(w, out, m, tbl, vp, vk, slot + 1u64)
+    }
+}
+
+// Exact planar triangle-plane cross-section slicer at Z = zf.
+machine emit_z_section(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    m: @|mesh|::TriMesh,
+    vp: ViewPort,
+    zf: f64,
+    vc: u64,
+    tc: u64,
+    i: u64,
+    segs: u32
+) -> u32
+    requires vc <= MAX_VERTS_U64 && tc <= MAX_TRIS_U64 && i <= tc
+    terminates by tc - i
+{
+    let add: u32 = match !w.overflow && i < tc {
+        true -> {
+            let t: |mesh|::Tri = m.tris[i];
+            match (t.v0 as u64) < vc && (t.v1 as u64) < vc && (t.v2 as u64) < vc {
+                true -> {
+                    let a: |mesh|::Vec3Um = m.verts[t.v0 as u64];
+                    let b: |mesh|::Vec3Um = m.verts[t.v1 as u64];
+                    let c: |mesh|::Vec3Um = m.verts[t.v2 as u64];
+                    let s0: bool8 = f64_i32(a.z) > zf;
+                    let s1: bool8 = f64_i32(b.z) > zf;
+                    let s2: bool8 = f64_i32(c.z) > zf;
+                    let o: [|mesh|::Vec3Um; 3] = match {
+                        s0 != s1 && s0 != s2 -> [a, b, c],
+                        s1 != s0 && s1 != s2 -> [b, c, a],
+                        _ -> [c, a, b]
+                    };
+                    let lz: f64 = f64_i32(o[0].z);
+                    let d1: f64 = f64_i32(o[1].z) - lz;
+                    let d2: f64 = f64_i32(o[2].z) - lz;
+                    match !(s0 == s1 && s1 == s2) && (d1 > 0.0001 || d1 < -0.0001) && (d2 > 0.0001 || d2 < -0.0001) {
+                        true -> {
+                            let t1: f64 = (zf - lz) / d1;
+                            let t2: f64 = (zf - lz) / d2;
+                            let lx: f64 = f64_i32(o[0].x);
+                            let ly: f64 = f64_i32(o[0].y);
+                            let x1: f64 = vp_x(vp, lx + (f64_i32(o[1].x) - lx) * t1);
+                            let y1: f64 = vp_y(vp, ly + (f64_i32(o[1].y) - ly) * t1);
+                            let x2: f64 = vp_x(vp, lx + (f64_i32(o[2].x) - lx) * t2);
+                            let y2: f64 = vp_y(vp, ly + (f64_i32(o[2].y) - ly) * t2);
+                            svg_draw(w, out, 0u32, x1, y1, x2, y2, "cut");
+                            let sl: f64 = |math|::sqrt_f64((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1));
+                            let iv: f64 = 3.5 / sel_f64(sl > 4.0, sl, 1.0);
+                            let hx: f64 = (y1 - y2) * iv;
+                            let hy: f64 = (x2 - x1) * iv;
+                            match sl > 4.0 {
+                                true -> svg_draw(w, out, 0u32, (x1 + x2) * 0.5 - hx, (y1 + y2) * 0.5 - hy, (x1 + x2) * 0.5 + hx, (y1 + y2) * 0.5 + hy, "hatch"),
+                                false -> {}
+                            };
+                            1u32
+                        },
+                        false -> 0u32
+                    }
+                },
+                false -> 0u32
+            }
+        },
+        false -> 0u32
+    };
+    transition i == tc || w.overflow {
+        true -> segs +| add,
+        false -> emit_z_section(w, out, m, vp, zf, vc, tc, i + 1u64, segs +| add)
+    }
+}
+
+machine emit_tb(
+    w: @mutable |zip32|::Writer,
+    out: @mutable [u8],
+    tb_y: f64,
+    c1: f64,
+    c2: f64,
+    title: @[u8],
+    dims: [i64; 3],
+    is_board: bool8
+) {
+    svg_draw(w, out, 0u32, c1, tb_y, c1, tb_y + 68.0, "div");
+    svg_draw(w, out, 0u32, c2, tb_y, c2, tb_y + 68.0, "div");
+    svg_text(
+        w,
+        out,
+        26.0,
+        tb_y + 18.0,
+        "tb-k",
+        match is_board {
+            true -> "ENCLOSURE ALIGNMENT BLUEPRINT",
+            false -> "TITLE / REV / UNITS"
+        }
+    );
+    svg_text(w, out, 26.0, tb_y + 38.0, "tb-t", title);
+    svg_text(
+        w,
+        out,
+        c1 + 12.0,
+        tb_y + 18.0,
+        "tb-k",
+        match is_board {
+            true -> "SHELL (W x D x H)",
+            false -> "BBOX (W x D x H)"
+        }
+    );
+    svg_to(w, out, c1 + 12.0, tb_y + 40.0, "tb-t");
+    put_dec(w, out, dims[0], true);
+    |zip32|::write_bytes(w, out, " x ");
+    put_dec(w, out, dims[1], true);
+    |zip32|::write_bytes(w, out, " x ");
+    put_dec(w, out, dims[2], true);
+    |zip32|::write_bytes(w, out, " mm</text>\n");
+    svg_text(
+        w,
+        out,
+        c2 + 12.0,
+        tb_y + 18.0,
+        "tb-k",
+        match is_board {
+            true -> "HOLES / PORTS / UNITS",
+            false -> "SECTION Z / TRIS"
+        }
+    );
+}
+
+// --- Deliverable 1A: 4-Quadrant Third-Angle Mesh Blueprint SVG ---
+
+public machine write_mesh_blueprint_svg(
+    mesh: @|mesh|::TriMesh,
+    spec: BlueprintSpec,
+    callouts: @[BlueprintCallout],
+    callout_count: u32,
+    out: @mutable [u8]
+) -> u64 {
+    let valid: bool8 = !mesh.overflow && mesh.vcount >= 3u32 && mesh.tcount >= 1u32 && (mesh.vcount as u64) <= MAX_VERTS_U64 && (mesh.tcount as u64) <= MAX_TRIS_U64;
+    let written: u64 = match !valid {
+        true -> 0u64,
+        false -> {
+            let w_px: u32 = sel_u32(spec.width_px >= 400u32, spec.width_px, DEFAULT_BP_WIDTH_PX);
+            let h_px: u32 = sel_u32(spec.height_px >= 300u32, spec.height_px, DEFAULT_BP_HEIGHT_PX);
+            let wf: f64 = |floats|::F64::from_u64(w_px as u64);
+            let tb_y: f64 = |floats|::F64::from_u64(h_px as u64) - 82.0;
+            let mx: f64 = wf * 0.5;
+            let my: f64 = (14.0 + tb_y) * 0.5;
+            let qw: f64 = mx - 14.0;
+            let qh: f64 = my - 14.0;
+            let p0: |mesh|::Vec3Um = mesh.verts[0];
+            let bb: MeshBounds = compute_bounds(
+                mesh,
+                mesh.vcount as u64,
+                1u64,
+                MeshBounds {
+                    min_x: p0.x,
+                    max_x: p0.x,
+                    min_y: p0.y,
+                    max_y: p0.y,
+                    min_z: p0.z,
+                    max_z: p0.z
+                }
+            );
+            let dx: i64 = (bb.max_x as i64) -| (bb.min_x as i64);
+            let dy: i64 = (bb.max_y as i64) -| (bb.min_y as i64);
+            let dz: i64 = (bb.max_z as i64) -| (bb.min_z as i64);
+            let sc: f64 = |math|::min_f64(
+                (qw - 140.0) / |math|::max_f64(1000.0, |math|::max_f64(f64_i64(dx), f64_i64(dy))),
+                (qh - 110.0) / |math|::max_f64(1000.0, |math|::max_f64(f64_i64(dy), f64_i64(dz)))
+            );
+            let vp_top: ViewPort = mk_vp(14.0 + (qw - f64_i64(dx) * sc) * 0.5, 14.0 + (qh + f64_i64(dy) * sc) * 0.5, sc, f64_i32(bb.min_x), f64_i32(bb.min_y));
+            let vp_fr: ViewPort = mk_vp(vp_top.ox, my + (qh + f64_i64(dz) * sc) * 0.5, sc, f64_i32(bb.min_x), f64_i32(bb.min_z));
+            let vp_rt: ViewPort = mk_vp(mx + (qw - f64_i64(dy) * sc) * 0.5, vp_fr.oy, sc, f64_i32(bb.min_y), f64_i32(bb.min_z));
+            let vp_sec: ViewPort = mk_vp(mx + (qw - f64_i64(dx) * sc) * 0.5, vp_top.oy, sc, f64_i32(bb.min_x), f64_i32(bb.min_y));
+
+            mutable tbl: EdgeTable;
+            build_edge_table(mesh, @mutable tbl);
+            mutable w: |zip32|::Writer = |zip32|::open();
+            emit_svg_header(@mutable w, out, w_px, h_px, spec.show_grid);
+            svg_draw(@mutable w, out, 0u32, mx, 14.0, mx, tb_y, "div");
+            svg_draw(@mutable w, out, 0u32, 14.0, my, wf - 14.0, my, "div");
+            svg_draw(@mutable w, out, 0u32, 14.0, tb_y, wf - 14.0, tb_y, "frame");
+            let cc: u64 = min_u64(callout_count as u64, callouts.length);
+
+            svg_text(@mutable w, out, 26.0, 34.0, "lbl", "TOP VIEW (XY)");
+            emit_ortho_edges(@mutable w, out, mesh, @tbl, vp_top, 0u32, 0u64);
+            emit_dim(@mutable w, out, vp_top, make_dim(bb.min_x, bb.max_y, bb.max_x, bb.max_y, -10.0, "W"));
+            emit_dim(@mutable w, out, vp_top, make_dim(bb.min_x, bb.min_y, bb.min_x, bb.max_y, -12.0, "D"));
+            emit_callouts(@mutable w, out, vp_top, callouts, cc, 0u64);
+
+            svg_text(@mutable w, out, 26.0, my + 20.0, "lbl", "FRONT VIEW (XZ)");
+            emit_ortho_edges(@mutable w, out, mesh, @tbl, vp_fr, 1u32, 0u64);
+            let sy: f64 = vp_y(vp_fr, f64_i32(spec.section_z_um));
+            svg_draw(@mutable w, out, 0u32, vp_fr.ox - 20.0, sy, vp_fr.ox + f64_i64(dx) * sc + 20.0, sy, "sec-line");
+            svg_text(@mutable w, out, vp_fr.ox - 34.0, sy + 3.5, "call-t", "A");
+            svg_text(@mutable w, out, vp_fr.ox + f64_i64(dx) * sc + 24.0, sy + 3.5, "call-t", "A");
+            emit_dim(@mutable w, out, vp_fr, make_dim(bb.min_x, bb.min_z, bb.max_x, bb.min_z, 10.0, "W"));
+            emit_dim(@mutable w, out, vp_fr, make_dim(bb.max_x, bb.min_z, bb.max_x, bb.max_z, 12.0, "H"));
+
+            svg_text(@mutable w, out, mx + 12.0, my + 20.0, "lbl", "RIGHT SIDE VIEW (YZ)");
+            emit_ortho_edges(@mutable w, out, mesh, @tbl, vp_rt, 2u32, 0u64);
+            emit_dim(@mutable w, out, vp_rt, make_dim(bb.min_y, bb.min_z, bb.max_y, bb.min_z, 10.0, "D"));
+            emit_dim(@mutable w, out, vp_rt, make_dim(bb.max_y, bb.min_z, bb.max_y, bb.max_z, 12.0, "H"));
+
+            svg_to(@mutable w, out, mx + 12.0, 34.0, "lbl");
+            |zip32|::write_bytes(@mutable w, out, "SECTION A-A (Z = ");
+            put_dec(@mutable w, out, spec.section_z_um as i64, true);
+            |zip32|::write_bytes(@mutable w, out, " mm)</text>\n");
+            let zf: f64 = f64_i32(spec.section_z_um) + sel_f64(spec.section_z_um == bb.max_z, -0.125, 0.125);
+            let segs: u32 = emit_z_section(@mutable w, out, mesh, vp_sec, zf, mesh.vcount as u64, mesh.tcount as u64, 0u64, 0u32);
+            emit_dim(@mutable w, out, vp_sec, make_dim(bb.min_x, bb.max_y, bb.max_x, bb.max_y, -10.0, "W"));
+            emit_callouts(@mutable w, out, vp_sec, callouts, cc, 0u64);
+
+            let tl: u64 = min_u64(spec.title_len as u64, 64u64);
+            let rl: u64 = min_u64(spec.revision_len as u64, 16u64);
+            let ttl: @[u8] = match tl > 0u64 {
+                true -> @spec.title[..tl],
+                false -> "FABRICA CAD PART"
+            };
+            let rev: @[u8] = match rl > 0u64 {
+                true -> @spec.revision[..rl],
+                false -> "A"
+            };
+            emit_tb(@mutable w, out, tb_y, wf * 0.38, wf * 0.68, ttl, [dx, dy, dz], false);
+            svg_to(@mutable w, out, 26.0, tb_y + 56.0, "tb-k");
+            |zip32|::write_bytes(@mutable w, out, "REV ");
+            |xml|::write_escaped_xml(@mutable w, out, rev);
+            |zip32|::write_bytes(@mutable w, out, " | 3RD ANGLE | UNITS: mm</text>\n");
+            svg_to(@mutable w, out, wf * 0.68 + 12.0, tb_y + 40.0, "tb-t");
+            put_dec(@mutable w, out, spec.section_z_um as i64, true);
+            |zip32|::write_bytes(@mutable w, out, " mm (");
+            |xml|::write_u64(@mutable w, out, segs as u64);
+            |zip32|::write_bytes(@mutable w, out, " segs) | ");
+            |xml|::write_u64(@mutable w, out, mesh.tcount as u64);
+            |zip32|::write_bytes(@mutable w, out, " tris</text>\n</svg>\n");
+            match w.overflow {
+                true -> 0u64,
+                false -> w.pos
+            }
+        }
+    };
+    written
+}
+
+// --- Deliverable 1B: PCB-to-Enclosure Alignment Blueprint SVG ---
+
+public machine write_board_enclosure_blueprint_svg(
+    board: @|pcb|::Board,
+    shell_w_um: i32,
+    shell_h_um: i32,
+    shell_d_um: i32,
+    title: @[u8],
+    out: @mutable [u8]
+) -> u64 {
+    let bw: i32 = board.outline.width_um;
+    let bd: i32 = board.outline.height_um;
+    let ok: bool8 = !board.overflow && bw > 0 && bd > 0 && shell_w_um > 0 && shell_h_um > 0 && shell_d_um > 0;
+    let written: u64 = match !ok {
+        true -> 0u64,
+        false -> {
+            let lim: i32 = sel_i32(shell_w_um < shell_d_um, shell_w_um, shell_d_um) / 10;
+            let wall: i32 = sel_i32(2400 < lim, 2400, lim);
+            let ox: i32 = (shell_w_um -| bw) / 2;
+            let oy: i32 = (shell_d_um -| bd) / 2;
+            let sc: f64 = |math|::min_f64(600.0 / f64_i32(shell_w_um), 480.0 / f64_i32(shell_d_um));
+            let sw: f64 = f64_i32(shell_w_um) * sc;
+            let sd: f64 = f64_i32(shell_d_um) * sc;
+            let vp: ViewPort = mk_vp(14.0 + (820.0 - sw) * 0.5, 28.0 + (726.0 + sd) * 0.5, sc, 0.0, 0.0);
+            let bctx: BoardCtx = BoardCtx { ox: ox, oy: oy, sd: shell_d_um, vp: vp };
+
+            mutable w: |zip32|::Writer = |zip32|::open();
+            emit_svg_header(@mutable w, out, DEFAULT_BP_WIDTH_PX, DEFAULT_BP_HEIGHT_PX, true);
+            svg_draw(@mutable w, out, 0u32, 860.0, 14.0, 860.0, 758.0, "div");
+            svg_draw(@mutable w, out, 0u32, 14.0, 758.0, 1186.0, 758.0, "frame");
+            svg_text(@mutable w, out, 26.0, 34.0, "lbl", "PCB-TO-ENCLOSURE ALIGNMENT PLAN (XY)");
+            svg_draw(@mutable w, out, 1u32, vp_x(vp, 0.0), vp_y(vp, f64_i32(shell_d_um)), sw, sd, "shell-out");
+            let iw: f64 = f64_i32(shell_w_um -| (wall *| 2)) * sc;
+            let id: f64 = f64_i32(shell_d_um -| (wall *| 2)) * sc;
+            svg_draw(@mutable w, out, 1u32, vp_x(vp, f64_i32(wall)), vp_y(vp, f64_i32(shell_d_um -| wall)), iw, id, "shell-in");
+            svg_draw(@mutable w, out, 1u32, vp_x(vp, f64_i32(ox)), vp_y(vp, f64_i32(oy +| bd)), f64_i32(bw) * sc, f64_i32(bd) * sc, "pcb");
+
+            let cmz: [u32; 2] = emit_fps(@mutable w, out, board, bctx, min_u64(board.footprint_count as u64, 96u64), 0u64, 0u32, 0u32);
+            emit_holes(@mutable w, out, board, bctx, min_u64(board.hole_count as u64, 24u64), 0u64);
+            emit_dim(@mutable w, out, vp, make_dim(0, shell_d_um, shell_w_um, shell_d_um, -26.0, "SHELL W"));
+            emit_dim(@mutable w, out, vp, make_dim(0, 0, 0, shell_d_um, -14.0, "SHELL D"));
+            emit_dim(@mutable w, out, vp, make_dim(ox, oy, ox +| bw, oy, 26.0, "PCB W"));
+            emit_dim(@mutable w, out, vp, make_dim(ox +| bw, oy, ox +| bw, oy +| bd, 44.0, "PCB D"));
+
+            svg_text(@mutable w, out, 874.0, 34.0, "lbl", "ELEVATION STACKUP (XZ)");
+            let sce: f64 = |math|::min_f64(236.0 / f64_i32(shell_w_um), 498.0 / f64_i32(shell_h_um));
+            let ew: f64 = f64_i32(shell_w_um) * sce;
+            let eh: f64 = f64_i32(shell_h_um) * sce;
+            let vp_el: ViewPort = mk_vp(860.0 + (326.0 - ew) * 0.5, 340.0 + eh * 0.5, sce, 0.0, 0.0);
+            let pt: i32 = sel_i32(board.outline.thickness_um > 0, board.outline.thickness_um, 1600);
+            svg_draw(@mutable w, out, 1u32, vp_x(vp_el, 0.0), vp_y(vp_el, f64_i32(shell_h_um)), ew, eh, "shell-out");
+            let ph: f64 = |math|::max_f64(2.5, f64_i32(pt) * sce);
+            svg_draw(@mutable w, out, 1u32, vp_x(vp_el, f64_i32(ox)), vp_y(vp_el, f64_i32(wall +| 5000 +| pt)), f64_i32(bw) * sce, ph, "pcb");
+            emit_dim(@mutable w, out, vp_el, make_dim(shell_w_um, 0, shell_w_um, shell_h_um, 12.0, "H"));
+            svg_to(@mutable w, out, 878.0, 490.0, "tb-k");
+            |zip32|::write_bytes(@mutable w, out, "WALL: ");
+            put_dec(@mutable w, out, wall as i64, true);
+            |zip32|::write_bytes(@mutable w, out, " mm | PCB: ");
+            put_dec(@mutable w, out, pt as i64, true);
+            |zip32|::write_bytes(@mutable w, out, " mm | MAX Z: ");
+            put_dec(@mutable w, out, cmz[1] as i64, true);
+            |zip32|::write_bytes(@mutable w, out, " mm</text>\n");
+
+            let ttl: @[u8] = match title.length > 0u64 {
+                true -> title,
+                false -> "PCB ENCLOSURE ALIGNMENT"
+            };
+            emit_tb(@mutable w, out, 758.0, 432.0, 816.0, ttl, [shell_w_um as i64, shell_d_um as i64, shell_h_um as i64], true);
+            svg_to(@mutable w, out, 828.0, 798.0, "tb-t");
+            |xml|::write_u64(@mutable w, out, board.hole_count as u64);
+            |zip32|::write_bytes(@mutable w, out, " holes | ");
+            |xml|::write_u64(@mutable w, out, cmz[0] as u64);
+            |zip32|::write_bytes(@mutable w, out, " ports | mm</text>\n</svg>\n");
+            match w.overflow {
+                true -> 0u64,
+                false -> w.pos
+            }
+        }
+    };
+    written
+
+    machine emit_fps(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        board: @|pcb|::Board,
+        ctx: BoardCtx,
+        fpc: u64,
+        i: u64,
+        conns: u32,
+        maxz: u32
+    ) -> [u32; 2]
+        requires fpc <= 96u64 && i <= fpc
+        terminates by fpc - i
+    {
+        let nxt: [u32; 2] = match !w.overflow && i < fpc {
+            true -> {
+                let fp: |pcb|::Footprint = board.footprints[i];
+                let fz: u32 = sel_i32(fp.z_height_um > 0, fp.z_height_um, 0) as u32;
+                let nz: u32 = sel_u32(fz > maxz, fz, maxz);
+                let fw: f64 = |math|::max_f64(2.0, f64_i32(fp.w_um) * ctx.vp.scale);
+                let fh: f64 = |math|::max_f64(2.0, f64_i32(fp.h_um) * ctx.vp.scale);
+                let cx: f64 = vp_x(ctx.vp, f64_i32(ctx.ox +| fp.x_um));
+                let cy: f64 = vp_y(ctx.vp, f64_i32(ctx.oy +| fp.y_um));
+                let bh: i32 = board.outline.height_um;
+                let near: bool8 = fp.x_um <= 18000 || fp.x_um >= (board.outline.width_um -| 18000) || fp.y_um <= 18000 || fp.y_um >= (bh -| 18000);
+                let is_c: bool8 = near && ((fp.ref_des.used > 0u32 && (fp.ref_des.bytes[0] == 74u8 || fp.ref_des.bytes[0] == 80u8)) || fp.kind == |pcb|::CART_CONNECTOR
+                    || fp.kind == |pcb|::LCD_HEADER || fp.kind == |pcb|::SLIDE_SWITCH);
+                let fc: @[u8] = match is_c {
+                    true -> "conn",
+                    false -> "fp"
+                };
+                svg_draw(w, out, 1u32, cx - fw * 0.5, cy - fh * 0.5, fw, fh, fc);
+                match is_c {
+                    true -> {
+                        let rl: u64 = min_u64(fp.ref_des.used as u64, 16u64);
+                        let is_right: bool8 = fp.x_um >= (board.outline.width_um -| 22000) && fp.y_um > 18000 && fp.y_um < (bh -| 18000);
+                        let is_left: bool8 = fp.x_um <= 22000 && fp.y_um > 18000 && fp.y_um < (bh -| 18000);
+                        match {
+                            is_right -> {
+                                let rx: f64 = vp_x(ctx.vp, f64_i32(ctx.ox +| board.outline.width_um +| ctx.ox)) + 10.0;
+                                svg_draw(w, out, 0u32, cx, cy, rx, cy, "sec-line");
+                                match rl > 0u64 && conns < 20u32 {
+                                    true -> svg_text(w, out, rx + 4.0, cy + 3.0, "call-t", @fp.ref_des.bytes[..rl]),
+                                    false -> {}
+                                };
+                            },
+                            is_left -> {
+                                let lx: f64 = vp_x(ctx.vp, 0.0) - 10.0;
+                                svg_draw(w, out, 0u32, cx, cy, lx, cy, "sec-line");
+                                match rl > 0u64 && conns < 20u32 {
+                                    true -> svg_text(w, out, lx - 4.0, cy + 3.0, "call-tr", @fp.ref_des.bytes[..rl]),
+                                    false -> {}
+                                };
+                            },
+                            _ -> {
+                                let tier: f64 = sel_f64((conns & 1u32) == 0u32, 13.0, 29.0);
+                                let is_top: bool8 = fp.y_um >= (bh / 2);
+                                let ty: f64 = sel_f64(is_top, vp_y(ctx.vp, f64_i32(ctx.sd)) - tier, vp_y(ctx.vp, 0.0) + tier);
+                                svg_draw(w, out, 0u32, cx, cy, cx, ty, "sec-line");
+                                match rl > 0u64 && conns < 20u32 {
+                                    true -> svg_text(w, out, cx - 18.0, sel_f64(is_top, ty - 3.0, ty + 10.0), "call-t", @fp.ref_des.bytes[..rl]),
+                                    false -> {}
+                                };
+                            }
+                        };
+                        [conns +| 1u32, nz]
+                    },
+                    false -> [conns, nz]
+                }
+            },
+            false -> [conns, maxz]
+        };
+        transition i == fpc || w.overflow {
+            true -> nxt,
+            false -> emit_fps(w, out, board, ctx, fpc, i + 1u64, nxt[0], nxt[1])
+        }
+    }
+
+    machine emit_holes(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        board: @|pcb|::Board,
+        ctx: BoardCtx,
+        hc: u64,
+        i: u64
+    )
+        requires hc <= 24u64 && i <= hc
+        terminates by hc - i
+    {
+        match !w.overflow && i < hc {
+            true -> {
+                let h: |pcb|::Hole = board.holes[i];
+                let hx: f64 = vp_x(ctx.vp, f64_i32(ctx.ox +| h.x_um));
+                let hy: f64 = vp_y(ctx.vp, f64_i32(ctx.oy +| h.y_um));
+                let hr: f64 = |math|::max_f64(3.0, f64_i32(h.diameter_um) * 0.5 * ctx.vp.scale);
+                svg_draw(w, out, 2u32, hx, hy, hr + 3.0, 0.0, "call");
+                svg_draw(w, out, 2u32, hx, hy, hr, 0.0, "hole");
+                svg_draw(w, out, 0u32, hx - hr - 4.0, hy, hx + hr + 4.0, hy, "wit");
+                svg_draw(w, out, 0u32, hx, hy - hr - 4.0, hx, hy + hr + 4.0, "wit");
+                svg_to(w, out, hx + hr + 5.0, hy - 4.0, "call-t");
+                let mtag: @[u8] = match {
+                    h.diameter_um <= 2400 -> "M2 D",
+                    h.diameter_um <= 2900 -> "M2.5 D",
+                    _ -> "M3 D"
+                };
+                |zip32|::write_bytes(w, out, mtag);
+                put_dec(w, out, h.diameter_um as i64, true);
+                |zip32|::write_bytes(w, out, "</text>\n");
+            },
+            false -> {}
+        };
+        transition i == hc || w.overflow {
+            true -> {},
+            false -> emit_holes(w, out, board, ctx, hc, i + 1u64)
+        }
+    }
+}
+
+// --- Deliverable 1C: Structural SVG Blueprint Verifier ---
+
+machine find_sub(
+    hay: @[u8],
+    needle: @[u8],
+    pos: u64
+) -> u64
+    requires pos <= hay.length
+    terminates by hay.length - pos
+{
+    let hit: bool8 = match needle.length > 0u64 && needle.length <= hay.length - pos {
+        true -> |slice|::bytes_equal(@hay[pos..(pos + needle.length)], needle),
+        false -> false
+    };
+    transition {
+        hit -> pos,
+        pos == hay.length -> hay.length,
+        _ -> find_sub(hay, needle, pos + 1u64)
+    }
+}
+
+public machine verify_svg_blueprint(
+    svg: @[u8]
+) -> bool8 {
+    let po: u64 = find_sub(svg, "<svg", 0u64);
+    let pc: u64 = find_sub(svg, "</svg>", 0u64);
+    po < pc && pc < svg.length && (find_sub(svg, "<line", 0u64) < svg.length || find_sub(svg, "<path", 0u64) < svg.length) && find_sub(svg, "<text", 0u64) < svg.length
+        && find_sub(svg, " mm</text>", 0u64) < svg.length
+}
