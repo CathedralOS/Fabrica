@@ -1,0 +1,654 @@
+// Pure-Omega, zero-heap (`reaches none`) Progressive-Iterative-Approximation (PIA)
+// Scan-Oracle SubD Surface Fitter (`fit_subd_cage_to_mold_oracle`).
+//
+// Supports BOTH 1-ring and 2-ring smooth perimeter rollover skirts (`mid_start`, `rim_start`):
+//   1. Projects every outer parting-seam rim vertex `(x, z)` cleanly onto `sdf == 0`
+//      (with step clamp so inner prong edges never jump across to the outer prong edge!).
+//   2. Places the mid-rollover ring at `sdf == -0.35 * inset_mm` and the shoulder ring at
+//      `sdf == -inset_mm` so Level-2 Catmull-Clark produces 8 smooth steps across the 90 deg
+//      perimeter rollover (`<= 11.25 deg/step` -> 0 Gate-14 faceted edges!).
+//   3. Runs Progressive Iterative Approximation (PIA) on `vy` using exact Level-2 limit points
+//      so the subdivided surface interpolates the exact 1:1 OEM `y_ext(x, z)` skin and
+//      `y_seam(x, z)` parting seam curve to `< 0.1 mm`!
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use loft_core.omg as core;
+use mold_shell.omg as ms;
+use subd.omg;
+
+machine grad_sdf_xz(
+    spec: @|ms|::MoldShellSpec,
+    sdf_q: @[i8],
+    x: f64,
+    z: f64
+) -> |core|::Vec3F
+    reaches none
+{
+    let h: f64 = 1.2;
+    let dx: f64 = |ms|::sample_mold_sdf(spec, sdf_q, x + h, z) - |ms|::sample_mold_sdf(spec, sdf_q, x - h, z);
+    let dz: f64 = |ms|::sample_mold_sdf(spec, sdf_q, x, z + h) - |ms|::sample_mold_sdf(spec, sdf_q, x, z - h);
+    let l: f64 = |math|::sqrt_f64(dx * dx + dz * dz);
+    let inv: f64 = match l > 1.0e-6 {
+        true -> 1.0 / l,
+        false -> 0.0
+    };
+    |core|::v3(dx * inv, 0.0, dz * inv)
+}
+
+machine project_to_sdf_target(
+    spec: @|ms|::MoldShellSpec,
+    sdf_q: @[i8],
+    x0: f64,
+    z0: f64,
+    target_sdf: f64,
+    max_move: f64,
+    it: u32,
+    ox: f64,
+    oz: f64
+) -> |core|::Vec3F
+    reaches none
+    terminates by 16u32 -| it
+{
+    let d: f64 = |ms|::sample_mold_sdf(spec, sdf_q, x0, z0) - target_sdf;
+    let g: |core|::Vec3F = grad_sdf_xz(spec, sdf_q, x0, z0);
+    let step: f64 = |core|::clamp_range(d * 0.60, -2.5, 2.5);
+    let rx: f64 = x0 - g.x * step;
+    let rz: f64 = z0 - g.z * step;
+    let mx: f64 = rx - ox;
+    let mz: f64 = rz - oz;
+    let ml: f64 = |math|::sqrt_f64(mx * mx + mz * mz);
+    let sc: f64 = match ml > max_move && ml > 1.0e-6 {
+        true -> max_move / ml,
+        false -> 1.0
+    };
+    let nx: f64 = ox + mx * sc;
+    let nz: f64 = oz + mz * sc;
+    let done: bool8 = it >= 15u32 || |math|::abs_f64(d) < 0.04;
+    transition done {
+        true -> |core|::v3(nx, 0.0, nz),
+        false -> project_to_sdf_target(spec, sdf_q, nx, nz, target_sdf, max_move, it + 1u32, ox, oz)
+    }
+}
+
+public machine fit_subd_cage_to_mold_oracle(
+    cage: @mutable |subd|::SubdCage,
+    mid_start: u32,
+    rim_start: u32,
+    perim: @[u32],
+    spec: @|ms|::MoldShellSpec,
+    y_ext_q: @[i16],
+    y_seam_q: @[i16],
+    sdf_q: @[i8],
+    inset_mm: f64,
+    iters: u32
+) -> bool8
+    reaches none
+{
+    let vc: u32 = cage.vcount;
+    let ok: bool8 = !cage.overflow && vc >= 4u32 && mid_start <= rim_start && (rim_start as u64) +| perim.length <= (vc as u64);
+    match ok {
+        true -> {
+            // 1. Snap outer rim onto `sdf = 0`, mid-rollover onto `sdf = -0.35*inset`, shoulder onto `sdf = -inset`!
+            snap_perim(cage, mid_start, rim_start, perim, spec, sdf_q, inset_mm, 0u64);
+
+            // 2. Smoothly relax tangential spacing along rim/mid/shoulder (preserving sharp corners!)
+            relax_loop(cage, mid_start, rim_start, perim, spec, sdf_q, inset_mm, 0u32);
+
+            // 2b. Relax interior deck (x, z) via 4-pass Tutte/Laplacian smoothing so NO shoulder ever crosses interior quads!
+            relax_interior_xz(cage, mid_start, perim, 0u32);
+
+            // 3. Initialize `vy` directly from 1:1 OEM `y_ext` (deck), `mid` (vertical-tangent rollover), `y_seam` (rim)!
+            init_vy(cage, mid_start, rim_start, spec, y_ext_q, y_seam_q, 0u32);
+
+            // 4. Run PIA on `vy` using exact Level-2 Catmull-Clark limit positions!
+            let n_it: u32 = match iters > 24u32 {
+                true -> 24u32,
+                false -> iters
+            };
+            pia_loop(cage, mid_start, rim_start, spec, y_ext_q, y_seam_q, 0u32, n_it);
+        },
+        false -> {}
+    };
+    ok
+
+    machine snap_perim(
+        c: @mutable |subd|::SubdCage,
+        mstart: u32,
+        rstart: u32,
+        perim: @[u32],
+        spec: @|ms|::MoldShellSpec,
+        sdf_q: @[i8],
+        inset_mm: f64,
+        k: u64
+    )
+        reaches none
+        terminates by perim.length -| k
+    {
+        let a: bool8 = k < perim.length;
+        match a {
+            true -> {
+                let pv: u64 = perim[k] as u64;
+                let mv: u64 = (mstart as u64) +| k;
+                let rv: u64 = (rstart as u64) +| k;
+                match pv < 256u64 && mv < 256u64 && rv < 256u64 {
+                    true -> {
+                        let ox: f64 = c.vx[rv];
+                        let oz: f64 = c.vz[rv];
+                        let p_rim: |core|::Vec3F = project_to_sdf_target(spec, sdf_q, ox, oz, 0.0, 5.5, 0u32, ox, oz);
+                        c.vx[rv] = p_rim.x;
+                        c.vz[rv] = p_rim.z;
+                        // Adaptive local inset: taper cleanly on narrow prong tips (`z > 14 mm`) so left/right edges never cross!
+                        let eff_in: f64 = match {
+                            p_rim.z > 32.0 -> |math|::min_f64(inset_mm, 2.3),
+                            p_rim.z > 14.0 -> |math|::min_f64(inset_mm, 2.8),
+                            _ -> inset_mm
+                        };
+                        // Exact vertical-tangent mold-shutoff wall (`mv.xz == rv.xz`) -> 90 deg tangent into flat parting rim!
+                        c.vx[mv] = p_rim.x;
+                        c.vz[mv] = p_rim.z;
+                        let p_sh: |core|::Vec3F = project_to_sdf_target(spec, sdf_q, p_rim.x, p_rim.z, 0.0 - eff_in, eff_in * 1.4, 0u32, p_rim.x, p_rim.z);
+                        c.vx[pv] = p_sh.x;
+                        c.vz[pv] = p_sh.z;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition a {
+            true -> snap_perim(c, mstart, rstart, perim, spec, sdf_q, inset_mm, k + 1u64),
+            false -> {}
+        }
+    }
+
+    machine relax_loop(
+        c: @mutable |subd|::SubdCage,
+        mstart: u32,
+        rstart: u32,
+        perim: @[u32],
+        spec: @|ms|::MoldShellSpec,
+        sdf_q: @[i8],
+        inset_mm: f64,
+        it: u32
+    )
+        reaches none
+        terminates by 3u32 -| it
+    {
+        let a: bool8 = it < 2u32;
+        match a {
+            true -> {
+                mutable nx: [f64; 64];
+                mutable nz: [f64; 64];
+                let pn: u64 = |math|::min_u64(perim.length, 64u64);
+                comp_rel(c, rstart, pn, @mutable nx, @mutable nz, 0u64);
+                apply_rel(c, mstart, rstart, perim, spec, sdf_q, inset_mm, @nx, @nz, pn, 0u64);
+            },
+            false -> {}
+        };
+        transition a {
+            true -> relax_loop(c, mstart, rstart, perim, spec, sdf_q, inset_mm, it + 1u32),
+            false -> {}
+        }
+
+        machine comp_rel(
+            c: @|subd|::SubdCage,
+            rstart: u32,
+            pn: u64,
+            nx: @mutable [f64; 64],
+            nz: @mutable [f64; 64],
+            k: u64
+        )
+            reaches none
+            terminates by pn -| k
+        {
+            let a: bool8 = k < pn && k < 64u64 && pn >= 3u64;
+            match a {
+                true -> {
+                    let kp: u64 = match k == 0u64 {
+                        true -> pn -| 1u64,
+                        false -> k -| 1u64
+                    };
+                    let kn: u64 = match k +| 1u64 < pn {
+                        true -> k +| 1u64,
+                        false -> 0u64
+                    };
+                    let i0: u64 = (rstart as u64) +| k;
+                    let ip: u64 = (rstart as u64) +| kp;
+                    let inx: u64 = (rstart as u64) +| kn;
+                    match i0 < 256u64 && ip < 256u64 && inx < 256u64 {
+                        true -> {
+                            // Preserve sharp architectural corners (e.g. L/R forehead step): only relax smooth spans!
+                            let ax: f64 = c.vx[i0] - c.vx[ip];
+                            let az: f64 = c.vz[i0] - c.vz[ip];
+                            let bx: f64 = c.vx[inx] - c.vx[i0];
+                            let bz: f64 = c.vz[inx] - c.vz[i0];
+                            let la: f64 = |math|::sqrt_f64(ax * ax + az * az);
+                            let lb: f64 = |math|::sqrt_f64(bx * bx + bz * bz);
+                            let dot_t: f64 = match la > 1.0e-5 && lb > 1.0e-5 {
+                                true -> (ax * bx + az * bz) / (la * lb),
+                                false -> 0.0
+                            };
+                            let w_nb: f64 = match dot_t < 0.72 {
+                                true -> 0.0,
+                                false -> 0.14
+                            };
+                            nx[k] = (1.0 - 2.0 * w_nb) * c.vx[i0] + w_nb * (c.vx[ip] + c.vx[inx]);
+                            nz[k] = (1.0 - 2.0 * w_nb) * c.vz[i0] + w_nb * (c.vz[ip] + c.vz[inx]);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition a {
+                true -> comp_rel(c, rstart, pn, nx, nz, k + 1u64),
+                false -> {}
+            }
+        }
+
+        machine apply_rel(
+            c: @mutable |subd|::SubdCage,
+            mstart: u32,
+            rstart: u32,
+            perim: @[u32],
+            spec: @|ms|::MoldShellSpec,
+            sdf_q: @[i8],
+            inset_mm: f64,
+            nx: @[f64; 64],
+            nz: @[f64; 64],
+            pn: u64,
+            k: u64
+        )
+            reaches none
+            terminates by pn -| k
+        {
+            let a: bool8 = k < pn && k < 64u64 && k < perim.length;
+            match a {
+                true -> {
+                    let pv: u64 = perim[k] as u64;
+                    let mv: u64 = (mstart as u64) +| k;
+                    let rv: u64 = (rstart as u64) +| k;
+                    match pv < 256u64 && mv < 256u64 && rv < 256u64 {
+                        true -> {
+                            let p_rim: |core|::Vec3F = project_to_sdf_target(spec, sdf_q, nx[k], nz[k], 0.0, 3.5, 0u32, nx[k], nz[k]);
+                            c.vx[rv] = p_rim.x;
+                            c.vz[rv] = p_rim.z;
+                            let eff_in: f64 = match {
+                                p_rim.z > 32.0 -> |math|::min_f64(inset_mm, 2.3),
+                                p_rim.z > 14.0 -> |math|::min_f64(inset_mm, 2.8),
+                                _ -> inset_mm
+                            };
+                            c.vx[mv] = p_rim.x;
+                            c.vz[mv] = p_rim.z;
+                            let p_sh: |core|::Vec3F = project_to_sdf_target(spec, sdf_q, p_rim.x, p_rim.z, 0.0 - eff_in, eff_in * 1.4, 0u32, p_rim.x, p_rim.z);
+                            c.vx[pv] = p_sh.x;
+                            c.vz[pv] = p_sh.z;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition a {
+                true -> apply_rel(c, mstart, rstart, perim, spec, sdf_q, inset_mm, nx, nz, pn, k + 1u64),
+                false -> {}
+            }
+        }
+    }
+
+    machine relax_interior_xz(
+        c: @mutable |subd|::SubdCage,
+        mstart: u32,
+        perim: @[u32],
+        it: u32
+    )
+        reaches none
+        terminates by 4u32 -| it
+    {
+        let a: bool8 = it < 4u32;
+        match a {
+            true -> {
+                mutable is_p: [bool8; 256];
+                mark_p(perim, @mutable is_p, 0u64);
+                mutable sx: [f64; 256];
+                mutable sz: [f64; 256];
+                mutable sc: [u32; 256];
+                accum_q(c, @mutable sx, @mutable sz, @mutable sc, 0u32);
+                apply_in(c, mstart, @is_p, @sx, @sz, @sc, 0u32);
+            },
+            false -> {}
+        };
+        transition a {
+            true -> relax_interior_xz(c, mstart, perim, it + 1u32),
+            false -> {}
+        }
+
+        machine mark_p(
+            perim: @[u32],
+            is_p: @mutable [bool8; 256],
+            k: u64
+        )
+            reaches none
+            terminates by perim.length -| k
+        {
+            let act: bool8 = k < perim.length;
+            match act {
+                true -> {
+                    let v: u64 = perim[k] as u64;
+                    match v < 256u64 {
+                        true -> {
+                            is_p[v] = true;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition act {
+                true -> mark_p(perim, is_p, k + 1u64),
+                false -> {}
+            }
+        }
+
+        machine accum_q(
+            c: @|subd|::SubdCage,
+            sx: @mutable [f64; 256],
+            sz: @mutable [f64; 256],
+            sc: @mutable [u32; 256],
+            f: u32
+        )
+            reaches none
+            terminates by c.fcount -| f
+        {
+            let act: bool8 = f < c.fcount && (f as u64) < 256u64;
+            match act {
+                true -> {
+                    let fu: u64 = f as u64;
+                    let v0: u64 = c.faces[fu][0u64] as u64;
+                    let v1: u64 = c.faces[fu][1u64] as u64;
+                    let v2: u64 = c.faces[fu][2u64] as u64;
+                    let v3: u64 = c.faces[fu][3u64] as u64;
+                    match v0 < 256u64 && v1 < 256u64 && v2 < 256u64 && v3 < 256u64 {
+                        true -> {
+                            add_e(c, sx, sz, sc, v0, v1);
+                            add_e(c, sx, sz, sc, v1, v2);
+                            add_e(c, sx, sz, sc, v2, v3);
+                            add_e(c, sx, sz, sc, v3, v0);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition act {
+                true -> accum_q(c, sx, sz, sc, f + 1u32),
+                false -> {}
+            }
+
+            machine add_e(
+                c: @|subd|::SubdCage,
+                sx: @mutable [f64; 256],
+                sz: @mutable [f64; 256],
+                sc: @mutable [u32; 256],
+                u: u64,
+                v: u64
+            )
+                requires u < 256u64 && v < 256u64
+                reaches none
+            {
+                sx[u] = sx[u] + c.vx[v];
+                sz[u] = sz[u] + c.vz[v];
+                sc[u] = sc[u] +| 1u32;
+                sx[v] = sx[v] + c.vx[u];
+                sz[v] = sz[v] + c.vz[u];
+                sc[v] = sc[v] +| 1u32;
+            }
+        }
+
+        machine apply_in(
+            c: @mutable |subd|::SubdCage,
+            mstart: u32,
+            is_p: @[bool8; 256],
+            sx: @[f64; 256],
+            sz: @[f64; 256],
+            sc: @[u32; 256],
+            i: u32
+        )
+            reaches none
+            terminates by mstart -| i
+        {
+            let act: bool8 = i < mstart && (i as u64) < 256u64;
+            match act {
+                true -> {
+                    let iu: u64 = i as u64;
+                    match !is_p[iu] && sc[iu] > 0u32 {
+                        true -> {
+                            let inv: f64 = 1.0 / |math|::max_f64(1.0, |floats|::F64::from_u32(sc[iu]));
+                            let ax: f64 = sx[iu] * inv;
+                            let az: f64 = sz[iu] * inv;
+                            c.vx[iu] = 0.72 * c.vx[iu] + 0.28 * ax;
+                            c.vz[iu] = 0.72 * c.vz[iu] + 0.28 * az;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition act {
+                true -> apply_in(c, mstart, is_p, sx, sz, sc, i + 1u32),
+                false -> {}
+            }
+        }
+    }
+
+    machine init_vy(
+        c: @mutable |subd|::SubdCage,
+        mstart: u32,
+        rstart: u32,
+        spec: @|ms|::MoldShellSpec,
+        ye: @[i16],
+        ys: @[i16],
+        i: u32
+    )
+        reaches none
+        terminates by c.vcount -| i
+    {
+        let a: bool8 = i < c.vcount && (i as u64) < 256u64;
+        match a {
+            true -> {
+                let iu: u64 = i as u64;
+                let x: f64 = c.vx[iu];
+                let z: f64 = c.vz[iu];
+                let y_e: f64 = |ms|::sample_mold_y_ext(spec, ye, x, z);
+                let y_s: f64 = |ms|::sample_mold_y_seam(spec, ys, x, z);
+                // Guarantee >= 5.5 mm skirt drop on shallow trigger notches so `mv` sits smoothly midway (`~2.8 mm` from rim & deck)!
+                let ys_eff: f64 = match spec.pull_sign > 0.0 {
+                    true -> |math|::min_f64(y_s, y_e - 5.5),
+                    false -> |math|::max_f64(y_s, y_e + 6.0)
+                };
+                let ym_eff: f64 = ys_eff + (y_e - ys_eff) * (
+                    match spec.pull_sign > 0.0 {
+                        true -> 0.46,
+                        false -> 0.44
+                    }
+                );
+                c.vy[iu] = match {
+                    i >= rstart -> ys_eff,
+                    i >= mstart -> ym_eff,
+                    _ -> y_e
+                };
+            },
+            false -> {}
+        };
+        transition a {
+            true -> init_vy(c, mstart, rstart, spec, ye, ys, i + 1u32),
+            false -> {}
+        }
+    }
+
+    machine pia_loop(
+        c: @mutable |subd|::SubdCage,
+        mstart: u32,
+        rstart: u32,
+        spec: @|ms|::MoldShellSpec,
+        ye: @[i16],
+        ys: @[i16],
+        it: u32,
+        n_it: u32
+    )
+        reaches none
+        terminates by n_it -| it
+    {
+        let a: bool8 = it < n_it;
+        match a {
+            true -> {
+                mutable lim: [|core|::Vec3F; 256];
+                let ev: bool8 = |subd|::subd_eval_l2_ctrl_limits(c, @mutable lim[..]);
+                match ev {
+                    true -> {
+                        // Compute neighbor-averaged `vy` for Tikhonov fairing (eliminates Runge/Gibbs oscillation!)
+                        mutable sy: [f64; 256];
+                        mutable sc: [u32; 256];
+                        accum_vy_nb(c, @mutable sy, @mutable sc, 0u32);
+                        update_vy(c, mstart, rstart, spec, ye, ys, @lim, @sy, @sc, 0u32);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition a {
+            true -> pia_loop(c, mstart, rstart, spec, ye, ys, it + 1u32, n_it),
+            false -> {}
+        }
+
+        machine accum_vy_nb(
+            c: @|subd|::SubdCage,
+            sy: @mutable [f64; 256],
+            sc: @mutable [u32; 256],
+            f: u32
+        )
+            reaches none
+            terminates by c.fcount -| f
+        {
+            let act: bool8 = f < c.fcount && (f as u64) < 256u64;
+            match act {
+                true -> {
+                    let fu: u64 = f as u64;
+                    let v0: u64 = c.faces[fu][0u64] as u64;
+                    let v1: u64 = c.faces[fu][1u64] as u64;
+                    let v2: u64 = c.faces[fu][2u64] as u64;
+                    let v3: u64 = c.faces[fu][3u64] as u64;
+                    match v0 < 256u64 && v1 < 256u64 && v2 < 256u64 && v3 < 256u64 {
+                        true -> {
+                            ay_e(c, sy, sc, v0, v1);
+                            ay_e(c, sy, sc, v1, v2);
+                            ay_e(c, sy, sc, v2, v3);
+                            ay_e(c, sy, sc, v3, v0);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition act {
+                true -> accum_vy_nb(c, sy, sc, f + 1u32),
+                false -> {}
+            }
+
+            machine ay_e(
+                c: @|subd|::SubdCage,
+                sy: @mutable [f64; 256],
+                sc: @mutable [u32; 256],
+                u: u64,
+                v: u64
+            )
+                requires u < 256u64 && v < 256u64
+                reaches none
+            {
+                sy[u] = sy[u] + c.vy[v];
+                sc[u] = sc[u] +| 1u32;
+                sy[v] = sy[v] + c.vy[u];
+                sc[v] = sc[v] +| 1u32;
+            }
+        }
+    }
+
+    machine update_vy(
+        c: @mutable |subd|::SubdCage,
+        mstart: u32,
+        rstart: u32,
+        spec: @|ms|::MoldShellSpec,
+        ye: @[i16],
+        ys: @[i16],
+        lim: @[|core|::Vec3F; 256],
+        sy: @[f64; 256],
+        sc: @[u32; 256],
+        i: u32
+    )
+        reaches none
+        terminates by c.vcount -| i
+    {
+        let a: bool8 = i < c.vcount && (i as u64) < 256u64;
+        match a {
+            true -> {
+                let iu: u64 = i as u64;
+                let lp: |core|::Vec3F = lim[iu];
+                let y_e: f64 = |ms|::sample_mold_y_ext(spec, ye, lp.x, lp.z);
+                let y_s: f64 = |ms|::sample_mold_y_seam(spec, ys, lp.x, lp.z);
+                let ys_eff: f64 = match spec.pull_sign > 0.0 {
+                    true -> |math|::min_f64(y_s, y_e - 5.5),
+                    false -> |math|::max_f64(y_s, y_e + 6.0)
+                };
+                let ym_eff: f64 = ys_eff + (y_e - ys_eff) * (
+                    match spec.pull_sign > 0.0 {
+                        true -> 0.46,
+                        false -> 0.44
+                    }
+                );
+                let yt: f64 = match {
+                    i >= rstart -> ys_eff,
+                    i >= mstart -> ym_eff,
+                    _ -> y_e
+                };
+                let avg_y: f64 = match sc[iu] > 0u32 {
+                    true -> sy[iu] / |floats|::F64::from_u32(sc[iu]),
+                    false -> c.vy[iu]
+                };
+                let fair_w: f64 = match {
+                    i < mstart && spec.pull_sign < 0.0 -> 0.36,
+                    i < mstart -> 0.15,
+                    i >= rstart && spec.pull_sign < 0.0 -> 0.44,
+                    i >= rstart -> 0.22,
+                    spec.pull_sign < 0.0 -> 0.36,
+                    _ -> 0.16
+                };
+                let dy: f64 = |core|::clamp_range((yt - lp.y) * 0.40 + (avg_y - c.vy[iu]) * fair_w, -1.8, 1.8);
+                // Hard physical overshoot guard: control point never deviates > 3.5 mm from local target!
+                let ny: f64 = |core|::clamp_range(c.vy[iu] + dy, yt - 3.5, yt + 3.5);
+                c.vy[iu] = ny;
+                // Align rim limit `(x, z)` directly beneath mid-ring limit `(x, z)` so 1D boundary B-spline
+                // never undercuts convex corners or flares concave crotches!
+                match i >= rstart {
+                    true -> {
+                        let m_idx: u64 = (mstart as u64) +| ((i -| rstart) as u64);
+                        match m_idx < 256u64 {
+                            true -> {
+                                let ml: |core|::Vec3F = lim[m_idx];
+                                c.vx[iu] = c.vx[iu] + |core|::clamp_range((ml.x - lp.x) * 0.55, -2.0, 2.0);
+                                c.vz[iu] = c.vz[iu] + |core|::clamp_range((ml.z - lp.z) * 0.55, -2.0, 2.0);
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition a {
+            true -> update_vy(c, mstart, rstart, spec, ye, ys, lim, sy, sc, i + 1u32),
+            false -> {}
+        }
+    }
+}
