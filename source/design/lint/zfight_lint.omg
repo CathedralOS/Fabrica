@@ -1,0 +1,1119 @@
+// Gate 13: Full-Scene Coplanar Z-Fighting Detector (`source/design/zfight_lint.omg`).
+//
+// Pure Omega (`reaches none`), zero heap allocation, `wasm32_freestanding`-compatible.
+// Operates directly on assembled `MeshVertex` + `u32` index buffers (both opaque &
+// translucent streams) with optional `PartMatrix` world transforms.
+//
+// Algorithm:
+//   1. Skips hidden parts, triangles tagged with `META_DECAL_BIT` (hardware depth-biased
+//      decals/stickers), and degenerate triangles (`area < 1e-6 mm^2`).
+//   2. Spatial hash grid (default 4.0 mm cells, padded by `max_gap_mm`) for normal
+//      triangles + overflow list for oversized quads (`> 64` cells) so every candidate
+//      pair `(t1, t2)` is tested at most once via canonical minimum shared cell.
+//   3. Exact coplanar test:
+//        - Normal alignment: `|dot(n1, n2)| > min_normal_dot` (default 0.985, ~10 deg)
+//        - Plane separation: `|dot(c2 - c1, n1)| < max_gap_mm` (default 0.25 mm)
+//        - Exact 2D Sutherland-Hodgman polygon clip overlap area > `min_overlap_mm2`
+//          (default 0.10 mm^2), scaled by `1 / |n1_dom|` to true 3D surface area.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use {fabrica_rendering}/mesh_packet.omg as mp;
+use lint/zfight_geom.omg as zgeom;
+
+public const ZFIGHT_MAX_HITS: u64 = 16u64;
+const NONE_U32: u32 = 0xffffffffu32;
+const MAX_CELLS_PER_TRI: i64 = 64i64;
+const MIN_CROSS_LEN2_MM4: f64 = 4.0e-12;
+const INV_DEPTH24_ULP: f64 = 1.0 / 16777216.0;
+
+public data ZFightProfile [copy] {
+    unit_to_mm: f32;
+    max_gap_mm: f32;
+    min_overlap_mm2: f32;
+    min_normal_dot: f32;
+    cell_size_mm: f32;
+    check_same_part_opp: bool8;
+    max_checks_per_cell: u32;
+    check_far_zoom: bool8;
+    near_cm: f32;
+    far_cm: f32;
+    far_z_cm: f32;
+    min_depth_ulps: f32;
+    decal_backing_gap_mm: f32;
+    stacked_decal_gap_mm: f32;
+}
+
+public data ZFightHit [copy] {
+    part_a: u32;
+    part_b: u32;
+    gap_mm: f32;
+    overlap_mm2: f32;
+    cx: f32;
+    cy: f32;
+    cz: f32;
+}
+
+public data ZFightReport [copy] {
+    passed: bool8;
+    checked_tris: u32;
+    zfight_pairs: u32;
+    worst_gap_mm: f32;
+    hits: [ZFightHit; 16];
+    hit_count: u32;
+}
+
+data GridParam [copy] {
+    n_op: u32;
+    scale: f64;
+    inv_cell: f64;
+    pad: f64;
+    ulp_gap_mm: f64;
+    prof: ZFightProfile;
+}
+
+data TriInfo [copy] {
+    valid: bool8;
+    is_decal: bool8;
+    part_id: u32;
+    g: |zgeom|::TriGeom;
+    cx: f64;
+    cy: f64;
+    cz: f64;
+    min_x: f64;
+    max_x: f64;
+    min_y: f64;
+    max_y: f64;
+    min_z: f64;
+    max_z: f64;
+    gx0: i32;
+    gy0: i32;
+    gz0: i32;
+    sx: u64;
+    sy: u64;
+    ncells: u64;
+    is_big: bool8;
+}
+
+// Minimum physical separation in mm to span `min_ulps` of a 24-bit perspective depth buffer
+// at camera view depth `z_view_cm` with clip planes `[near_cm, far_cm]`.
+public machine perspective_depth_ulp_gap_mm(
+    near_cm: f64,
+    far_cm: f64,
+    z_view_cm: f64,
+    min_ulps: f64
+) -> f64
+    reaches none
+{
+    let zn: f64 = |math|::max_f64(0.01, near_cm);
+    let zf: f64 = |math|::max_f64(zn + 1.0, far_cm);
+    let zv: f64 = |math|::max_f64(zn, z_view_cm);
+    let ulps: f64 = |math|::max_f64(0.0, min_ulps);
+    10.0 * ulps * INV_DEPTH24_ULP * ((zf - zn) * zv * zv) / (zf * zn)
+}
+
+public machine default_zfight_profile_cm(
+) -> ZFightProfile
+    reaches none
+{
+    ZFightProfile {
+        unit_to_mm: |floats|::F32::from_f64(10.0),
+        max_gap_mm: |floats|::F32::from_f64(0.25),
+        min_overlap_mm2: |floats|::F32::from_f64(0.10),
+        min_normal_dot: |floats|::F32::from_f64(0.985),
+        cell_size_mm: |floats|::F32::from_f64(4.0),
+        check_same_part_opp: false,
+        max_checks_per_cell: 64u32,
+        check_far_zoom: false,
+        near_cm: |floats|::F32::from_f64(0.25),
+        far_cm: |floats|::F32::from_f64(500.0),
+        far_z_cm: |floats|::F32::from_f64(100.0),
+        min_depth_ulps: |floats|::F32::from_f64(2.0),
+        decal_backing_gap_mm: |floats|::F32::from_f64(0.30),
+        stacked_decal_gap_mm: |floats|::F32::from_f64(0.08)
+    }
+}
+
+public machine default_zfight_profile_mm(
+) -> ZFightProfile
+    reaches none
+{
+    ZFightProfile {
+        unit_to_mm: |floats|::F32::from_f64(1.0),
+        max_gap_mm: |floats|::F32::from_f64(0.25),
+        min_overlap_mm2: |floats|::F32::from_f64(0.10),
+        min_normal_dot: |floats|::F32::from_f64(0.985),
+        cell_size_mm: |floats|::F32::from_f64(4.0),
+        check_same_part_opp: false,
+        max_checks_per_cell: 64u32,
+        check_far_zoom: false,
+        near_cm: |floats|::F32::from_f64(0.25),
+        far_cm: |floats|::F32::from_f64(500.0),
+        far_z_cm: |floats|::F32::from_f64(100.0),
+        min_depth_ulps: |floats|::F32::from_f64(2.0),
+        decal_backing_gap_mm: |floats|::F32::from_f64(0.30),
+        stacked_decal_gap_mm: |floats|::F32::from_f64(0.08)
+    }
+}
+
+public machine default_far_zoom_zfight_profile_cm(
+) -> ZFightProfile
+    reaches none
+{
+    mutable p: ZFightProfile = default_zfight_profile_cm();
+    p.max_gap_mm = |floats|::F32::from_f64(0.30);
+    p.check_same_part_opp = true;
+    p.check_far_zoom = true;
+    p
+}
+
+public machine default_far_zoom_zfight_profile_mm(
+) -> ZFightProfile
+    reaches none
+{
+    mutable p: ZFightProfile = default_zfight_profile_mm();
+    p.max_gap_mm = |floats|::F32::from_f64(0.30);
+    p.check_same_part_opp = true;
+    p.check_far_zoom = true;
+    p
+}
+
+machine normalize_far_zoom_profile(
+    prof: ZFightProfile
+) -> ZFightProfile
+    reaches none
+{
+    let zn: f64 = f64_of(prof.near_cm);
+    let zf: f64 = f64_of(prof.far_cm);
+    let zv: f64 = f64_of(prof.far_z_cm);
+    let ulps: f64 = f64_of(prof.min_depth_ulps);
+    let dbg: f64 = f64_of(prof.decal_backing_gap_mm);
+    let sdg: f64 = f64_of(prof.stacked_decal_gap_mm);
+    let eff_zn: f64 = match zn > 0.0 {
+        true -> zn,
+        false -> 0.25
+    };
+    let eff_zf: f64 = match zf > eff_zn + 1.0 {
+        true -> zf,
+        false -> 500.0
+    };
+    let eff_zv: f64 = match zv > 0.0 {
+        true -> zv,
+        false -> 100.0
+    };
+    let eff_ulps: f64 = match ulps > 0.0 {
+        true -> ulps,
+        false -> 2.0
+    };
+    let eff_dbg: f64 = match dbg > 0.0 {
+        true -> dbg,
+        false -> 0.30
+    };
+    let eff_sdg: f64 = match sdg > 0.0 {
+        true -> sdg,
+        false -> 0.08
+    };
+    ZFightProfile {
+        unit_to_mm: prof.unit_to_mm,
+        max_gap_mm: f32_of(|math|::max_f64(f64_of(prof.max_gap_mm), eff_dbg)),
+        min_overlap_mm2: prof.min_overlap_mm2,
+        min_normal_dot: prof.min_normal_dot,
+        cell_size_mm: prof.cell_size_mm,
+        check_same_part_opp: true,
+        max_checks_per_cell: prof.max_checks_per_cell,
+        check_far_zoom: true,
+        near_cm: f32_of(eff_zn),
+        far_cm: f32_of(eff_zf),
+        far_z_cm: f32_of(eff_zv),
+        min_depth_ulps: f32_of(eff_ulps),
+        decal_backing_gap_mm: f32_of(eff_dbg),
+        stacked_decal_gap_mm: f32_of(eff_sdg)
+    }
+}
+
+machine f64_of(
+    v: f32
+) -> f64
+    reaches none
+{
+    |floats|::F64::from_f32(v)
+}
+
+machine f32_of(
+    v: f64
+) -> f32
+    reaches none
+{
+    |floats|::F32::from_f64(v)
+}
+
+machine max_i32(
+    a: i32,
+    b: i32
+) -> i32
+    reaches none
+{
+    transition a > b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine floor_i32(
+    v: f64
+) -> i32
+    reaches none
+{
+    let sat: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(v);
+    let t: i64 = sat as - |numeric_policy|::Saturating;
+    let tf: f64 = |floats|::F64::from_i64(t);
+    let adj: i64 = match v < tf {
+        true -> t -| 1i64,
+        false -> t
+    };
+    transition {
+        adj > 2147483647i64 -> 2147483647,
+        adj < -2147483648i64 -> -2147483648,
+        _ -> adj as i32
+    }
+}
+
+machine hash_cell(
+    cx: i32,
+    cy: i32,
+    cz: i32,
+    buckets: u64
+) -> u64
+    requires buckets > 0u64
+    ensures result < buckets
+    reaches none
+{
+    let ux: u64 = ((cx as i64) + 2147483648i64) as u64;
+    let uy: u64 = ((cy as i64) + 2147483648i64) as u64;
+    let uz: u64 = ((cz as i64) + 2147483648i64) as u64;
+    let h: u64 = (ux *% 73856093u64) ^ (uy *% 19349663u64) ^ (uz *% 83492791u64);
+    (h ^ (h >> 17u64)) % buckets
+}
+
+machine vert_finite(
+    v: |mp|::MeshVertex
+) -> bool8
+    reaches none
+{
+    |floats|::F32::is_finite(v.px) && |floats|::F32::is_finite(v.py) && |floats|::F32::is_finite(v.pz)
+}
+
+machine xform_axis(
+    v: |mp|::MeshVertex,
+    pm: @|mp|::PartMatrix,
+    has_mat: bool8,
+    scale: f64,
+    row: u64
+) -> f64
+    requires row < 3u64
+    reaches none
+{
+    let lx: f64 = f64_of(v.px);
+    let ly: f64 = f64_of(v.py);
+    let lz: f64 = f64_of(v.pz);
+    let res: f64 = match has_mat {
+        true -> (f64_of(pm.model[row]) * lx + f64_of(pm.model[4u64 + row]) * ly + f64_of(pm.model[8u64 + row]) * lz + f64_of(pm.model[12u64 + row])) * scale,
+        false ->
+            match {
+                row == 0u64 -> lx * scale,
+                row == 1u64 -> ly * scale,
+                _ -> lz * scale
+            }
+    };
+    res
+}
+
+machine load_tri(
+    t: u32,
+    gp: @GridParam,
+    verts: @[|mp|::MeshVertex],
+    vc: u64,
+    op_idx: @[u32],
+    tr_idx: @[u32],
+    part_mats: @[|mp|::PartMatrix]
+) -> TriInfo
+    reaches none
+{
+    let in_op: bool8 = t < gp.n_op;
+    let lt: u64 = match in_op {
+        true -> t as u64,
+        false -> (t -| gp.n_op) as u64
+    };
+    let b0: u64 = lt *| 3u64;
+    let b1: u64 = b0 +| 1u64;
+    let b2: u64 = b0 +| 2u64;
+    let ok_idx: bool8 = match in_op {
+        true -> b0 < op_idx.length && b1 < op_idx.length && b2 < op_idx.length,
+        false -> b0 < tr_idx.length && b1 < tr_idx.length && b2 < tr_idx.length
+    };
+    let i0: u64 = match {
+        !ok_idx -> vc,
+        in_op -> op_idx[b0] as u64,
+        _ -> tr_idx[b0] as u64
+    };
+    let i1: u64 = match {
+        !ok_idx -> vc,
+        in_op -> op_idx[b1] as u64,
+        _ -> tr_idx[b1] as u64
+    };
+    let i2: u64 = match {
+        !ok_idx -> vc,
+        in_op -> op_idx[b2] as u64,
+        _ -> tr_idx[b2] as u64
+    };
+    let ok_v: bool8 = ok_idx && i0 < vc && i1 < vc && i2 < vc && vc <= verts.length;
+    transition !ok_v {
+        true -> TriInfo { .. },
+        false -> build_tri(verts[i0], verts[i1], verts[i2], part_mats, gp)
+    }
+
+    machine build_tri(
+        v0: |mp|::MeshVertex,
+        v1: |mp|::MeshVertex,
+        v2: |mp|::MeshVertex,
+        part_mats: @[|mp|::PartMatrix],
+        gp: @GridParam
+    ) -> TriInfo
+        reaches none
+    {
+        let is_decal: bool8 = |mp|::meta_is_decal(v0.meta) || |mp|::meta_is_decal(v1.meta) || |mp|::meta_is_decal(v2.meta);
+        let fin: bool8 = vert_finite(v0) && vert_finite(v1) && vert_finite(v2);
+        let pid: u32 = |mp|::meta_part_id(v0.meta);
+        let has_mat: bool8 = (pid as u64) < part_mats.length;
+        let pm: |mp|::PartMatrix = match has_mat {
+            true -> part_mats[pid as u64],
+            false -> |mp|::identity_part_matrix()
+        };
+        let hidden: bool8 = has_mat && (pm.flags_pad[0] & |mp|::PART_STATE_HIDDEN) != 0u32;
+        let skip_decal: bool8 = is_decal && !gp.prof.check_far_zoom;
+        transition skip_decal || !fin || hidden {
+            true -> TriInfo { .. },
+            false -> finish_tri(v0, v1, v2, is_decal, pid, @pm, has_mat, gp)
+        }
+    }
+
+    machine finish_tri(
+        v0: |mp|::MeshVertex,
+        v1: |mp|::MeshVertex,
+        v2: |mp|::MeshVertex,
+        is_decal: bool8,
+        pid: u32,
+        pm: @|mp|::PartMatrix,
+        has_mat: bool8,
+        gp: @GridParam
+    ) -> TriInfo
+        reaches none
+    {
+        let sc: f64 = gp.scale;
+        let p0x: f64 = xform_axis(v0, pm, has_mat, sc, 0u64);
+        let p0y: f64 = xform_axis(v0, pm, has_mat, sc, 1u64);
+        let p0z: f64 = xform_axis(v0, pm, has_mat, sc, 2u64);
+        let p1x: f64 = xform_axis(v1, pm, has_mat, sc, 0u64);
+        let p1y: f64 = xform_axis(v1, pm, has_mat, sc, 1u64);
+        let p1z: f64 = xform_axis(v1, pm, has_mat, sc, 2u64);
+        let p2x: f64 = xform_axis(v2, pm, has_mat, sc, 0u64);
+        let p2y: f64 = xform_axis(v2, pm, has_mat, sc, 1u64);
+        let p2z: f64 = xform_axis(v2, pm, has_mat, sc, 2u64);
+        let e1x: f64 = p1x - p0x;
+        let e1y: f64 = p1y - p0y;
+        let e1z: f64 = p1z - p0z;
+        let e2x: f64 = p2x - p0x;
+        let e2y: f64 = p2y - p0y;
+        let e2z: f64 = p2z - p0z;
+        let crx: f64 = e1y * e2z - e1z * e2y;
+        let cry: f64 = e1z * e2x - e1x * e2z;
+        let crz: f64 = e1x * e2y - e1y * e2x;
+        let l2: f64 = crx * crx + cry * cry + crz * crz;
+        let out: TriInfo = match l2 < MIN_CROSS_LEN2_MM4 {
+            true -> TriInfo { .. },
+            false -> {
+                let inv_l: f64 = 1.0 / |math|::sqrt_f64(l2);
+                let min_x: f64 = |math|::min_f64(p0x, |math|::min_f64(p1x, p2x));
+                let max_x: f64 = |math|::max_f64(p0x, |math|::max_f64(p1x, p2x));
+                let min_y: f64 = |math|::min_f64(p0y, |math|::min_f64(p1y, p2y));
+                let max_y: f64 = |math|::max_f64(p0y, |math|::max_f64(p1y, p2y));
+                let min_z: f64 = |math|::min_f64(p0z, |math|::min_f64(p1z, p2z));
+                let max_z: f64 = |math|::max_f64(p0z, |math|::max_f64(p1z, p2z));
+                let gx0: i32 = floor_i32((min_x - gp.pad) * gp.inv_cell);
+                let gx1: i32 = floor_i32((max_x + gp.pad) * gp.inv_cell);
+                let gy0: i32 = floor_i32((min_y - gp.pad) * gp.inv_cell);
+                let gy1: i32 = floor_i32((max_y + gp.pad) * gp.inv_cell);
+                let gz0: i32 = floor_i32((min_z - gp.pad) * gp.inv_cell);
+                let gz1: i32 = floor_i32((max_z + gp.pad) * gp.inv_cell);
+                let dx: i64 = (gx1 as i64) -| (gx0 as i64) +| 1i64;
+                let dy: i64 = (gy1 as i64) -| (gy0 as i64) +| 1i64;
+                let dz: i64 = (gz1 as i64) -| (gz0 as i64) +| 1i64;
+                let big: bool8 = dx <= 0i64 || dy <= 0i64 || dz <= 0i64 || dx > MAX_CELLS_PER_TRI || dy > MAX_CELLS_PER_TRI || dz > MAX_CELLS_PER_TRI
+                    || (dx *| dy *| dz) > MAX_CELLS_PER_TRI;
+                let sx: u64 = match big {
+                    true -> 1u64,
+                    false -> dx as u64
+                };
+                let sy: u64 = match big {
+                    true -> 1u64,
+                    false -> dy as u64
+                };
+                let nc: u64 = match big {
+                    true -> 0u64,
+                    false -> (dx *| dy *| dz) as u64
+                };
+                TriInfo {
+                    valid: true,
+                    is_decal: is_decal,
+                    part_id: pid,
+                    g: |zgeom|::TriGeom {
+                        p0x: p0x,
+                        p0y: p0y,
+                        p0z: p0z,
+                        p1x: p1x,
+                        p1y: p1y,
+                        p1z: p1z,
+                        p2x: p2x,
+                        p2y: p2y,
+                        p2z: p2z,
+                        nx: crx * inv_l,
+                        ny: cry * inv_l,
+                        nz: crz * inv_l
+                    },
+                    cx: (p0x + p1x + p2x) / 3.0,
+                    cy: (p0y + p1y + p2y) / 3.0,
+                    cz: (p0z + p1z + p2z) / 3.0,
+                    min_x: min_x,
+                    max_x: max_x,
+                    min_y: min_y,
+                    max_y: max_y,
+                    min_z: min_z,
+                    max_z: max_z,
+                    gx0: gx0,
+                    gy0: gy0,
+                    gz0: gz0,
+                    sx: sx,
+                    sy: sy,
+                    ncells: nc,
+                    is_big: big
+                }
+            }
+        };
+        out
+    }
+}
+
+machine pair_gap_limit_mm(
+    t1: @TriInfo,
+    t2: @TriInfo,
+    gp: @GridParam
+) -> f64
+    reaches none
+{
+    let base_lim: f64 = f64_of(gp.prof.max_gap_mm);
+    let ulp_mm: f64 = gp.ulp_gap_mm;
+    let stacked_lim: f64 = |math|::max_f64(f64_of(gp.prof.stacked_decal_gap_mm), ulp_mm);
+    let backing_lim: f64 = |math|::max_f64(f64_of(gp.prof.decal_backing_gap_mm), ulp_mm);
+    let fz_lim: f64 = match {
+        t1.is_decal && t2.is_decal -> stacked_lim,
+        t1.is_decal != t2.is_decal -> backing_lim,
+        _ -> |math|::max_f64(base_lim, backing_lim)
+    };
+    transition gp.prof.check_far_zoom {
+        true -> fz_lim,
+        false -> base_lim
+    }
+}
+
+machine test_tri_pair(
+    t1: @TriInfo,
+    t2: @TriInfo,
+    gp: @GridParam,
+    rep: @mutable ZFightReport
+)
+    reaches none
+{
+    let prof: ZFightProfile = gp.prof;
+    let gap_lim: f64 = pair_gap_limit_mm(t1, t2, gp);
+    let aabb_hit: bool8 = t1.max_x + gap_lim >= t2.min_x && t2.max_x + gap_lim >= t1.min_x && t1.max_y + gap_lim >= t2.min_y && t2.max_y + gap_lim >= t1.min_y
+        && t1.max_z + gap_lim >= t2.min_z && t2.max_z + gap_lim >= t1.min_z;
+    match aabb_hit {
+        false -> {},
+        true -> {
+            let ndot: f64 = t1.g.nx * t2.g.nx + t1.g.ny * t2.g.ny + t1.g.nz * t2.g.nz;
+            let same_part: bool8 = t1.part_id == t2.part_id;
+            let skip_opp: bool8 = same_part && ndot < 0.0 && !prof.check_same_part_opp && !(prof.check_far_zoom && (t1.is_decal != t2.is_decal));
+            let norm_ok: bool8 = !skip_opp && |math|::abs_f64(ndot) > f64_of(prof.min_normal_dot);
+            match norm_ok {
+                false -> {},
+                true -> {
+                    let shared: u32 = match same_part {
+                        true -> |zgeom|::count_shared_verts(@t1.g, @t2.g),
+                        false -> 0u32
+                    };
+                    let skip_adj: bool8 = same_part && (shared == 1u32 || shared == 2u32);
+                    let gap: f64 = |math|::abs_f64((t2.cx - t1.cx) * t1.g.nx + (t2.cy - t1.cy) * t1.g.ny + (t2.cz - t1.cz) * t1.g.nz);
+                    match !skip_adj && gap < gap_lim {
+                        false -> {},
+                        true -> {
+                            let ov: f64 = |zgeom|::tri_overlap_area_mm2(@t1.g, @t2.g);
+                            match ov > f64_of(prof.min_overlap_mm2) {
+                                false -> {},
+                                true -> {
+                                    let gap_f32: f32 = f32_of(gap);
+                                    let prev_pairs: u32 = rep.zfight_pairs;
+                                    rep.zfight_pairs = prev_pairs +| 1u32;
+                                    match prev_pairs == 0u32 || gap < f64_of(rep.worst_gap_mm) {
+                                        true -> {
+                                            rep.worst_gap_mm = gap_f32;
+                                        },
+                                        false -> {}
+                                    };
+                                    let hc: u64 = rep.hit_count as u64;
+                                    match hc < ZFIGHT_MAX_HITS {
+                                        true -> {
+                                            rep.hits[hc] = ZFightHit {
+                                                part_a: t1.part_id,
+                                                part_b: t2.part_id,
+                                                gap_mm: gap_f32,
+                                                overlap_mm2: f32_of(ov),
+                                                cx: f32_of(0.5 * (t1.cx + t2.cx)),
+                                                cy: f32_of(0.5 * (t1.cy + t2.cy)),
+                                                cz: f32_of(0.5 * (t1.cz + t2.cz))
+                                            };
+                                            rep.hit_count = rep.hit_count +| 1u32;
+                                        },
+                                        false -> {}
+                                    };
+                                }
+                            };
+                        }
+                    };
+                }
+            };
+        }
+    };
+}
+
+// Full caller-workspace Gate 13 entry point supporting both `opaque_idx` and `trans_idx`
+// and scaling cleanly to 60,000+ triangles with zero heap allocation.
+public machine check_scene_zfighting_buffers(
+    verts: @[|mp|::MeshVertex],
+    vcount: u32,
+    opaque_idx: @[u32],
+    opaque_icount: u32,
+    trans_idx: @[u32],
+    trans_icount: u32,
+    part_mats: @[|mp|::PartMatrix],
+    prof: ZFightProfile,
+    cell_head: @mutable [u32],
+    entry_tri: @mutable [u32],
+    entry_next: @mutable [u32],
+    big_tris: @mutable [u32]
+) -> ZFightReport
+    reaches none
+{
+    let n_op: u32 = opaque_icount / 3u32;
+    let total: u32 = n_op +| (trans_icount / 3u32);
+    let vc: u64 = vcount as u64;
+    let ok_buf: bool8 = cell_head.length > 0u64 && entry_tri.length > 0u64 && entry_next.length >= entry_tri.length && vc <= verts.length;
+    transition !ok_buf || total == 0u32 {
+        true -> ZFightReport { passed: ok_buf, .. },
+        false -> run_grid(verts, vc, opaque_idx, n_op, trans_idx, total, part_mats, prof, cell_head, entry_tri, entry_next, big_tris)
+    }
+
+    machine fill_none(
+        buf: @mutable [u32],
+        i: u64
+    )
+        requires i <= buf.length
+        terminates by buf.length - i
+        reaches none
+    {
+        match i < buf.length {
+            true -> {
+                buf[i] = NONE_U32;
+            },
+            false -> {}
+        };
+        transition i == buf.length {
+            true -> {},
+            false -> fill_none(buf, i + 1u64)
+        }
+    }
+
+    machine run_grid(
+        verts: @[|mp|::MeshVertex],
+        vc: u64,
+        op_idx: @[u32],
+        n_op: u32,
+        tr_idx: @[u32],
+        total: u32,
+        part_mats: @[|mp|::PartMatrix],
+        prof: ZFightProfile,
+        cell_head: @mutable [u32],
+        entry_tri: @mutable [u32],
+        entry_next: @mutable [u32],
+        big_tris: @mutable [u32]
+    ) -> ZFightReport
+        requires cell_head.length > 0u64 && entry_next.length >= entry_tri.length
+        reaches none
+    {
+        fill_none(cell_head, 0u64);
+        let csize: f64 = |math|::max_f64(0.1, f64_of(prof.cell_size_mm));
+        let ulp_mm: f64 = match prof.check_far_zoom {
+            true -> perspective_depth_ulp_gap_mm(f64_of(prof.near_cm), f64_of(prof.far_cm), f64_of(prof.far_z_cm), f64_of(prof.min_depth_ulps)),
+            false -> 0.0
+        };
+        let pad_mm: f64 = match prof.check_far_zoom {
+            true -> |math|::max_f64(|math|::max_f64(f64_of(prof.max_gap_mm), f64_of(prof.decal_backing_gap_mm)), ulp_mm),
+            false -> f64_of(prof.max_gap_mm)
+        };
+        let gp: GridParam = GridParam {
+            n_op: n_op,
+            scale: |math|::max_f64(1.0e-4, f64_of(prof.unit_to_mm)),
+            inv_cell: 1.0 / csize,
+            pad: |math|::max_f64(0.0, pad_mm),
+            ulp_gap_mm: ulp_mm,
+            prof: prof
+        };
+        mutable rep: ZFightReport = ZFightReport { passed: true, .. };
+        mutable entry_cnt: u32 = 0u32;
+        mutable big_cnt: u32 = 0u32;
+        insert_all(
+            0u32,
+            total,
+            @gp,
+            verts,
+            vc,
+            op_idx,
+            tr_idx,
+            part_mats,
+            cell_head,
+            entry_tri,
+            entry_next,
+            @mutable entry_cnt,
+            big_tris,
+            @mutable big_cnt,
+            @mutable rep
+        );
+        query_all(0u32, total, @gp, verts, vc, op_idx, tr_idx, part_mats, @cell_head[..], @entry_tri[..], @entry_next[..], @big_tris[..], big_cnt, @mutable rep);
+        rep.passed = rep.zfight_pairs == 0u32;
+        rep
+    }
+
+    machine insert_cells(
+        t: u32,
+        ti: @TriInfo,
+        k: u64,
+        cell_head: @mutable [u32],
+        entry_tri: @mutable [u32],
+        entry_next: @mutable [u32],
+        entry_cnt: @mutable u32
+    )
+        requires cell_head.length > 0u64
+            && entry_next.length >= entry_tri.length
+            && ti.sx > 0u64
+            && ti.sy > 0u64
+            && ti.sx <= 64u64
+            && ti.sy <= 64u64
+            && ti.ncells <= 64u64
+            && k <= ti.ncells
+        terminates by ti.ncells - k
+        reaches none
+    {
+        match k < ti.ncells {
+            true -> {
+                let sxy: u64 = ti.sx * ti.sy;
+                let dx_u: u64 = k % ti.sx;
+                let dy_u: u64 = (k / ti.sx) % ti.sy;
+                let dz_u: u64 = k / sxy;
+                let cx: i32 = ti.gx0 +| (dx_u as i32);
+                let cy: i32 = ti.gy0 +| (dy_u as i32);
+                let cz: i32 = ti.gz0 +| (dz_u as i32);
+                let idx: u64 = $entry_cnt as u64;
+                match idx < entry_tri.length {
+                    true -> {
+                        let b: u64 = hash_cell(cx, cy, cz, cell_head.length);
+                        entry_tri[idx] = t;
+                        entry_next[idx] = cell_head[b];
+                        cell_head[b] = $entry_cnt;
+                        $entry_cnt = $entry_cnt +| 1u32;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition k == ti.ncells {
+            true -> {},
+            false -> insert_cells(t, ti, k + 1u64, cell_head, entry_tri, entry_next, entry_cnt)
+        }
+    }
+
+    machine insert_all(
+        t: u32,
+        total: u32,
+        gp: @GridParam,
+        verts: @[|mp|::MeshVertex],
+        vc: u64,
+        op_idx: @[u32],
+        tr_idx: @[u32],
+        part_mats: @[|mp|::PartMatrix],
+        cell_head: @mutable [u32],
+        entry_tri: @mutable [u32],
+        entry_next: @mutable [u32],
+        entry_cnt: @mutable u32,
+        big_tris: @mutable [u32],
+        big_cnt: @mutable u32,
+        rep: @mutable ZFightReport
+    )
+        requires t <= total && cell_head.length > 0u64 && entry_next.length >= entry_tri.length
+        terminates by total - t
+        reaches none
+    {
+        match t < total {
+            true -> {
+                let ti: TriInfo = load_tri(t, gp, verts, vc, op_idx, tr_idx, part_mats);
+                match ti.valid {
+                    false -> {},
+                    true -> {
+                        rep.checked_tris = rep.checked_tris +| 1u32;
+                        match ti.is_big {
+                            true -> {
+                                let bi: u64 = $big_cnt as u64;
+                                match bi < big_tris.length {
+                                    true -> {
+                                        big_tris[bi] = t;
+                                        $big_cnt = $big_cnt +| 1u32;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false ->
+                                match ti.sx > 0u64 && ti.sy > 0u64 && ti.sx <= 64u64 && ti.sy <= 64u64 && ti.ncells <= 64u64 {
+                                    true -> insert_cells(t, @ti, 0u64, cell_head, entry_tri, entry_next, entry_cnt),
+                                    false -> {}
+                                }
+                        };
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition t == total {
+            true -> {},
+            false -> insert_all(t + 1u32, total, gp, verts, vc, op_idx, tr_idx, part_mats, cell_head, entry_tri, entry_next, entry_cnt, big_tris, big_cnt, rep)
+        }
+    }
+
+    machine walk_bucket(
+        t: u32,
+        ti: @TriInfo,
+        cx: i32,
+        cy: i32,
+        cz: i32,
+        cur: u32,
+        steps_left: u32,
+        gp: @GridParam,
+        verts: @[|mp|::MeshVertex],
+        vc: u64,
+        op_idx: @[u32],
+        tr_idx: @[u32],
+        part_mats: @[|mp|::PartMatrix],
+        entry_tri: @[u32],
+        entry_next: @[u32],
+        rep: @mutable ZFightReport
+    )
+        terminates by steps_left
+        reaches none
+    {
+        let idx: u64 = cur as u64;
+        let ok: bool8 = steps_left > 0u32 && cur != NONE_U32 && idx < entry_tri.length && idx < entry_next.length;
+        let nxt: u32 = match ok {
+            true -> {
+                let other: u32 = entry_tri[idx];
+                match other > t {
+                    true -> {
+                        let tj: TriInfo = load_tri(other, gp, verts, vc, op_idx, tr_idx, part_mats);
+                        let is_canon: bool8 = tj.valid && max_i32(ti.gx0, tj.gx0) == cx && max_i32(ti.gy0, tj.gy0) == cy && max_i32(ti.gz0, tj.gz0) == cz;
+                        match is_canon {
+                            true -> test_tri_pair(ti, @tj, gp, rep),
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                entry_next[idx]
+            },
+            false -> NONE_U32
+        };
+        transition ok && nxt != NONE_U32 && steps_left > 1u32 {
+            true -> walk_bucket(t, ti, cx, cy, cz, nxt, steps_left - 1u32, gp, verts, vc, op_idx, tr_idx, part_mats, entry_tri, entry_next, rep),
+            false -> {}
+        }
+    }
+
+    machine query_cells(
+        t: u32,
+        ti: @TriInfo,
+        k: u64,
+        gp: @GridParam,
+        verts: @[|mp|::MeshVertex],
+        vc: u64,
+        op_idx: @[u32],
+        tr_idx: @[u32],
+        part_mats: @[|mp|::PartMatrix],
+        cell_head: @[u32],
+        entry_tri: @[u32],
+        entry_next: @[u32],
+        rep: @mutable ZFightReport
+    )
+        requires cell_head.length > 0u64 && ti.sx > 0u64 && ti.sy > 0u64 && ti.sx <= 64u64 && ti.sy <= 64u64 && ti.ncells <= 64u64 && k <= ti.ncells
+        terminates by ti.ncells - k
+        reaches none
+    {
+        match k < ti.ncells {
+            true -> {
+                let sxy: u64 = ti.sx * ti.sy;
+                let dx_u: u64 = k % ti.sx;
+                let dy_u: u64 = (k / ti.sx) % ti.sy;
+                let dz_u: u64 = k / sxy;
+                let cx: i32 = ti.gx0 +| (dx_u as i32);
+                let cy: i32 = ti.gy0 +| (dy_u as i32);
+                let cz: i32 = ti.gz0 +| (dz_u as i32);
+                let b: u64 = hash_cell(cx, cy, cz, cell_head.length);
+                let lim: u32 = match gp.prof.max_checks_per_cell > 0u32 {
+                    true -> gp.prof.max_checks_per_cell,
+                    false -> 64u32
+                };
+                walk_bucket(t, ti, cx, cy, cz, cell_head[b], lim, gp, verts, vc, op_idx, tr_idx, part_mats, entry_tri, entry_next, rep);
+            },
+            false -> {}
+        };
+        transition k == ti.ncells {
+            true -> {},
+            false -> query_cells(t, ti, k + 1u64, gp, verts, vc, op_idx, tr_idx, part_mats, cell_head, entry_tri, entry_next, rep)
+        }
+    }
+
+    machine query_against_big(
+        t: u32,
+        ti: @TriInfo,
+        only_greater: bool8,
+        big_tris: @[u32],
+        big_cnt: u32,
+        k: u32,
+        gp: @GridParam,
+        verts: @[|mp|::MeshVertex],
+        vc: u64,
+        op_idx: @[u32],
+        tr_idx: @[u32],
+        part_mats: @[|mp|::PartMatrix],
+        rep: @mutable ZFightReport
+    )
+        requires k <= big_cnt
+        terminates by big_cnt - k
+        reaches none
+    {
+        match k < big_cnt && (k as u64) < big_tris.length {
+            true -> {
+                let other: u32 = big_tris[k as u64];
+                let do_it: bool8 = match only_greater {
+                    true -> other > t,
+                    false -> other != t
+                };
+                match do_it {
+                    true -> {
+                        let tj: TriInfo = load_tri(other, gp, verts, vc, op_idx, tr_idx, part_mats);
+                        match tj.valid {
+                            true -> test_tri_pair(ti, @tj, gp, rep),
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition k == big_cnt {
+            true -> {},
+            false -> query_against_big(t, ti, only_greater, big_tris, big_cnt, k + 1u32, gp, verts, vc, op_idx, tr_idx, part_mats, rep)
+        }
+    }
+
+    machine query_all(
+        t: u32,
+        total: u32,
+        gp: @GridParam,
+        verts: @[|mp|::MeshVertex],
+        vc: u64,
+        op_idx: @[u32],
+        tr_idx: @[u32],
+        part_mats: @[|mp|::PartMatrix],
+        cell_head: @[u32],
+        entry_tri: @[u32],
+        entry_next: @[u32],
+        big_tris: @[u32],
+        big_cnt: u32,
+        rep: @mutable ZFightReport
+    )
+        requires t <= total && cell_head.length > 0u64
+        terminates by total - t
+        reaches none
+    {
+        match t < total {
+            true -> {
+                let ti: TriInfo = load_tri(t, gp, verts, vc, op_idx, tr_idx, part_mats);
+                match ti.valid {
+                    false -> {},
+                    true -> {
+                        match ti.is_big {
+                            true -> query_against_big(t, @ti, true, big_tris, big_cnt, 0u32, gp, verts, vc, op_idx, tr_idx, part_mats, rep),
+                            false -> {
+                                match ti.sx > 0u64 && ti.sy > 0u64 && ti.sx <= 64u64 && ti.sy <= 64u64 && ti.ncells <= 64u64 {
+                                    true -> query_cells(t, @ti, 0u64, gp, verts, vc, op_idx, tr_idx, part_mats, cell_head, entry_tri, entry_next, rep),
+                                    false -> {}
+                                };
+                                query_against_big(t, @ti, false, big_tris, big_cnt, 0u32, gp, verts, vc, op_idx, tr_idx, part_mats, rep);
+                            }
+                        };
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition t == total {
+            true -> {},
+            false -> query_all(t + 1u32, total, gp, verts, vc, op_idx, tr_idx, part_mats, cell_head, entry_tri, entry_next, big_tris, big_cnt, rep)
+        }
+    }
+}
+
+// Stack-workspace convenience wrapper for posed scenes (both opaque & translucent buffers).
+public machine check_scene_zfighting_posed(
+    verts: @[|mp|::MeshVertex],
+    vcount: u32,
+    opaque_idx: @[u32],
+    opaque_icount: u32,
+    trans_idx: @[u32],
+    trans_icount: u32,
+    part_mats: @[|mp|::PartMatrix],
+    prof: ZFightProfile
+) -> ZFightReport
+    reaches none
+{
+    mutable cell_head: [u32; 4096];
+    mutable entry_tri: [u32; 16384];
+    mutable entry_next: [u32; 16384];
+    mutable big_tris: [u32; 256];
+    check_scene_zfighting_buffers(
+        verts,
+        vcount,
+        opaque_idx,
+        opaque_icount,
+        trans_idx,
+        trans_icount,
+        part_mats,
+        prof,
+        @mutable cell_head[..],
+        @mutable entry_tri[..],
+        @mutable entry_next[..],
+        @mutable big_tris[..]
+    )
+}
+
+// Primary Gate 13 single-buffer entry point (local space / identity part transforms).
+public machine check_scene_zfighting(
+    verts: @[|mp|::MeshVertex],
+    vcount: u32,
+    idx: @[u32],
+    icount: u32,
+    prof: ZFightProfile
+) -> ZFightReport
+    reaches none
+{
+    let empty_i: [u32; 1] = [0u32];
+    let empty_m: [|mp|::PartMatrix; 1] = [|mp|::identity_part_matrix()];
+    check_scene_zfighting_posed(verts, vcount, idx, icount, @empty_i[..0], 0u32, @empty_m[..0], prof)
+}
+
+// Backward-compatible alias for Gate 13 single-buffer linting.
+public machine lint_scene_zfight(
+    verts: @[|mp|::MeshVertex],
+    vcount: u32,
+    idx: @[u32],
+    icount: u32,
+    prof: ZFightProfile
+) -> ZFightReport
+    reaches none
+{
+    check_scene_zfighting(verts, vcount, idx, icount, prof)
+}
+
+// Extended Gate 13 far-zoom depth-precision check (caller-owned workspace buffers).
+// Includes `META_DECAL_BIT` vs non-decal host/backing pairs (`>= max(0.30 mm, 2 ULP)`),
+// thin-shell back-layer opposing faces, and stacked decal pairs (`>= max(0.08 mm, 2 ULP)`).
+public machine check_scene_far_zoom_zfight_buffers(
+    verts: @[|mp|::MeshVertex],
+    vcount: u32,
+    opaque_idx: @[u32],
+    opaque_icount: u32,
+    trans_idx: @[u32],
+    trans_icount: u32,
+    part_mats: @[|mp|::PartMatrix],
+    prof: ZFightProfile,
+    cell_head: @mutable [u32],
+    entry_tri: @mutable [u32],
+    entry_next: @mutable [u32],
+    big_tris: @mutable [u32]
+) -> ZFightReport
+    reaches none
+{
+    let fz: ZFightProfile = normalize_far_zoom_profile(prof);
+    check_scene_zfighting_buffers(verts, vcount, opaque_idx, opaque_icount, trans_idx, trans_icount, part_mats, fz, cell_head, entry_tri, entry_next, big_tris)
+}
+
+// Stack-workspace far-zoom Gate 13 check for posed opaque & translucent scenes.
+public machine check_scene_far_zoom_zfight_posed(
+    verts: @[|mp|::MeshVertex],
+    vcount: u32,
+    opaque_idx: @[u32],
+    opaque_icount: u32,
+    trans_idx: @[u32],
+    trans_icount: u32,
+    part_mats: @[|mp|::PartMatrix],
+    prof: ZFightProfile
+) -> ZFightReport
+    reaches none
+{
+    let fz: ZFightProfile = normalize_far_zoom_profile(prof);
+    check_scene_zfighting_posed(verts, vcount, opaque_idx, opaque_icount, trans_idx, trans_icount, part_mats, fz)
+}
+
+// Single-buffer far-zoom Gate 13 check (local space / identity part transforms).
+public machine check_scene_far_zoom_zfight(
+    verts: @[|mp|::MeshVertex],
+    vcount: u32,
+    idx: @[u32],
+    icount: u32,
+    prof: ZFightProfile
+) -> ZFightReport
+    reaches none
+{
+    let fz: ZFightProfile = normalize_far_zoom_profile(prof);
+    check_scene_zfighting(verts, vcount, idx, icount, fz)
+}
+
+// Primary far-zoom Gate 13 lint entry point (`lint_scene_zfight_far_zoom`).
+public machine lint_scene_zfight_far_zoom(
+    verts: @[|mp|::MeshVertex],
+    vcount: u32,
+    idx: @[u32],
+    icount: u32,
+    prof: ZFightProfile
+) -> ZFightReport
+    reaches none
+{
+    check_scene_far_zoom_zfight(verts, vcount, idx, icount, prof)
+}

@@ -1,27 +1,14 @@
-# Geometry
+# Geometry (`source/geometry/`)
 
-Start with the output you need. The [build plan](build.omg) lists the matching [tests](tests/).
+Diablo-style single-level map — **1 entry build file (`build.omg`) + 8 cohesive subdirectories** (zero loose implementation files at root). Every door leads to one clearly scoped family:
 
-- **Profiles and meshes** — [sketch](sketch.omg), [tessellation](tessellate.omg) and [mesh data](mesh.omg).
-- **Solid shapes** — [loft](loft.omg) is the public entry point. Follow [core](loft_core.omg) for mesh emission or the [plate](loft/cutouts/plate.omg), [shell](loft/cutouts/shell.omg) and [clamshell](loft/cutouts/clamshell.omg) emitters for openings.
-- **Assemblies** — [enclosure mates](enclosure_mates.omg), [fasteners](fasteners_cad.omg) and [cable routing](cable_harness.omg).
-- **Checks** — [fits](fits.omg), [printability](dfm_print.omg) and [reference comparison](ref_diff.omg).
-
-## Adding a loft shape
-
-Pick the closest family in [loft/](loft/) and expose the operation through [loft.omg](loft.omg). Keep callers on that public path.
-
-| Family | Examples |
-| --- | --- |
-| [Boxes](loft/boxes.omg) | Chamfers and fillets |
-| [Controls](loft/controls.omg) | Buttons, wheels and triggers |
-| [Extrusion](loft/extrusion.omg) | Polygon profiles and end caps |
-| [Hardware](loft/hardware.omg) | Cylinders, bosses, hinges and screws |
-| [Housing](loft/housing.omg) | Bezels, shrouds and bumpers |
-| [Spring](loft/spring.omg) | Helical sweeps |
-
-Reuse [domains.omg](domains.omg) for shared numeric bounds. Keep cursor and buffer checks tied to the actual slices. Exercise new shapes through the [loft tests](tests/loft_test.omg).
-
-## Comparing reference geometry
-
-Start in [ref_diff.omg](ref_diff.omg). Follow [mesh loading](reference/mesh_source.omg) for transforms and bounds, [sampling](reference/sampling.omg) and [distance](reference/distance.omg) for surface error, or [silhouettes](reference/silhouette.omg) for projection overlap. The [reference tests](tests/ref_extract_test.omg) exercise the public API.
+| Door | Purpose | Key Entry Points |
+| --- | --- | --- |
+| [`core/`](core/) | Foundational mesh, normals, sketches, profiles, tessellation | `core/mesh.omg`, `core/normals.omg`, `core/sketch.omg`, `core/tessellate.omg`, `core/solid.omg` |
+| [`solid_kernel/`](solid_kernel/) | Unified 2-manifold B-Rep / CSG solid modeling kernel | `solid_kernel/kernel.omg`, `solid_kernel/boolean3.omg`, `solid_kernel/solid_mech.omg`, `solid_kernel/solid_export.omg` |
+| [`mold/`](mold/) | SDF mold shells, `Fabrica-Pipe` DSL, and **surface-conformal molded-plastic relief** | `mold/molded_relief.omg`, `mold/mold_shell.omg`, `mold/part_dsl.omg` |
+| [`subd/`](subd/) | Creased Catmull-Clark SubD clamshells & offline PIA scan fitting | `subd/subd.omg`, `subd/clamshell_subd.omg`, `subd/subd_shell.omg`, `subd/subd_pia.omg` |
+| [`loft/`](loft/) | Lofted/extruded plates, housings, controls, and cutout plates | `loft/loft.omg`, `loft/loft_core.omg`, `loft/sculpt.omg`, `loft/contour_shell.omg` |
+| [`mechanics/`](mechanics/) | Assembly hardware split into 3 sub-doors: `enclosure/`, `fasteners/`, `cables/` | `mechanics/enclosure/port_shroud.omg`, `mechanics/fasteners/fits.omg`, `mechanics/cables/cable_harness.omg` |
+| [`reference/`](reference/) | Offline OEM `.stl`/`.3mf`/`.obj` scan inspection & bidirectional diffing | `reference/ref_extract.omg`, `reference/ref_diff.omg` |
+| [`tests/`](tests/) | Pure-Omega Psi + native parity test groups registered in `build.omg` | `tests/solid_kernel_test.omg`, `tests/molded_relief_test.omg`, `tests/clamshell_subd_test.omg` |

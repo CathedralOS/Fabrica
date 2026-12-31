@@ -1,0 +1,537 @@
+// Entry point for comparing two STL meshes. After alignment, sample both surfaces,
+// measure distance in both directions, then compare three silhouette projections.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use reference/ref_extract.omg as refx;
+use reference/mesh_source.omg;
+use reference/numeric.omg;
+use reference/sampling.omg;
+use reference/distance.omg;
+use reference/silhouette.omg;
+use solid_kernel/types.omg as sk_ty;
+
+public const REF_DIFF_MAX_SAMPLES: u32 = |mesh_source|::REF_DIFF_MAX_SAMPLES;
+public const REF_DIFF_SIL_RES: u32 = |mesh_source|::REF_DIFF_SIL_RES;
+public const REF_DIFF_SIL_WORDS: u64 = |mesh_source|::REF_DIFF_SIL_WORDS;
+public const REF_DIFF_SIL_TOTAL_WORDS: u64 = |mesh_source|::REF_DIFF_SIL_TOTAL_WORDS;
+
+public data Pt3 = |mesh_source|::Pt3;
+public data RefDiffOptions = |mesh_source|::RefDiffOptions;
+public data RefDiffReport = |mesh_source|::RefDiffReport;
+
+public machine default_ref_diff_options(
+) -> |mesh_source|::RefDiffOptions {
+    |mesh_source|::RefDiffOptions {
+        tol_med_mm: 0.75,
+        tol_p95_mm: 1.5,
+        tol_iou: 0.94,
+        sil_res: |mesh_source|::REF_DIFF_SIL_RES,
+        ..
+    }
+}
+
+// === Dense Multi-Station Contour Extractor ===
+
+public machine stl_extract_contours(
+    bytes: @[u8],
+    axis: u32,
+    n_req: u32,
+    sx_in: f64,
+    sy_in: f64,
+    sz_in: f64,
+    segs_scratch: @mutable [|refx|::SliceSeg2d],
+    out: @mutable [|refx|::ContourStation]
+) -> |refx|::StlContourReport {
+    mutable rep: |refx|::StlContourReport;
+    let sx: f64 = |numeric|::sel::<f64>(sx_in > 1.0e-9 && |math|::is_finite(sx_in), sx_in, 1.0);
+    let sy: f64 = |numeric|::sel::<f64>(sy_in > 1.0e-9 && |math|::is_finite(sy_in), sy_in, 1.0);
+    let sz: f64 = |numeric|::sel::<f64>(sz_in > 1.0e-9 && |math|::is_finite(sz_in), sz_in, 1.0);
+    mutable bounds: |refx|::StlBoundsReport = |refx|::stl_measure_bounds(bytes);
+    let cap: u32 = |numeric|::cap_u32(out.length, |refx|::CONTOUR_MAX_STATIONS);
+    let station_count: u32 = |numeric|::sel::<u32>(
+        n_req == 0u32,
+        |numeric|::sel::<u32>(24u32 <= cap, 24u32, cap),
+        |numeric|::sel::<u32>(n_req <= cap, n_req, cap)
+    );
+    match bounds.ok && station_count > 0u32 {
+        true -> {
+            let profile: [f64; 5] = [
+                |numeric|::sel::<f64>(axis == |refx|::AXIS_X, bounds.min_x, |numeric|::sel::<f64>(axis == |refx|::AXIS_Y, bounds.min_y, bounds.min_z)),
+                |numeric|::sel::<f64>(axis == |refx|::AXIS_X, bounds.width_mm, |numeric|::sel::<f64>(axis == |refx|::AXIS_Y, bounds.depth_mm, bounds.height_mm)),
+                |numeric|::sel::<f64>(axis == |refx|::AXIS_X, sx, |numeric|::sel::<f64>(axis == |refx|::AXIS_Y, sy, sz)),
+                |numeric|::sel::<f64>(axis == |refx|::AXIS_X, sy, sx),
+                |numeric|::sel::<f64>(axis == |refx|::AXIS_Z, sy, sz)
+            ];
+            bounds.min_x = bounds.min_x * sx;
+            bounds.max_x = bounds.max_x * sx;
+            bounds.width_mm = bounds.max_x - bounds.min_x;
+            bounds.min_y = bounds.min_y * sy;
+            bounds.max_y = bounds.max_y * sy;
+            bounds.depth_mm = bounds.max_y - bounds.min_y;
+            bounds.min_z = bounds.min_z * sz;
+            bounds.max_z = bounds.max_z * sz;
+            bounds.height_mm = bounds.max_z - bounds.min_z;
+            run_st(bytes, axis, @profile[..], station_count, segs_scratch, out, 0u32);
+            rep = |refx|::StlContourReport {
+                ok: true,
+                is_binary: bounds.is_binary,
+                axis: axis,
+                tri_count: bounds.tri_count,
+                station_count: station_count,
+                bounds: bounds
+            };
+        },
+        false -> {}
+    };
+    rep
+
+    machine run_st(
+        bytes: @[u8],
+        axis: u32,
+        p: @[f64],
+        n: u32,
+        segs: @mutable [|refx|::SliceSeg2d],
+        out: @mutable [|refx|::ContourStation],
+        k: u32
+    )
+        requires p.length >= 5u64
+        terminates by n -| k
+    {
+        let act: bool8 = k < n && (k as u64) < out.length;
+        match act {
+            true -> {
+                let pv: f64 = p[0u64] + ((|floats|::F64::from_u32(k) + 0.5) / |floats|::F64::from_u32(n)) * p[1u64];
+                let sr: |refx|::StlSliceReport = |refx|::stl_slice_plane(bytes, axis, pv, segs, |numeric|::cap_u32(segs.length, 65535u32));
+                out[k as u64] = |refx|::slice_to_contour_station(@sr, p[2u64], p[3u64], p[4u64]);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> run_st(bytes, axis, p, n, segs, out, k + 1u32),
+            false -> {}
+        }
+    }
+}
+
+// === Main Proof Gate Entry Point ===
+
+public machine ref_diff_stl(
+    gen_bytes: @[u8],
+    ref_bytes: @[u8],
+    opts: @|mesh_source|::RefDiffOptions,
+    pts_a: @mutable [|mesh_source|::Pt3],
+    pts_b: @mutable [|mesh_source|::Pt3],
+    cell_head: @mutable [u32],
+    pt_next: @mutable [u32],
+    dists: @mutable [f64],
+    sil_bits: @mutable [u64]
+) -> |mesh_source|::RefDiffReport {
+    mutable rep: |mesh_source|::RefDiffReport;
+    let id_r: [u32; 4] = [0u32, 0u32, 0u32, 0u32];
+    let id_s: [f64; 6] = [1.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+    let rx0: u32 = ((opts.ref_rot_x_q % 4 +| 4) & 3) as u32;
+    let ry0: u32 = ((opts.ref_rot_y_q % 4 +| 4) & 3) as u32;
+    let rz0: u32 = ((opts.ref_rot_z_q % 4 +| 4) & 3) as u32;
+    let r0: [u32; 4] = [rx0, ry0, rz0, 0u32];
+    let sg0: |mesh_source|::MeshSrc = |mesh_source|::make_src(false, 0u64, @id_r[..], @id_s[..]);
+    let sr0: |mesh_source|::MeshSrc = |mesh_source|::make_src(false, 0u64, @r0[..], @id_s[..]);
+    let mg: |mesh_source|::MeshMeta = |mesh_source|::scan_mesh_meta(gen_bytes, @sg0);
+    let mr0: |mesh_source|::MeshMeta = |mesh_source|::scan_mesh_meta(ref_bytes, @sr0);
+    let ok_in: bool8 = mg.ok && mr0.ok && sil_bits.length >= |mesh_source|::REF_DIFF_SIL_TOTAL_WORDS && pts_a.length > 0u64 && pts_b.length > 0u64
+        && pt_next.length >= pts_a.length && pt_next.length >= pts_b.length && cell_head.length >= 64u64;
+    match ok_in {
+        true -> {
+            let gw: f64 = mg.b[1u64] - mg.b[0u64];
+            let gd: f64 = mg.b[3u64] - mg.b[2u64];
+            let gh: f64 = mg.b[5u64] - mg.b[4u64];
+            let rw0: f64 = mr0.b[1u64] - mr0.b[0u64];
+            let rd0: f64 = mr0.b[3u64] - mr0.b[2u64];
+            let rh0: f64 = mr0.b[5u64] - mr0.b[4u64];
+            let d0: f64 = |math|::abs_f64(gw - rw0) + |math|::abs_f64(gd - rd0) + |math|::abs_f64(gh - rh0);
+            let d1: f64 = |math|::abs_f64(gw - rw0) + |math|::abs_f64(gd - rh0) + |math|::abs_f64(gh - rd0);
+            let d2: f64 = |math|::abs_f64(gw - rd0) + |math|::abs_f64(gd - rw0) + |math|::abs_f64(gh - rh0);
+            let d3: f64 = |math|::abs_f64(gw - rd0) + |math|::abs_f64(gd - rh0) + |math|::abs_f64(gh - rw0);
+            let d4: f64 = |math|::abs_f64(gw - rh0) + |math|::abs_f64(gd - rw0) + |math|::abs_f64(gh - rd0);
+            let d5: f64 = |math|::abs_f64(gw - rh0) + |math|::abs_f64(gd - rd0) + |math|::abs_f64(gh - rw0);
+            let bm: f64 = |math|::min_f64(|math|::min_f64(|math|::min_f64(d0, d1), |math|::min_f64(d2, d3)), |math|::min_f64(d4, d5));
+            let perm: u32 = |numeric|::sel::<u32>(
+                !opts.align_axes || d0 <= bm,
+                0u32,
+                |numeric|::sel::<u32>(
+                    d1 <= bm,
+                    1u32,
+                    |numeric|::sel::<u32>(d2 <= bm, 2u32, |numeric|::sel::<u32>(d3 <= bm, 3u32, |numeric|::sel::<u32>(d4 <= bm, 4u32, 5u32)))
+                )
+            );
+            let rp: [u32; 4] = [r0[0u64], r0[1u64], r0[2u64], perm];
+            let srp: |mesh_source|::MeshSrc = |mesh_source|::make_src(false, 0u64, @rp[..], @id_s[..]);
+            let mrp: |mesh_source|::MeshMeta = match perm == 0u32 {
+                true -> mr0,
+                false -> |mesh_source|::scan_mesh_meta(ref_bytes, @srp)
+            };
+            let rwp: f64 = mrp.b[1u64] - mrp.b[0u64];
+            let rdp: f64 = mrp.b[3u64] - mrp.b[2u64];
+            let rhp: f64 = mrp.b[5u64] - mrp.b[4u64];
+            let rsx: f64 = |numeric|::sel::<f64>(opts.has_target_dims && opts.target_w_mm > 1.0e-6 && rwp > 1.0e-6, opts.target_w_mm / rwp, 1.0);
+            let rsy: f64 = |numeric|::sel::<f64>(opts.has_target_dims && opts.target_d_mm > 1.0e-6 && rdp > 1.0e-6, opts.target_d_mm / rdp, 1.0);
+            let rsz: f64 = |numeric|::sel::<f64>(opts.has_target_dims && opts.target_h_mm > 1.0e-6 && rhp > 1.0e-6, opts.target_h_mm / rhp, 1.0);
+            let gcx: f64 = 0.5 * (mg.b[0u64] + mg.b[1u64]);
+            let gcy: f64 = 0.5 * (mg.b[2u64] + mg.b[3u64]);
+            let gcz: f64 = 0.5 * (mg.b[4u64] + mg.b[5u64]);
+            let rcx: f64 = 0.5 * (mrp.b[0u64] + mrp.b[1u64]) * rsx;
+            let rcy: f64 = 0.5 * (mrp.b[2u64] + mrp.b[3u64]) * rsy;
+            let rcz: f64 = 0.5 * (mrp.b[4u64] + mrp.b[5u64]) * rsz;
+            let sg_sc: [f64; 6] = [1.0, 1.0, 1.0, gcx, gcy, gcz];
+            let sr_sc: [f64; 6] = [rsx, rsy, rsz, rcx, rcy, rcz];
+            let sg: |mesh_source|::MeshSrc = |mesh_source|::make_src(mg.is_bin, mg.tris as u64, @id_r[..], @sg_sc[..]);
+            let sr: |mesh_source|::MeshSrc = |mesh_source|::make_src(mrp.is_bin, mrp.tris as u64, @rp[..], @sr_sc[..]);
+            let rw: f64 = rwp * rsx;
+            let rd: f64 = rdp * rsy;
+            let rh: f64 = rhp * rsz;
+            let mr_area: f64 = match opts.has_target_dims {
+                true -> |mesh_source|::scan_mesh_meta(ref_bytes, @sr).area,
+                false -> mrp.area
+            };
+            let na: u32 = |sampling|::sample_mesh_surface(gen_bytes, @sg, mg.area, pts_a);
+            let nb: u32 = |sampling|::sample_mesh_surface(ref_bytes, @sr, mr_area, pts_b);
+            let na64: u64 = |numeric|::min_u64(na as u64, pts_a.length);
+            let nb64: u64 = |numeric|::min_u64(nb as u64, pts_b.length);
+            mutable cd: [f64; 3] = [0.0, 0.0, 0.0];
+            match opts.align_centroid && na64 > 0u64 && nb64 > 0u64 {
+                true -> {
+                    mutable ca: [f64; 3] = [0.0, 0.0, 0.0];
+                    mutable cb: [f64; 3] = [0.0, 0.0, 0.0];
+                    sum_pts(@pts_a[..na64], na64, 0u64, @mutable ca[..]);
+                    sum_pts(@pts_b[..nb64], nb64, 0u64, @mutable cb[..]);
+                    let fa: f64 = |floats|::F64::from_u64(na64);
+                    let fb: f64 = |floats|::F64::from_u64(nb64);
+                    cd[0u64] = (cb[0u64] / fb) - (ca[0u64] / fa);
+                    cd[1u64] = (cb[1u64] / fb) - (ca[1u64] / fa);
+                    cd[2u64] = (cb[2u64] / fb) - (ca[2u64] / fa);
+                    shift_pts(pts_a, na64, cd[0u64], cd[1u64], cd[2u64], 0u64);
+                },
+                false -> {}
+            };
+            let sg_final_sc: [f64; 6] = [1.0, 1.0, 1.0, gcx - cd[0u64], gcy - cd[1u64], gcz - cd[2u64]];
+            let sg_eff: |mesh_source|::MeshSrc = |mesh_source|::make_src(mg.is_bin, mg.tris as u64, @id_r[..], @sg_final_sc[..]);
+            let uw: f64 = |math|::max_f64(gw, rw);
+            let ud: f64 = |math|::max_f64(gd, rd);
+            let uh: f64 = |math|::max_f64(gh, rh);
+            let cl: u64 = cell_head.length;
+            let grid_size: u32 = |numeric|::sel::<u32>(
+                cl >= 32768u64,
+                32u32,
+                |numeric|::sel::<u32>(cl >= 4096u64, 16u32, |numeric|::sel::<u32>(cl >= 512u64, 8u32, 4u32))
+            );
+            let span: f64 = |math|::max_f64(1.0, |math|::max_f64(uw, |math|::max_f64(ud, uh)) * 1.02);
+            let cell_size: f64 = span / |floats|::F64::from_u32(grid_size);
+            let gs: |distance|::GridSpec = |distance|::GridSpec {
+                g: grid_size,
+                cells: (grid_size as u64) *| (grid_size as u64) *| (grid_size as u64),
+                orig: 0.0 - 0.5 * span,
+                h: cell_size,
+                inv_h: 1.0 / cell_size
+            };
+            let da_end: u64 = |numeric|::min_u64(na64, dists.length);
+            let db_end: u64 = da_end + |numeric|::min_u64(nb64, dists.length - da_end);
+            mutable cos_n: [f64; 8192];
+            let cn_a_end: u64 = |numeric|::min_u64(da_end, 8192u64);
+            let cn_b_end: u64 = cn_a_end + |numeric|::min_u64(db_end -| da_end, 8192u64 - cn_a_end);
+            |distance|::build_grid(@pts_b[..nb64], @gs, cell_head, pt_next);
+            q_all_norm(@pts_a[..na64], @gs, @cell_head[..], @pt_next[..], @pts_b[..nb64], @mutable dists[..da_end], @mutable cos_n[..cn_a_end], 0u64);
+            |distance|::build_grid(@pts_a[..na64], @gs, cell_head, pt_next);
+            |distance|::refine_with_tris_norm(
+                ref_bytes,
+                @sr,
+                0u64,
+                @gs,
+                @cell_head[..],
+                @pt_next[..],
+                @pts_a[..na64],
+                @mutable dists[..da_end],
+                @mutable cos_n[..cn_a_end]
+            );
+            q_all_norm(
+                @pts_b[..nb64],
+                @gs,
+                @cell_head[..],
+                @pt_next[..],
+                @pts_a[..na64],
+                @mutable dists[da_end..db_end],
+                @mutable cos_n[cn_a_end..cn_b_end],
+                0u64
+            );
+            |distance|::build_grid(@pts_b[..nb64], @gs, cell_head, pt_next);
+            |distance|::refine_with_tris_norm(
+                gen_bytes,
+                @sg_eff,
+                0u64,
+                @gs,
+                @cell_head[..],
+                @pt_next[..],
+                @pts_b[..nb64],
+                @mutable dists[da_end..db_end],
+                @mutable cos_n[cn_a_end..cn_b_end]
+            );
+            let tot: u64 = db_end;
+            let sum_d: f64 = sqrt_sum(dists, tot, 0u64, 0.0);
+            // Convert cos_n -> degrees and capture worst 3D patch coordinates BEFORE sorting!
+            let ntot: u64 = cn_b_end;
+            cos_to_deg(@mutable cos_n[..], ntot, 0u64);
+            mutable worst: [f64; 5] = [0.0, 0.0, 0.0, 0.0, 0.0];
+            find_worst(@dists[..], @cos_n[..], @pts_a[..na64], @pts_b[..nb64], da_end, tot, @mutable worst[..], 0u64);
+            |distance|::sort_f64(dists, tot);
+            |distance|::sort_f64(@mutable cos_n[..], ntot);
+            let med: f64 = |numeric|::sel::<f64>(tot > 0u64, |numeric|::f_at(@dists[..], tot / 2u64), 0.0);
+            let p95: f64 = |numeric|::sel::<f64>(tot > 0u64, |numeric|::f_at(@dists[..], ((tot -| 1u64) *| 95u64) / 100u64), 0.0);
+            let mx: f64 = |numeric|::sel::<f64>(tot > 0u64, |numeric|::f_at(@dists[..], tot -| 1u64), 0.0);
+            let mn: f64 = |numeric|::sel::<f64>(tot > 0u64, sum_d / |floats|::F64::from_u64(tot), 0.0);
+            let n_med: f64 = |numeric|::sel::<f64>(ntot > 0u64, |numeric|::f_at(@cos_n[..], ntot / 2u64), 0.0);
+            let n_p95: f64 = |numeric|::sel::<f64>(ntot > 0u64, |numeric|::f_at(@cos_n[..], ((ntot -| 1u64) *| 95u64) / 100u64), 0.0);
+            |numeric|::fill_n::<u64>(sil_bits, |mesh_source|::REF_DIFF_SIL_TOTAL_WORDS, 0u64, 0u64);
+            let sres: u32 = match opts.sil_res >= 16u32 && opts.sil_res <= |mesh_source|::REF_DIFF_SIL_RES {
+                true -> opts.sil_res,
+                false -> |mesh_source|::REF_DIFF_SIL_RES
+            };
+            let rf: f64 = |floats|::F64::from_u32(sres -| 1u32);
+            let s0: f64 = rf / |math|::max_f64(1.0e-3, |math|::max_f64(uw, ud) * 1.04);
+            let s1: f64 = rf / |math|::max_f64(1.0e-3, |math|::max_f64(uw, uh) * 1.04);
+            let s2: f64 = rf / |math|::max_f64(1.0e-3, |math|::max_f64(ud, uh) * 1.04);
+            let sc: [f64; 3] = [s0, s1, s2];
+            |silhouette|::raster_mesh_silhouettes(gen_bytes, @sg_eff, 0u64, @sc[..], sres, sil_bits, 0u64);
+            |silhouette|::raster_mesh_silhouettes(ref_bytes, @sr, 0u64, @sc[..], sres, sil_bits, |mesh_source|::REF_DIFF_SIL_WORDS *| 3u64);
+            let ixy: f64 = |silhouette|::plane_iou(@sil_bits[..], 0u64, |mesh_source|::REF_DIFF_SIL_WORDS *| 3u64, 0u64, 0u64, 0u64);
+            let ixz: f64 = |silhouette|::plane_iou(
+                @sil_bits[..],
+                |mesh_source|::REF_DIFF_SIL_WORDS,
+                |mesh_source|::REF_DIFF_SIL_WORDS *| 4u64,
+                0u64,
+                0u64,
+                0u64
+            );
+            let iyz: f64 = |silhouette|::plane_iou(
+                @sil_bits[..],
+                |mesh_source|::REF_DIFF_SIL_WORDS *| 2u64,
+                |mesh_source|::REF_DIFF_SIL_WORDS *| 5u64,
+                0u64,
+                0u64,
+                0u64
+            );
+            let miou: f64 = |math|::min_f64(ixy, |math|::min_f64(ixz, iyz));
+            let dw: f64 = |math|::abs_f64(gw - rw);
+            let dd: f64 = |math|::abs_f64(gd - rd);
+            let dh: f64 = |math|::abs_f64(gh - rh);
+            let norm_ok: bool8 = opts.tol_normal_p95_deg <= 0.0 || n_p95 <= opts.tol_normal_p95_deg;
+            rep = |mesh_source|::RefDiffReport {
+                ok: tot > 0u64,
+                passed: tot > 0u64 && norm_ok && med <= |numeric|::sel::<f64>(opts.tol_med_mm > 0.0, opts.tol_med_mm, 0.75) && p95 <= |numeric|::sel::<f64>(
+                    opts.tol_p95_mm > 0.0,
+                    opts.tol_p95_mm,
+                    1.5
+                ) && miou >= |numeric|::sel::<f64>(opts.tol_iou > 0.0, opts.tol_iou, 0.94),
+                gen_tris: mg.tris,
+                ref_tris: mrp.tris,
+                samples_a: na,
+                samples_b: nb,
+                gen_w_mm: gw,
+                gen_d_mm: gd,
+                gen_h_mm: gh,
+                ref_w_mm: rw,
+                ref_d_mm: rd,
+                ref_h_mm: rh,
+                dw_mm: dw,
+                dd_mm: dd,
+                dh_mm: dh,
+                max_bbox_err_mm: |math|::max_f64(dw, |math|::max_f64(dd, dh)),
+                median_mm: med,
+                p95_mm: p95,
+                max_mm: mx,
+                mean_mm: mn,
+                iou_xy: ixy,
+                iou_xz: ixz,
+                iou_yz: iyz,
+                min_iou: miou,
+                normal_med_deg: n_med,
+                normal_p95_deg: n_p95,
+                worst_patch_x_mm: worst[0u64],
+                worst_patch_y_mm: worst[1u64],
+                worst_patch_z_mm: worst[2u64],
+                worst_patch_err_mm: worst[3u64],
+                worst_patch_normal_deg: worst[4u64]
+            };
+        },
+        false -> {}
+    };
+    rep
+
+    machine q_all_norm(
+        q_pts: @[|mesh_source|::Pt3],
+        gs: @|distance|::GridSpec,
+        head: @[u32],
+        nxt: @[u32],
+        t_pts: @[|mesh_source|::Pt3],
+        d2: @mutable [f64],
+        cn: @mutable [f64],
+        i: u64
+    )
+        terminates by q_pts.length -| i
+    {
+        let act: bool8 = i < q_pts.length && i < d2.length;
+        match act {
+            true -> {
+                let hit: |distance|::NnHit = |distance|::nearest_pt_and_norm_in_grid(q_pts[i], gs, head, nxt, t_pts);
+                d2[i] = hit.d2;
+                match i < cn.length {
+                    true -> {
+                        cn[i] = hit.cos_n;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> q_all_norm(q_pts, gs, head, nxt, t_pts, d2, cn, i + 1u64),
+            false -> {}
+        }
+    }
+
+    machine cos_to_deg(
+        cn: @mutable [f64],
+        n: u64,
+        i: u64
+    )
+        terminates by n -| i
+    {
+        let act: bool8 = i < n && i < cn.length;
+        match act {
+            true -> {
+                cn[i] = |sk_ty|::acos_f64(|sk_ty|::clamp_f64(cn[i], 0.0, 1.0)) * (180.0 / |sk_ty|::PI);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> cos_to_deg(cn, n, i + 1u64),
+            false -> {}
+        }
+    }
+
+    machine find_worst(
+        d: @[f64],
+        ang: @[f64],
+        pa: @[|mesh_source|::Pt3],
+        pb: @[|mesh_source|::Pt3],
+        da_end: u64,
+        tot: u64,
+        w: @mutable [f64],
+        i: u64
+    )
+        requires w.length >= 5u64
+        terminates by tot -| i
+    {
+        let act: bool8 = i < tot && i < d.length;
+        match act && d[i] > w[3u64] {
+            true -> {
+                let pt: |mesh_source|::Pt3 = match i < da_end && i < pa.length {
+                    true -> pa[i],
+                    false ->
+                        match i >= da_end && (i - da_end) < pb.length {
+                            true -> pb[i - da_end],
+                            false -> |mesh_source|::Pt3 { .. }
+                        }
+                };
+                w[0u64] = pt.x;
+                w[1u64] = pt.y;
+                w[2u64] = pt.z;
+                w[3u64] = d[i];
+                w[4u64] = match i < ang.length {
+                    true -> ang[i],
+                    false -> 0.0
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> find_worst(d, ang, pa, pb, da_end, tot, w, i + 1u64),
+            false -> {}
+        }
+    }
+
+    machine sum_pts(
+        pts: @[|mesh_source|::Pt3],
+        n: u64,
+        i: u64,
+        acc: @mutable [f64]
+    )
+        requires acc.length >= 3u64
+        terminates by n -| i
+    {
+        let act: bool8 = i < n && i < pts.length;
+        match act {
+            true -> {
+                acc[0u64] = acc[0u64] + pts[i].x;
+                acc[1u64] = acc[1u64] + pts[i].y;
+                acc[2u64] = acc[2u64] + pts[i].z;
+            },
+            false -> {}
+        };
+        transition act {
+            true -> sum_pts(pts, n, i + 1u64, acc),
+            false -> {}
+        }
+    }
+
+    machine shift_pts(
+        pts: @mutable [|mesh_source|::Pt3],
+        n: u64,
+        dx: f64,
+        dy: f64,
+        dz: f64,
+        i: u64
+    )
+        terminates by n -| i
+    {
+        let act: bool8 = i < n && i < pts.length;
+        match act {
+            true -> {
+                let p: |mesh_source|::Pt3 = pts[i];
+                pts[i] = |mesh_source|::Pt3 {
+                    x: p.x + dx,
+                    y: p.y + dy,
+                    z: p.z + dz,
+                    nx: p.nx,
+                    ny: p.ny,
+                    nz: p.nz
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> shift_pts(pts, n, dx, dy, dz, i + 1u64),
+            false -> {}
+        }
+    }
+
+    machine sqrt_sum(
+        d: @mutable [f64],
+        n: u64,
+        i: u64,
+        acc: f64
+    ) -> f64
+        terminates by n -| i
+    {
+        let act: bool8 = i < n && i < d.length;
+        let na: f64 = match act {
+            true -> {
+                let distance_mm: f64 = |math|::sqrt_f64(|math|::max_f64(0.0, d[i]));
+                d[i] = distance_mm;
+                acc + distance_mm
+            },
+            false -> acc
+        };
+        transition act {
+            true -> sqrt_sum(d, n, i + 1u64, na),
+            false -> na
+        }
+    }
+}

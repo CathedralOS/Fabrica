@@ -1,0 +1,1164 @@
+// Gates 16, 17 & 18: Anti-Fake-Geometry Hardware Realism Verifiers (`source/design/realism_lint.omg`).
+//
+// Pure Omega (`reaches none`), zero heap allocation, `wasm32_freestanding`-compatible.
+// Closes the three systemic CAD blind spots that allowed fake geometry to slip past Gates 1-15:
+//   - Gate 16A (`check_hollow_shell_cavity`): raycast proof that clamshell enclosure halves
+//     are genuinely hollowed (wall thickness <= `max_wall_mm` with an open interior cavity),
+//     HARD-FAILING capped solid slabs!
+//   - Gate 16B (`check_recessed_port_cavity`): raycast proof that female connector sockets
+//     genuinely recess inward behind their front bezel plane (`recess_depth >= min_depth_mm`),
+//     HARD-FAILING proud stacked pancake discs/cylinders faking holes!
+//   - Gate 17  (`check_sketch_chord_smoothness`): 2D perimeter loop chord turning-angle and
+//     sagitta verifier, HARD-FAILING coarse polygonal arcs (e.g., 11-seg controller wings)
+//     even when extruded side normals pass Gate 14!
+//   - Gate 18  (`check_decal_surface_contact`): exact point-to-solid-triangle distance check
+//     for every `META_DECAL_BIT` triangle in the scene, HARD-FAILING floating labels (e.g.,
+//     hovering `AV OUT` text) that sit farther than `max_standoff_mm` from any real solid!
+use {omega}/language/core/math/math.omg;
+use {geometry}/solid_kernel/types.omg as ty;
+use {geometry}/solid_kernel/sketch2d.omg as sk;
+use {fabrica_rendering}/mesh_packet.omg as mp;
+use lint/light_leak_geom.omg as llg;
+
+const HUGE_D: f64 = 1.0e30;
+const PI_D: f64 = 3.14159265358979324;
+const RAD_TO_DEG: f64 = 57.29577951308232;
+
+machine fast_acos_d(
+    x: f64
+) -> f64
+    reaches none
+{
+    let cx: f64 = |math|::max_f64(-1.0, |math|::min_f64(1.0, x));
+    let neg: bool8 = cx < 0.0;
+    let y: f64 = match neg {
+        true -> 0.0 - cx,
+        false -> cx
+    };
+    let p: f64 = 1.5707963050 + y * (-0.2145988016 + y * (0.0889789874 + y * (-0.0501743046 + y * (0.0308918810 + y * (-0.0170881256 + y * (0.0066700901 - 0.0012624911 * y))))));
+    let rem: f64 = match y < 1.0 {
+        true -> 1.0 - y,
+        false -> 0.0
+    };
+    let a: f64 = |math|::sqrt_f64(rem) * p;
+    transition neg {
+        true -> PI_D - a,
+        false -> a
+    }
+}
+
+// ============================================================================
+// Gate 16A: Hollow Clamshell Cavity Proof
+// ============================================================================
+public data HollowShellReport [copy] {
+    passed: bool8;
+    part_id: u32;
+    rays_hit: u32;
+    solid_slab_hits: u32;
+    max_wall_mm: f32;
+    min_cavity_mm: f32;
+}
+
+data HitList16 [copy] {
+    t: [f64; 16];
+    count: u32;
+}
+
+// Verifies `part_id` is genuinely hollowed (NOT a solid capped slab) by casting a 3x3 probe
+// ray grid along `axis` (`0=X, 1=Y, 2=Z`) centered at `(probe_x_mm, probe_y_mm, probe_z_mm)`
+// with lateral spacing `step_mm`. Fails if ANY probe ray hits a solid slab thicker than
+// `max_wall_mm` without an interior cavity gap >= `min_cavity_mm`, or if 0 rays hit the part.
+public machine check_hollow_shell_cavity(
+    verts: @[|mp|::MeshVertex],
+    vcount: u32,
+    op_idx: @[u32],
+    op_icount: u32,
+    xr_idx: @[u32],
+    xr_icount: u32,
+    part_mats: @[|mp|::PartMatrix],
+    unit_to_mm: f64,
+    part_id: u32,
+    axis: u32,
+    probe_x_mm: f64,
+    probe_y_mm: f64,
+    probe_z_mm: f64,
+    step_mm: f64,
+    max_wall_mm: f64,
+    min_cavity_mm: f64
+) -> HollowShellReport
+    reaches none
+{
+    let n_op: u32 = op_icount / 3u32;
+    let n_xr: u32 = xr_icount / 3u32;
+    mutable rep: HollowShellReport = HollowShellReport {
+        passed: false,
+        part_id: part_id,
+        rays_hit: 0u32,
+        solid_slab_hits: 0u32,
+        max_wall_mm: |llg|::f32_of(0.0),
+        min_cavity_mm: |llg|::f32_of(999.0)
+    };
+    grid_loop(
+        verts,
+        vcount as u64,
+        op_idx,
+        n_op,
+        xr_idx,
+        n_xr,
+        part_mats,
+        unit_to_mm,
+        part_id,
+        axis,
+        probe_x_mm,
+        probe_y_mm,
+        probe_z_mm,
+        step_mm,
+        max_wall_mm,
+        min_cavity_mm,
+        @mutable rep,
+        0u32
+    );
+    rep.passed = rep.rays_hit > 0u32 && rep.solid_slab_hits == 0u32;
+    rep
+
+    machine grid_loop(
+        verts: @[|mp|::MeshVertex],
+        vc: u64,
+        op_idx: @[u32],
+        n_op: u32,
+        xr_idx: @[u32],
+        n_xr: u32,
+        part_mats: @[|mp|::PartMatrix],
+        scale: f64,
+        pid: u32,
+        axis: u32,
+        px: f64,
+        py: f64,
+        pz: f64,
+        step: f64,
+        max_wall: f64,
+        min_cav: f64,
+        rep: @mutable HollowShellReport,
+        k: u32
+    )
+        reaches none
+        terminates by 9u32 -| k
+    {
+        let act: bool8 = k < 9u32;
+        match act {
+            true -> {
+                let du: f64 = match k % 3u32 {
+                    0u32 -> 0.0 - step,
+                    1u32 -> 0.0,
+                    _ -> step
+                };
+                let dv: f64 = match k / 3u32 {
+                    0u32 -> 0.0 - step,
+                    1u32 -> 0.0,
+                    _ -> step
+                };
+                let r: |llg|::Ray3 = make_axis_ray(axis, px, py, pz, du, dv);
+                mutable hl: HitList16 = HitList16 { .. };
+                collect_part_hits(verts, vc, op_idx, n_op, xr_idx, n_xr, n_op +| n_xr, part_mats, scale, pid, @r, @mutable hl, 0u32);
+                match hl.count >= 2u32 {
+                    true -> {
+                        rep.rays_hit = rep.rays_hit +| 1u32;
+                        let span01: f64 = hl.t[1] - hl.t[0];
+                        match hl.count == 2u32 {
+                            true -> {
+                                // Open-bottom hollowed shell half: 2 hits separated by wall thickness!
+                                // Solid capped slab: 2 hits separated by full shell height (> max_wall)!
+                                match span01 > max_wall {
+                                    true -> {
+                                        rep.solid_slab_hits = rep.solid_slab_hits +| 1u32;
+                                    },
+                                    false -> {}
+                                };
+                                match span01 > |llg|::f64_of(rep.max_wall_mm) {
+                                    true -> {
+                                        rep.max_wall_mm = |llg|::f32_of(span01);
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {
+                                // Closed hollow shell or multi-wall rib crossing: check wall & cavity!
+                                let cav12: f64 = match hl.count >= 3u32 {
+                                    true -> hl.t[2] - hl.t[1],
+                                    false -> 0.0
+                                };
+                                match span01 > max_wall || (hl.count >= 4u32 && cav12 < min_cav) {
+                                    true -> {
+                                        rep.solid_slab_hits = rep.solid_slab_hits +| 1u32;
+                                    },
+                                    false -> {}
+                                };
+                                match span01 > |llg|::f64_of(rep.max_wall_mm) {
+                                    true -> {
+                                        rep.max_wall_mm = |llg|::f32_of(span01);
+                                    },
+                                    false -> {}
+                                };
+                                match cav12 < |llg|::f64_of(rep.min_cavity_mm) {
+                                    true -> {
+                                        rep.min_cavity_mm = |llg|::f32_of(cav12);
+                                    },
+                                    false -> {}
+                                };
+                            }
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> grid_loop(verts, vc, op_idx, n_op, xr_idx, n_xr, part_mats, scale, pid, axis, px, py, pz, step, max_wall, min_cav, rep, k + 1u32),
+            false -> {}
+        }
+    }
+}
+
+// ============================================================================
+// Gate 16B: Recessed Female Connector Cavity Proof
+// ============================================================================
+public data RecessedPortReport [copy] {
+    passed: bool8;
+    bezel_hit: bool8;
+    cavity_hit: bool8;
+    bezel_z_mm: f32;
+    cavity_z_mm: f32;
+    recess_depth_mm: f32;
+}
+
+// Casts one ray onto the port's outer front bezel rim and one ray into its open cavity mouth
+// along `-normal` from `standoff_mm = 40.0` outside. Passes iff the cavity floor lies at least
+// `min_depth_mm` BEHIND the front bezel face (`recess_depth_mm >= min_depth_mm`).
+public machine check_recessed_port_cavity(
+    verts: @[|mp|::MeshVertex],
+    vcount: u32,
+    op_idx: @[u32],
+    op_icount: u32,
+    xr_idx: @[u32],
+    xr_icount: u32,
+    part_mats: @[|mp|::PartMatrix],
+    unit_to_mm: f64,
+    bezel_pt_mm: |ty|::Vec3,
+    cavity_pt_mm: |ty|::Vec3,
+    outward_normal: |ty|::Vec3,
+    min_depth_mm: f64
+) -> RecessedPortReport
+    reaches none
+{
+    let n_op: u32 = op_icount / 3u32;
+    let n_xr: u32 = xr_icount / 3u32;
+    let nrm: |ty|::Vec3 = |ty|::v3_norm(outward_normal);
+    let stand: f64 = 40.0;
+    let r_bez: |llg|::Ray3 = |llg|::Ray3 {
+        ox: bezel_pt_mm.x + nrm.x * stand,
+        oy: bezel_pt_mm.y + nrm.y * stand,
+        oz: bezel_pt_mm.z + nrm.z * stand,
+        dx: 0.0 - nrm.x,
+        dy: 0.0 - nrm.y,
+        dz: 0.0 - nrm.z
+    };
+    let r_cav: |llg|::Ray3 = |llg|::Ray3 {
+        ox: cavity_pt_mm.x + nrm.x * stand,
+        oy: cavity_pt_mm.y + nrm.y * stand,
+        oz: cavity_pt_mm.z + nrm.z * stand,
+        dx: 0.0 - nrm.x,
+        dy: 0.0 - nrm.y,
+        dz: 0.0 - nrm.z
+    };
+    let tb: f64 = ray_nearest_any(verts, vcount as u64, op_idx, n_op, xr_idx, n_xr, part_mats, unit_to_mm, @r_bez);
+    let tc: f64 = ray_nearest_any(verts, vcount as u64, op_idx, n_op, xr_idx, n_xr, part_mats, unit_to_mm, @r_cav);
+    let bh: bool8 = tb < HUGE_D * 0.5;
+    let ch: bool8 = tc < HUGE_D * 0.5;
+    let depth: f64 = match bh && ch {
+        true -> tc - tb,
+        false -> 0.0
+    };
+    RecessedPortReport {
+        passed: bh && ch && depth >= min_depth_mm,
+        bezel_hit: bh,
+        cavity_hit: ch,
+        bezel_z_mm: |llg|::f32_of(stand - tb),
+        cavity_z_mm: |llg|::f32_of(stand - tc),
+        recess_depth_mm: |llg|::f32_of(depth)
+    }
+}
+
+// ============================================================================
+// Gate 17: 2D Perimeter Silhouette Chord-Smoothness Proof
+// ============================================================================
+public data SketchSmoothReport [copy] {
+    passed: bool8;
+    vertex_count: u32;
+    faceted_corners: u32;
+    max_turn_deg: f32;
+    max_sagitta_mm: f32;
+    worst_idx: u32;
+}
+
+// Verifies every non-sharp curved vertex along a 2D closed perimeter loop has turning angle
+// <= `max_turn_deg` (e.g. 10.0 deg) and estimated circular-arc sagitta <= `max_sagitta_mm`
+// (e.g. 0.25 mm), while ignoring intentional architectural creases (`s.sharp[i]` or >= `crease_deg`).
+public machine check_sketch_chord_smoothness(
+    s: @|sk|::Sketch2D,
+    max_turn_deg: f64,
+    crease_deg: f64,
+    max_sagitta_mm: f64
+) -> SketchSmoothReport
+    reaches none
+{
+    let n: u32 = |ty|::min_u32(s.count, |sk|::SKETCH_MAX_PTS);
+    mutable rep: SketchSmoothReport = SketchSmoothReport {
+        passed: false,
+        vertex_count: n,
+        faceted_corners: 0u32,
+        max_turn_deg: |llg|::f32_of(0.0),
+        max_sagitta_mm: |llg|::f32_of(0.0),
+        worst_idx: 0u32
+    };
+    match n >= 3u32 {
+        true -> walk(s, n, max_turn_deg, crease_deg, max_sagitta_mm, @mutable rep, 0u32),
+        false -> {}
+    };
+    rep.passed = n >= 3u32 && rep.faceted_corners == 0u32;
+    rep
+
+    machine walk(
+        s: @|sk|::Sketch2D,
+        n: u32,
+        max_turn: f64,
+        crease: f64,
+        max_sag: f64,
+        rep: @mutable SketchSmoothReport,
+        i: u32
+    )
+        requires n <= 512u32
+        reaches none
+        terminates by n -| i
+    {
+        let act: bool8 = i < n && i < 512u32;
+        match act {
+            true -> {
+                let ip: u32 = match i == 0u32 {
+                    true -> n -| 1u32,
+                    false -> i -| 1u32
+                };
+                let inx: u32 = match i + 1u32 < n {
+                    true -> i + 1u32,
+                    false -> 0u32
+                };
+                let iu: u64 = i as u64;
+                let ipu: u64 = ip as u64;
+                let inu: u64 = inx as u64;
+                match iu < 512u64 && ipu < 512u64 && inu < 512u64 {
+                    true -> {
+                        let is_sharp: bool8 = s.sharp[iu] != 0u8;
+                        match !is_sharp {
+                            true -> {
+                                let a: |ty|::Vec2 = s.pts[ipu];
+                                let b: |ty|::Vec2 = s.pts[iu];
+                                let c: |ty|::Vec2 = s.pts[inu];
+                                let e0x: f64 = b.x - a.x;
+                                let e0y: f64 = b.y - a.y;
+                                let e1x: f64 = c.x - b.x;
+                                let e1y: f64 = c.y - b.y;
+                                let l0: f64 = |math|::sqrt_f64(e0x * e0x + e0y * e0y);
+                                let l1: f64 = |math|::sqrt_f64(e1x * e1x + e1y * e1y);
+                                match l0 > 0.25 && l1 > 0.25 {
+                                    true -> {
+                                        let d: f64 = (e0x * e1x + e0y * e1y) / (l0 * l1);
+                                        let turn_rad: f64 = fast_acos_d(d);
+                                        let turn_deg: f64 = turn_rad * RAD_TO_DEG;
+                                        let chord: f64 = 0.5 * (l0 + l1);
+                                        let q_ang: f64 = turn_rad * 0.25;
+                                        let cq: f64 = |math|::max_f64(0.05, |math|::cos(q_ang));
+                                        let sag: f64 = 0.5 * chord * (|math|::sin(q_ang) / cq);
+                                        match turn_deg < crease {
+                                            true -> {
+                                                match turn_deg > |llg|::f64_of(rep.max_turn_deg) {
+                                                    true -> {
+                                                        rep.max_turn_deg = |llg|::f32_of(turn_deg);
+                                                        rep.worst_idx = i;
+                                                    },
+                                                    false -> {}
+                                                };
+                                                match sag > |llg|::f64_of(rep.max_sagitta_mm) {
+                                                    true -> {
+                                                        rep.max_sagitta_mm = |llg|::f32_of(sag);
+                                                    },
+                                                    false -> {}
+                                                };
+                                                match (turn_deg > max_turn && chord > 1.0) || sag > max_sag {
+                                                    true -> {
+                                                        rep.faceted_corners = rep.faceted_corners +| 1u32;
+                                                    },
+                                                    false -> {}
+                                                };
+                                            },
+                                            false -> {}
+                                        };
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> walk(s, n, max_turn, crease, max_sag, rep, i + 1u32),
+            false -> {}
+        }
+    }
+}
+
+// ============================================================================
+// Gate 18: Decal & Label Surface-Contact Proof
+// ============================================================================
+public data DecalContactReport [copy] {
+    passed: bool8;
+    decal_tris_checked: u32;
+    floating_tris: u32;
+    worst_gap_mm: f32;
+    worst_x_mm: f32;
+    worst_y_mm: f32;
+    worst_z_mm: f32;
+    worst_part_id: u32;
+}
+
+// Checks every `META_DECAL_BIT` triangle in `(op_idx, xr_idx, tr_idx)` and measures the exact
+// Euclidean distance from its centroid to the closest non-decal solid triangle in the scene.
+// HARD-FAILS if any decal sits farther than `max_standoff_mm` from real solid geometry!
+public machine check_decal_surface_contact(
+    verts: @[|mp|::MeshVertex],
+    vcount: u32,
+    op_idx: @[u32],
+    op_icount: u32,
+    xr_idx: @[u32],
+    xr_icount: u32,
+    tr_idx: @[u32],
+    tr_icount: u32,
+    part_mats: @[|mp|::PartMatrix],
+    unit_to_mm: f64,
+    max_standoff_mm: f64
+) -> DecalContactReport
+    reaches none
+{
+    let n_op: u32 = op_icount / 3u32;
+    let n_xr: u32 = xr_icount / 3u32;
+    let n_tr: u32 = tr_icount / 3u32;
+    let total: u32 = n_op +| n_xr +| n_tr;
+    mutable rep: DecalContactReport = DecalContactReport {
+        passed: false,
+        decal_tris_checked: 0u32,
+        floating_tris: 0u32,
+        worst_gap_mm: |llg|::f32_of(0.0),
+        worst_x_mm: |llg|::f32_of(0.0),
+        worst_y_mm: |llg|::f32_of(0.0),
+        worst_z_mm: |llg|::f32_of(0.0),
+        worst_part_id: 0u32
+    };
+    scan_decals(verts, vcount as u64, op_idx, n_op, xr_idx, n_xr, tr_idx, total, part_mats, unit_to_mm, max_standoff_mm, @mutable rep, 0u32);
+    rep.passed = rep.floating_tris == 0u32;
+    rep
+
+    machine scan_decals(
+        verts: @[|mp|::MeshVertex],
+        vc: u64,
+        op_idx: @[u32],
+        n_op: u32,
+        xr_idx: @[u32],
+        n_xr: u32,
+        tr_idx: @[u32],
+        total: u32,
+        part_mats: @[|mp|::PartMatrix],
+        scale: f64,
+        max_gap: f64,
+        rep: @mutable DecalContactReport,
+        t: u32
+    )
+        reaches none
+        terminates by total -| t
+    {
+        let act: bool8 = t < total;
+        match act {
+            true -> {
+                let dtri: TriFull = load_tri_full(t, verts, vc, op_idx, n_op, xr_idx, n_xr, tr_idx, part_mats, scale);
+                match dtri.valid && dtri.is_decal {
+                    true -> {
+                        rep.decal_tris_checked = rep.decal_tris_checked +| 1u32;
+                        let cx: f64 = (dtri.p0x + dtri.p1x + dtri.p2x) / 3.0;
+                        let cy: f64 = (dtri.p0y + dtri.p1y + dtri.p2y) / 3.0;
+                        let cz: f64 = (dtri.p0z + dtri.p1z + dtri.p2z) / 3.0;
+                        let d2: f64 = nearest_solid_dist2(verts, vc, op_idx, n_op, xr_idx, n_xr, tr_idx, total, part_mats, scale, cx, cy, cz, max_gap * max_gap);
+                        let dist: f64 = |math|::sqrt_f64(d2);
+                        match dist > |llg|::f64_of(rep.worst_gap_mm) {
+                            true -> {
+                                rep.worst_gap_mm = |llg|::f32_of(dist);
+                                rep.worst_x_mm = |llg|::f32_of(cx);
+                                rep.worst_y_mm = |llg|::f32_of(cy);
+                                rep.worst_z_mm = |llg|::f32_of(cz);
+                                rep.worst_part_id = dtri.part_id;
+                            },
+                            false -> {}
+                        };
+                        match dist > max_gap {
+                            true -> {
+                                rep.floating_tris = rep.floating_tris +| 1u32;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> scan_decals(verts, vc, op_idx, n_op, xr_idx, n_xr, tr_idx, total, part_mats, scale, max_gap, rep, t + 1u32),
+            false -> {}
+        }
+    }
+}
+
+// ============================================================================
+// Gate 18B: Flush Board-Mounted PCBA Seating Proof (Zero Floating SMDs/Leads)
+// ============================================================================
+public data FlushPcbaReport [copy] {
+    passed: bool8;
+    side_tris_checked: u32;
+    floating_tris: u32;
+    worst_gap_mm: f32;
+    worst_x_mm: f32;
+    worst_y_mm: f32;
+    worst_z_mm: f32;
+}
+
+// Scans every vertical side-wall triangle (`|ny| < 0.35`, height >= `0.35 mm`) on `board_part_id`
+// whose base sits strictly above `pcb_top_y_mm + max_air_gap_mm` and within `max_check_h_mm`
+// (catching floating SMD caps/resistors/IC packages and hovering QFP lead skirts!).
+public machine check_pcba_flush_seating(
+    verts: @[|mp|::MeshVertex],
+    vcount: u32,
+    op_idx: @[u32],
+    op_icount: u32,
+    part_mats: @[|mp|::PartMatrix],
+    unit_to_mm: f64,
+    board_part_id: u32,
+    pcb_top_y_mm: f64,
+    max_air_gap_mm: f64,
+    max_check_h_mm: f64
+) -> FlushPcbaReport
+    reaches none
+{
+    let n_op: u32 = op_icount / 3u32;
+    mutable rep: FlushPcbaReport = FlushPcbaReport {
+        passed: true,
+        side_tris_checked: 0u32,
+        floating_tris: 0u32,
+        worst_gap_mm: |llg|::f32_of(0.0),
+        worst_x_mm: |llg|::f32_of(0.0),
+        worst_y_mm: |llg|::f32_of(0.0),
+        worst_z_mm: |llg|::f32_of(0.0)
+    };
+    scan_pcba(verts, vcount as u64, op_idx, n_op, part_mats, unit_to_mm, board_part_id, pcb_top_y_mm, max_air_gap_mm, max_check_h_mm, @mutable rep, 0u32);
+    rep.passed = rep.side_tris_checked > 0u32 && rep.floating_tris == 0u32;
+    rep
+
+    machine scan_pcba(
+        verts: @[|mp|::MeshVertex],
+        vc: u64,
+        op_idx: @[u32],
+        n_op: u32,
+        part_mats: @[|mp|::PartMatrix],
+        scale: f64,
+        bpid: u32,
+        top_y: f64,
+        max_gap: f64,
+        max_h: f64,
+        rep: @mutable FlushPcbaReport,
+        t: u32
+    )
+        reaches none
+        terminates by n_op -| t
+    {
+        let act: bool8 = t < n_op;
+        match act {
+            true -> {
+                let tri: TriFull = load_tri_full(t, verts, vc, op_idx, n_op, op_idx, 0u32, op_idx, part_mats, scale);
+                match tri.valid && tri.part_id == bpid && !tri.is_decal {
+                    true -> {
+                        let y_min: f64 = |math|::min_f64(tri.p0y, |math|::min_f64(tri.p1y, tri.p2y));
+                        let y_max: f64 = |math|::max_f64(tri.p0y, |math|::max_f64(tri.p1y, tri.p2y));
+                        let dy: f64 = y_max - y_min;
+                        // Only check vertical component wall triangles starting at or above the PCB top plane (`y_min >= top_y - 0.20`).
+                        match dy >= 0.35 && y_min >= top_y - 0.20 && y_min <= top_y + max_h {
+                            true -> {
+                                rep.side_tris_checked = rep.side_tris_checked +| 1u32;
+                                let gap: f64 = |math|::max_f64(0.0, y_min - top_y);
+                                match gap > |llg|::f64_of(rep.worst_gap_mm) {
+                                    true -> {
+                                        rep.worst_gap_mm = |llg|::f32_of(gap);
+                                        rep.worst_x_mm = |llg|::f32_of((tri.p0x + tri.p1x + tri.p2x) / 3.0);
+                                        rep.worst_y_mm = |llg|::f32_of(y_min);
+                                        rep.worst_z_mm = |llg|::f32_of((tri.p0z + tri.p1z + tri.p2z) / 3.0);
+                                    },
+                                    false -> {}
+                                };
+                                match gap > max_gap {
+                                    true -> {
+                                        rep.floating_tris = rep.floating_tris +| 1u32;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> scan_pcba(verts, vc, op_idx, n_op, part_mats, scale, bpid, top_y, max_gap, max_h, rep, t + 1u32),
+            false -> {}
+        }
+    }
+}
+
+// ============================================================================
+// Internal Ray & Point-to-Triangle Helpers
+// ============================================================================
+
+data TriFull [copy] {
+    valid: bool8;
+    is_decal: bool8;
+    part_id: u32;
+    p0x: f64;
+    p0y: f64;
+    p0z: f64;
+    p1x: f64;
+    p1y: f64;
+    p1z: f64;
+    p2x: f64;
+    p2y: f64;
+    p2z: f64;
+}
+
+machine make_axis_ray(
+    axis: u32,
+    px: f64,
+    py: f64,
+    pz: f64,
+    du: f64,
+    dv: f64
+) -> |llg|::Ray3
+    reaches none
+{
+    let stand: f64 = 500.0;
+    transition axis {
+        0u32 -> |llg|::Ray3 {
+                ox: px - stand,
+                oy: py + du,
+                oz: pz + dv,
+                dx: 1.0,
+                dy: 0.0,
+                dz: 0.0
+            },
+        1u32 -> |llg|::Ray3 {
+                ox: px + du,
+                oy: py - stand,
+                oz: pz + dv,
+                dx: 0.0,
+                dy: 1.0,
+                dz: 0.0
+            },
+        _ -> |llg|::Ray3 {
+                ox: px + du,
+                oy: py + dv,
+                oz: pz - stand,
+                dx: 0.0,
+                dy: 0.0,
+                dz: 1.0
+            }
+    }
+}
+
+machine xform_v(
+    v: |mp|::MeshVertex,
+    part_mats: @[|mp|::PartMatrix],
+    pid: u32,
+    scale: f64,
+    row: u64
+) -> f64
+    requires row < 3u64
+    reaches none
+{
+    let lx: f64 = |llg|::f64_of(v.px);
+    let ly: f64 = |llg|::f64_of(v.py);
+    let lz: f64 = |llg|::f64_of(v.pz);
+    let has_m: bool8 = (pid as u64) < part_mats.length;
+    let raw: f64 = match has_m {
+        true -> {
+            let pm: |mp|::PartMatrix = part_mats[pid as u64];
+            |llg|::f64_of(pm.model[row]) * lx + |llg|::f64_of(pm.model[row + 4u64]) * ly + |llg|::f64_of(pm.model[row + 8u64]) * lz + |llg|::f64_of(pm.model[row + 12u64])
+        },
+        false ->
+            match row {
+                0u64 -> lx,
+                1u64 -> ly,
+                _ -> lz
+            }
+    };
+    raw * scale
+}
+
+machine load_tri_full(
+    t: u32,
+    verts: @[|mp|::MeshVertex],
+    vc: u64,
+    op_idx: @[u32],
+    n_op: u32,
+    xr_idx: @[u32],
+    n_xr: u32,
+    tr_idx: @[u32],
+    part_mats: @[|mp|::PartMatrix],
+    scale: f64
+) -> TriFull
+    reaches none
+{
+    let in_op: bool8 = t < n_op;
+    let op_xr: u32 = n_op +| n_xr;
+    let in_xr: bool8 = !in_op && t < op_xr;
+    let lt: u64 = match {
+        in_op -> t as u64,
+        in_xr -> (t -| n_op) as u64,
+        _ -> (t -| op_xr) as u64
+    };
+    let b0: u64 = lt *| 3u64;
+    let b1: u64 = b0 +| 1u64;
+    let b2: u64 = b0 +| 2u64;
+    let ok_i: bool8 = match {
+        in_op -> b0 < op_idx.length && b1 < op_idx.length && b2 < op_idx.length,
+        in_xr -> b0 < xr_idx.length && b1 < xr_idx.length && b2 < xr_idx.length,
+        _ -> b0 < tr_idx.length && b1 < tr_idx.length && b2 < tr_idx.length
+    };
+    let res: TriFull = match ok_i {
+        false -> TriFull { .. },
+        true -> {
+            let i0: u64 = match {
+                in_op -> op_idx[b0] as u64,
+                in_xr -> xr_idx[b0] as u64,
+                _ -> tr_idx[b0] as u64
+            };
+            let i1: u64 = match {
+                in_op -> op_idx[b1] as u64,
+                in_xr -> xr_idx[b1] as u64,
+                _ -> tr_idx[b1] as u64
+            };
+            let i2: u64 = match {
+                in_op -> op_idx[b2] as u64,
+                in_xr -> xr_idx[b2] as u64,
+                _ -> tr_idx[b2] as u64
+            };
+            match i0 < vc && i1 < vc && i2 < vc && i0 < verts.length && i1 < verts.length && i2 < verts.length {
+                false -> TriFull { .. },
+                true -> {
+                    let v0: |mp|::MeshVertex = verts[i0];
+                    let v1: |mp|::MeshVertex = verts[i1];
+                    let v2: |mp|::MeshVertex = verts[i2];
+                    let pid: u32 = |mp|::meta_part_id(v0.meta);
+                    let hidden: bool8 = match (pid as u64) < part_mats.length {
+                        true -> (part_mats[pid as u64].flags_pad[0] & |mp|::PART_STATE_HIDDEN) != 0u32,
+                        false -> false
+                    };
+                    match hidden {
+                        true -> TriFull { .. },
+                        false ->
+                            TriFull {
+                                valid: true,
+                                is_decal: |mp|::meta_is_decal(v0.meta) || |mp|::meta_is_decal(v1.meta) || |mp|::meta_is_decal(v2.meta),
+                                part_id: pid,
+                                p0x: xform_v(v0, part_mats, pid, scale, 0u64),
+                                p0y: xform_v(v0, part_mats, pid, scale, 1u64),
+                                p0z: xform_v(v0, part_mats, pid, scale, 2u64),
+                                p1x: xform_v(v1, part_mats, pid, scale, 0u64),
+                                p1y: xform_v(v1, part_mats, pid, scale, 1u64),
+                                p1z: xform_v(v1, part_mats, pid, scale, 2u64),
+                                p2x: xform_v(v2, part_mats, pid, scale, 0u64),
+                                p2y: xform_v(v2, part_mats, pid, scale, 1u64),
+                                p2z: xform_v(v2, part_mats, pid, scale, 2u64)
+                            }
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+machine insert_hit_sorted(
+    hl: @mutable HitList16,
+    t_val: f64
+)
+    reaches none
+{
+    let dup: bool8 = has_dup(hl, t_val, 0u32);
+    match !dup && hl.count < 16u32 {
+        true -> {
+            let idx: u32 = hl.count;
+            hl.t[idx as u64] = t_val;
+            hl.count = idx +| 1u32;
+            bubble(hl, idx);
+        },
+        false -> {}
+    };
+
+    machine has_dup(
+        hl: @HitList16,
+        v: f64,
+        i: u32
+    ) -> bool8
+        reaches none
+        terminates by hl.count -| i
+    {
+        let iu: u64 = i as u64;
+        let hit: bool8 = match i < hl.count && iu < 16u64 {
+            true -> |math|::abs_f64(hl.t[iu] - v) < 0.05,
+            false -> false
+        };
+        transition {
+            hit -> true,
+            i >= hl.count -> false,
+            _ -> has_dup(hl, v, i + 1u32)
+        }
+    }
+
+    machine bubble(
+        hl: @mutable HitList16,
+        i: u32
+    )
+        reaches none
+        terminates by i
+    {
+        let iu: u64 = i as u64;
+        let ip: u64 = (i -| 1u32) as u64;
+        let in_b: bool8 = i > 0u32 && iu < 16u64 && ip < 16u64;
+        let act: bool8 = match in_b {
+            true -> hl.t[iu] < hl.t[ip],
+            false -> false
+        };
+        match act && in_b {
+            true -> {
+                let tmp: f64 = hl.t[iu];
+                hl.t[iu] = hl.t[ip];
+                hl.t[ip] = tmp;
+            },
+            false -> {}
+        };
+        transition act {
+            true -> bubble(hl, i -| 1u32),
+            false -> {}
+        }
+    }
+}
+
+machine collect_part_hits(
+    verts: @[|mp|::MeshVertex],
+    vc: u64,
+    op_idx: @[u32],
+    n_op: u32,
+    xr_idx: @[u32],
+    n_xr: u32,
+    total: u32,
+    part_mats: @[|mp|::PartMatrix],
+    scale: f64,
+    pid: u32,
+    r: @|llg|::Ray3,
+    hl: @mutable HitList16,
+    t: u32
+)
+    reaches none
+    terminates by total -| t
+{
+    let act: bool8 = t < total;
+    match act {
+        true -> {
+            let empty_tr: [u32; 1] = [0u32];
+            let tf: TriFull = load_tri_full(t, verts, vc, op_idx, n_op, xr_idx, n_xr, @empty_tr[..], part_mats, scale);
+            match tf.valid && !tf.is_decal && tf.part_id == pid {
+                true -> {
+                    let tw: |llg|::TriW = |llg|::TriW {
+                        valid: true,
+                        part_id: tf.part_id,
+                        p0x: tf.p0x,
+                        p0y: tf.p0y,
+                        p0z: tf.p0z,
+                        p1x: tf.p1x,
+                        p1y: tf.p1y,
+                        p1z: tf.p1z,
+                        p2x: tf.p2x,
+                        p2y: tf.p2y,
+                        p2z: tf.p2z
+                    };
+                    let thit: f64 = |llg|::ray_tri_t(r, @tw, 1.0e9);
+                    match thit < HUGE_D * 0.5 {
+                        true -> insert_hit_sorted(hl, thit),
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition act {
+        true -> collect_part_hits(verts, vc, op_idx, n_op, xr_idx, n_xr, total, part_mats, scale, pid, r, hl, t + 1u32),
+        false -> {}
+    }
+}
+
+machine ray_nearest_any(
+    verts: @[|mp|::MeshVertex],
+    vc: u64,
+    op_idx: @[u32],
+    n_op: u32,
+    xr_idx: @[u32],
+    n_xr: u32,
+    part_mats: @[|mp|::PartMatrix],
+    scale: f64,
+    r: @|llg|::Ray3
+) -> f64
+    reaches none
+{
+    walk(verts, vc, op_idx, n_op, xr_idx, n_xr, n_op +| n_xr, part_mats, scale, r, 0u32, HUGE_D)
+
+    machine walk(
+        verts: @[|mp|::MeshVertex],
+        vc: u64,
+        op_idx: @[u32],
+        n_op: u32,
+        xr_idx: @[u32],
+        n_xr: u32,
+        total: u32,
+        part_mats: @[|mp|::PartMatrix],
+        scale: f64,
+        r: @|llg|::Ray3,
+        t: u32,
+        best: f64
+    ) -> f64
+        reaches none
+        terminates by total -| t
+    {
+        let act: bool8 = t < total;
+        let next_best: f64 = match act {
+            false -> best,
+            true -> {
+                let empty_tr: [u32; 1] = [0u32];
+                let tf: TriFull = load_tri_full(t, verts, vc, op_idx, n_op, xr_idx, n_xr, @empty_tr[..], part_mats, scale);
+                match tf.valid && !tf.is_decal {
+                    true -> {
+                        let tw: |llg|::TriW = |llg|::TriW {
+                            valid: true,
+                            part_id: tf.part_id,
+                            p0x: tf.p0x,
+                            p0y: tf.p0y,
+                            p0z: tf.p0z,
+                            p1x: tf.p1x,
+                            p1y: tf.p1y,
+                            p1z: tf.p1z,
+                            p2x: tf.p2x,
+                            p2y: tf.p2y,
+                            p2z: tf.p2z
+                        };
+                        let thit: f64 = |llg|::ray_tri_t(r, @tw, best);
+                        |math|::min_f64(best, thit)
+                    },
+                    false -> best
+                }
+            }
+        };
+        transition act {
+            true -> walk(verts, vc, op_idx, n_op, xr_idx, n_xr, total, part_mats, scale, r, t + 1u32, next_best),
+            false -> best
+        }
+    }
+}
+
+// Exact squared distance from point P to triangle (A, B, C) (Ericson, Real-Time Collision Detection).
+machine point_tri_dist2(
+    px: f64,
+    py: f64,
+    pz: f64,
+    ax: f64,
+    ay: f64,
+    az: f64,
+    bx: f64,
+    by: f64,
+    bz: f64,
+    cx: f64,
+    cy: f64,
+    cz: f64
+) -> f64
+    reaches none
+{
+    let abx: f64 = bx - ax;
+    let aby: f64 = by -ay;
+    let abz: f64 = bz - az;
+    let acx: f64 = cx - ax;
+    let acy: f64 = cy - ay;
+    let acz: f64 = cz - az;
+    let apx: f64 = px - ax;
+    let apy: f64 = py - ay;
+    let apz: f64 = pz - az;
+    let d1: f64 = abx * apx + aby * apy + abz * apz;
+    let d2: f64 = acx * apx + acy * apy + acz * apz;
+    let bpx: f64 = px - bx;
+    let bpy: f64 = py - by;
+    let bpz: f64 = pz - bz;
+    let d3: f64 = abx * bpx + aby * bpy + abz * bpz;
+    let d4: f64 = acx * bpx + acy * bpy + acz * bpz;
+    let cpx: f64 = px - cx;
+    let cpy: f64 = py - cy;
+    let cpz: f64 = pz - cz;
+    let d5: f64 = abx * cpx + aby * cpy + abz * cpz;
+    let d6: f64 = acx * cpx + acy * cpy + acz * cpz;
+    let vc: f64 = d1 * d4 - d3 * d2;
+    let vb: f64 = d5 * d2 - d1 * d6;
+    let va: f64 = d3 * d6 - d5 * d4;
+    let qx: f64 = match {
+        d1 <= 0.0 && d2 <= 0.0 -> ax,
+        d3 >= 0.0 && d4 <= d3 -> bx,
+        vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 -> ax + (d1 / (d1 - d3)) * abx,
+        d6 >= 0.0 && d5 <= d6 -> cx,
+        vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 -> ax + (d2 / (d2 - d6)) * acx,
+        va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 -> bx + ((d4 - d3) / ((d4 - d3) + (d5 - d6))) * (cx - bx),
+        _ -> {
+            let denom: f64 = 1.0 / (va + vb + vc);
+            ax + abx * (vb * denom) + acx * (vc * denom)
+        }
+    };
+    let qy: f64 = match {
+        d1 <= 0.0 && d2 <= 0.0 -> ay,
+        d3 >= 0.0 && d4 <= d3 -> by,
+        vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 -> ay + (d1 / (d1 - d3)) * aby,
+        d6 >= 0.0 && d5 <= d6 -> cy,
+        vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 -> ay + (d2 / (d2 - d6)) * acy,
+        va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 -> by + ((d4 - d3) / ((d4 - d3) + (d5 - d6))) * (cy - by),
+        _ -> {
+            let denom: f64 = 1.0 / (va + vb + vc);
+            ay + aby * (vb * denom) + acy * (vc * denom)
+        }
+    };
+    let qz: f64 = match {
+        d1 <= 0.0 && d2 <= 0.0 -> az,
+        d3 >= 0.0 && d4 <= d3 -> bz,
+        vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 -> az + (d1 / (d1 - d3)) * abz,
+        d6 >= 0.0 && d5 <= d6 -> cz,
+        vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 -> az + (d2 / (d2 - d6)) * acz,
+        va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 -> bz + ((d4 - d3) / ((d4 - d3) + (d5 - d6))) * (cz - bz),
+        _ -> {
+            let denom: f64 = 1.0 / (va + vb + vc);
+            az + abz * (vb * denom) + acz * (vc * denom)
+        }
+    };
+    let dx: f64 = px - qx;
+    let dy: f64 = py - qy;
+    let dz: f64 = pz - qz;
+    dx * dx + dy * dy + dz * dz
+}
+
+machine nearest_solid_dist2(
+    verts: @[|mp|::MeshVertex],
+    vc: u64,
+    op_idx: @[u32],
+    n_op: u32,
+    xr_idx: @[u32],
+    n_xr: u32,
+    tr_idx: @[u32],
+    total: u32,
+    part_mats: @[|mp|::PartMatrix],
+    scale: f64,
+    px: f64,
+    py: f64,
+    pz: f64,
+    early_ok2: f64
+) -> f64
+    reaches none
+{
+    walk(verts, vc, op_idx, n_op, xr_idx, n_xr, tr_idx, total, part_mats, scale, px, py, pz, early_ok2, 0u32, HUGE_D)
+
+    machine walk(
+        verts: @[|mp|::MeshVertex],
+        vc: u64,
+        op_idx: @[u32],
+        n_op: u32,
+        xr_idx: @[u32],
+        n_xr: u32,
+        tr_idx: @[u32],
+        total: u32,
+        part_mats: @[|mp|::PartMatrix],
+        scale: f64,
+        px: f64,
+        py: f64,
+        pz: f64,
+        early_ok2: f64,
+        t: u32,
+        best2: f64
+    ) -> f64
+        reaches none
+        terminates by total -| t
+    {
+        let act: bool8 = t < total && best2 > early_ok2 * 0.25;
+        let next_b: f64 = match act {
+            false -> best2,
+            true -> {
+                let tf: TriFull = load_tri_full(t, verts, vc, op_idx, n_op, xr_idx, n_xr, tr_idx, part_mats, scale);
+                match tf.valid && !tf.is_decal {
+                    false -> best2,
+                    true -> {
+                        let minx: f64 = |math|::min_f64(tf.p0x, |math|::min_f64(tf.p1x, tf.p2x));
+                        let maxx: f64 = |math|::max_f64(tf.p0x, |math|::max_f64(tf.p1x, tf.p2x));
+                        let miny: f64 = |math|::min_f64(tf.p0y, |math|::min_f64(tf.p1y, tf.p2y));
+                        let maxy: f64 = |math|::max_f64(tf.p0y, |math|::max_f64(tf.p1y, tf.p2y));
+                        let minz: f64 = |math|::min_f64(tf.p0z, |math|::min_f64(tf.p1z, tf.p2z));
+                        let maxz: f64 = |math|::max_f64(tf.p0z, |math|::max_f64(tf.p1z, tf.p2z));
+                        let dx: f64 = match {
+                            px < minx -> minx - px,
+                            px > maxx -> px - maxx,
+                            _ -> 0.0
+                        };
+                        let dy: f64 = match {
+                            py < miny -> miny - py,
+                            py > maxy -> py - maxy,
+                            _ -> 0.0
+                        };
+                        let dz: f64 = match {
+                            pz < minz -> minz - pz,
+                            pz > maxz -> pz - maxz,
+                            _ -> 0.0
+                        };
+                        match dx * dx + dy * dy + dz * dz >= best2 {
+                            true -> best2,
+                            false -> |math|::min_f64(best2, point_tri_dist2(px, py, pz, tf.p0x, tf.p0y, tf.p0z, tf.p1x, tf.p1y, tf.p1z, tf.p2x, tf.p2y, tf.p2z))
+                        }
+                    }
+                }
+            }
+        };
+        transition act {
+            true -> walk(verts, vc, op_idx, n_op, xr_idx, n_xr, tr_idx, total, part_mats, scale, px, py, pz, early_ok2, t + 1u32, next_b),
+            false -> best2
+        }
+    }
+}

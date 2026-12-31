@@ -1,0 +1,1069 @@
+// Independent post-mesh bore & boss wall measurement, pairwise 3D assembly
+// contact & interference graph, and straight/tilted insertion-path feasibility
+// verifier (pure Omega, zero heap allocation, integer micrometres).
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use {strings}/operations/integer.omg as strings_integer;
+use {geometry}/core/solid.omg;
+use {geometry}/core/mesh.omg;
+use {geometry}/mechanics/fasteners/fits.omg;
+use {geometry}/mechanics/fasteners/fasteners_cad.omg as fast;
+
+public const BORE_TESSELLATION_TOL_UM: i32 = 80;
+public const CONTACT_CLEAR: u32 = 0u32;
+public const CONTACT_TOUCHING: u32 = 1u32;
+public const CONTACT_INTERFERENCE: u32 = 2u32;
+public const MAX_CONTACT_PAIRS: u32 = 64u32;
+public const MAX_LABEL_BYTES: u32 = 24u32;
+
+const LARGE_CLR_UM: i32 = 2147483647;
+const BIG_R: f64 = 1000000000000.0;
+const DEG_TO_RAD: f64 = 0.017453292519943295;
+const RADIAL_COS_MIN: f64 = 0.85;
+
+public data BoreMeasurement [copy] {
+    found: bool8;
+    measured_id_um: i32;
+    measured_od_um: i32;
+    measured_wall_um: i32;
+    radial_roundness_um: i32;
+    in_fit_window: bool8;
+    wall_ok: bool8;
+}
+
+public data BoreAuditReport [copy] {
+    bosses_checked: u32;
+    bosses_passed: u32;
+    bore_fit_failures: u32;
+    thin_wall_failures: u32;
+    worst_bore_err_um: i32;
+    min_measured_wall_um: i32;
+    passed: bool8;
+}
+
+public data AssemblyPart [copy] {
+    name_hash: u64;
+    label: [u8; 24];
+    label_len: u32;
+    min_x_um: i32;
+    min_y_um: i32;
+    min_z_um: i32;
+    max_x_um: i32;
+    max_y_um: i32;
+    max_z_um: i32;
+    allow_contact_mask: u32;
+    group_bit: u32;
+}
+
+public data PairContact [copy] {
+    part_a: u32;
+    part_b: u32;
+    status: u32;
+    signed_clearance_um: i32;
+    expected_mate: bool8;
+}
+
+public data AssemblyContactReport [copy] {
+    part_count: u32;
+    pair_count: u32;
+    clear_pairs: u32;
+    touching_pairs: u32;
+    unintended_interferences: u32;
+    min_clearance_um: i32;
+    worst_overlap_um: i32;
+    pairs: [PairContact; 64];
+    passed: bool8;
+}
+
+public data InsertionPathReport [copy] {
+    clear_straight: bool8;
+    clear_tilted: bool8;
+    feasible: bool8;
+    min_path_clearance_um: i32;
+    blocked_step_idx: u32;
+    blocking_obstacle_idx: u32;
+}
+
+data BoreScan [copy] {
+    vc: u32;
+    cx: f64;
+    cy: f64;
+    z_min: i32;
+    z_max: i32;
+    min_r: f64;
+    max_r: f64;
+    in_cap: f64;
+    out_cap: f64;
+    r_in_min: f64;
+    r_out_min: f64;
+    sum_in: f64;
+    cnt_in: u32;
+    min_vin: f64;
+    max_vin: f64;
+    sum_out: f64;
+    cnt_out: u32;
+}
+
+data ProjBounds [copy] {
+    u0: f64;
+    u1: f64;
+    v0: f64;
+    v1: f64;
+    w0: f64;
+    w1: f64;
+}
+
+data TiltPose [copy] {
+    pb: ProjBounds;
+    mode: u32;
+    du: f64;
+    dw: f64;
+    dw_f: f64;
+    rad: f64;
+    slide: f64;
+    ang: f64;
+    sl: f64;
+    sh_w: f64;
+}
+
+data SweepRes [copy] {
+    clear: bool8;
+    min_clr: i32;
+    step: u32;
+    obs: u32;
+}
+
+machine clamp_i32(
+    v: i64
+) -> i32 {
+    transition {
+        v > 2147483647i64 -> 2147483647,
+        v < -2147483648i64 -> -2147483648,
+        _ -> v as i32
+    }
+}
+
+machine round_i32(
+    val: f64
+) -> i32 {
+    let sh: f64 = sel_f64(val >= 0.0, val + 0.5, val - 0.5);
+    let n: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(sh);
+    clamp_i32(n as - |numeric_policy|::Saturating)
+}
+
+machine b2u(
+    c: bool8
+) -> u32 {
+    transition c {
+        true -> 1u32,
+        false -> 0u32
+    }
+}
+
+machine sel_i32(
+    c: bool8,
+    a: i32,
+    b: i32
+) -> i32 {
+    transition c {
+        true -> a,
+        false -> b
+    }
+}
+
+machine sel_f64(
+    c: bool8,
+    a: f64,
+    b: f64
+) -> f64 {
+    transition c {
+        true -> a,
+        false -> b
+    }
+}
+
+machine abs_f64(
+    v: f64
+) -> f64 {
+    transition v < 0.0 {
+        true -> 0.0 - v,
+        false -> v
+    }
+}
+
+machine min_i32(
+    a: i32,
+    b: i32
+) -> i32 {
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine max_i32(
+    a: i32,
+    b: i32
+) -> i32 {
+    transition a > b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine max_i64(
+    a: i64,
+    b: i64
+) -> i64 {
+    transition a > b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine min_f64(
+    a: f64,
+    b: f64
+) -> f64 {
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine max_f64(
+    a: f64,
+    b: f64
+) -> f64 {
+    transition a > b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine min_u64(
+    a: u64,
+    b: u64
+) -> u64
+    ensures result <= a && result <= b
+{
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+// 1. Independent Post-Mesh Cylindrical Bore & Boss Wall Measurement
+
+machine rad_xy(
+    p: |mesh|::Vec3Um,
+    cx: f64,
+    cy: f64
+) -> f64 {
+    let dx: f64 = |floats|::F64::from_i32(p.x) - cx;
+    let dy: f64 = |floats|::F64::from_i32(p.y) - cy;
+    |math|::sqrt_f64(dx * dx + dy * dy)
+}
+
+// Classify triangle in [z_min, z_max]: -1 inward bore wall, +1 outward boss wall, 0 other.
+machine classify_wall_tri(
+    p0: |mesh|::Vec3Um,
+    p1: |mesh|::Vec3Um,
+    p2: |mesh|::Vec3Um,
+    s: @BoreScan
+) -> i32 {
+    let z_ok: bool8 = max_i32(p0.z, max_i32(p1.z, p2.z)) > s.z_min && min_i32(p0.z, min_i32(p1.z, p2.z)) < s.z_max;
+    let e1x: i64 = (p1.x as i64) -| (p0.x as i64);
+    let e1y: i64 = (p1.y as i64) -| (p0.y as i64);
+    let e1z: i64 = (p1.z as i64) -| (p0.z as i64);
+    let e2x: i64 = (p2.x as i64) -| (p0.x as i64);
+    let e2y: i64 = (p2.y as i64) -| (p0.y as i64);
+    let e2z: i64 = (p2.z as i64) -| (p0.z as i64);
+    let nx: f64 = |floats|::F64::from_i64((e1y *| e2z) -| (e1z *| e2y));
+    let ny: f64 = |floats|::F64::from_i64((e1z *| e2x) -| (e1x *| e2z));
+    let nz: f64 = |floats|::F64::from_i64((e1x *| e2y) -| (e1y *| e2x));
+    let nxy2: f64 = nx * nx + ny * ny;
+    let rx: f64 = (|floats|::F64::from_i32(p0.x) + |floats|::F64::from_i32(p1.x) + |floats|::F64::from_i32(p2.x)) / 3.0 - s.cx;
+    let ry: f64 = (|floats|::F64::from_i32(p0.y) + |floats|::F64::from_i32(p1.y) + |floats|::F64::from_i32(p2.y)) / 3.0 - s.cy;
+    let den: f64 = |math|::sqrt_f64(nxy2) * |math|::sqrt_f64(rx * rx + ry * ry);
+    let ok: bool8 = z_ok && nxy2 > 4.0 * nz * nz && nxy2 > 1.0 && den > 1.0;
+    let ca: f64 = sel_f64(ok, (nx * rx + ny * ry) / max_f64(den, 1.0), 0.0);
+    transition {
+        ok && ca <= (0.0 - RADIAL_COS_MIN) -> -1,
+        ok && ca >= RADIAL_COS_MIN -> 1,
+        _ -> 0
+    }
+}
+
+// Independently measure tessellated inner bore diameter, outer boss diameter,
+// radial wall thickness, and roundness error from a delivered TriMesh.
+public machine measure_bore(
+    m: @|mesh|::TriMesh,
+    cx_um: i32,
+    cy_um: i32,
+    z_min_um: i32,
+    z_max_um: i32,
+    expected_window: |fits|::FitWindow,
+    min_wall_um: i32
+) -> BoreMeasurement {
+    let valid: bool8 = !m.overflow && m.vcount >= 4u32 && m.tcount >= 4u32 && m.vcount <= |mesh|::MAX_MESH_VERTS && m.tcount <= |mesh|::MAX_MESH_TRIS
+        && z_max_um > z_min_um;
+    let exp_r: i32 = max_i32(expected_window.drawn_dia_um / 2, 200);
+    let tc: u64 = min_u64(m.tcount as u64, 1024u64);
+    mutable st: BoreScan = BoreScan {
+        vc: min_u64(m.vcount as u64, 512u64) as u32,
+        cx: |floats|::F64::from_i32(cx_um),
+        cy: |floats|::F64::from_i32(cy_um),
+        z_min: z_min_um,
+        z_max: z_max_um,
+        min_r: 50.0,
+        max_r: |floats|::F64::from_i32(max_i32(exp_r *| 2 +| 1000, 4000)),
+        r_in_min: BIG_R,
+        r_out_min: BIG_R,
+        min_vin: BIG_R,
+        ..
+    };
+    match valid {
+        true -> scan_pass(m, tc, 0u32, @mutable st, 0u64),
+        false -> {}
+    };
+    let has_in: bool8 = valid && st.r_in_min < (BIG_R * 0.5);
+    match has_in {
+        true -> {
+            let ri: i32 = max_i32(round_i32(st.r_in_min), 100);
+            st.min_r = st.r_in_min + 50.0;
+            st.max_r = |floats|::F64::from_i32(max_i32(ri *| 4 +| 3000, ri +| (max_i32(min_wall_um, 500) *| 4) +| 3000));
+            scan_pass(m, tc, 1u32, @mutable st, 0u64);
+            st.in_cap = min_f64(st.r_in_min + 400.0, st.r_out_min - 20.0);
+            st.out_cap = st.r_out_min + 400.0;
+            scan_pass(m, tc, 2u32, @mutable st, 0u64);
+        },
+        false -> {}
+    };
+    let found: bool8 = has_in && st.cnt_in >= 3u32;
+    let has_od: bool8 = found && st.cnt_out >= 3u32;
+    let mr_in: f64 = sel_f64(found, st.sum_in / max_f64(|floats|::F64::from_u64(st.cnt_in as u64), 1.0), 0.0);
+    let mr_out: f64 = sel_f64(has_od, st.sum_out / max_f64(|floats|::F64::from_u64(st.cnt_out as u64), 1.0), 0.0);
+    let id_um: i32 = round_i32(mr_in * 2.0);
+    let od_um: i32 = round_i32(mr_out * 2.0);
+    let wall_um: i32 = round_i32(max_f64(0.0, mr_out - mr_in));
+    let rnd_um: i32 = sel_i32(found, round_i32(max_f64(0.0, st.max_vin - st.min_vin)), 0);
+    let d_err: i32 = id_um -| expected_window.drawn_dia_um;
+    let err: i32 = sel_i32(d_err < 0, 0 -| d_err, d_err);
+    BoreMeasurement {
+        found: found,
+        measured_id_um: id_um,
+        measured_od_um: od_um,
+        measured_wall_um: wall_um,
+        radial_roundness_um: rnd_um,
+        in_fit_window: found && err <= BORE_TESSELLATION_TOL_UM && rnd_um <= BORE_TESSELLATION_TOL_UM,
+        wall_ok: has_od && od_um > id_um && wall_um >= min_wall_um
+    }
+
+    machine scan_pass(
+        m: @|mesh|::TriMesh,
+        tc: u64,
+        pass: u32,
+        st: @mutable BoreScan,
+        i: u64
+    )
+        requires tc <= 1024u64 && st.vc <= 512u32 && i <= tc
+        terminates by tc - i
+    {
+        match i < tc && m.tris[i].v0 < st.vc && m.tris[i].v1 < st.vc && m.tris[i].v2 < st.vc {
+            true -> {
+                let t: |mesh|::Tri = m.tris[i];
+                let p0: |mesh|::Vec3Um = m.verts[t.v0 as u64];
+                let p1: |mesh|::Vec3Um = m.verts[t.v1 as u64];
+                let p2: |mesh|::Vec3Um = m.verts[t.v2 as u64];
+                let cls: i32 = classify_wall_tri(p0, p1, p2, st);
+                let r0: f64 = rad_xy(p0, st.cx, st.cy);
+                let r1: f64 = rad_xy(p1, st.cx, st.cy);
+                let r2: f64 = rad_xy(p2, st.cx, st.cy);
+                let rm: f64 = (r0 + r1 + r2) / 3.0;
+                match {
+                    pass == 0u32 && cls == -1 && rm > st.min_r && rm <= st.max_r -> {
+                        st.r_in_min = min_f64(st.r_in_min, rm);
+                    },
+                    pass == 1u32 && cls == 1 && rm > st.min_r && rm <= st.max_r -> {
+                        st.r_out_min = min_f64(st.r_out_min, rm);
+                    },
+                    pass == 2u32 && cls == -1 && rm >= st.r_in_min - 1.0 && rm <= st.in_cap -> {
+                        st.min_vin = min_f64(st.min_vin, min_f64(r0, min_f64(r1, r2)));
+                        st.max_vin = max_f64(st.max_vin, max_f64(r0, max_f64(r1, r2)));
+                        st.sum_in = st.sum_in + r0 + r1 + r2;
+                        st.cnt_in = st.cnt_in +| 3u32;
+                    },
+                    pass == 2u32 && cls == 1 && st.r_out_min < (BIG_R * 0.5) && rm >= st.r_out_min - 1.0 && rm <= st.out_cap -> {
+                        st.sum_out = st.sum_out + r0 + r1 + r2;
+                        st.cnt_out = st.cnt_out +| 3u32;
+                    },
+                    _ -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == tc {
+            true -> {},
+            false -> scan_pass(m, tc, pass, st, i + 1u64)
+        }
+    }
+}
+
+// Audit every screw boss on a delivered TriMesh against independently solved FitWindows.
+public machine verify_boss_fits(
+    m: @|mesh|::TriMesh,
+    bosses: @[|fast|::BossSpec],
+    boss_count: u32,
+    prof: |fits|::ProcessProfile
+) -> BoreAuditReport {
+    let trunc: bool8 = (boss_count as u64) > bosses.length;
+    let n: u64 = min_u64(boss_count as u64, bosses.length);
+    mutable rep: BoreAuditReport = BoreAuditReport {
+        bosses_checked: n as u32,
+        min_measured_wall_um: sel_i32(n == 0u64, 0, LARGE_CLR_UM),
+        ..
+    };
+    audit_loop(m, bosses, n, prof, @mutable rep, 0u64);
+    rep.passed = !m.overflow && !trunc && rep.bore_fit_failures == 0u32 && rep.thin_wall_failures == 0u32 && rep.bosses_passed == rep.bosses_checked;
+    rep
+
+    machine audit_loop(
+        m: @|mesh|::TriMesh,
+        bosses: @[|fast|::BossSpec],
+        n: u64,
+        prof: |fits|::ProcessProfile,
+        rep: @mutable BoreAuditReport,
+        i: u64
+    )
+        requires n <= bosses.length && i <= n
+        terminates by n - i
+    {
+        match i < n {
+            true -> {
+                let b: |fast|::BossSpec = bosses[i];
+                let f: |fast|::MetricFastener = |fast|::metric_fastener(b.size_id);
+                let fw: |fits|::FitWindow = |fits|::solve_hole_fit(
+                    sel_i32(b.fit_intent == |fits|::FIT_HEATSET, f.heatset_od_um, f.nominal_um),
+                    b.fit_intent,
+                    prof,
+                    |fits|::AXIS_VERTICAL
+                );
+                let bm: BoreMeasurement = measure_bore(m, b.cx_um, b.cy_um, b.z_base_um, b.z_base_um +| b.height_um, fw, prof.min_wall_um);
+                let de: i32 = bm.measured_id_um -| fw.drawn_dia_um;
+                rep.worst_bore_err_um = max_i32(rep.worst_bore_err_um, sel_i32(bm.found, sel_i32(de < 0, 0 -| de, de), fw.drawn_dia_um));
+                rep.min_measured_wall_um = min_i32(rep.min_measured_wall_um, bm.measured_wall_um);
+                rep.bore_fit_failures = rep.bore_fit_failures +| b2u(!bm.in_fit_window);
+                rep.thin_wall_failures = rep.thin_wall_failures +| b2u(!bm.wall_ok);
+                rep.bosses_passed = rep.bosses_passed +| b2u(bm.found && bm.in_fit_window && bm.wall_ok);
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> audit_loop(m, bosses, n, prof, rep, i + 1u64)
+        }
+    }
+}
+
+// 2. Pairwise 3D Assembly Contact & Interference Graph
+
+public machine part_from_bounds(
+    min_x_um: i32,
+    min_y_um: i32,
+    min_z_um: i32,
+    max_x_um: i32,
+    max_y_um: i32,
+    max_z_um: i32,
+    label: @[u8],
+    group_bit: u32,
+    allow_contact_mask: u32
+) -> AssemblyPart {
+    mutable p: AssemblyPart = AssemblyPart {
+        label_len: min_u64(label.length, 24u64) as u32,
+        min_x_um: min_x_um,
+        min_y_um: min_y_um,
+        min_z_um: min_z_um,
+        max_x_um: max_x_um,
+        max_y_um: max_y_um,
+        max_z_um: max_z_um,
+        allow_contact_mask: allow_contact_mask,
+        group_bit: group_bit,
+        ..
+    };
+    p.name_hash = hash_copy(label, @mutable p.label, 0u64, 14695981039346656037u64);
+    p
+
+    machine hash_copy(
+        src: @[u8],
+        dst: @mutable [u8; 24],
+        i: u64,
+        h: u64
+    ) -> u64
+        requires i <= src.length
+        terminates by src.length - i
+    {
+        match i < src.length && i < 24u64 {
+            true -> {
+                dst[i] = src[i];
+            },
+            false -> {}
+        };
+        let nh: u64 = match i < src.length {
+            true -> (h ^ (src[i] as u64)) *% 1099511628211u64,
+            false -> h
+        };
+        transition i == src.length {
+            true -> h,
+            false -> hash_copy(src, dst, i + 1u64, nh)
+        }
+    }
+}
+
+public machine part_from_trimesh(
+    m: @|mesh|::TriMesh,
+    label: @[u8],
+    group_bit: u32,
+    allow_contact_mask: u32
+) -> AssemblyPart {
+    let vc: u64 = min_u64(m.vcount as u64, 512u64);
+    mutable p: AssemblyPart = part_from_bounds(0, 0, 0, 0, 0, 0, label, group_bit, allow_contact_mask);
+    match vc > 0u64 {
+        true -> {
+            let v0: |mesh|::Vec3Um = m.verts[0];
+            p.min_x_um = v0.x;
+            p.max_x_um = v0.x;
+            p.min_y_um = v0.y;
+            p.max_y_um = v0.y;
+            p.min_z_um = v0.z;
+            p.max_z_um = v0.z;
+            scan_v(m, vc, @mutable p, 1u64);
+        },
+        false -> {}
+    };
+    p
+
+    machine scan_v(
+        m: @|mesh|::TriMesh,
+        vc: u64,
+        p: @mutable AssemblyPart,
+        i: u64
+    )
+        requires vc <= 512u64 && i <= vc
+        terminates by vc - i
+    {
+        match i < vc {
+            true -> {
+                let v: |mesh|::Vec3Um = m.verts[i];
+                p.min_x_um = min_i32(p.min_x_um, v.x);
+                p.max_x_um = max_i32(p.max_x_um, v.x);
+                p.min_y_um = min_i32(p.min_y_um, v.y);
+                p.max_y_um = max_i32(p.max_y_um, v.y);
+                p.min_z_um = min_i32(p.min_z_um, v.z);
+                p.max_z_um = max_i32(p.max_z_um, v.z);
+            },
+            false -> {}
+        };
+        transition i == vc {
+            true -> {},
+            false -> scan_v(m, vc, p, i + 1u64)
+        }
+    }
+}
+
+machine part_bounds(
+    p: AssemblyPart
+) -> |solid|::Bounds {
+    |solid|::Bounds {
+        min_x: p.min_x_um,
+        min_y: p.min_y_um,
+        min_z: p.min_z_um,
+        max_x: p.max_x_um,
+        max_y: p.max_y_um,
+        max_z: p.max_z_um
+    }
+}
+
+// Exact 3D signed distance between two Bounds (>0 Euclidean separation, <0 overlap depth).
+machine bounds_clearance_um(
+    a: |solid|::Bounds,
+    b: |solid|::Bounds
+) -> i32 {
+    let gx: i64 = max_i64((b.min_x as i64) -| (a.max_x as i64), (a.min_x as i64) -| (b.max_x as i64));
+    let gy: i64 = max_i64((b.min_y as i64) -| (a.max_y as i64), (a.min_y as i64) -| (b.max_y as i64));
+    let gz: i64 = max_i64((b.min_z as i64) -| (a.max_z as i64), (a.min_z as i64) -| (b.max_z as i64));
+    let dx: f64 = |floats|::F64::from_i64(max_i64(gx, 0i64));
+    let dy: f64 = |floats|::F64::from_i64(max_i64(gy, 0i64));
+    let dz: f64 = |floats|::F64::from_i64(max_i64(gz, 0i64));
+    sel_i32(gx > 0i64 || gy > 0i64 || gz > 0i64, round_i32(|math|::sqrt_f64(dx * dx + dy * dy + dz * dz)), clamp_i32(max_i64(gx, max_i64(gy, gz))))
+}
+
+public machine check_assembly_contacts(
+    parts: @[AssemblyPart],
+    part_count: u32,
+    touch_tol_um: i32
+) -> AssemblyContactReport {
+    let n: u64 = min_u64(min_u64(part_count as u64, parts.length), 65535u64);
+    let tol: i32 = max_i32(touch_tol_um, 0);
+    mutable rep: AssemblyContactReport = AssemblyContactReport { part_count: n as u32, min_clearance_um: LARGE_CLR_UM, .. };
+    mutable all_min: i32 = LARGE_CLR_UM;
+    match n >= 2u64 {
+        true -> scan_pairs(parts, n, n * n, tol, @mutable rep, @mutable all_min, 0u64),
+        false -> {}
+    };
+    rep.min_clearance_um = sel_i32(rep.pair_count == 0u32, 0, sel_i32(rep.min_clearance_um != LARGE_CLR_UM, rep.min_clearance_um, all_min));
+    rep.passed = rep.unintended_interferences == 0u32;
+    rep
+
+    machine scan_pairs(
+        parts: @[AssemblyPart],
+        n: u64,
+        tot: u64,
+        tol: i32,
+        rep: @mutable AssemblyContactReport,
+        all_min: @mutable i32,
+        p_idx: u64
+    )
+        requires n >= 2u64 && n <= parts.length && n <= 65535u64 && tot == n * n && p_idx <= tot
+        terminates by tot - p_idx
+    {
+        let i: u64 = p_idx / n;
+        let j: u64 = p_idx % n;
+        match p_idx < tot && i < j && i < n && j < n {
+            true -> {
+                let a: AssemblyPart = parts[i];
+                let b: AssemblyPart = parts[j];
+                let clr: i32 = bounds_clearance_um(part_bounds(a), part_bounds(b));
+                let mated: bool8 = ((a.allow_contact_mask & b.group_bit) != 0u32) || ((b.allow_contact_mask & a.group_bit) != 0u32);
+                let st: u32 = match {
+                    clr > tol -> CONTACT_CLEAR,
+                    clr >= 0 -> CONTACT_TOUCHING,
+                    mated && clr >= (0 -| tol) -> CONTACT_TOUCHING,
+                    _ -> CONTACT_INTERFERENCE
+                };
+                let bad: bool8 = st == CONTACT_INTERFERENCE && !mated;
+                rep.clear_pairs = rep.clear_pairs +| b2u(st == CONTACT_CLEAR);
+                rep.touching_pairs = rep.touching_pairs +| b2u(st == CONTACT_TOUCHING);
+                rep.unintended_interferences = rep.unintended_interferences +| b2u(bad);
+                rep.worst_overlap_um = sel_i32(bad, min_i32(rep.worst_overlap_um, clr), rep.worst_overlap_um);
+                $all_min = min_i32($all_min, clr);
+                rep.min_clearance_um = sel_i32(!mated, min_i32(rep.min_clearance_um, clr), rep.min_clearance_um);
+                let idx: u32 = rep.pair_count;
+                match idx < MAX_CONTACT_PAIRS {
+                    true -> {
+                        rep.pairs[idx as u64] = PairContact {
+                            part_a: i as u32,
+                            part_b: j as u32,
+                            status: st,
+                            signed_clearance_um: clr,
+                            expected_mate: mated
+                        };
+                    },
+                    false -> {}
+                };
+                rep.pair_count = rep.pair_count +| 1u32;
+            },
+            false -> {}
+        };
+        transition p_idx == tot {
+            true -> {},
+            false -> scan_pairs(parts, n, tot, tol, rep, all_min, p_idx + 1u64)
+        }
+    }
+}
+
+// Compact ~60-token LLM-Readable Contact Diagnostic Formatter
+
+machine put_bytes(
+    output: @mutable [u8],
+    start_offset: u64,
+    source: @[u8]
+) -> u64 {
+    let clamped_offset: u64 = match start_offset <= output.length {
+        true -> start_offset,
+        false -> output.length
+    };
+    let available: u64 = output.length - clamped_offset;
+    let copy_length: u64 = match source.length <= available {
+        true -> source.length,
+        false -> available
+    };
+    let _copied: bool8 = |slice|::copy_bytes_range(source, output, 0u64, clamped_offset, copy_length);
+    clamped_offset + copy_length
+}
+
+machine put_u32(
+    output: @mutable [u8],
+    start_offset: u64,
+    value: u32
+) -> u64 {
+    mutable digits: [u8; 20];
+    let formatted: |strings_integer|::FormatResult = |strings_integer|::format_u64(value as u64, @mutable digits[..]);
+    let written_length: u64 = match formatted {
+        |strings_integer|::FormatResult::Ok { length } -> length,
+        |strings_integer|::FormatResult::BufferTooSmall -> 0u64
+    };
+    let clamped_offset: u64 = match start_offset <= output.length {
+        true -> start_offset,
+        false -> output.length
+    };
+    transition written_length > 0u64 && written_length <= digits.length {
+        true -> put_bytes(output, start_offset, @digits[..written_length]),
+        false -> clamped_offset
+    }
+}
+
+machine put_mm2(
+    out: @mutable [u8],
+    pos: u64,
+    um: i32
+) -> u64 {
+    let mag: u32 = match um < 0 {
+        true -> (0i64 -| (um as i64)) as u32,
+        false -> um as u32
+    };
+    let c: u32 = (mag % 1000u32) / 10u32;
+    let d0: u8 = (48u32 +| (c / 10u32)) as u8;
+    let d1: u8 = (48u32 +| (c % 10u32)) as u8;
+    let frac: [u8; 5] = [46u8, d0, d1, 109u8, 109u8];
+    let p0: u64 = put_bytes(
+        out,
+        pos,
+        match um < 0 {
+            true -> "-",
+            false -> "+"
+        }
+    );
+    put_bytes(out, put_u32(out, p0, mag / 1000u32), @frac[..])
+}
+
+public machine format_contact_report_compact(
+    rep: @AssemblyContactReport,
+    parts: @[AssemblyPart],
+    out: @mutable [u8]
+) -> u64 {
+    mutable pos: u64 = put_u32(out, put_bytes(out, 0u64, "CONTACTS parts="), rep.part_count);
+    pos = put_bytes(
+        out,
+        pos,
+        match rep.passed {
+            true -> " ok",
+            false -> " FAIL"
+        }
+    );
+    pos = put_u32(out, put_bytes(out, pos, " clear="), rep.clear_pairs);
+    pos = put_u32(out, put_bytes(out, pos, " touch="), rep.touching_pairs);
+    pos = put_u32(out, put_bytes(out, pos, " interferences="), rep.unintended_interferences);
+    pos = put_mm2(out, put_bytes(out, pos, " min_clr="), rep.min_clearance_um);
+    match rep.unintended_interferences > 0u32 {
+        true -> {
+            pos = put_mm2(out, put_bytes(out, pos, " worst="), rep.worst_overlap_um);
+            pos = append_bad(rep, parts, out, pos, min_u64(rep.pair_count as u64, 64u64), 0u64, 0u32);
+        },
+        false -> {}
+    };
+    pos
+
+    machine put_name(
+        out: @mutable [u8],
+        pos: u64,
+        parts: @[AssemblyPart],
+        idx: u32
+    ) -> u64 {
+        let ok: bool8 = (idx as u64) < parts.length && parts[idx as u64].label_len > 0u32;
+        let next: u64 = match ok {
+            false -> put_u32(out, pos, idx),
+            true -> {
+                let p: AssemblyPart = parts[idx as u64];
+                put_bytes(out, pos, @p.label[..min_u64(p.label_len as u64, 24u64)])
+            }
+        };
+        next
+    }
+
+    machine append_bad(
+        rep: @AssemblyContactReport,
+        parts: @[AssemblyPart],
+        out: @mutable [u8],
+        pos: u64,
+        lim: u64,
+        i: u64,
+        shown: u32
+    ) -> u64
+        requires lim <= 64u64 && i <= lim
+        terminates by lim - i
+    {
+        let hit: bool8 = i < lim && shown < 3u32 && rep.pairs[i].status == CONTACT_INTERFERENCE && !rep.pairs[i].expected_mate;
+        let np: u64 = match hit {
+            true -> {
+                let pc: PairContact = rep.pairs[i];
+                let p0: u64 = put_name(out, put_bytes(out, pos, " ["), parts, pc.part_a);
+                let p1: u64 = put_name(out, put_bytes(out, p0, "<>"), parts, pc.part_b);
+                put_bytes(out, put_mm2(out, put_bytes(out, p1, ":"), pc.signed_clearance_um), "]")
+            },
+            false -> pos
+        };
+        let ns: u32 = shown +| b2u(hit);
+        transition i == lim {
+            true -> pos,
+            false -> append_bad(rep, parts, out, np, lim, i + 1u64, ns)
+        }
+    }
+}
+
+// 3. Assembly Insertion-Path Feasibility (Straight Drop-In & Tilted Entry)
+
+machine project_bounds(
+    b: |solid|::Bounds,
+    mode: u32
+) -> ProjBounds {
+    let x0: f64 = |floats|::F64::from_i32(b.min_x);
+    let x1: f64 = |floats|::F64::from_i32(b.max_x);
+    let y0: f64 = |floats|::F64::from_i32(b.min_y);
+    let y1: f64 = |floats|::F64::from_i32(b.max_y);
+    let z0: f64 = |floats|::F64::from_i32(b.min_z);
+    let z1: f64 = |floats|::F64::from_i32(b.max_z);
+    transition mode {
+        0u32 -> ProjBounds { u0: x0, u1: x1, v0: y0, v1: y1, w0: z0, w1: z1 },
+        1u32 -> ProjBounds { u0: y0, u1: y1, v0: x0, v1: x1, w0: z0, w1: z1 },
+        2u32 -> ProjBounds { u0: z0, u1: z1, v0: y0, v1: y1, w0: x0, w1: x1 },
+        _ -> ProjBounds { u0: z0, u1: z1, v0: x0, v1: x1, w0: y0, w1: y1 }
+    }
+}
+
+// Exact SAT separation (um) between tilted part box and obstacle in (U, V, W) plane.
+machine tilted_sat_sep(
+    tp: @TiltPose,
+    ob: ProjBounds
+) -> f64 {
+    let hu: f64 = 0.5 * (tp.pb.u1 - tp.pb.u0);
+    let hw: f64 = 0.5 * (tp.pb.w1 - tp.pb.w0);
+    let c: f64 = |math|::cos(tp.ang);
+    let s: f64 = |math|::sin(tp.ang);
+    let eu_u: f64 = tp.du * c;
+    let eu_w: f64 = tp.dw * s;
+    let ew_u: f64 = (0.0 - tp.du) * s;
+    let ew_w: f64 = tp.dw * c;
+    let pu: f64 = sel_f64(tp.du >= 0.0, tp.pb.u0 + 2.0 * hw * s + tp.sl, tp.pb.u1 - 2.0 * hw * s - tp.sl);
+    let pw: f64 = sel_f64(tp.dw >= 0.0, tp.pb.w0 + tp.sh_w, tp.pb.w1 + tp.sh_w);
+    let ohu: f64 = 0.5 * (ob.u1 - ob.u0);
+    let ohw: f64 = 0.5 * (ob.w1 - ob.w0);
+    let du: f64 = (pu + hu * eu_u + hw * ew_u) - 0.5 * (ob.u0 + ob.u1);
+    let dw: f64 = (pw + hu * eu_w + hw * ew_w) - 0.5 * (ob.w0 + ob.w1);
+    let aeu: f64 = abs_f64(eu_u);
+    let aew: f64 = abs_f64(eu_w);
+    let gv: f64 = max_f64(ob.v0 - tp.pb.v1, tp.pb.v0 - ob.v1);
+    let gu: f64 = abs_f64(du) - (hu * aeu + hw * aew + ohu);
+    let gw: f64 = abs_f64(dw) - (hu * aew + hw * aeu + ohw);
+    let geu: f64 = abs_f64(du * eu_u + dw * eu_w) - (hu + ohu * aeu + ohw * aew);
+    let gew: f64 = abs_f64(du * ew_u + dw * ew_w) - (hw + ohu * aew + ohw * aeu);
+    max_f64(gv, max_f64(gu, max_f64(gw, max_f64(geu, gew))))
+}
+
+// Verify whether `part_box` (seated) can be assembled along straight vector
+// `(dx_um, dy_um, dz_um)` in `steps` increments against `obstacles[0..obs_count]`,
+// falling back to a tilted port-first entry up to `max_tilt_deg` if blocked.
+public machine verify_insertion_path(
+    part_box: |solid|::Bounds,
+    dx_um: i32,
+    dy_um: i32,
+    dz_um: i32,
+    steps: u32,
+    max_tilt_deg: u32,
+    obstacles: @[|solid|::Bounds],
+    obs_count: u32
+) -> InsertionPathReport {
+    let n_obs: u64 = min_u64(min_u64(obs_count as u64, obstacles.length), 65535u64);
+    let n_steps: u64 = match {
+        steps == 0u32 -> 1u64,
+        steps > 64u32 -> 64u64,
+        _ -> steps as u64
+    };
+    let rep: InsertionPathReport = match !|solid|::valid_bounds(part_box) {
+        true -> InsertionPathReport { .. },
+        false -> {
+            mutable st: SweepRes = SweepRes {
+                clear: true,
+                min_clr: sel_i32(n_obs == 0u64, 0, LARGE_CLR_UM),
+                ..
+            };
+            let dv: [i32; 3] = [dx_um, dy_um, dz_um];
+            match n_obs > 0u64 {
+                true -> straight_scan(part_box, dv, n_steps, (n_steps + 1u64) * n_obs, obstacles, n_obs, @mutable st, 0u64),
+                false -> {}
+            };
+            let eff_t: u32 = min_u64(max_tilt_deg as u64, 45u64) as u32;
+            let adx: i32 = sel_i32(dx_um < 0, 0 -| dx_um, dx_um);
+            let ady: i32 = sel_i32(dy_um < 0, 0 -| dy_um, dy_um);
+            let adz: i32 = sel_i32(dz_um < 0, 0 -| dz_um, dz_um);
+            let dom: u32 = match {
+                adz >= adx && adz >= ady -> 0u32,
+                adx >= ady -> 1u32,
+                _ -> 2u32
+            };
+            let dw_i: i32 = sel_i32(dom == 0u32, dz_um, sel_i32(dom == 1u32, dx_um, dy_um));
+            let tilted: SweepRes = match !st.clear && eff_t > 0u32 {
+                true -> try_tilt(part_box, dom, sel_f64(dw_i >= 0, 1.0, -1.0), |floats|::F64::from_i32(dw_i), eff_t, obstacles, n_obs, 0u64),
+                false -> SweepRes { clear: false, .. }
+            };
+            let wt: bool8 = !st.clear && tilted.clear;
+            InsertionPathReport {
+                clear_straight: st.clear,
+                clear_tilted: wt,
+                feasible: st.clear || tilted.clear,
+                min_path_clearance_um: sel_i32(wt, tilted.min_clr, st.min_clr),
+                blocked_step_idx: st.step,
+                blocking_obstacle_idx: st.obs
+            }
+        }
+    };
+    rep
+
+    machine straight_scan(
+        pb: |solid|::Bounds,
+        dv: [i32; 3],
+        ns: u64,
+        tot: u64,
+        obs: @[|solid|::Bounds],
+        n_obs: u64,
+        res: @mutable SweepRes,
+        idx: u64
+    )
+        requires ns >= 1u64 && ns <= 64u64 && n_obs >= 1u64 && n_obs <= obs.length && n_obs <= 65535u64 && tot == (ns + 1u64) * n_obs && idx <= tot
+        terminates by tot - idx
+    {
+        match idx < tot {
+            true -> {
+                let s: u64 = min_u64(idx / n_obs, ns);
+                let k: u64 = idx % n_obs;
+                let ox: i32 = clamp_i32(((dv[0] as i64) *| (s as i64)) / (ns as i64));
+                let oy: i32 = clamp_i32(((dv[1] as i64) *| (s as i64)) / (ns as i64));
+                let oz: i32 = clamp_i32(((dv[2] as i64) *| (s as i64)) / (ns as i64));
+                let cur: |solid|::Bounds = |solid|::Bounds {
+                    min_x: pb.min_x +| ox,
+                    min_y: pb.min_y +| oy,
+                    min_z: pb.min_z +| oz,
+                    max_x: pb.max_x +| ox,
+                    max_y: pb.max_y +| oy,
+                    max_z: pb.max_z +| oz
+                };
+                let clr: i32 = bounds_clearance_um(cur, obs[k]);
+                res.min_clr = min_i32(res.min_clr, clr);
+                match clr < 0 && res.clear {
+                    true -> {
+                        res.clear = false;
+                        res.step = s as u32;
+                        res.obs = k as u32;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition idx == tot {
+            true -> {},
+            false -> straight_scan(pb, dv, ns, tot, obs, n_obs, res, idx + 1u64)
+        }
+    }
+
+    machine tilt_obs(
+        tp: @TiltPose,
+        obs: @[|solid|::Bounds],
+        n_obs: u64,
+        k: u64,
+        min_c: i32
+    ) -> i32
+        requires n_obs <= obs.length && k <= n_obs
+        terminates by n_obs - k
+    {
+        let nm: i32 = match k < n_obs {
+            true -> min_i32(min_c, round_i32(tilted_sat_sep(tp, project_bounds(obs[k], tp.mode)))),
+            false -> min_c
+        };
+        transition {
+            k == n_obs -> min_c,
+            nm < 0 -> nm,
+            _ -> tilt_obs(tp, obs, n_obs, k + 1u64, nm)
+        }
+    }
+
+    machine tilt_steps(
+        tp: TiltPose,
+        obs: @[|solid|::Bounds],
+        n_obs: u64,
+        s: u64,
+        min_c: i32
+    ) -> SweepRes
+        requires n_obs <= obs.length && s <= 17u64
+        terminates by 17u64 - s
+    {
+        mutable ctp: TiltPose = tp;
+        let cc: i32 = match s <= 16u64 {
+            true -> {
+                let sf: f64 = |floats|::F64::from_u64(s);
+                ctp.ang = tp.rad * min_f64(1.0, sf / 4.0);
+                ctp.sl = tp.slide * min_f64(1.0, max_f64(0.0, (sf - 4.0) / 4.0));
+                ctp.sh_w = tp.dw_f * max_f64(0.0, (sf - 8.0) / 8.0);
+                tilt_obs(@ctp, obs, n_obs, 0u64, min_c)
+            },
+            false -> min_c
+        };
+        transition {
+            s > 16u64 -> SweepRes { clear: true, min_clr: min_c, .. },
+            cc < 0 -> SweepRes { clear: false, min_clr: cc, .. },
+            _ -> tilt_steps(tp, obs, n_obs, s + 1u64, cc)
+        }
+    }
+
+    machine try_tilt(
+        pb: |solid|::Bounds,
+        dom: u32,
+        dw: f64,
+        dw_f: f64,
+        max_t: u32,
+        obs: @[|solid|::Bounds],
+        n_obs: u64,
+        idx: u64
+    ) -> SweepRes
+        requires dom <= 2u32 && n_obs <= obs.length && idx <= 60u64
+        terminates by 60u64 - idx
+    {
+        let a_sc: [f64; 3] = [1.0, 0.65, 0.35];
+        let s_mul: [f64; 5] = [0.0, 0.5, 1.0, 1.0, 1.0];
+        let s_add: [f64; 5] = [0.0, 0.0, 0.0, 1500.0, 3500.0];
+        let dirs: [f64; 2] = [1.0, -1.0];
+        let res: SweepRes = match idx < 60u64 {
+            false -> SweepRes { clear: false, .. },
+            true -> {
+                let d: u64 = idx / 15u64;
+                let rem: u64 = idx % 15u64;
+                let mode: u32 = match dom == 0u32 {
+                    true -> (d / 2u64) as u32,
+                    false -> dom +| 1u32
+                };
+                let pbox: ProjBounds = project_bounds(pb, mode);
+                let rad: f64 = |floats|::F64::from_u64(max_t as u64) * a_sc[rem / 5u64] * DEG_TO_RAD;
+                let sh: f64 = max_f64(0.0, (pbox.u1 - pbox.u0) * (1.0 - |math|::cos(rad)) - (pbox.w1 - pbox.w0) * |math|::sin(rad));
+                let si: u64 = rem % 5u64;
+                let tp: TiltPose = TiltPose {
+                    pb: pbox,
+                    mode: mode,
+                    du: dirs[d % 2u64],
+                    dw: dw,
+                    dw_f: dw_f,
+                    rad: rad,
+                    slide: sh * s_mul[si] + s_add[si],
+                    ..
+                };
+                tilt_steps(tp, obs, n_obs, 0u64, LARGE_CLR_UM)
+            }
+        };
+        transition {
+            idx == 60u64 -> SweepRes { clear: false, .. },
+            res.clear -> res,
+            _ -> try_tilt(pb, dom, dw, dw_f, max_t, obs, n_obs, idx + 1u64)
+        }
+    }
+}
