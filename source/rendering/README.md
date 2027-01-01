@@ -12,6 +12,12 @@ Start at `build.omg` or choose the operation below.
 | [`diagnostics/`](diagnostics/) | Camera registration, silhouettes, depth and curvature inspection | [`registration.omg`](diagnostics/registration.omg), `rimcheck.omg`, `zebra_diag.omg`, `diag_mesh.omg` |
 | [`tests/`](tests/) | Pure-Omega rendering & depth-shading tests | `backend_test.omg`, `mesh_test.omg`, `pcba_test.omg`, `render_test.omg`, `shading_depth_test.omg` |
 
+## Reuse identical render vertices
+
+Run [vertex_reuse.compact](mesh/vertex_reuse.omg) after finishing any edits that address vertices by offset. Supply the live scene, vertex array, all three index buckets and temporary storage of at least one word per original vertex plus one cache word for a nonempty scene. Reuse the GPU index staging buffer before packing. Up to 65,536 extra words improve locality. A collision only evicts a candidate. The pass compares all ten words, including UVs and normal bits. It validates index spans before the first edit, remaps the three buckets in place and updates `vcount`. It preserves primitive order and does not change CAD seams or merge nearby coordinates.
+
+Repack GPU indices after the pass. Measure the one-time cost at build or boot, the active packet size and the per-frame vertex count separately. See [VertexReuseTests](tests/mesh_test.omg).
+
 ## Assembled lighting
 
 For two opaque parts with [FCAD v4 visibility](../platform/headless/solid/README.md#local-visibility-for-real-time-views), register their IDs with [pair_visibility](core/kinematics.omg) on `scene.visibility_mate` after initializing the scene. Check the return value. Resolve the pose after changing a joint or the visibility flags. Declared pairs use the seated samples only when their matrices coincide and the view is opaque and uncut. The solo samples apply when the halves separate or a mate is hidden. This assumes both parts share the rest frame. Additional blockers in the bake stay in their registered pose for lighting, including during small key motions.
