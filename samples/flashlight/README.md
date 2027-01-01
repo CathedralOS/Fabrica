@@ -50,7 +50,7 @@ build/flashlight-desktop --firmware build/controller.bin
 
 ## Pure-Omega 3MF and Gerber export
 
-`make flashlight-print` builds and runs [print_cli.omg](print_cli.omg) (zero Node.js / JS required), checking worst-case print fit before writing `build/flashlight.3mf` (96-sided outward-wound watertight meshes) and RS-274X Gerber + Excellon drill + BOM + JLCPCB BOM/CPL + 11-file `flashlight_gerbers.zip` files under `build/flashlight/gerber/`:
+`make flashlight-print` builds and runs [print_cli.omg](print_cli.omg) (zero Node.js / JS required), checking worst-case print fit before writing `build/flashlight.3mf` (96-sided outward-wound watertight meshes) and RS-274X Gerber + Excellon drill + BOM + JLCPCB BOM/CPL + 12-file `flashlight_gerbers.zip` files under `build/flashlight/gerber/`:
 
 ```sh
 make flashlight-print

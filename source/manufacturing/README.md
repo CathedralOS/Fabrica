@@ -10,6 +10,8 @@ Diablo-style package map — `build.omg` + 5 focused doors:
 | [`cad/`](cad/) | Analytic STEP AP214 & dimensioned SVG blueprints | [Validated drilled stock](cad/drill_plate.omg), `step_ap214.omg`, `solid_step.omg`, `svg_blueprint.omg` |
 | [`tests/`](tests/) | Export verification tests | [Gauge tests](tests/drill_plate_test.omg), `blueprint_step_test.omg`, `three_mf_test.omg` |
 
+[Gerber ZIPs](archive/fab_pack.omg) contain 12 entries for two-layer boards and 14 for four-layer boards. `pth-drill.drl` contains plated holes and G85 slots. `npth-drill.drl` contains mechanical holes. Both use metric coordinates, independent tool tables and the Gerber origin. An unused class gets a file with no hits. When upgrading, replace any earlier combined `drill.drl` in the job. Mixing the two sets can double-drill a board. Use the exported `ZIP_ENTRIES_2L` and `ZIP_ENTRIES_4L` constants for archive checks. Run [electrical readback](../pcb/cam/readback/README.md) on the plotted files and verify process rules independently before manufacture.
+
 For a through-drilled rectangular fixture, supply a `StepPart` and minimum edge and inter-hole web in integer micrometres to [drill_plate.write](cad/drill_plate.omg). Inspect `issue` before using the returned byte count. The exporter writes analytic AP214 cylinders and checks the shell and surface counts. Verify the resulting stock and seating path independently in the assembly.
 
 ## Recheck an installed FCAD asset
