@@ -21,11 +21,16 @@ public data Result [copy] {
     point: |g|::Vec3;
 }
 
-data Query [copy] {
-    first: u32;
-    second: u32;
+data Region [copy] {
+    feature: u32;
     required: u32;
     forbidden: u32;
+}
+
+data Query [copy] {
+    all: bool8;
+    first: Region;
+    second: Region;
     search_mm: f64;
 }
 
@@ -156,27 +161,25 @@ machine adjacent(
     )
 }
 
-machine first_member(
+machine member(
     tags: u32,
-    q: Query
+    region: Region
 ) -> bool8
     reaches none
 {
-    q.first == 0u32 || |features|::id(tags) == q.first
+    let matches: bool8 = match region.feature != 0u32 {
+        true -> |features|::id(tags) == region.feature,
+        false -> (tags & 0xffff0000u32) == 0u32 && (tags & region.required) == region.required && (tags & region.forbidden) == 0u32
+    };
+    matches
 }
 
-machine second_member(
-    tags: u32,
-    q: Query
+machine base_masks(
+    region: Region
 ) -> bool8
     reaches none
 {
-    let selected: bool8 = match {
-        q.first == 0u32 -> true,
-        q.second != 0u32 -> |features|::id(tags) == q.second,
-        _ -> (tags & 0xffff0000u32) == 0u32 && (tags & q.required) == q.required && (tags & q.forbidden) == 0u32
-    };
-    selected
+    (region.required & region.forbidden) == 0u32 && (region.required | region.forbidden) < 65536u32
 }
 
 machine encloses(
@@ -354,10 +357,12 @@ machine candidates(
     let ok: bool8 = match live {
         true -> {
             let second: u32 = hits[index as u64];
-            let all: bool8 = q.first == 0u32;
-            let selected: bool8 = (second as u64) < tris.length && (!all || second > first) && second_member(tris[second as u64].face_tags, q);
+            let selected: bool8 = (second as u64) < tris.length && match q.all {
+                true -> second > first,
+                false -> member(tris[second as u64].face_tags, q.second)
+            };
             match {
-                selected && all && adjacent(he, first *| 3u32, second *| 3u32) -> {
+                selected && q.all && adjacent(he, first *| 3u32, second *| 3u32) -> {
                     // Shared vertex implies overlapping boxes. Every such pair
                     // is visited exactly once in non-neighbor mode.
                     result.eligible = result.eligible -| 1u64;
@@ -398,19 +403,32 @@ machine scan(
             match face < tris.length {
                 true -> {
                     let tags: u32 = tris[face].face_tags;
-                    match second_member(tags, q) {
+                    let in_second: bool8 = q.all || member(tags, q.second);
+                    match in_second {
                         true -> {
                             result.second_count = result.second_count +| 1u32;
                         },
                         false -> {}
                     };
-                    match first_member(tags, q) {
+                    match q.all || member(tags, q.first) {
                         true -> {
                             result.first_count = result.first_count +| 1u32;
                             let source: |mesh|::Triangle = |mesh|::face(v, he, item.prim_id *| 3u32);
                             // bvh_query_box applies twice the supplied tolerance.
                             let count: u32 = |bvh|::bvh_query_box(tree, leaves, nodes, item.box, 0.5 * (q.search_mm + GUARD_MM), hits);
-                            count > 0u32 && count <= tree.leaf_count && candidates(v, he, tris, q, @hits[..], count, item.prim_id, source, result, 0u32)
+                            // Two regions cannot contain the same triangle.
+                            (q.all || !in_second) && count > 0u32 && count <= tree.leaf_count && candidates(
+                                v,
+                                he,
+                                tris,
+                                q,
+                                @hits[..],
+                                count,
+                                item.prim_id,
+                                source,
+                                result,
+                                0u32
+                            )
                         },
                         false -> true
                     }
@@ -467,7 +485,7 @@ machine inspect(
                 @mutable result,
                 0u64
             );
-            match q.first != 0u32 {
+            match !q.all {
                 true -> {
                     result.eligible = (result.first_count as u64) *| (result.second_count as u64);
                 },
@@ -502,7 +520,7 @@ public machine nonneighbors(
 ) -> Result
     reaches none
 {
-    inspect(hdr, v, he, tris, Query { search_mm: search_mm,.. }, leaves, nodes, hits)
+    inspect(hdr, v, he, tris, Query { all: true, search_mm: search_mm,.. }, leaves, nodes, hits)
 }
 
 // Compare two distinct manufactured features, including shared vertices.
@@ -520,7 +538,12 @@ public machine between(
 ) -> Result
     reaches none
 {
-    let q: Query = Query { first: first_id, second: second_id, search_mm: search_mm, .. };
+    let q: Query = Query {
+        first: Region { feature: first_id, .. },
+        second: Region { feature: second_id, .. },
+        search_mm: search_mm,
+        ..
+    };
     transition first_id > 0u32 && second_id > 0u32 && first_id != second_id && first_id <= 2047u32 && second_id <= 2047u32 {
         true -> inspect(hdr, v, he, tris, q, leaves, nodes, hits),
         false -> Result { .. }
@@ -545,13 +568,45 @@ public machine against_base(
     reaches none
 {
     let q: Query = Query {
-        first: first_id,
-        required: required,
-        forbidden: forbidden,
+        first: Region { feature: first_id, .. },
+        second: Region { required: required, forbidden: forbidden, .. },
         search_mm: search_mm,
         ..
     };
-    transition first_id > 0u32 && first_id <= 2047u32 && (required & forbidden) == 0u32 && (required | forbidden) < 65536u32 {
+    let ok: bool8 = first_id > 0u32 && first_id <= 2047u32 && base_masks(q.second);
+    transition ok {
+        true -> inspect(hdr, v, he, tris, q, leaves, nodes, hits),
+        false -> Result { .. }
+    }
+}
+
+// Compare two unstamped face sets selected by independent low-16 masks.
+// Overlapping selections are invalid. Adjacent faces in distinct sets
+// remain in scope, even where a parting surface would create contact.
+public machine between_base(
+    hdr: @|g|::SolidHeader,
+    v: @[|g|::Vec3],
+    he: @[|g|::HalfEdge],
+    tris: @[|g|::TriMeta],
+    first_required: u32,
+    first_forbidden: u32,
+    second_required: u32,
+    second_forbidden: u32,
+    search_mm: f64,
+    leaves: @mutable [|bvh|::BvhLeaf],
+    nodes: @mutable [|bvh|::BvhNode],
+    hits: @mutable [u32]
+) -> Result
+    reaches none
+{
+    let q: Query = Query {
+        first: Region { required: first_required, forbidden: first_forbidden, .. },
+        second: Region { required: second_required, forbidden: second_forbidden, .. },
+        search_mm: search_mm,
+        ..
+    };
+    let ok: bool8 = base_masks(q.first) && base_masks(q.second);
+    transition ok {
         true -> inspect(hdr, v, he, tris, q, leaves, nodes, hits),
         false -> Result { .. }
     }
