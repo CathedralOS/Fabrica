@@ -23,6 +23,8 @@ Use `release.survey` after `surface.inspect` to localise problems. Supply the sa
 
 Every face contributes area and draft. Parallel faces within 1e−7 of zero cosine are excluded from the pull test and counted separately. Each other centroid casts outward along the corresponding sense of the axis across the whole part. Re-entry into material counts as blocked. A first grazing or exiting hit is uncertain. The witness records the longest blocked air gap, the two triangle indices, the source role and the obstructing feature ID and role. This distance does not specify slide travel.
 
+Use [screen.draw](screen.omg) to retain the all-centroid obstruction count as 5106 in qualification evidence even when the stratified 5104 misses an obstruction. A blocked pair records both triangle indices. Code 5107 stays unknown when the orientation of any first hit is uncertain. Both codes stay unknown when there are no usable nonparallel samples.
+
 Use the sum of projected areas to compare revisions under the same pull direction. Both sides of a trapped gap contribute and regions can overlap in projection. The area estimates classify whole triangles by their centres. A small obstruction can still lie between probes. Inspect sections and specify the tooling split separately.
 
 ## Light guides
