@@ -1,6 +1,8 @@
 // Metric ray sections over an oriented solid_kernel solid. Keep the nearest
 // two distinct forward intersections. Extrema would bridge separate walls.
 use {geometry}/solid_kernel/core/types.omg as g;
+use {geometry}/solid_kernel/core/collider.omg as bvh;
+use {geometry}/solid_kernel/relations/mesh.omg;
 use {omega}/language/core/math/math.omg;
 
 const EPS_MM: f64 = 1.0e-6;
@@ -159,33 +161,159 @@ public machine cast(
         match active {
             true -> {
                 let tri: Face = face(hdr, points, edges, index);
-                hit.valid = tri.valid;
-                let cosine: f64 = |g|::v3_dot(tri.normal, axis);
-                let non_parallel: bool8 = tri.valid && |math|::abs_f64(cosine) > 1.0e-10;
-                match non_parallel {
-                    true -> {
-                        let delta: |g|::Vec3 = |g|::v3_sub(origin, tri.origin);
-                        let distance: f64 = (0.0 - |g|::v3_dot(tri.normal, delta)) / cosine;
-                        match distance > EPS_MM && (!hit.second || distance <= hit.far_mm + EPS_MM) {
-                            true -> {
-                                let at: |g|::Vec3 = |g|::v3_add(delta, |g|::v3_scale(axis, distance));
-                                let s: f64 = |g|::v3_dot(tri.normal, |g|::v3_cross(at, tri.ac)) / tri.area2;
-                                let t: f64 = |g|::v3_dot(tri.normal, |g|::v3_cross(tri.ab, at)) / tri.area2;
-                                match s >= -1.0e-8 && t >= -1.0e-8 && s + t <= 1.00000001 {
-                                    true -> include_hit(hit, distance, cosine, index),
-                                    false -> {}
-                                };
-                            },
-                            false -> {}
-                        };
-                    },
-                    false -> {}
-                };
+                accumulate(@tri, origin, axis, hit, index, |g|::HUGE_F64);
             },
             false -> {}
         };
         transition active {
             true -> scan(hdr, points, edges, origin, axis, hit, index + 1u32),
+            false -> {}
+        }
+    }
+}
+
+machine accumulate(
+    tri: @Face,
+    origin: |g|::Vec3,
+    axis: |g|::Vec3,
+    hit: @mutable Crossings,
+    index: u32,
+    limit: f64
+)
+    reaches none
+{
+    hit.valid = tri.valid;
+    let cosine: f64 = |g|::v3_dot(tri.normal, axis);
+    let non_parallel: bool8 = tri.valid && |math|::abs_f64(cosine) > 1.0e-10;
+    match non_parallel {
+        true -> {
+            let delta: |g|::Vec3 = |g|::v3_sub(origin, tri.origin);
+            let distance: f64 = (0.0 - |g|::v3_dot(tri.normal, delta)) / cosine;
+            match distance > EPS_MM && distance <= limit && (!hit.second || distance <= hit.far_mm + EPS_MM) {
+                true -> {
+                    let at: |g|::Vec3 = |g|::v3_add(delta, |g|::v3_scale(axis, distance));
+                    let s: f64 = |g|::v3_dot(tri.normal, |g|::v3_cross(at, tri.ac)) / tri.area2;
+                    let t: f64 = |g|::v3_dot(tri.normal, |g|::v3_cross(tri.ab, at)) / tri.area2;
+                    match s >= -1.0e-8 && t >= -1.0e-8 && s + t <= 1.00000001 {
+                        true -> include_hit(hit, distance, cosine, index),
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+// The index borrows the order and coordinates of this paired mesh for its
+// lifetime. Replace it after any edit. A failed build has overflow set.
+public machine build_index(
+    hdr: @|g|::SolidHeader,
+    points: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    triangles: @[|g|::TriMeta],
+    leaves: @mutable [|bvh|::BvhLeaf],
+    nodes: @mutable [|bvh|::BvhNode],
+    hits: @mutable [u32]
+) -> |bvh|::BvhTree
+    reaches none
+{
+    let valid: bool8 = usable(hdr, points, edges) && (hdr.tcount as u64) <= hits.length && |mesh|::valid(hdr, points, edges, triangles) && all_faces(
+        hdr,
+        points,
+        edges,
+        0u32
+    );
+    mutable tree: |bvh|::BvhTree = |bvh|::BvhTree { overflow: true, .. };
+    match valid {
+        true -> {
+            tree = |bvh|::build_solid_bvh(hdr, points, edges, leaves, nodes);
+            tree.overflow = !|bvh|::complete(@tree, @leaves[..], @nodes[..], hits, hdr.tcount);
+        },
+        false -> {}
+    };
+    tree
+
+    machine all_faces(
+        hdr: @|g|::SolidHeader,
+        points: @[|g|::Vec3],
+        edges: @[|g|::HalfEdge],
+        i: u32
+    ) -> bool8
+        reaches none
+        terminates by hdr.tcount -| i
+    {
+        let ok: bool8 = i < hdr.tcount && face(hdr, points, edges, i).valid;
+        transition ok {
+            true -> all_faces(hdr, points, edges, i + 1u32),
+            false -> i == hdr.tcount
+        }
+    }
+}
+
+// Use only the tree, leaves and nodes returned together by build_index.
+// Search a closed endpoint in mm. A miss says nothing beyond that point.
+public machine indexed(
+    hdr: @|g|::SolidHeader,
+    points: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    tree: @|bvh|::BvhTree,
+    leaves: @[|bvh|::BvhLeaf],
+    nodes: @[|bvh|::BvhNode],
+    hits: @mutable [u32],
+    origin: |g|::Vec3,
+    direction: |g|::Vec3,
+    search_mm: f64
+) -> Crossings
+    reaches none
+{
+    let length: f64 = |g|::v3_len(direction);
+    let n: u64 = hdr.tcount as u64;
+    let ok: bool8 = !tree.overflow && usable(hdr, points, edges) && tree.leaf_count == hdr.tcount && tree.node_count == hdr.tcount -| 1u32 && tree.root == 0u32
+        && n <= hits.length && n <= leaves.length && n <= nodes.length && finite_point(origin) && finite_point(direction) && length > 1.0e-10
+        && search_mm > EPS_MM && search_mm <= 1.0e6;
+    mutable result: Crossings = Crossings { valid: ok, .. };
+    match ok && nodes.length > 0u64 {
+        true -> {
+            let axis: |g|::Vec3 = |g|::v3_scale(direction, 1.0 / length);
+            let end: |g|::Vec3 = |g|::v3_add(origin, |g|::v3_scale(axis, search_mm));
+            let box: |g|::Aabb3 = |g|::aabb_include(|g|::aabb_point(origin), end);
+            // Account for barycentric tolerance at both ends of a triangle.
+            // bvh_query_box pads by twice the requested tolerance.
+            let pad: f64 = EPS_MM + 1.0e-8 * |g|::v3_len(|g|::aabb_size(nodes[0u64].box));
+            let count: u32 = |bvh|::bvh_query_box(tree, leaves, nodes, box, pad, hits);
+            examine(hdr, points, edges, @hits[..], origin, axis, search_mm, @mutable result, count);
+        },
+        false -> {}
+    };
+    result
+
+    machine examine(
+        hdr: @|g|::SolidHeader,
+        points: @[|g|::Vec3],
+        edges: @[|g|::HalfEdge],
+        hits: @[u32],
+        origin: |g|::Vec3,
+        axis: |g|::Vec3,
+        search_mm: f64,
+        result: @mutable Crossings,
+        count: u32
+    )
+        reaches none
+        terminates by count
+    {
+        let i: u64 = (count -| 1u32) as u64;
+        match count > 0u32 && i < hits.length && result.valid {
+            true -> {
+                let index: u32 = hits[i];
+                let tri: Face = face(hdr, points, edges, index);
+                accumulate(@tri, origin, axis, result, index, search_mm);
+            },
+            false -> {}
+        };
+        transition count > 0u32 && result.valid {
+            true -> examine(hdr, points, edges, hits, origin, axis, search_mm, result, count - 1u32),
             false -> {}
         }
     }
