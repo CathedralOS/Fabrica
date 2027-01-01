@@ -1,6 +1,6 @@
 # Manufacturing Exports (`source/manufacturing/`)
 
-Diablo-style package map — `build.omg` + 5 focused doors:
+Select an export below or start at `build.omg`.
 
 | Door | Purpose | Modules |
 | --- | --- | --- |
@@ -27,3 +27,9 @@ The result contains the exported triangles in their unposed frame. Recovering an
 Use [print_mask](cad/print_mask.omg) for a 1:1 SVG transfer on a planar face. Call `start` with the physical stock dimensions in millimetres. Call `begin` with a 24-bit RGB swatch, `contour` for each positive-area sketch including counters and `seal` to finish an even-odd path. Repeat for other shapes and colours. Coordinates are relative to the sheet centre with +Y up. The writer converts the coordinates to SVG and rounds to a micrometre. Reject the whole file if a call fails or `finish` returns zero. [Tests](tests/print_mask_test.omg) cover scale, orientation, counter registration and clipped, incomplete or empty work.
 
 Check the planar seat and edge clearance in the design. RGB swatches give intended appearance. The printing process, colour matching and allowable line width need separate qualification.
+
+## Print a two-colour identification label
+
+Build a [print_bands.Plan](cad/print_bands.omg) with integer µm dimensions. Start with `open`, add `blank`, `text` or `bars` bands, then call `finish` to fill any remainder. Check each result. The origin is the top left of the printed face. Each tile fills a disjoint rectangle, so the same plan can drive a single planar material surface without depth offsets. Allocate up to 1536 tiles in caller storage. Pass the completed plan and the stock and ink colours to [print_mask.proof](cad/print_mask.omg) for a physical-size SVG. The SVG shows the stock as a solid ground and the ink as the second path.
+
+The [grid type](cad/grid_font.omg) accepts capital letters, numbers, hyphens and spaces in a text band. Basic [Code 39](cad/code39.omg) uses 3∶1 widths, one narrow space between symbols, at least ten narrow widths of quiet zone at either end and no optional check character. Supply the raw payload without guards. Both inputs are limited to 64 characters. See [MaskTests](tests/print_mask_test.omg) for the start pattern, minimum stock width and rejection cases. Qualify print gain, contrast, quiet zones and readability with the intended process and scanner.
