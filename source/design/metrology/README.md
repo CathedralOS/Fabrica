@@ -52,6 +52,19 @@ For each span, the inspector intersects all triangles with both vertical rail pl
 
 The computation uses f64 in a bounded local frame (±1,000,000 mm). Allow at least 0.000001 mm between consecutive X coordinates and between the two Y coordinates at each knot. Limits are 4,096 knots, 512 cut segments across both rails per span and 4,096 event intervals per span. Split a complex span with an interpolated knot to reduce working storage. The bound concerns the two declared polylines on the mesh. Use separate checks for adjacent faces, position between rails, sharpness, surface fidelity and physical measurement uncertainty.
 
+## Trace a return along a side wall
+
+Use [step_reach.turn](step_reach.omg) when X follows the side and Y crosses the return. Keep `deck_v_mm` and `foot_v_mm` in the new frame. The inspector adds an inboard rail at `2 × deck_v_mm − foot_v_mm`. The two adjacent intervals therefore have equal width at each X. In addition to the declared minimum drop, require a positive increase in drop over the inboard slope.
+
+```text
+drop = deck height − foot height
+bend = drop − (inboard height − deck height)
+```
+
+A uniform transverse tilt contributes zero bend. This signed second difference is in millimetres and depends on rail spacing. Choose the spacing and minimum from the feature requirements. Use an angular or adjacency check for a specified crease.
+
+`turn` evaluates both inequalities continuously and splits intervals where the limiting inequality switches. The longest interruption and first interrupted X include either cause and any missing rail. Read `bend.minimum_mm`, its location and three face IDs with valid, complete coverage. The minimum bend may occur away from the worst drop. For a return the terminal rim is perpendicular to the sweep. `rim_u_mm` gives support along the signed deck-to-foot direction, and `rim_gap_mm` measures the distance from the terminal midpoint to that support. A negative distance or excessive remaining width fails.
+
 ## Verification
 
 Run from the Fabrica root with the project's Omega toolchain.
@@ -62,4 +75,4 @@ omega build --offline --build-dir build/reach --compare-tests --group StepReachT
 ```
 
 The [tests](../tests/qualification/profile_gate_test.omg) cover ray and silhouette sampling, a signed triangular witness in both directions, a removed corner, split masks and invalid input.
-The [step tests](../tests/qualification/step_reach_test.omg) cover inward fade, a moved rim, a 0.015625 mm interruption between stations, intersecting surfaces, absent support and malformed inputs.
+The [step tests](../tests/qualification/step_reach_test.omg) cover inward fade, a moved rim, a 0.015625 mm interruption between stations, intersecting surfaces, absent support and malformed inputs. The return tests cover a tilted surface, a reversed side, a change in the limiting constraint and absent inboard support.
