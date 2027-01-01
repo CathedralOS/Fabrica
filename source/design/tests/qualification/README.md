@@ -10,5 +10,6 @@
 | [LocatorTests](locator_test.omg) | Threaded pin wall, two-pin registration, pitch error and remote rotation |
 | [ProcessTests](process_test.omg) | Walls, blocked pull, unverified material properties and overload |
 | [ProfileGateTests](profile_gate_test.omg) | Signed sections, profile coverage and comparison failures |
+| [StepReachTests](step_reach_test.omg) | Continuous contrast on turning rails, lost transitions, unsupported sections and side reach |
 
 From the Fabrica root run `omega build --offline --compare-tests --group EvidenceTests::run source/design/build.omg`. Substitute the group under review.
