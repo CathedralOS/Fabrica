@@ -1,0 +1,306 @@
+// The ordering boundary accepts a complete externally reviewed site list.
+// Package inference, schematic labels and part numbers from the demonstration
+// catalogue never participate. Build both files from the same validated rows.
+use {omega}/language/core/collections/slice.omg;
+use core/board.omg as pcb;
+use cam/plot/format.omg as fmt;
+
+public data Field [copy] {
+    bytes: [u8; 64];
+    count: u64;
+}
+
+public data Line [copy] {
+    site: |pcb|::Footprint;
+    record: Field;
+    place: bool8;
+    mpn: Field;
+    package_name: Field;
+    lcsc: Field;
+    degrees: u32;
+}
+
+public data Failure [copy] {
+    case None;
+    case Incomplete;
+    case ChangedSite;
+    case Duplicate;
+    case InvalidIdentity;
+    case ConflictingPart;
+    case NoPlacements;
+    case OutputTooSmall;
+}
+
+public data Report [copy] {
+    ok: bool8;
+    failure: Failure;
+    index: u64;
+    bom_bytes: u64;
+    cpl_bytes: u64;
+}
+
+machine field(
+    input: @[u8]
+) -> Field {
+    mutable f: Field;
+    f.count = input.length;
+    _ = |slice|::copy_range::<u8>(input, @mutable f.bytes[..], 0u64, 0u64, input.length);
+    f
+}
+
+// record identifies the external approval of this exact placement, catalogue
+// number, land pattern, angle and supplier orientation convention.
+public machine install(
+    site: |pcb|::Footprint,
+    record: @[u8],
+    mpn: @[u8],
+    package_name: @[u8],
+    lcsc: @[u8],
+    degrees: u32
+) -> Line {
+    Line {
+        site: site,
+        record: field(record),
+        place: true,
+        mpn: field(mpn),
+        package_name: field(package_name),
+        lcsc: field(lcsc),
+        degrees: degrees
+    }
+}
+
+public machine omit(
+    site: |pcb|::Footprint,
+    record: @[u8]
+) -> Line {
+    Line { site: site, record: field(record), .. }
+}
+
+machine ascii_upper(
+    c: u8
+) -> u8 {
+    transition c >= 97u8 && c <= 122u8 {
+        true -> c - 32u8,
+        false -> c
+    }
+}
+
+machine equal(
+    a: @Field,
+    b: @Field
+) -> bool8 {
+    a.count == b.count && a.count <= a.bytes.length && b.count <= b.bytes.length && |slice|::bytes_equal(@a.bytes[..a.count], @b.bytes[..b.count])
+}
+
+// Use a conservative CSV subset. Every cell starts with a letter or digit.
+// A supplier stock code must have an uppercase C followed by positive digits.
+machine permitted(
+    bytes: @[u8],
+    code: bool8,
+    i: u64
+) -> bool8
+    terminates by bytes.length -| i
+{
+    let more: bool8 = i < bytes.length;
+    let ok: bool8 = match more {
+        true -> {
+            let c: u8 = bytes[i];
+            let letter: u8 = ascii_upper(c);
+            let digit: bool8 = c >= 48u8 && c <= 57u8;
+            let simple: bool8 = digit || (letter >= 65u8 && letter <= 90u8);
+            let safe: bool8 = c == 45u8 || c == 46u8 || c == 47u8 || c == 95u8 || c == 43u8 || c == 35u8;
+            match {
+                code && i == 0u64 -> c == 67u8 && bytes.length > 1u64,
+                code -> digit && (i != 1u64 || c != 48u8),
+                _ -> simple || (i > 0u64 && safe)
+            }
+        },
+        false -> bytes.length > 0u64
+    };
+    transition ok && more {
+        true -> permitted(bytes, code, i + 1u64),
+        false -> ok
+    }
+}
+
+machine valid(
+    f: @Field,
+    code: bool8
+) -> bool8 {
+    f.count > 0u64 && f.count <= f.bytes.length && permitted(@f.bytes[..f.count], code, 0u64)
+}
+
+machine references_match(
+    a: @|pcb|::Label,
+    b: @|pcb|::Label,
+    fold: bool8,
+    i: u64
+) -> bool8
+    terminates by a.bytes.length -| i
+{
+    let active: bool8 = a.used == b.used && i < (a.used as u64) && i < a.bytes.length && i < b.bytes.length;
+    let matches: bool8 = active && (a.bytes[i] == b.bytes[i] || (fold && ascii_upper(a.bytes[i]) == ascii_upper(b.bytes[i])));
+    transition matches {
+        true -> references_match(a, b, fold, i + 1u64),
+        false -> a.used == b.used && i == (a.used as u64)
+    }
+}
+
+machine unchanged(
+    a: @|pcb|::Footprint,
+    b: @|pcb|::Footprint
+) -> bool8 {
+    let n: u64 = a.ref_des.used as u64;
+    n > 0u64 && n <= a.ref_des.bytes.length && permitted(@a.ref_des.bytes[..n], false, 0u64) && references_match(@a.ref_des, @b.ref_des, false, 0u64)
+        && a.id != 0u32 && a.id == b.id && a.part_id == b.part_id && a.kind == b.kind && a.x_um == b.x_um && a.y_um == b.y_um && a.w_um == b.w_um
+        && a.h_um == b.h_um && a.z_height_um == b.z_height_um && a.layer == b.layer
+}
+
+machine identity(
+    line: @Line
+) -> bool8 {
+    let evidence: bool8 = valid(@line.record, false);
+    let approved: bool8 = match line.place {
+        true ->
+            evidence && line.site.layer <= |pcb|::LAYER_BOTTOM && line.site.kind != |pcb|::ELASTOMER_CONTACT && line.degrees < 360u32 && valid(@line.mpn, false)
+                && valid(@line.package_name, false) && valid(@line.lcsc, true),
+        false -> evidence && line.mpn.count == 0u64 && line.package_name.count == 0u64 && line.lcsc.count == 0u64 && line.degrees == 0u32
+    };
+    approved
+}
+
+machine conflict(
+    lines: @[Line],
+    line: @Line,
+    remaining: u64
+) -> Failure
+    terminates by remaining
+{
+    let i: u64 = remaining -| 1u64;
+    let more: bool8 = remaining > 0u64 && i < lines.length;
+    let repeated: bool8 = more && (lines[i].site.id == line.site.id || references_match(@line.site.ref_des, @lines[i].site.ref_des, true, 0u64));
+    let same_code: bool8 = more && line.place && lines[i].place && equal(@line.lcsc, @lines[i].lcsc);
+    let different: bool8 = same_code && i < lines.length && (!equal(@line.mpn, @lines[i].mpn) || !equal(@line.package_name, @lines[i].package_name));
+    transition {
+        !more -> Failure::None,
+        repeated -> Failure::Duplicate,
+        different -> Failure::ConflictingPart,
+        _ -> conflict(lines, line, remaining - 1u64)
+    }
+}
+
+machine inspect(
+    board: @|pcb|::Board,
+    lines: @[Line],
+    placed: bool8,
+    i: u64
+) -> Report
+    terminates by lines.length -| i
+{
+    let active: bool8 = i < lines.length && i < board.footprints.length;
+    let failure: Failure = match {
+        !active && !placed -> Failure::NoPlacements,
+        !active -> Failure::None,
+        !unchanged(@board.footprints[i], @lines[i].site) -> Failure::ChangedSite,
+        !identity(@lines[i]) -> Failure::InvalidIdentity,
+        _ -> conflict(lines, @lines[i], i)
+    };
+    let ok: bool8 = match failure {
+        Failure::None -> true,
+        _ -> false
+    };
+    let any: bool8 = placed || (active && lines[i].place);
+    transition active && ok {
+        true -> inspect(board, lines, any, i + 1u64),
+        false -> Report { ok: ok, index: i, failure: failure, .. }
+    }
+}
+
+machine put(
+    out: @mutable |fmt|::Writer,
+    f: @Field
+) {
+    match f.count <= f.bytes.length {
+        true -> |fmt|::put(out, @f.bytes[..f.count]),
+        false -> {
+            out.valid = false;
+        }
+    };
+}
+
+machine rows(
+    lines: @[Line],
+    bom: @mutable |fmt|::Writer,
+    cpl: @mutable |fmt|::Writer,
+    i: u64
+)
+    terminates by lines.length -| i
+{
+    let more: bool8 = i < lines.length && bom.valid && cpl.valid;
+    match more && lines[i].place {
+        true -> {
+            put(bom, @lines[i].mpn);
+            |fmt|::put(bom, ",");
+            |fmt|::put_label(bom, @lines[i].site.ref_des);
+            |fmt|::put(bom, ",");
+            put(bom, @lines[i].package_name);
+            |fmt|::put(bom, ",");
+            put(bom, @lines[i].lcsc);
+            |fmt|::put(bom, "\n");
+            |fmt|::put_label(cpl, @lines[i].site.ref_des);
+            |fmt|::put(cpl, ",");
+            |fmt|::put_mm(cpl, lines[i].site.x_um);
+            |fmt|::put(cpl, "mm,");
+            |fmt|::put_mm(cpl, lines[i].site.y_um);
+            |fmt|::put(
+                cpl,
+                match lines[i].site.layer == |pcb|::LAYER_TOP {
+                    true -> "mm,Top,",
+                    false -> "mm,Bottom,"
+                }
+            );
+            |fmt|::put_u64(cpl, lines[i].degrees as u64);
+            |fmt|::put(cpl, "\n");
+        },
+        false -> {}
+    };
+    transition more {
+        true -> rows(lines, bom, cpl, i + 1u64),
+        false -> {}
+    }
+}
+
+// Both lengths are zero on any failure. Ignore both outputs unless ok is true.
+public machine write(
+    board: @|pcb|::Board,
+    lines: @[Line],
+    bom: @mutable [u8],
+    cpl: @mutable [u8]
+) -> Report {
+    let valid: bool8 = !board.overflow && (board.footprint_count as u64) == lines.length && lines.length <= board.footprints.length;
+    let checked: Report = match valid {
+        true -> inspect(board, lines, false, 0u64),
+        false -> Report { failure: Failure::Incomplete, .. }
+    };
+    let result: Report = match checked.ok {
+        true -> {
+            mutable a: |fmt|::Writer = |fmt|::Writer { bytes: bom, used: 0u64, valid: true };
+            mutable b: |fmt|::Writer = |fmt|::Writer { bytes: cpl, used: 0u64, valid: true };
+            |fmt|::put(@mutable a, "Comment,Designator,Footprint,LCSC Part #\n");
+            |fmt|::put(@mutable b, "Designator,Mid X,Mid Y,Layer,Rotation\n");
+            rows(lines, @mutable a, @mutable b, 0u64);
+            match a.valid && b.valid {
+                true -> Report {
+                        ok: true,
+                        failure: Failure::None,
+                        bom_bytes: a.used,
+                        cpl_bytes: b.used,
+                        ..
+                    },
+                false -> Report { failure: Failure::OutputTooSmall, .. }
+            }
+        },
+        false -> checked
+    };
+    result
+}

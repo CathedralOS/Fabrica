@@ -10,9 +10,24 @@ All inputs use integer micrometres. Supply writable byte storage. A zero return 
 | Plane clearances and split-net rules | [planes.omg](planes.omg) |
 | Shared coordinate and aperture serialization | [format.omg](format.omg) |
 | Profile and Excellon drills | [machining.omg](machining.omg) |
-| Mask, paste, legend, BOM and placement | [assembly.omg](assembly.omg) |
+| Mask, paste, legend and board inventory | [assembly.omg](assembly.omg) |
+| Export reviewed assembly selections and positions | [order.omg](order.omg) and [tests](order_test.omg) |
 | Shared legend strokes and first-terminal marks | [legend.omg](legend.omg) and [orientation.omg](orientation.omg) |
 | Read emitted flash and stroke counts | [gerber_verify.omg](../gerber_verify.omg) |
+
+## Assembly records
+
+An exported board contains placement **geometry**. That geometry leaves the exact part, supplier number and assembly orientation undecided. [Catalogue](../../core/catalog.omg) entries suggest possibilities for schematic review. Their package or designator heuristics can assign a completely different chip. No ordering writer reads them.
+
+* Call `gerber.write_inventory(board, output)` for an inspection CSV of board sites. Its fields are identifiers, kind, board face, position and envelope. Printed switches remain in this list.
+* For a reviewed JLCPCB assembly, make one `order.Line` per footprint in board order. Use `order.install(reviewed_site, record, mpn, package_name, lcsc, degrees)` or `order.omit(reviewed_site, record)`. Each record must identify an external signoff covering that exact board revision, land pattern, manufacturer part number, supplier item, face, centre and rotation. Load the **reviewed snapshot** of the site so that changes since review are detectable. The software checks the supplied data for consistency. It cannot attest the record, verify availability or infer component orientation.
+* Use footprint centre coordinates relative to the board’s lower left, in micrometres. The angle is the reviewed integer rotation in degrees from 0 through 359 for that supplier and face. The exporter preserves these values including bottom-face coordinates. The supplier code is an uppercase `C` followed by a positive decimal integer. A record, MPN or package field may use up to 64 ASCII letters, digits or `-._/+#`, starting with a letter or digit. The board’s own reference field allows up to 16 bytes.
+* `order.write(board, lines, bom, cpl)` takes separate writable byte buffers. Use both prefixes `bom_bytes` and `cpl_bytes` only when `ok` is true. Omitted sites appear in neither file. Failure returns both lengths zero and identifies the zero-based row when applicable. It rejects incomplete plans, changed sites, repeated references, conflicting part identities, invalid CSV fields, placement of bare switch contacts and undersized output buffers.
+* The order contains no stencil data. Verify stencil artwork independently against the approved population and assembly process.
+
+```sh
+omega build --offline --compare-tests --group OrderTests::run source/pcb/build.omg
+```
 
 ## Copper polarity
 
