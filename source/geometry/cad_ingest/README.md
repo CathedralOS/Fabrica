@@ -5,7 +5,7 @@ Pure-Omega (`reaches none`), zero-heap-allocation offline CAD ingestion, Class-A
 ## Directory Layout (Diablo Discoverability)
 
 ### Top-Level Shared Pipeline (`cad_ingest/`, 10 modules)
-- [cad_asset.omg](cad_asset.omg) decodes the original quantized FCAD v1 payload and v2 float32 positions in millimetres. Version 3 retains v2 geometry and appends one byte of [static visibility](../../platform/headless/solid/README.md#local-visibility-for-real-time-views) per split vertex. Consumers that only need geometry can ignore this channel after checking the complete length.
+- [cad_asset.omg](cad_asset.omg) decodes the original quantized FCAD v1 payload and v2 float32 positions in millimetres. Version 3 retains v2 geometry and appends one byte of [static visibility](../../platform/headless/solid/README.md#local-visibility-for-real-time-views) per split vertex. Version 4 appends the corresponding seated visibility channel. Consumers that only need geometry can ignore both channels after checking the complete length. Call `fits_destination` with a parsed header, existing cursor counts and the available vertex and index slots. Both [loft decoding](cad_asset.omg) and [direct scene append](../../rendering/mesh/cad_emit.omg) reject a capacity overflow before writing any split vertex or index. Payload errors during decoding can still invalidate a partial append.
 - `scan_denoise.omg` — Raw binary `.stl` grid-voxel vertex clustering & QEM quadric primitives.
 - `bilateral_denoise.omg` — Edge-preserving bilateral face-normal denoising + vertex refitting.
 - `qem_simplify.omg` — Normal-flip-protected Garland-Heckbert QEM simplification with crease/boundary locking.
