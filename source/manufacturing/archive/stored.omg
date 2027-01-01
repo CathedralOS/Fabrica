@@ -1,0 +1,143 @@
+// Read exactly the single-disk, ordered, stored ZIP32 subset emitted by
+// zip32.omg. The directory and payloads borrow no storage. Pass the original
+// immutable input to member(). Never use an archive path as a filesystem path.
+use {omega}/language/core/collections/slice.omg;
+use archive/crc32.omg;
+use archive/zip32.omg;
+
+public data Member [copy] {
+    name: u64;
+    start: u64;
+    end: u64;
+}
+
+public data Directory [copy] {
+    problem: u32;
+    count: u64;
+    entries: [Member; 16];
+}
+
+machine le16(
+    data: @[u8],
+    pos: u64
+) -> u64 {
+    transition data.length >= 2u64 && pos <= data.length - 2u64 {
+        true -> (data[pos] as u64) | ((data[pos + 1u64] as u64) << 8u64),
+        false -> 0u64
+    }
+}
+
+machine le32(
+    data: @[u8],
+    pos: u64
+) -> u64 {
+    le16(data, pos) | ((le16(data, pos +| 2u64) & 0xffffu64) << 16u64)
+}
+
+machine lookup(
+    data: @[u8],
+    d: @Directory,
+    name: @[u8],
+    i: u64
+) -> Member
+    terminates by d.entries.length -| i
+{
+    let more: bool8 = i < d.count && i < d.entries.length;
+    let m: Member = match more {
+        true -> d.entries[i],
+        false -> Member { .. }
+    };
+    let matches: bool8 = m.name < m.start && m.start <= data.length && |slice|::bytes_equal(@data[m.name..m.start], name);
+    transition {
+        !more -> Member { .. },
+        matches -> m,
+        _ -> lookup(data, d, name, i + 1u64)
+    }
+}
+
+// Missing and zero-length members both yield an empty slice. Fabrica's
+// manufacturing files are nonempty, even drill files with no hits.
+public machine member(
+    data: @[u8],
+    d: @Directory,
+    name: @[u8]
+) -> @[u8] {
+    let m: Member = lookup(data, d, name, 0u64);
+    transition d.problem == 0u32 && m.name < m.start && m.start <= m.end && m.end <= data.length {
+        true -> @data[m.start..m.end],
+        false -> ""
+    }
+}
+
+// Retain headless failure codes. Reject disagreement between local and
+// central headers even if a copied CRC still agrees with the payload.
+public machine inspect(
+    data: @[u8],
+    expected: u64
+) -> Directory {
+    mutable d: Directory;
+    let e: u64 = data.length -| 22u64;
+    let pos: u64 = le32(data, e +| 16u64);
+    d.problem = match {
+        data.length < 22u64 -> 301u32,
+        le32(data, 0u64) != 0x04034b50u64 -> 302u32,
+        le32(data, e) != 0x06054b50u64 || le32(data, e +| 4u64) != 0u64 || le16(data, e +| 20u64) != 0u64 -> 303u32,
+        expected == 0u64 || expected > |zip32|::MAX_ENTRIES || le16(data, e +| 8u64) != expected || le16(data, e +| 10u64) != expected -> 304u32,
+        data.length > 0xffffffffu64 || pos +| le32(data, e +| 12u64) != e -> 305u32,
+        _ -> 0u32
+    };
+    match d.problem == 0u32 {
+        true -> walk(data, @mutable d, expected, e, pos, pos, 0u64),
+        false -> {}
+    };
+    d
+}
+
+machine walk(
+    data: @[u8],
+    d: @mutable Directory,
+    remaining: u64,
+    e: u64,
+    start: u64,
+    c: u64,
+    p: u64
+)
+    terminates by remaining
+{
+    let names: u64 = le16(data, c +| 28u64);
+    let name: u64 = p +| 30u64;
+    let payload: u64 = name +| names;
+    let bytes: u64 = le32(data, c +| 20u64);
+    let next: u64 = payload +| bytes;
+    let label: u64 = c +| 46u64;
+    let following: u64 = label +| names;
+    let slot: u64 = d.count;
+    d.problem = match {
+        remaining == 0u64 && c == e && p == start -> 0u32,
+        remaining == 0u64 || slot >= d.entries.length -> 306u32,
+        label > e || e > data.length || start > e -> 307u32,
+        le32(data, c) != 0x02014b50u64 -> 308u32,
+        names == 0u64 || following > e || le32(data, c +| 30u64) != 0u64 || le16(data, c +| 34u64) != 0u64 -> 309u32,
+        next > start || le32(data, c +| 42u64) != p || le32(data, p) != 0x04034b50u64 -> 310u32,
+        le32(data, c +| 8u64) != 0u64 || le32(data, c +| 24u64) != bytes -> 310u32,
+        p +| 4u64 > name || name > data.length || c +| 6u64 > c +| 32u64 || c +| 32u64 > data.length -> 310u32,
+        !|slice|::bytes_equal(@data[p +| 4u64..name], @data[c +| 6u64..c +| 32u64]) -> 310u32,
+        name > payload || payload > next || next > data.length || label > following || following > data.length -> 310u32,
+        !|slice|::bytes_equal(@data[name..payload], @data[label..following]) -> 310u32,
+        lookup(data, d, @data[name..payload], 0u64).start > 0u64 -> 311u32,
+        (|crc32|::checksum(@data[payload..next]) as u64) != le32(data, c +| 16u64) -> 310u32,
+        _ -> 0u32
+    };
+    let more: bool8 = d.problem == 0u32 && remaining > 0u64 && slot < d.entries.length;
+    match more {
+        true -> {
+            d.entries[slot] = Member { name: name, start: payload, end: next };
+            d.count = slot + 1u64;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> walk(data, d, remaining - 1u64, e, start, following, next),
+        false -> {}
+    }
+}
