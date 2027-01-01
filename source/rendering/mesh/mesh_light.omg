@@ -1,0 +1,339 @@
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use core/math3d.omg as m3;
+use mesh/primitives.omg as prim;
+use mesh/mesh_packet.omg as mp;
+use mesh/mesh_scene.omg as ms;
+use mesh/mesh_shade_util.omg as msu;
+
+const PI_F64: f64 = 3.14159265358979323;
+
+public machine sel_f(
+    c: bool8,
+    a: f64,
+    b: f64
+) -> f64 {
+    transition c {
+        true -> a,
+        false -> b
+    }
+}
+
+public machine rgb01(
+    r: f64,
+    g: f64,
+    b: f64
+) -> |m3|::Vec3 {
+    |m3|::vec3(|m3|::clamp01(r), |m3|::clamp01(g), |m3|::clamp01(b))
+}
+
+public data Source [copy] {
+    eye: |m3|::Vec3;
+    pcb_w: u32;
+    pcb_h: u32;
+    meta: [u32; 3];
+    translucent: bool8;
+}
+
+// Projected emitter coverage. In the fast path, use the packet's baked
+// vertex visibility and leave all three lights unoccluded.
+public data Access [copy] {
+    key: f64;
+    fill: f64;
+    rim: f64;
+    sky: f64;
+    measured: bool8;
+}
+
+public machine direction(
+    i: u32
+) -> |m3|::Vec3 {
+    let v: |m3|::Vec3 = match i {
+        0u32 -> |m3|::vec3(0.58, 0.60, 0.55),
+        1u32 -> |m3|::vec3(-0.78, 0.34, 0.52),
+        _ -> |m3|::vec3(-0.42, 0.48, -0.77)
+    };
+    |m3|::normalize(v)
+}
+
+// GGX PBR studio shading matching Metal, WebGPU, and WebGL 2 shaders.
+public machine shade_pbr(
+    s: @|ms|::MeshScene,
+    screen_u16: @[u16],
+    pcb_rgba: @[u8],
+    rc: @Source,
+    access: Access,
+    wp: |m3|::Vec3,
+    wn_in: |m3|::Vec3,
+    base_rgb_in: |m3|::Vec3,
+    uv_a_ao: [f64; 4]
+) -> |m3|::Vec3 {
+    let view: |m3|::Vec3 = |m3|::normalize(|m3|::sub(rc.eye, wp));
+    let n0: |m3|::Vec3 = |m3|::normalize(wn_in);
+    let n: |m3|::Vec3 = match |m3|::dot(n0, view) < 0.0 {
+        true -> |m3|::vec3(0.0 - n0.x, 0.0 - n0.y, 0.0 - n0.z),
+        false -> n0
+    };
+    let mf: u32 = rc.meta[1];
+    let is_abs_bit: bool8 = (mf & |prim|::MAT_ABS_PLASTIC) != 0u32;
+    let is_decal: bool8 = (mf & |prim|::MAT_FLAG_DECAL_BIASED) != 0u32;
+    let is_matte_abs: bool8 = is_abs_bit && (mf & |prim|::MAT_RUBBER) != 0u32;
+    let is_semi_gloss: bool8 = is_abs_bit && (mf & |prim|::MAT_EPOXY_IC) != 0u32 && !is_matte_abs;
+    let is_met_paint: bool8 = is_abs_bit && (mf & |prim|::MAT_METAL) != 0u32 && !is_matte_abs && !is_semi_gloss;
+    let is_satin_abs: bool8 = is_abs_bit && !is_matte_abs && !is_semi_gloss && !is_met_paint;
+    let is_brushed: bool8 = (mf & |prim|::MAT_BRUSHED_METAL) != 0u32;
+    let is_pcb_tex: bool8 = (mf & |prim|::MAT_PCB_TEXTURED) != 0u32 && s.has_pcb_texture && rc.pcb_w > 0u32 && rc.pcb_h > 0u32;
+    let is_gold: bool8 = (mf & |prim|::MAT_GOLD_ENIG) != 0u32;
+    let is_metal: bool8 = !is_met_paint && (mf & (|prim|::MAT_METAL | |prim|::MAT_COPPER | |prim|::MAT_GOLD_ENIG | |prim|::MAT_BRUSHED_METAL)) != 0u32;
+    let is_plain_metal: bool8 = is_metal && (mf & |prim|::MAT_METAL) != 0u32 && !is_brushed && !is_gold && (mf & |prim|::MAT_COPPER) == 0u32;
+    let is_glass: bool8 = (mf & (|prim|::MAT_GLASS | |prim|::MAT_GLACIER_SHELL)) != 0u32;
+    let is_rubber: bool8 = !is_matte_abs && (mf & |prim|::MAT_RUBBER) != 0u32;
+    let is_pcb: bool8 = (mf & |prim|::MAT_PCB_MASK) != 0u32 || is_pcb_tex;
+    let is_ic: bool8 = !is_semi_gloss && (mf & |prim|::MAT_EPOXY_IC) != 0u32;
+    let is_wood: bool8 = (mf & |prim|::MAT_WOOD_SATIN) != 0u32 && !is_metal && !is_glass && !is_abs_bit && !is_pcb && !is_ic && !is_rubber && !is_decal;
+    let pcb_sample: [f64; 4] = match is_pcb_tex {
+        true -> |msu|::sample_rgba_nearest(pcb_rgba, rc.pcb_w, rc.pcb_h, uv_a_ao[0], uv_a_ao[1]),
+        false -> [base_rgb_in.x, base_rgb_in.y, base_rgb_in.z, 1.0]
+    };
+    let np: bool8 = !is_pcb_tex;
+    let g1: f64 = match {
+        is_matte_abs && np -> |msu|::vnoise3_d(wp.x * 26.0, wp.y * 26.0, wp.z * 26.0),
+        is_satin_abs && np -> |msu|::vnoise3_d(wp.x * 32.0, wp.y * 32.0, wp.z * 32.0),
+        is_met_paint && np -> |msu|::vnoise3_d(wp.x * 55.0, wp.y * 55.0, wp.z * 55.0),
+        _ -> 0.0
+    };
+    let g2: f64 = match {
+        is_matte_abs && np -> |msu|::vnoise3_d(wp.x * 26.0 + 17.3, wp.y * 26.0 - 11.7, wp.z * 26.0 + 5.9),
+        is_satin_abs && np -> |msu|::vnoise3_d(wp.x * 32.0 + 13.1, wp.y * 32.0 - 9.4, wp.z * 32.0 + 7.2),
+        is_met_paint && np -> |msu|::vnoise3_d(wp.x * 55.0 - 9.2, wp.y * 55.0 + 14.7, wp.z * 55.0 - 6.3),
+        _ -> 0.0
+    };
+    let g3: f64 = match is_matte_abs && np {
+        true -> |msu|::vnoise3_d(wp.x * 26.0 - 7.1, wp.y * 26.0 + 19.4, wp.z * 26.0 - 13.8),
+        false -> 0.0
+    };
+    let abs_grain: f64 = match {
+        is_matte_abs -> g1 * 0.55 + g2 * 0.45,
+        is_met_paint -> g1 * 0.60 + g2 * 0.40,
+        _ -> g1 * 0.65 + g2 * 0.35
+    };
+    let brush_sig: f64 = match is_brushed && np {
+        true -> |msu|::vnoise3_d(wp.x * 2.2, wp.y * 46.0, wp.z * 46.0),
+        false -> 0.0
+    };
+    let metal_sig: f64 = match is_plain_metal && np {
+        true -> |msu|::vnoise3_d(wp.x * 18.0, wp.y * 18.0, wp.z * 18.0),
+        false -> 0.0
+    };
+    let wood_info: [f64; 4] = match is_wood && np {
+        true -> {
+            let pz_s: f64 = wp.z / 13.0;
+            let p_idx: f64 = |floats|::F64::from_i64(|msu|::floor_i64(pz_s));
+            let p_loc: f64 = pz_s - p_idx;
+            let p_seed: f64 = |msu|::hash31_d(p_idx, 11.7, 3.1);
+            let p_tint: f64 = 0.91 + 0.16 * |msu|::hash31_d(p_idx + 19.3, 5.4, 2.7);
+            let s0: f64 = |m3|::clamp01(p_loc / 0.015);
+            let s1: f64 = |m3|::clamp01((1.0 - p_loc) / 0.015);
+            let seam: f64 = (s0 * s0 * (3.0 - 2.0 * s0)) * (s1 * s1 * (3.0 - 2.0 * s1));
+            let gx: f64 = wp.x * 0.085 + p_seed * 23.0;
+            let gz: f64 = wp.z * 0.92 + wp.y * 1.15 + p_seed * 13.7;
+            let warp: f64 = |msu|::vnoise3_d(gx * 1.35, wp.y * 0.55, gz * 0.34) * 2.1 + |msu|::vnoise3_d(gx * 3.1, wp.y * 1.1, gz * 0.72) * 0.45;
+            let r_raw: f64 = gz * 1.25 + warp;
+            let rf: f64 = |msu|::fract_d(r_raw);
+            let ra: f64 = |m3|::clamp01(rf / 0.16);
+            let rb: f64 = |m3|::clamp01((1.0 - rf) / 0.42);
+            let ring: f64 = (ra * ra * (3.0 - 2.0 * ra)) * (rb * rb * (3.0 - 2.0 * rb));
+            let fibers: f64 = |msu|::vnoise3_d(wp.x * 0.28 + p_seed * 31.0, wp.y * 2.0, wp.z * 8.5 + warp * 0.85);
+            let pores: f64 = |msu|::vnoise3_d(wp.x * 0.85 + p_seed * 7.0, wp.y * 4.0, wp.z * 21.0);
+            let pt: f64 = |m3|::clamp01((pores - 0.30) / 0.42);
+            let pore_d: f64 = pt * pt * (3.0 - 2.0 * pt);
+            let wg: f64 = (ring * 2.0 - 1.0) * 0.65 + fibers * 0.35 - pore_d * 0.35;
+            let wt: f64 = |m3|::clamp01(ring * 0.82 + 0.14 + fibers * 0.16);
+            let wmul: f64 = p_tint * (1.0 - pore_d * 0.15) * (0.56 + 0.44 * seam);
+            [wg, wt, wmul, fibers * 0.010 - pore_d * 0.008]
+        },
+        false -> [0.0, 0.5, 1.0, 0.0]
+    };
+    let wood_grain: f64 = wood_info[0];
+    let base_rgb: |m3|::Vec3 = match {
+        is_pcb_tex -> |m3|::vec3(pcb_sample[0], pcb_sample[1], pcb_sample[2]),
+        is_wood ->
+            rgb01(
+                base_rgb_in.x * |msu|::lerp(0.68, 1.10, wood_info[1]) * wood_info[2],
+                base_rgb_in.y * |msu|::lerp(0.63, 1.07, wood_info[1]) * wood_info[2],
+                base_rgb_in.z * |msu|::lerp(0.58, 1.02, wood_info[1]) * wood_info[2]
+            ),
+        _ -> {
+            let smod: f64 = match {
+                is_brushed -> 1.0 + brush_sig * 0.032,
+                is_plain_metal -> 1.0 + metal_sig * 0.014,
+                is_matte_abs -> 1.0 + abs_grain * 0.014,
+                is_met_paint -> 1.0 + abs_grain * 0.024,
+                is_satin_abs -> 1.0 + abs_grain * 0.008,
+                _ -> 1.0
+            };
+            rgb01(base_rgb_in.x * smod, base_rgb_in.y * smod, base_rgb_in.z * smod)
+        }
+    };
+    let is_screen: bool8 = (mf & |prim|::MAT_SCREEN) != 0u32;
+    let is_emissive: bool8 = (mf & |prim|::MAT_EMISSIVE) != 0u32 || (rc.meta[2] & |mp|::PART_STATE_EMISSIVE) != 0u32;
+    let pcb_met: f64 = sel_f(is_pcb_tex, |math|::clamp_f64((1.0 - pcb_sample[3]) * 3.2, 0.0, 0.95), 0.0);
+    let n_eff: |m3|::Vec3 = match {
+        is_brushed && !is_pcb_tex -> |m3|::normalize(|m3|::vec3(n.x + brush_sig * 0.006, n.y + brush_sig * 0.010, n.z - brush_sig * 0.006)),
+        is_matte_abs && !is_pcb_tex -> |m3|::normalize(|m3|::vec3(n.x + g1 * 0.014, n.y + g2 * 0.014, n.z + g3 * 0.012)),
+        is_met_paint && !is_pcb_tex -> |m3|::normalize(|m3|::vec3(n.x + g1 * 0.006, n.y + g2 * 0.006, n.z + abs_grain * 0.005)),
+        is_satin_abs && !is_pcb_tex -> |m3|::normalize(|m3|::vec3(n.x + g1 * 0.004, n.y + g2 * 0.004, n.z + (g1 - g2) * 0.003)),
+        is_wood && !is_pcb_tex -> |m3|::normalize(|m3|::vec3(n.x, n.y, n.z + wood_info[3])),
+        _ -> n
+    };
+    let rough: f64 = match {
+        is_pcb_tex -> |msu|::lerp(0.36, 0.16, pcb_met),
+        is_glass -> 0.10,
+        is_gold -> 0.15,
+        is_semi_gloss -> 0.28,
+        is_brushed -> |math|::clamp_f64(0.26 + brush_sig * 0.045, 0.18, 0.34),
+        is_plain_metal -> |math|::clamp_f64(0.24 + metal_sig * 0.025, 0.18, 0.30),
+        is_metal -> 0.24,
+        is_met_paint -> |math|::clamp_f64(0.32 + abs_grain * 0.030, 0.26, 0.38),
+        is_pcb -> 0.36,
+        is_wood -> |math|::clamp_f64(0.40 - wood_grain * 0.045, 0.34, 0.47),
+        is_satin_abs -> |math|::clamp_f64(0.56 + abs_grain * 0.025, 0.52, 0.60),
+        is_ic -> 0.58,
+        is_rubber -> 0.74,
+        is_matte_abs -> |math|::clamp_f64(0.78 + abs_grain * 0.040, 0.73, 0.83),
+        is_decal -> 0.56,
+        _ -> 0.54
+    };
+    let metallic: f64 = match {
+        is_pcb_tex -> pcb_met,
+        is_gold -> 0.96,
+        is_brushed -> 0.94,
+        is_metal -> 0.93,
+        is_met_paint -> 0.42,
+        _ -> 0.0
+    };
+    let key_l: |m3|::Vec3 = direction(0u32);
+    let fill_l: |m3|::Vec3 = direction(1u32);
+    let rim_l: |m3|::Vec3 = direction(2u32);
+    let ndv: f64 = |m3|::max_f64(0.001, |m3|::dot(n_eff, view));
+    let packet_ao: f64 = sel_f(!rc.translucent, |m3|::max_f64(0.28, |m3|::min_f64(1.0, uv_a_ao[2])), 1.0) * |math|::clamp_f64(uv_a_ao[3], 0.06, 1.0);
+    let ao: f64 = sel_f(access.measured, access.sky, packet_ao);
+    let cav_t: f64 = |m3|::clamp01((ao - 0.25) / 0.47);
+    let cavity_vis: f64 = cav_t * cav_t * (3.0 - 2.0 * cav_t);
+    let direct_vis: f64 = |msu|::lerp(0.08, 1.0, cavity_vis);
+    let est: f64 = |math|::clamp_f64(ao * (0.22 + 0.78 * ao), 0.04, 1.0) * |msu|::lerp(0.12, 1.0, cavity_vis);
+    let spec_ao: f64 = sel_f(access.measured, access.sky, est);
+    let res: |m3|::Vec3 = match {
+        is_screen -> {
+            let lcd: |m3|::Vec3 = |msu|::sample_screen_profile(screen_u16, s, uv_a_ao[0], uv_a_ao[1], |m3|::max_f64(0.0, |m3|::dot(n, key_l)));
+            let h_key: |m3|::Vec3 = |m3|::normalize(|m3|::add(key_l, view));
+            let omv_s: f64 = 1.0 - ndv;
+            let omv_s4: f64 = (omv_s * omv_s) * (omv_s * omv_s);
+            match s.display_profile == |mp|::DISPLAY_OLED {
+                true -> {
+                    let ar_s: f64 = |msu|::pow_spec(|m3|::max_f64(0.0, |m3|::dot(n, h_key)), 128.0) * 0.11;
+                    let ar_f: f64 = omv_s4 * (0.045 + 0.075 * (0.35 + 0.65 * |m3|::max_f64(0.0, 2.0 * ndv * n.y - view.y)));
+                    rgb01(lcd.x + 0.90 * ar_s + 0.76 * ar_f, lcd.y + 0.95 * ar_s + 0.84 * ar_f, lcd.z + 1.02 * ar_s + 0.96 * ar_f)
+                },
+                false -> {
+                    let gl: f64 = |msu|::pow_spec(|m3|::max_f64(0.0, |m3|::dot(n, h_key)), 128.0) * 0.16 + omv_s4 * omv_s * 0.06;
+                    rgb01(lcd.x + gl, lcd.y + gl, lcd.z + gl)
+                }
+            }
+        },
+        is_emissive -> rgb01(base_rgb.x * 1.45 + 0.14, base_rgb.y * 1.45 + 0.14, base_rgb.z * 1.45 + 0.14),
+        _ -> {
+            let f0_d: f64 = match {
+                is_matte_abs -> 0.035,
+                is_semi_gloss -> 0.048,
+                is_met_paint -> 0.045,
+                _ -> 0.04
+            };
+            let f0: |m3|::Vec3 = |m3|::vec3(
+                |msu|::lerp(f0_d, base_rgb.x, metallic),
+                |msu|::lerp(f0_d, base_rgb.y, metallic),
+                |msu|::lerp(f0_d, base_rgb.z, metallic)
+            );
+            let lp: [f64; 3] = [rough * rough * rough * rough, (1.0 - metallic) / PI_F64, ndv];
+            let c_key: |m3|::Vec3 = |msu|::eval_ggx_light(n_eff, view, key_l, base_rgb, f0, lp, |m3|::vec3(2.95, 2.86, 2.70));
+            let c_fill: |m3|::Vec3 = |msu|::eval_ggx_light(n_eff, view, fill_l, base_rgb, f0, lp, |m3|::vec3(0.42, 0.48, 0.58));
+            let c_rim: |m3|::Vec3 = |msu|::eval_ggx_light(n_eff, view, rim_l, base_rgb, f0, lp, |m3|::vec3(0.55, 0.60, 0.68));
+            let key_ao: f64 = sel_f(access.measured, access.key, |msu|::lerp(0.30, 1.0, ao) * direct_vis);
+            let fill_ao: f64 = sel_f(access.measured, access.fill, ao * direct_vis);
+            let rim_ao: f64 = sel_f(access.measured, access.rim, ao * direct_vis);
+            let coat: f64 = sel_f(access.measured, access.key, 1.0);
+            let h_key: |m3|::Vec3 = |m3|::normalize(|m3|::add(key_l, view));
+            let ndh_k: f64 = |m3|::max_f64(0.0, |m3|::dot(n_eff, h_key));
+            let ndl_k: f64 = |m3|::max_f64(0.0, |m3|::dot(n_eff, key_l));
+            let h_rm: |m3|::Vec3 = |m3|::normalize(|m3|::add(rim_l, view));
+            let ndh_r: f64 = |m3|::max_f64(0.0, |m3|::dot(n_eff, h_rm));
+            let ndl_r: f64 = |m3|::max_f64(0.0, |m3|::dot(n_eff, rim_l));
+            let om_a: f64 = 1.0 - |m3|::max_f64(0.0, |m3|::dot(h_key, view));
+            let f_ab: f64 = f0_d + (1.0 - f0_d) * (om_a * om_a) * (om_a * om_a) * om_a;
+            let cc_vec: |m3|::Vec3 = match {
+                is_glass -> |m3|::scale(|m3|::vec3(1.0, 1.0, 1.0), |msu|::pow_spec(ndh_k, 128.0) * 0.40),
+                is_wood -> |m3|::scale(|m3|::vec3(1.04, 0.97, 0.88), |msu|::pow_spec(ndh_k, 64.0) * 0.12 * spec_ao),
+                is_brushed -> {
+                    let ref_a: |m3|::Vec3 = match |m3|::abs_f64(n_eff.y) < 0.9 {
+                        true -> |m3|::vec3(0.0, 1.0, 0.0),
+                        false -> |m3|::vec3(1.0, 0.0, 0.0)
+                    };
+                    let tdh: f64 = |m3|::dot(|m3|::normalize(|m3|::cross(n_eff, ref_a)), h_key);
+                    |m3|::scale(f0, |msu|::pow_spec(ndh_k, 16.0) * |m3|::max_f64(0.0, 1.0 - tdh * tdh) * 0.22 * spec_ao)
+                },
+                is_semi_gloss -> {
+                    let sg_k: f64 = |msu|::pow_spec(ndh_k, 96.0) * 0.14 * (0.50 + 1.50 * f_ab) * ndl_k * spec_ao;
+                    let sg_r: f64 = |msu|::pow_spec(ndh_r, 48.0) * 0.06 * ndl_r * spec_ao;
+                    |m3|::vec3(1.02 * sg_k + 0.94 * sg_r, 1.00 * sg_k + 0.97 * sg_r, 0.98 * sg_k + 1.04 * sg_r)
+                },
+                is_met_paint -> {
+                    let mp_k: f64 = |msu|::pow_spec(ndh_k, 64.0) * 0.20 * ndl_k * spec_ao;
+                    let mp_f: f64 = |msu|::pow_spec(ndh_k, 16.0) * 0.14 * ndl_k * spec_ao;
+                    |m3|::vec3(1.02 * mp_k + base_rgb.x * mp_f, 1.00 * mp_k + base_rgb.y * mp_f, 0.98 * mp_k + base_rgb.z * mp_f)
+                },
+                _ -> |m3|::vec3(0.0, 0.0, 0.0)
+            };
+            let hemi: f64 = 0.5 + 0.5 * n_eff.y;
+            let bounce: f64 = |m3|::max_f64(0.0, 0.0 - n_eff.y);
+            let sb2: f64 = |m3|::max_f64(0.0, 2.0 * ndv * n_eff.y - view.y);
+            let sb4: f64 = (sb2 * sb2) * (sb2 * sb2);
+            let has_sb: bool8 = is_metal || is_glass || is_semi_gloss || is_met_paint;
+            let sb_lobe: f64 = sel_f(has_sb, |msu|::lerp(sb4 * sb4, sb4, rough) * (0.14 - 0.09 * rough), 0.0);
+            let omv: f64 = 1.0 - ndv;
+            let omv2: f64 = omv * omv;
+            let omv4: f64 = omv2 * omv2;
+            let omv5: f64 = omv4 * omv;
+            let spec_mod: f64 = sel_f(is_brushed, 1.0 + brush_sig * 0.10, sel_f(is_plain_metal, 1.0 + metal_sig * 0.05, 1.0));
+            let graz: f64 = omv2 * omv * (0.45 + 0.55 * hemi) * (1.0 - 0.55 * rough);
+            let sheen_v: |m3|::Vec3 = match {
+                is_metal -> |m3|::scale(f0, graz * 0.24),
+                is_met_paint ->
+                    |m3|::scale(
+                        |m3|::vec3(|msu|::lerp(0.88, base_rgb.x, 0.55), |msu|::lerp(0.92, base_rgb.y, 0.55), |msu|::lerp(1.00, base_rgb.z, 0.55)),
+                        graz * 0.18
+                    ),
+                is_semi_gloss -> |m3|::scale(|m3|::vec3(0.92, 0.95, 1.00), graz * 0.09),
+                is_satin_abs -> |m3|::scale(|m3|::vec3(0.84, 0.90, 1.00), graz * 0.035),
+                is_matte_abs -> |m3|::scale(|m3|::vec3(0.76, 0.80, 0.86), graz * 0.015),
+                is_wood -> |m3|::scale(|m3|::vec3(0.96, 0.88, 0.76), omv4 * (0.06 + 0.04 * hemi)),
+                _ -> |m3|::scale(|m3|::vec3(0.72, 0.80, 0.94), graz * 0.03)
+            };
+            let hm: f64 = 0.30 + 0.70 * hemi;
+            let es_r: f64 = ((f0.x + (1.0 - f0.x) * omv5) * (0.16 * hm + 1.02 * sb_lobe) * spec_mod + sheen_v.x) * spec_ao;
+            let es_g: f64 = ((f0.y + (1.0 - f0.y) * omv5) * (0.19 * hm + 1.01 * sb_lobe) * spec_mod + sheen_v.y) * spec_ao;
+            let es_b: f64 = ((f0.z + (1.0 - f0.z) * omv5) * (0.24 * hm + sb_lobe) * spec_mod + sheen_v.z) * spec_ao;
+            let dm: f64 = (1.0 - 0.55 * metallic) * ao;
+            let r_tm: f64 = |msu|::aces_ch((|msu|::lerp(0.08, 0.17, hemi) + 0.06 * bounce) * base_rgb.x * dm + es_r + c_key.x * key_ao + c_fill.x * fill_ao + c_rim.x * rim_ao + cc_vec.x * coat);
+            let g_tm: f64 = |msu|::aces_ch((|msu|::lerp(0.09, 0.20, hemi) + 0.07 * bounce) * base_rgb.y * dm + es_g + c_key.y * key_ao + c_fill.y * fill_ao + c_rim.y * rim_ao + cc_vec.y * coat);
+            let b_tm: f64 = |msu|::aces_ch((|msu|::lerp(0.12, 0.25, hemi) + 0.08 * bounce) * base_rgb.z * dm + es_b + c_key.z * key_ao + c_fill.z * fill_ao + c_rim.z * rim_ao + cc_vec.z * coat);
+            let sel: bool8 = (rc.meta[0] != 0u32 && rc.meta[0] == s.selected_part) || (rc.meta[2] & |mp|::PART_STATE_HIGHLIGHT) != 0u32;
+            let hov: bool8 = rc.meta[0] != 0u32 && rc.meta[0] == s.hover_part;
+            match {
+                sel -> rgb01(r_tm + 0.38 * omv2 + 0.08, g_tm + 0.25 * omv2 + 0.05, b_tm + 0.06 * omv2 + 0.01),
+                hov -> rgb01(r_tm + 0.14 * omv2 + 0.03, g_tm + 0.22 * omv2 + 0.05, b_tm + 0.30 * omv2 + 0.07),
+                _ -> |m3|::vec3(r_tm, g_tm, b_tm)
+            }
+        }
+    };
+    res
+}
