@@ -13,14 +13,15 @@ Every directory in `Fabrica` (and every consumer hardware folder) MUST follow st
 
 ## 2. Package Map (Start Here)
 - [`source/geometry/`](source/geometry/README.md) — 8 doors: `core/`, `solid_kernel/{core,boolean,ops,export}/`, `mold/` (`molded_relief.omg`), `subd/`, `loft/`, `mechanics/{enclosure,fasteners,structural,cables}/`, `reference/`, `tests/{core,solid_kernel,mold_subd,mechanics}/`.
-- [`source/design/`](source/design/README.md) — 4 doors: `assembly/`, `audit/`, `lint/`, `tests/`.
+- [`source/design/`](source/design/README.md) — 7 doors: `assembly/`, `audit/`, `lint/`, `metrology/`, `process/`, `qualification/`, `tests/`.
+- [`source/factory/`](source/factory/README.md) — 4 doors: `core/`, `pipelines/`, `qualification/`, `tests/`.
 - [`source/pcb/`](source/pcb/README.md) — 6 doors: `core/`, `router/`, `kicad/`, `cam/`, `presets/`, `tests/`.
 - [`source/rendering/`](source/rendering/README.md) — 6 doors: `core/`, `mesh/`, `parts/`, `studio/`, `gpu/`, `tests/`.
 - [`source/manufacturing/`](source/manufacturing/README.md) — 5 doors: `archive/`, `three_mf/`, `mesh/`, `cad/`, `tests/`.
 - [`source/electrical/`](source/electrical/README.md) — 5 peer simulation modules + `tests/`.
 - [`source/distribution/desktop/`](source/distribution/desktop/README.md) — 5 doors: `chrome/`, `views/`, `host/`, `web/` (`scene3d_mesh_gpu.js`, `wasm.html.in`, `bundle_html_*`), `tests/`.
 - [`source/distribution/cli/`](source/distribution/cli/README.md) — `main.omg` + `io/`, `render/`.
-- [`source/platform/headless/`](source/platform/headless/README.md) — 6 doors: `cli/`, `reference/`, `mcp/`, `media/`, `report/`, `tests/`.
+- [`source/platform/headless/`](source/platform/headless/README.md) — 8 doors: `solid/`, `factory/`, `cli/`, `reference/`, `mcp/`, `media/`, `report/`, `tests/`.
 - [`source/platform/session/`](source/platform/session/README.md) — 5 peer session modules + `tests/`.
 
 ## 3. Hardware CAD & Anti-Fake-Geometry Rules
