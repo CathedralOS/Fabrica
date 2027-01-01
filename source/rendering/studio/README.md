@@ -13,6 +13,8 @@ Allocate `scene_trace.Work` in a separate offline arena. Resolve all part transf
 
 Supply 1–128 samples per directional source and 1–128 cosine-weighted sky samples. `radius_tangent` is the tangent of the light's angular radius, from 0 inclusive to 1 exclusive. `ambient_radius_cm` limits local sky occlusion. All three direct lights use the same directions and [surface response](../mesh/mesh_light.omg) as the rasterizer. Shadow rays replace baked visibility for this pass.
 
+The offline pass rotates each light and sky sampling pattern through 32 phases, selected deterministically by the pixel coordinate. The radial offset visits every stratum of an annulus once per cycle. This distributes the error at broad penumbras that otherwise show a row of discrete lamp shadows. A four-sample pixel uses four different phases. All occlusion comes from intersections in the prepared scene. The extra 372 KiB of direction tables live only in `scene_trace.Work`. Direct callers of `transmission` supply `sampling.phase(x,y)` in the full-resolution image.
+
 Pass the original camera and texture to `study.render`. Check its result before reading RGBA, owner and depth. Each pixel tests one ray through its centre against actual faces. Owner 255 means background. Hit depth is distance along the ray in centimetres. Do not unproject it as raster depth. The study omits screen content, transparency and decal depth bias. Review fine edges up close because an individual ray can miss a subpixel seam.
 
 This pass can reveal obscured holes, floating markings and bad transitions. Use section measurements and mechanical tests for clearances and wall thickness.
