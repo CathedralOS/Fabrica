@@ -11,6 +11,7 @@ public data Scan [copy] {
     found: bool8;
     radius: f64;
     axial_mm: f64;
+    travel_mm: f64;
     triangle: u32;
     far_radius: f64;
     clipped_faces: u32;
@@ -81,12 +82,78 @@ data Limits [copy] {
     min2: f64;
     max2: f64;
     height: f64;
+    travel: f64;
     positive: bool8;
     negative: bool8;
 }
 
+machine candidate(
+    limits: @mutable Limits,
+    point: |geo|::Vec3,
+    travel: f64
+)
+    reaches none
+{
+    let offset: f64 = point.x - travel;
+    let distance2: f64 = offset * offset + point.y * point.y;
+    match distance2 < limits.min2 {
+        true -> {
+            limits.min2 = distance2;
+            limits.height = point.z;
+            limits.travel = travel;
+        },
+        false -> {}
+    };
+}
+
+// The only interior minimum between two nonparallel projected segments is
+// a crossing. Otherwise one endpoint reaches the opposite segment. A parallel
+// pair also attains its minimum at such an endpoint.
+machine perimeter(
+    start: |geo|::Vec3,
+    end: |geo|::Vec3,
+    travel: f64,
+    limits: @mutable Limits
+)
+    reaches none
+{
+    let nearest: f64 = |geo|::clamp_f64(start.x, 0.0, travel);
+    let gap: f64 = start.x - nearest;
+    limits.max2 = |math|::max_f64(limits.max2, gap * gap + start.y * start.y);
+    let delta: |geo|::Vec3 = |geo|::v3_sub(end, start);
+    let len2: f64 = delta.x * delta.x + delta.y * delta.y;
+    let projection: f64 = 0.0 - start.x * delta.x - start.y * delta.y;
+    let fraction: f64 = match len2 > 0.0 {
+        true -> |geo|::clamp_f64(projection / len2, 0.0, 1.0),
+        false -> 0.0
+    };
+    candidate(limits, |geo|::v3_lerp(start, end, fraction), 0.0);
+    match travel > 0.0 {
+        true -> {
+            candidate(limits, start, nearest);
+            let last: f64 = match len2 > 0.0 {
+                true -> |geo|::clamp_f64((projection + travel * delta.x) / len2, 0.0, 1.0),
+                false -> 0.0
+            };
+            candidate(limits, |geo|::v3_lerp(start, end, last), travel);
+            match (start.y < 0.0 && end.y > 0.0) || (start.y > 0.0 && end.y < 0.0) {
+                true -> {
+                    let hit: |geo|::Vec3 = |geo|::v3_lerp(start, end, (0.0 - start.y) / delta.y);
+                    match hit.x >= 0.0 && hit.x <= travel {
+                        true -> candidate(limits, |geo|::v3(hit.x, 0.0, hit.z), hit.x),
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
 machine edges(
     poly: @Poly,
+    travel: f64,
     limits: @mutable Limits,
     index: u64
 )
@@ -105,27 +172,12 @@ machine edges(
             let sign: f64 = start.x * end.y - start.y * end.x;
             limits.positive = limits.positive || sign > 0.0;
             limits.negative = limits.negative || sign < 0.0;
-            limits.max2 = |math|::max_f64(limits.max2, start.x * start.x + start.y * start.y);
-            let delta: |geo|::Vec3 = |geo|::v3_sub(end, start);
-            let len2: f64 = delta.x * delta.x + delta.y * delta.y;
-            let fraction: f64 = match len2 > 0.0 {
-                true -> |geo|::clamp_f64((0.0 - start.x * delta.x - start.y * delta.y) / len2, 0.0, 1.0),
-                false -> 0.0
-            };
-            let point: |geo|::Vec3 = |geo|::v3_lerp(start, end, fraction);
-            let dist2: f64 = point.x * point.x + point.y * point.y;
-            match dist2 < limits.min2 {
-                true -> {
-                    limits.min2 = dist2;
-                    limits.height = point.z;
-                },
-                false -> {}
-            };
+            perimeter(start, end, travel, limits);
         },
         false -> {}
     };
     transition active {
-        true -> edges(poly, limits, index + 1u64),
+        true -> edges(poly, travel, limits, index + 1u64),
         false -> {}
     }
 }
@@ -148,6 +200,7 @@ machine evaluate(
     c: |geo|::Vec3,
     minimum: f64,
     maximum: f64,
+    travel: f64,
     radius: f64
 )
     reaches none
@@ -165,10 +218,11 @@ machine evaluate(
         min2: 1.0e30,
         max2: 0.0,
         height: 0.0,
+        travel: 0.0,
         positive: false,
         negative: false
     };
-    edges(@poly, @mutable limits, 0u64);
+    edges(@poly, travel, @mutable limits, 0u64);
     // A nondegenerate convex projection containing the axis has no edge
     // separating the origin. A collinear projection uses the edge result.
     let inside: bool8 = poly.count >= 3u64 && limits.positive != limits.negative;
@@ -184,6 +238,10 @@ machine evaluate(
                 true -> {
                     let normal: |geo|::Vec3 = |geo|::v3_cross(|geo|::v3_sub(b, a), |geo|::v3_sub(c, a));
                     scan.triangle = face;
+                    scan.travel_mm = match inside {
+                        true -> 0.0,
+                        false -> limits.travel
+                    };
                     scan.radius = distance;
                     scan.axial_mm = match inside && normal.z != 0.0 {
                         true -> |geo|::v3_dot(normal, a) / normal.z,
@@ -213,10 +271,30 @@ public machine inspect(
 ) -> Scan
     reaches none
 {
+    slot(vertices, halfedges, face_count, axis, minimum, maximum, 0.0, search_r)
+}
+
+// A slot sweeps the axis continuously from the frame origin through
+// travel_mm along local +X. Radius is perpendicular distance to this finite
+// segment including both round ends. The witness lies at (travel_mm, 0,
+// axial_mm) on the probe. It need not lie on the triangle itself.
+public machine slot(
+    vertices: @[|geo|::Vec3],
+    halfedges: @[|geo|::HalfEdge],
+    face_count: u32,
+    axis: @|mates|::Datum,
+    minimum: f64,
+    maximum: f64,
+    travel_mm: f64,
+    search_r: f64
+) -> Scan
+    reaches none
+{
     mutable scan: Scan = Scan { .. };
     scan.valid = |mates|::valid_frame(@axis.frame) && |mates|::valid_name(axis.name) && |mates|::valid_mm(minimum) && |mates|::valid_mm(maximum)
-        && minimum < maximum && |mates|::valid_mm(search_r) && search_r > 0.0 && face_count > 0u32 && (face_count as u64) * 3u64 <= halfedges.length;
-    visit(vertices, halfedges, face_count, @axis.frame, minimum, maximum, search_r, @mutable scan, 0u32);
+        && minimum < maximum && |mates|::valid_mm(travel_mm) && travel_mm >= 0.0 && |mates|::valid_mm(search_r) && search_r > 0.0 && face_count > 0u32
+        && (face_count as u64) * 3u64 <= halfedges.length;
+    visit(vertices, halfedges, face_count, @axis.frame, minimum, maximum, travel_mm, search_r, @mutable scan, 0u32);
     scan
 
     machine visit(
@@ -226,6 +304,7 @@ public machine inspect(
         frame: @|geo|::Frame3,
         lo: f64,
         hi: f64,
+        travel: f64,
         radius: f64,
         scan: @mutable Scan,
         face: u32
@@ -246,11 +325,12 @@ public machine inspect(
                         let b: |geo|::Vec3 = local(frame, vertices[vb]);
                         let c: |geo|::Vec3 = local(frame, vertices[vc]);
                         scan.valid = |mates|::finite_point(a) && |mates|::finite_point(b) && |mates|::finite_point(c);
-                        let outside: bool8 = (a.z < lo && b.z < lo && c.z < lo) || (a.z > hi && b.z > hi && c.z > hi) || (a.x > radius && b.x > radius
-                            && c.x > radius) || (a.x < -radius && b.x < -radius && c.x < -radius) || (a.y > radius && b.y > radius && c.y > radius)
+                        let stop: f64 = travel + radius;
+                        let outside: bool8 = (a.z < lo && b.z < lo && c.z < lo) || (a.z > hi && b.z > hi && c.z > hi) || (a.x > stop && b.x > stop
+                            && c.x > stop) || (a.x < -radius && b.x < -radius && c.x < -radius) || (a.y > radius && b.y > radius && c.y > radius)
                             || (a.y < -radius && b.y < -radius && c.y < -radius);
                         match scan.valid && !outside {
-                            true -> evaluate(scan, face, a, b, c, lo, hi, radius),
+                            true -> evaluate(scan, face, a, b, c, lo, hi, travel, radius),
                             false -> {}
                         };
                     },
@@ -262,7 +342,7 @@ public machine inspect(
             false -> {}
         };
         transition active {
-            true -> visit(vertices, halfedges, count, frame, lo, hi, radius, scan, face + 1u32),
+            true -> visit(vertices, halfedges, count, frame, lo, hi, travel, radius, scan, face + 1u32),
             false -> {}
         }
     }
