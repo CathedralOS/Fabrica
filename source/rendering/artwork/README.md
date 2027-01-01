@@ -11,6 +11,8 @@ The [subpixel rasterizer](coverage.omg) uses two 16-bit masks in each output wor
 
 [Contact banks](../../pcb/README.md#bare-contact-banks) reveal bare laminate between their lands and keep the masked part of a copper tail covered. The card window and the pads use separate shapes. Leave those footprint IDs out of any list of separately raised pads when baking the bank as copper.
 
+The [finish pass](finish.omg) writes the exact material bytes directly for fully masked laminate or covered copper. A partial copper mask, any opening or any legend sample still uses the full coverage calculation. `ArtworkTests` compares direct conversion with the two-pass legend path, including tile guards and metallic alpha.
+
 The [legend pass](legend.omg) preserves masked, bare and exposed area counts in 15 bits. It reuses the other half of the pixel to accumulate positive strokes and clear images at the same 16 positions. Coverage of the resulting legend modulates the averaged material. Both paths use the [CAM artwork](../../pcb/cam/plot/README.md#legend-registration). Inspect clipped text and marks on the actual Gerbers.
 
 This is a visual approximation. Edges are accurate only to the sample grid. The mesh owns drilling, cutouts and component geometry. Use CAM verification for electrical isolation, edge clearance and minimum feature size. Reject unsupported split-plane cuts. Neither the colours nor the metal response certify a particular vendor’s stackup.
