@@ -1,6 +1,6 @@
 # Geometry (`source/geometry/`)
 
-Diablo-style single-level map — **1 entry build file (`build.omg`) + 8 cohesive subdirectories** (zero loose implementation files at root):
+Start with [build.omg](build.omg). The table groups shape authoring, CAD exchange and validation.
 
 | Door | Purpose | Key Entry Points |
 | --- | --- | --- |
@@ -10,5 +10,5 @@ Diablo-style single-level map — **1 entry build file (`build.omg`) + 8 cohesiv
 | [`subd/`](subd/) | Creased Catmull-Clark SubD clamshells & offline PIA scan fitting | `subd/subd.omg`, `subd/clamshell_subd.omg`, `subd/subd_shell.omg`, `subd/subd_pia.omg` |
 | [`loft/`](loft/) | Lofted/extruded plates, housings, controls, and cutout plates | `loft/loft.omg`, `loft/loft_core.omg`, `loft/sculpt.omg`, `loft/contour_shell.omg` |
 | [`mechanics/`](mechanics/) | Assembly hardware split into 4 sub-doors (`enclosure/`, `fasteners/`, `structural/`, `cables/`) | `mechanics/README.md` |
-| [`reference/`](reference/) | Offline OEM `.stl`/`.3mf`/`.obj` scan inspection & bidirectional diffing | `reference/ref_extract.omg`, `reference/ref_diff.omg` |
+| [Reference](reference/) and [exchange](cad_ingest/) | Offline comparison, STEP import and FCAD v1/v2 decoding | `reference/ref_diff.omg`, `cad_ingest/cad_asset.omg`, [headless solid export](../platform/headless/solid/README.md) |
 | [`tests/`](tests/) | Pure-Omega Psi + native parity test suite (`core/`, `solid_kernel/`, `mold_subd/`, `mechanics/`) | Registered in `build.omg` |
