@@ -15,6 +15,7 @@ public data Result [copy] {
     eligible: u64;
     tested: u64;
     unresolved: u64;
+    seat_pairs: u64;
     witness: bool8;
     first_face: u32;
     second_face: u32;
@@ -183,6 +184,68 @@ machine base_masks(
     (region.required & region.forbidden) == 0u32 && (region.required | region.forbidden) < 65536u32
 }
 
+// A flat bearing surface. The first part belongs on the positive side.
+// The entire projection of both triangles must fit inside the same disk.
+public data Seat [copy] {
+    origin: |g|::Vec3;
+    normal: |g|::Vec3;
+    radius_mm: f64;
+}
+
+machine valid_seats(
+    seats: @[Seat],
+    i: u64
+) -> bool8
+    reaches none
+    terminates by seats.length -| i
+{
+    let ok: bool8 = match i < seats.length {
+        true -> {
+            let seat: Seat = seats[i];
+            seat.radius_mm > 0.0 && seat.radius_mm <= 1.0e6 && |g|::v3_len2(seat.origin) <= 3.0e12 && |math|::abs_f64(|g|::v3_len2(seat.normal) - 1.0) <= 1.0e-12
+        },
+        false -> true
+    };
+    transition ok && i < seats.length {
+        true -> valid_seats(seats, i + 1u64),
+        false -> ok
+    }
+}
+
+machine on_side(
+    point: |g|::Vec3,
+    seat: Seat,
+    sign: f64
+) -> bool8
+    reaches none
+{
+    let d: |g|::Vec3 = |g|::v3_sub(point, seat.origin);
+    let h: f64 = |g|::v3_dot(d, seat.normal);
+    sign * h >= 0.0 - GUARD_MM && |g|::v3_len2(|g|::v3_sub(d, |g|::v3_scale(seat.normal, h))) <= seat.radius_mm * seat.radius_mm
+}
+
+machine seated(
+    a: |mesh|::Triangle,
+    b: |mesh|::Triangle,
+    seats: @[Seat],
+    i: u64
+) -> bool8
+    reaches none
+    terminates by seats.length -| i
+{
+    let inside: bool8 = match i < seats.length {
+        true -> {
+            let p: Seat = seats[i];
+            on_side(a.a, p, 1.0) && on_side(a.b, p, 1.0) && on_side(a.c, p, 1.0) && on_side(b.a, p, -1.0) && on_side(b.b, p, -1.0) && on_side(b.c, p, -1.0)
+        },
+        false -> false
+    };
+    transition !inside && i < seats.length {
+        true -> seated(a, b, seats, i + 1u64),
+        false -> inside
+    }
+}
+
 machine consider(
     v: @[|g|::Vec3],
     he: @[|g|::HalfEdge],
@@ -190,12 +253,20 @@ machine consider(
     second: u32,
     source: |mesh|::Triangle,
     q: Query,
+    seats: @[Seat],
     result: @mutable Result
 )
     reaches none
 {
     let next: |mesh|::Triangle = |mesh|::face(v, he, second *| 3u32);
-    let lower: f64 = axes(source, next, q.search_mm, 0.0, 0u32);
+    let relief: bool8 = seated(source, next, seats, 0u64);
+    let lower: f64 = match relief {
+        true -> {
+            result.seat_pairs = result.seat_pairs +| 1u64;
+            q.search_mm
+        },
+        false -> axes(source, next, q.search_mm, 0.0, 0u32)
+    };
     result.tested = result.tested +| 1u64;
     match lower == 0.0 {
         true -> {
@@ -220,6 +291,7 @@ machine candidates(
     he: @[|g|::HalfEdge],
     tris: @[|g|::TriMeta],
     q: Query,
+    seats: @[Seat],
     hits: @[u32],
     count: u32,
     first: u32,
@@ -244,7 +316,7 @@ machine candidates(
                     // is visited exactly once in non-neighbor mode.
                     result.eligible = result.eligible -| 1u64;
                 },
-                selected -> consider(v, he, first, second, source, q, result),
+                selected -> consider(v, he, first, second, source, q, seats, result),
                 _ -> {}
             };
             (second as u64) < tris.length
@@ -252,7 +324,7 @@ machine candidates(
         false -> false
     };
     transition ok && index < count {
-        true -> candidates(v, he, tris, q, hits, count, first, source, result, index + 1u32),
+        true -> candidates(v, he, tris, q, seats, hits, count, first, source, result, index + 1u32),
         false -> index == count
     }
 }
@@ -272,6 +344,7 @@ machine scan(
     reaches none
     terminates by leaves.length -| index
 {
+    mutable empty: [Seat; 1];
     let live: bool8 = index < (tree.leaf_count as u64) && index < leaves.length;
     let complete: bool8 = match live {
         true -> {
@@ -299,6 +372,7 @@ machine scan(
                                 he,
                                 tris,
                                 q,
+                                @empty[..0u64],
                                 @hits[..],
                                 count,
                                 item.prim_id,
@@ -543,9 +617,32 @@ public machine between_solids(
 ) -> Result
     reaches none
 {
+    mutable empty: [Seat; 1];
+    between_seated(first, av, ae, at, second, bv, be, bt, @empty[..0u64], search_mm, leaves, nodes, hits)
+}
+
+// Bound the rest of the assembly while allowing explicitly seated faces
+// to touch. Separately establish actual bearing overlap and alignment.
+public machine between_seated(
+    first: @|g|::SolidHeader,
+    av: @[|g|::Vec3],
+    ae: @[|g|::HalfEdge],
+    at: @[|g|::TriMeta],
+    second: @|g|::SolidHeader,
+    bv: @[|g|::Vec3],
+    be: @[|g|::HalfEdge],
+    bt: @[|g|::TriMeta],
+    seats: @[Seat],
+    search_mm: f64,
+    leaves: @mutable [|bvh|::BvhLeaf],
+    nodes: @mutable [|bvh|::BvhNode],
+    hits: @mutable [u32]
+) -> Result
+    reaches none
+{
     let n: u64 = second.tcount as u64;
-    let ok: bool8 = search_mm > 0.0 && search_mm <= 1.0e6 && n <= leaves.length && n <= nodes.length && n <= hits.length && |mesh|::valid(first, av, ae, at)
-        && |mesh|::valid(second, bv, be, bt);
+    let ok: bool8 = valid_seats(seats, 0u64) && search_mm > 0.0 && search_mm <= 1.0e6 && n <= leaves.length && n <= nodes.length && n <= hits.length
+        && |mesh|::valid(first, av, ae, at) && |mesh|::valid(second, bv, be, bt);
     mutable result: Result = Result {
         lower_mm: search_mm,
         first_count: first.tcount,
@@ -570,6 +667,7 @@ public machine between_solids(
                 be,
                 bt,
                 q,
+                seats,
                 @tree,
                 @leaves[..],
                 @nodes[..],
@@ -597,6 +695,7 @@ public machine between_solids(
         be: @[|g|::HalfEdge],
         bt: @[|g|::TriMeta],
         q: Query,
+        seats: @[Seat],
         tree: @|bvh|::BvhTree,
         leaves: @[|bvh|::BvhLeaf],
         nodes: @[|bvh|::BvhNode],
@@ -613,11 +712,11 @@ public machine between_solids(
         let hi: |g|::Vec3 = box.max;
         let in_range: bool8 = lo.x >= -1.0e6 && lo.y >= -1.0e6 && lo.z >= -1.0e6 && hi.x <= 1.0e6 && hi.y <= 1.0e6 && hi.z <= 1.0e6;
         let count: u32 = |bvh|::bvh_query_box(tree, leaves, nodes, box, 0.5 * (q.search_mm + GUARD_MM), hits);
-        let done: bool8 = in_range && count <= tree.leaf_count && candidates(bv, be, bt, q, @hits[..], count, i, source, result, 0u32);
+        let done: bool8 = in_range && count <= tree.leaf_count && candidates(bv, be, bt, q, seats, @hits[..], count, i, source, result, 0u32);
         transition {
             !done -> false,
             i +| 1u32 < result.first_count && i < 4294967295u32 && (i as u64) < ae.length ->
-                visit(av, ae, bv, be, bt, q, tree, leaves, nodes, hits, result, i + 1u32),
+                visit(av, ae, bv, be, bt, q, seats, tree, leaves, nodes, hits, result, i + 1u32),
             _ -> i +| 1u32 == result.first_count
         }
     }
