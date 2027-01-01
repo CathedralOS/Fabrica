@@ -25,6 +25,7 @@ Use these operations when a continuous cover must meet a wall at existing vertic
 | Check exterior draw | [nesting.draft](nesting.omg) | Supply only the run of receding outer rings in increasing station order. Set a positive angle in degrees, strictly below 90°. Each span needs a signed setback of at least its axial run times the tangent of that angle. |
 | Improve a triangulated height field | [subdivide.improve](subdivide.omg) | Reconnect poor diagonals in selected smooth regions while preserving vertex locations and patch boundaries. |
 | Refine triangular blanks | [subdivide.insert](subdivide.omg) | Insert an explicit station on each sampled edge and split its paired neighbor in the same operation |
+| Measure turns after refinement | [subdivide.audit](subdivide.omg) | Measure every edge of each triangle with a new vertex, including the boundary against unchanged neighbors. |
 | Refine a row of quad edges | [refine.build](refine.omg) | Insert one four-point interpolant on each selected edge and remesh both incident cells. Opposite splits continue a strip, single splits close it. |
 | Open a paired solid | [rim.open_prefix](rim.omg) | Work on a copy. The omitted faces must be the first N triangles. Supply one scratch link per original vertex and an exact-length index slice. The cut must produce a single boundary cycle from the given anchor. |
 | Sew two strips | [bridge.cell](bridge.omg) | Use matching index pairs a–b and c–d, with diagonal a–d. A shared endpoint may collapse one triangle at a pole. Set patch tags before sewing and reverse the winding for a mirror. |
@@ -132,6 +133,12 @@ Use [subdivide.insert](subdivide.omg) before offsetting a paired triangulated bl
 For V vertices, T faces and S inserted stations provide capacity for V+S vertices, T+2S faces, 3(T+2S) halfedges, a pairing table sized for the result, and 3T temporary indices. Children keep their original face tags, operation and material. One child uses the old face index. Each pair shares one inserted vertex. Cells with two new vertices use the shorter diagonal in the remaining quadrilateral.
 
 Require `ok` and recheck the expected topology. A reversed or degenerate child can invalidate the working mesh. Discard it on failure. This local orientation check leaves global self-collision, surface error, offset folds, clearance and minimum wall to separate measurements. Rebuild the edge selection after each pass.
+
+### Audit the refined boundary
+
+Save the vertex count before the first insertion. Call [subdivide.audit](subdivide.omg) after the last successful insertion and before reordering or compacting vertices. Pass this saved count as `first_new`, the cosine of the largest allowed angle between geometric normals, and one scratch `u32` per active vertex. The audit clears the scratch. Require both `valid` and `passed`. An empty or unreferenced appended range, broken pairing, disconnected vertex fan, degenerate face, invalid threshold or short buffer fails. With `first_new = 0` the range covers the entire solid.
+
+Every triangle containing a vertex in the appended range contributes all three edges, including an old edge across from a new sample. A child can retain its parent’s triangle ID. Normals come from the triangles themselves. The audit counts touched faces and unique edges, returning the least `cosine`, the halfedge `edge` on a touched face and the midpoint `at`. No spatial mask or crease exemption applies. Choose a refinement region that includes a smooth transition into the coarse mesh. If a single split leaves a steep sliver, extend the sample window on the underlying surface and measure again. The [boundary test](../../tests/solid_kernel/station_mesh_test.omg) catches a steep turn between a retained child and a completely unchanged neighbor. Check nonlocal intersections and shape error separately.
 
 ## Reconnect a sampled patch
 
