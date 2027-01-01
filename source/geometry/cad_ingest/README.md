@@ -1,11 +1,11 @@
 # `geometry/cad_ingest` — Reference CAD & Scan-to-Class-A Compiler
 
-Pure-Omega (`reaches none`), zero-heap-allocation offline CAD ingestion, Class-A scan reconstruction, simplification, and runtime `FCAD` v1 decoding pipeline.
+Pure-Omega (`reaches none`), zero-heap-allocation offline CAD ingestion, Class-A scan reconstruction, simplification, and runtime `FCAD` decoding pipeline.
 
 ## Directory Layout (Diablo Discoverability)
 
 ### Top-Level Shared Pipeline (`cad_ingest/`, 10 modules)
-- `cad_asset.omg` — Compact quantized `FCAD` v1 binary/Base64 codec + spatial-hash vertex welder (`< 0.01 mm` fidelity, `< 2 ms` zero-alloc Wasm decode).
+- [cad_asset.omg](cad_asset.omg) decodes the original quantized FCAD v1 payload and v2 float32 positions in millimetres. Version 3 retains v2 geometry and appends one byte of [static visibility](../../platform/headless/solid/README.md#local-visibility-for-real-time-views) per split vertex. Consumers that only need geometry can ignore this channel after checking the complete length.
 - `scan_denoise.omg` — Raw binary `.stl` grid-voxel vertex clustering & QEM quadric primitives.
 - `bilateral_denoise.omg` — Edge-preserving bilateral face-normal denoising + vertex refitting.
 - `qem_simplify.omg` — Normal-flip-protected Garland-Heckbert QEM simplification with crease/boundary locking.

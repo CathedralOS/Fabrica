@@ -11,6 +11,14 @@ A product compiler owns its dimensions, mating frames, operations and physical p
 | Exchange | [faceted_step.omg](faceted_step.omg) | `encode` exposes the byte buffer for verification. `export_faceted_step` writes the same paired solid as planar STEP faces. A STEP reader can import it as a solid. The feature history remains in source. |
 | Consume | [FCAD](../../../geometry/cad_ingest/cad_asset.omg), [STL](../../../manufacturing/mesh/stl.omg), [3MF](../../../manufacturing/three_mf/plate_3mf.omg) | V2 stores float32 millimetres. V1 remains readable. Weld identical positions separately for each 3MF object to preserve contact between distinct solids. |
 
+## Local visibility for real-time views
+
+The standard encoder writes FCAD v2. To account for the sky blocked by the part itself, use `slot_export_visible` with positive search radius (mm) and 8 to 128 cosine-weighted directions per corner. [Exposure](exposure.omg) queries an indexed copy of the paired solid. The solid stays immutable. Each triangle corner contributes its area-weighted estimate at barycentric weights 1/2, 1/4, 1/4. This quadrature preserves linear changes across the face when projected onto the corner basis. Sampling only the boundary can darken a broad engraved floor. Hits contribute a squared falloff up to the search radius. No occlusion is inferred from a part name, material, color or height.
+
+FCAD v3 adds one byte per split vertex after the unchanged geometry payload. The direct [mesh emitter](../../../rendering/mesh/cad_emit.omg) packs it into the existing ambient visibility field on load. Adapters that pose the decoded vertices themselves can call `apply_visibility` on the exact original vertex span. Keep the same order. Compare against the v2 version and check the STL positions. [Tests](../tests/exposure_test.omg) cover sample distribution, mismatched spans and metadata.
+
+This is a local, static lighting estimate. Other bodies, contact shadows, moving elements, transmission and indirect bounces are outside the calculation. Never use it as a clearance or line-of-sight test.
+
 ## Captive plungers
 
 Use [plunger.measure](plunger.omg) on a paired housing with an open bore. Place the datum at the unpressed contact, normal toward the exterior. Size the probe just outside the bore for the local rim, and set the search ceiling beyond the proposed key face. A second probe covers the entire flange and its radial allowance. Their axial spans determine both stops and the rolled rim. Specify radii and travel in millimetres. The [fit tests](../tests/plunger_test.omg) cover missing stock, contact relief, binding and retention at the inradius of a polygonal flange.

@@ -1,0 +1,251 @@
+// Static cosine-weighted hemispherical visibility from the final solid.
+// Each split vertex gets a separate estimate. Local rays rotate with
+// the part so hinges, exploded views and controls keep their own lighting.
+use {geometry}/solid_kernel/core/types.omg as g;
+use {geometry}/solid_kernel/core/collider.omg as bvh;
+use {geometry}/cad_ingest/cad_asset.omg as ca;
+use {fabrica_design}/process/sections.omg;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg;
+
+public data Work {
+    leaves: [|bvh|::BvhLeaf; 65536];
+    nodes: [|bvh|::BvhNode; 65536];
+    hits: [u32; 65536];
+    weight: [f64; 65536];
+    total: [f64; 65536];
+    rays: [|g|::Vec3; 128];
+}
+public data Settings [copy] {
+    radius_mm: f64;
+    count: u32;
+}
+
+public machine hemisphere(
+    count: u32,
+    dirs: @mutable [|g|::Vec3],
+    i: u32
+) -> bool8
+    reaches none
+    terminates by count -| i
+{
+    let live: bool8 = i < count && count >= 8u32 && count <= 128u32 && (i as u64) < dirs.length;
+    match live {
+        true -> {
+            let x: f64 = (|g|::f64_u32(i) + 0.5) / |g|::f64_u32(count);
+            let r: f64 = |math|::sqrt_f64(x);
+            let phi: f64 = |g|::f64_u32(i) * 2.399963229728653;
+            dirs[i as u64] = |g|::v3(r * |math|::cos(phi), r * |math|::sin(phi), |math|::sqrt_f64(1.0 - x));
+        },
+        false -> {}
+    };
+    transition live {
+        true -> hemisphere(count, dirs, i + 1u32),
+        false -> i == count && i > 0u32
+    }
+}
+
+machine quantize(
+    value: f64
+) -> u8
+    reaches none
+{
+    let n: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(value * 255.0 + 0.5);
+    let clamped: i64 = n as - |numeric_policy|::Saturating;
+    transition {
+        clamped <= 0i64 -> 0u8,
+        clamped >= 255i64 -> 255u8,
+        _ -> clamped as u8
+    }
+}
+
+machine measure(
+    hdr: @|g|::SolidHeader,
+    points: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    tree: @|bvh|::BvhTree,
+    work: @mutable Work,
+    settings: Settings,
+    source: |g|::Frame3,
+    i: u32,
+    sum: f64
+) -> f64
+    reaches none
+    terminates by settings.count -| i
+{
+    let active: bool8 = i < settings.count && i < 128u32;
+    let sky: f64 = match active {
+        true -> {
+            let r: |g|::Vec3 = work.rays[i as u64];
+            let direction: |g|::Vec3 = |g|::v3_add(
+                |g|::v3_add(|g|::v3_scale(source.x_dir, r.x), |g|::v3_scale(source.y_dir, r.y)),
+                |g|::v3_scale(source.normal, r.z)
+            );
+            let hit: |sections|::Crossings = |sections|::indexed(
+                hdr,
+                points,
+                edges,
+                tree,
+                @work.leaves[..],
+                @work.nodes[..],
+                @mutable work.hits[..],
+                source.origin,
+                direction,
+                settings.radius_mm
+            );
+            // A grazing edge can have inconsistent entering/exiting signs.
+            // For visibility only, any intersection blocks that direction.
+            match hit.first {
+                true -> {
+                    let t: f64 = hit.near_mm / settings.radius_mm;
+                    t * (2.0 - t)
+                },
+                false -> 1.0
+            }
+        },
+        false -> 0.0
+    };
+    let divisor: f64 = |g|::f64_u32(settings.count);
+    transition active {
+        true -> measure(hdr, points, edges, tree, work, settings, source, i + 1u32, sum + sky),
+        false -> sum / divisor
+    }
+}
+
+// Append only to a fresh v2 payload from encode_solid_fcad. Return the
+// new byte length. Never move or requantize any position, normal or index.
+public machine append(
+    hdr: @|g|::SolidHeader,
+    points: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    triangles: @[|g|::TriMeta],
+    indices: @[u32],
+    vc: u32,
+    work: @mutable Work,
+    raw: @mutable [u8],
+    end: u64,
+    settings: Settings
+) -> u64
+    reaches none
+{
+    let n: u64 = vc as u64;
+    let ic: u64 = (hdr.tcount as u64) *| 3u64;
+    let valid: bool8 = end == 40u64 +| 14u64 *| n +| 2u64 *| ic && end +| n <= raw.length && n > 0u64 && n <= 65535u64 && ic <= indices.length
+        && ic <= edges.length && raw.length >= 40u64 && raw[4u64] == 2u8 && settings.radius_mm > 0.01 && settings.radius_mm <= 1.0e4 && hemisphere(
+        settings.count,
+        @mutable work.rays[..],
+        0u32
+    );
+    let tree: |bvh|::BvhTree = match valid {
+        true -> |sections|::build_index(hdr, points, edges, triangles, @mutable work.leaves[..], @mutable work.nodes[..], @mutable work.hits[..]),
+        false -> |bvh|::BvhTree { overflow: true, .. }
+    };
+    let done: bool8 = valid && !tree.overflow && reset(work, n, 0u64) && integrate(hdr, points, edges, indices, @tree, work, settings, n, ic, 0u64)
+        && encode(work, raw, end, n, 0u64);
+    match done {
+        true -> |ca|::put_u16_le(raw, 4u64, 3u16),
+        false -> {}
+    };
+    transition done {
+        true -> end +| n,
+        false -> 0u64
+    }
+
+    machine reset(
+        w: @mutable Work,
+        n: u64,
+        i: u64
+    ) -> bool8
+        reaches none
+        terminates by n -| i
+    {
+        let live: bool8 = i < n && i < 65536u64;
+        match live {
+            true -> {
+                w.weight[i] = 0.0;
+                w.total[i] = 0.0;
+            },
+            false -> {}
+        };
+        transition live {
+            true -> reset(w, n, i + 1u64),
+            false -> i == n
+        }
+    }
+
+    // Integrate over the area represented by each triangle corner. The
+    // first moment of its linear basis function is at (1/2,1/4,1/4).
+    // This avoids sampling a whole pocket floor at its occluded boundary.
+    machine integrate(
+        hdr: @|g|::SolidHeader,
+        points: @[|g|::Vec3],
+        edges: @[|g|::HalfEdge],
+        indices: @[u32],
+        tree: @|bvh|::BvhTree,
+        w: @mutable Work,
+        settings: Settings,
+        n: u64,
+        ic: u64,
+        i: u64
+    ) -> bool8
+        reaches none
+        terminates by ic -| i
+    {
+        let k: u64 = match i < indices.length {
+            true -> indices[i] as u64,
+            false -> n
+        };
+        let pos: u64 = match i < edges.length {
+            true -> edges[i].start_vert as u64,
+            false -> points.length
+        };
+        let live: bool8 = i < ic && i < 196608u64 && k < 65536u64 && k < n && pos < points.length;
+        match live {
+            true -> {
+                let tri: |sections|::Face = |sections|::face(hdr, points, edges, (i as u32) / 3u32);
+                let sum: |g|::Vec3 = |g|::v3_add(|g|::v3_scale(tri.origin, 3.0), |g|::v3_add(tri.ab, tri.ac));
+                let base: |g|::Vec3 = |g|::v3_scale(|g|::v3_add(points[pos], sum), 0.25);
+                let tangent: |g|::Vec3 = |g|::v3_ortho(tri.normal);
+                let frame: |g|::Frame3 = |g|::Frame3 {
+                    origin: |g|::v3_add(base, |g|::v3_scale(tri.normal, 0.0001)),
+                    x_dir: tangent,
+                    y_dir: |g|::v3_cross(tri.normal, tangent),
+                    normal: tri.normal
+                };
+                let value: f64 = measure(hdr, points, edges, tree, w, settings, frame, 0u32, 0.0);
+                w.weight[k] = w.weight[k] + tri.area2;
+                w.total[k] = w.total[k] + tri.area2 * value;
+            },
+            false -> {}
+        };
+        transition live {
+            true -> integrate(hdr, points, edges, indices, tree, w, settings, n, ic, i + 1u64),
+            false -> i == ic
+        }
+    }
+
+    machine encode(
+        w: @Work,
+        raw: @mutable [u8],
+        end: u64,
+        n: u64,
+        i: u64
+    ) -> bool8
+        reaches none
+        terminates by n -| i
+    {
+        let off: u64 = end +| i;
+        let live: bool8 = i < n && i < 65536u64 && off < raw.length && w.weight[i] > 0.0;
+        match live {
+            true -> {
+                raw[off] = quantize(w.total[i] / w.weight[i]);
+            },
+            false -> {}
+        };
+        transition live {
+            true -> encode(w, raw, end, n, i + 1u64),
+            false -> i == n
+        }
+    }
+}
