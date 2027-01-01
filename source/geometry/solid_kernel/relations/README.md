@@ -49,11 +49,15 @@ Import [separation.omg](separation.omg). Supply the finished header, vertices, h
 | Function | Selection arguments after the mesh | Pairs |
 | --- | --- | --- |
 | `nonneighbors` | None | All unordered pairs without a common vertex index. Tags are ignored. |
+| `between_solids` | The second header, vertices, halfedges and metadata | Every face of the first solid against every face of the second, including equal local indices. |
 | `between` | `first_id, second_id` | All faces of two distinct feature IDs 1–2047. Shared edges and corners count. |
 | `against_base` | `first_id, required, forbidden` | One feature against faces with no feature metadata. Required and forbidden masks refer to the low 16 tag bits. |
+| `against_flags` | `first_id, required, forbidden` | One feature against all faces matching the low-word flags, including stamped faces. At least one required bit must be set. |
 | `between_base` | `first_required, first_forbidden, second_required, second_forbidden` | Two groups of faces with no feature metadata. Each group uses independent low 16 tag masks. |
 
 Both masks apply to every selected face. All required bits must be set and all forbidden bits clear. The two groups in `between_base` must be nonempty and cannot share a triangle. Contact at a shared vertex or edge still counts. For example, select `TAG_OUTER` and `TAG_CAVITY` as required bits to measure the two sides of an unstamped shell. If a parting face deliberately closes the gap, use `TAG_PARTING` as a forbidden bit on each side and check the joint separately. Measure stamped features separately with `between` and `against_base`.
+
+For `between_solids`, supply two paired meshes in the same assembly frame. Size the work buffers for the second mesh only. This query traverses the first mesh directly and builds one tree on the second. A positive surface gap can also occur when one solid is completely inside material, so establish the initial pose independently. The measurement covers the supplied pose only.
 
 Use a positive `search_mm` up to 1,000,000. The bound is capped at this distance. Allocate one [BvhLeaf](../core/collider.omg), one BvhNode and one u32 per mesh triangle. Use one set of work buffers serially. For example, a headless caller can reuse the Boolean leaves and nodes after the last operation and the integer export buffer before export.
 
