@@ -43,6 +43,8 @@ Use [qfp.land](footprints/qfp.omg) for centred rows of copper lands. Work in int
 
 For [gullwing.seat](footprints/gullwing.omg), pass the nominal package, pattern, actual centre and pad. The lead exits the body at the pitch station and descends from the knee to the heel. The foot runs to the toe at copper height. Give the end of the upper flat, the start of the landing, its toe, the inside bend radius and stock thickness. The solver finds the common internal tangent of the two bends. The opposite strip face stays one thickness away along the surface normal. Invalid roots, overlapping tangencies, reverse slopes or unsupported feet fail the check.
 
+For uneven spacing use [gullwing.registered](footprints/gullwing.omg) with a fixed lead root, the body centre and the actual board pad. Use one cardinal normal, plus the offset along the package wall in positive board X or Y. The centre-to-heel and centre-to-toe checks use the dimensional limits of the actual rectangular land. Supply roots independently of the measured board.
+
 Read signed side, heel and toe margins in micrometres. Check actual pin identity and mounting layer separately. [Section stations](footprints/gullwing.omg) include both tangencies and the midpoint of each bend. These dimensions describe nominal formed geometry. Qualify stock, minimum bend radius, springback, tolerances and solder fillets with the manufacturer.
 
 Run `omega build --offline --compare-tests --group QfpTests::run source/pcb/build.omg` from the repository root.
