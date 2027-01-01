@@ -12,6 +12,10 @@ Start at `build.omg` or choose the operation below.
 | [`diagnostics/`](diagnostics/) | Camera registration, silhouettes, depth and curvature inspection | [`registration.omg`](diagnostics/registration.omg), `rimcheck.omg`, `zebra_diag.omg`, `diag_mesh.omg` |
 | [`tests/`](tests/) | Pure-Omega rendering & depth-shading tests | `backend_test.omg`, `mesh_test.omg`, `pcba_test.omg`, `render_test.omg`, `shading_depth_test.omg` |
 
+## Finding visible parts in a capture
+
+Call [render_with_parts](mesh/mesh_render.omg) with one extra byte per pixel. The opaque pass records the part that won each depth test. Background is 255 and part 0 is valid. Translucent overlays retain the underlying ID. Pass an empty slice for colour and depth alone. [coverage.measure](diagnostics/coverage.omg) counts visible pixels by part and gives inclusive bounds and a first witness for each. Use `coverage.locate` with the same camera and depth buffer to estimate the point in scene coordinates. Recast an exact ray for dimensional measurements. The counter rejects reserved IDs and short maps. Compare the actual IDs in several views with the parts permitted to show in each pose. A missed subpixel gap or a different angle can still expose an internal part.
+
 ## Comparing an assembly with a photograph
 
 Give [register](diagnostics/registration.omg) at least four well-spaced
