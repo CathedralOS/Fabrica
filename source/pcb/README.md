@@ -19,6 +19,10 @@ Resolve a unique surface or plated terminal with `pin_location`. Missing pins, r
 
 [Copper continuity](cam/connectivity.omg) counts terminals within each connected component. Routing vias can connect the layers but cannot serve as endpoints. For compatibility, `routed_nets` includes nets with exactly one terminal. Subtract `single_terminal_nets` to count connected nets with a peer. Verify the expected pins against the schematic independently. An omitted terminal can leave a net that is electrically continuous and functionally useless.
 
+For connectors up to 128 positions, pass the expected one-to-one `Position` pairs to [interconnect.inventory](core/interconnect.omg). Build this list from the mating drawings independently of the signal assignment. Number each side separately. A physical match requires each expected terminal exactly once and no additional terminals on either footprint. Plate-only mounting posts with assigned pin numbers count as terminals.
+
+A link can carry a subset of the signals for an unpowered fit test. Read `unmapped` and `conflicts` even when `physical` is true. Use `complete` to require all positions paired in the electrical map. It checks numbering only. Also require `verify_board_link` for the nets, supply levels, connectivity and DRC. Neither query proves physical alignment or compatibility with external equipment.
+
 Run [terminal artwork](tests/profile_test.omg) and [binding tests](tests/netlist_bind_test.omg) from the repository root.
 
 ```sh
