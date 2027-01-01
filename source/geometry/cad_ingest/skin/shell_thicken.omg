@@ -1,0 +1,1189 @@
+// Connected-Component Cleanup, Live Mesh Compaction, and Self-Intersection-Safe
+// Normal-Offset Hollow Shell Thickening (`cad_ingest/skin/shell_thicken.omg`).
+//
+// Stages 3 & 5 of the 3D exterior-only scan-to-CAD pipeline:
+//   - `keep_major_components_3d`: Union-Find filter deleting disconnected internal scraps + in-place compaction.
+//   - `thicken_shell_3d`: smooth vertex normals + spatial opposing-wall thickness clamp (prevents crossing
+//     inside double-walled Pak chimneys & louver slats) + reversed inner shell + watertight 2-manifold rim stitching.
+// Pure Omega (`reaches none`), zero heap allocation, `wasm32_freestanding`-compatible.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
+use {omega}/language/core/numeric/numeric_policy.omg;
+use loft/loft_core.omg as core;
+use cad_ingest/scan_denoise.omg as sd;
+use cad_ingest/crease_emit.omg as ce;
+use cad_ingest/fa_qem.omg as faq;
+
+public data CompFilterReport [copy] {
+    comps_total: u32;
+    comps_kept: u32;
+    tris_in: u32;
+    tris_out: u32;
+    verts_out: u32;
+}
+
+public data ThickenReport [copy] {
+    outer_tris: u32;
+    inner_tris: u32;
+    rim_tris: u32;
+    open_edges_stitched: u32;
+    total_verts: u32;
+    total_tris: u32;
+    clamped_verts: u32;
+}
+
+machine floor_i64(
+    v: f64
+) -> i64
+    reaches none
+{
+    let adj: f64 = match v < 0.0 {
+        true -> v - 0.9999999999,
+        false -> v
+    };
+    let s: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(adj);
+    s as - |numeric_policy|::Saturating
+}
+
+// Stage 3: Connected-component filter + live-mesh compaction.
+// Deletes disconnected floating internal scraps (`comp_tris < live_tris * min_frac_pct / 100`)
+// and compacts surviving vertices and non-degenerate triangles in-place.
+// Pass `min_frac_pct == 0u32` to run pure live-mesh compaction without dropping components.
+public machine keep_major_components_3d(
+    vc: u32,
+    tc: u32,
+    min_frac_pct: u32,
+    vx: @mutable [f32],
+    vy: @mutable [f32],
+    vz: @mutable [f32],
+    ti0: @mutable [u32],
+    ti1: @mutable [u32],
+    ti2: @mutable [u32],
+    uf_parent: @mutable [u32],
+    comp_cnt: @mutable [u32]
+) -> CompFilterReport
+    reaches none
+{
+    let vn: u64 = |math|::min_u64(
+        vc as u64,
+        |math|::min_u64(vx.length, |math|::min_u64(vy.length, |math|::min_u64(vz.length, |math|::min_u64(uf_parent.length, comp_cnt.length))))
+    );
+    let tn: u64 = |math|::min_u64(tc as u64, |math|::min_u64(ti0.length, |math|::min_u64(ti1.length, ti2.length)));
+    mutable rep: CompFilterReport = CompFilterReport { tris_in: tn as u32, .. };
+    match vn >= 3u64 && tn >= 1u64 {
+        true -> {
+            init_uf(vn, uf_parent, comp_cnt, 0u64);
+            mutable live_t: u32 = 0u32;
+            union_tris(vn, tn, ti0, ti1, ti2, uf_parent, @mutable live_t, 0u64);
+            count_comps(vn, tn, ti0, ti1, ti2, uf_parent, comp_cnt, 0u64);
+            let thresh: u32 = match min_frac_pct == 0u32 {
+                true -> 1u32,
+                false -> |math|::max_u32(16u32, |cv|::narrow_u64_to_u32_saturating((live_t as u64) *| (min_frac_pct as u64) / 100u64))
+            };
+            tally_comps(vn, uf_parent, comp_cnt, thresh, @mutable rep, 0u64);
+            clear_bit31(vn, comp_cnt, 0u64);
+            mutable kept_t: u32 = 0u32;
+            filter_tris(vn, tn, thresh, ti0, ti1, ti2, uf_parent, comp_cnt, @mutable kept_t, 0u64);
+            mutable new_v: u32 = 0u32;
+            compact_verts(vn, vx, vy, vz, comp_cnt, @mutable new_v, 0u64);
+            let kt_u: u64 = |math|::min_u64(kept_t as u64, tn);
+            remap_tris(kt_u, vn, ti0, ti1, ti2, comp_cnt, 0u64);
+            rep.tris_out = |cv|::narrow_u64_to_u32_saturating(kt_u);
+            rep.verts_out = new_v;
+        },
+        false -> {}
+    };
+    rep
+
+    machine init_uf(
+        n: u64,
+        p: @mutable [u32],
+        c: @mutable [u32],
+        i: u64
+    )
+        requires n <= p.length && n <= c.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n {
+            true -> {
+                p[i] = |cv|::narrow_u64_to_u32_saturating(i);
+                c[i] = 0u32;
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> init_uf(n, p, c, i + 1u64)
+        }
+    }
+
+    machine uf_find(
+        p: @mutable [u32],
+        x: u32,
+        lim: u32
+    ) -> u32
+        terminates by lim
+        reaches none
+    {
+        let xu: u64 = x as u64;
+        let par: u32 = match xu < p.length {
+            true -> p[xu],
+            false -> x
+        };
+        let done: bool8 = par == x || lim == 0u32 || (par as u64) >= p.length;
+        match !done {
+            true -> {
+                p[xu] = p[par as u64];
+            },
+            false -> {}
+        };
+        transition done {
+            true -> par,
+            false -> uf_find(p, p[xu], lim - 1u32)
+        }
+    }
+
+    machine uf_union(
+        p: @mutable [u32],
+        a: u32,
+        b: u32
+    )
+        reaches none
+    {
+        let ra: u32 = uf_find(p, a, 64u32);
+        let rb: u32 = uf_find(p, b, 64u32);
+        match ra != rb && (ra as u64) < p.length && (rb as u64) < p.length {
+            true ->
+                match ra < rb {
+                    true -> {
+                        p[rb as u64] = ra;
+                    },
+                    false -> {
+                        p[ra as u64] = rb;
+                    }
+                },
+            false -> {}
+        };
+    }
+
+    machine union_tris(
+        vn: u64,
+        tn: u64,
+        t0: @[u32],
+        t1: @[u32],
+        t2: @[u32],
+        p: @mutable [u32],
+        live: @mutable u32,
+        i: u64
+    )
+        requires tn <= t0.length && tn <= t1.length && tn <= t2.length && i <= tn
+        terminates by tn - i
+        reaches none
+    {
+        match i < tn {
+            true -> {
+                let a: u32 = t0[i];
+                let b: u32 = t1[i];
+                let c: u32 = t2[i];
+                match a != b && b != c && c != a && (a as u64) < vn && (b as u64) < vn && (c as u64) < vn {
+                    true -> {
+                        $live = ($live) +| 1u32;
+                        uf_union(p, a, b);
+                        uf_union(p, b, c);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == tn {
+            true -> {},
+            false -> union_tris(vn, tn, t0, t1, t2, p, live, i + 1u64)
+        }
+    }
+
+    machine count_comps(
+        vn: u64,
+        tn: u64,
+        t0: @[u32],
+        t1: @[u32],
+        t2: @[u32],
+        p: @mutable [u32],
+        cnt: @mutable [u32],
+        i: u64
+    )
+        requires tn <= t0.length && tn <= t1.length && tn <= t2.length && vn <= cnt.length && i <= tn
+        terminates by tn - i
+        reaches none
+    {
+        match i < tn {
+            true -> {
+                let a: u32 = t0[i];
+                let b: u32 = t1[i];
+                let c: u32 = t2[i];
+                match a != b && b != c && c != a && (a as u64) < vn && (b as u64) < vn && (c as u64) < vn {
+                    true -> {
+                        let r: u32 = uf_find(p, a, 64u32);
+                        match (r as u64) < cnt.length {
+                            true -> {
+                                cnt[r as u64] = cnt[r as u64] +| 1u32;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == tn {
+            true -> {},
+            false -> count_comps(vn, tn, t0, t1, t2, p, cnt, i + 1u64)
+        }
+    }
+
+    machine tally_comps(
+        vn: u64,
+        p: @mutable [u32],
+        cnt: @[u32],
+        thresh: u32,
+        rep: @mutable CompFilterReport,
+        i: u64
+    )
+        requires vn <= p.length && vn <= cnt.length && i <= vn
+        terminates by vn - i
+        reaches none
+    {
+        match i < vn {
+            true -> {
+                let r: u32 = uf_find(p, |cv|::narrow_u64_to_u32_saturating(i), 64u32);
+                p[i] = r;
+                match (r as u64) == i && cnt[i] > 0u32 {
+                    true -> {
+                        rep.comps_total = rep.comps_total +| 1u32;
+                        match cnt[i] >= thresh {
+                            true -> {
+                                rep.comps_kept = rep.comps_kept +| 1u32;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == vn {
+            true -> {},
+            false -> tally_comps(vn, p, cnt, thresh, rep, i + 1u64)
+        }
+    }
+
+    machine clear_bit31(
+        n: u64,
+        rm: @mutable [u32],
+        i: u64
+    )
+        requires n <= rm.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n {
+            true -> {
+                rm[i] = rm[i] & 0x7fffffffu32;
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> clear_bit31(n, rm, i + 1u64)
+        }
+    }
+
+    machine filter_tris(
+        vn: u64,
+        tn: u64,
+        thresh: u32,
+        t0: @mutable [u32],
+        t1: @mutable [u32],
+        t2: @mutable [u32],
+        root: @mutable [u32],
+        cnt: @mutable [u32],
+        out_t: @mutable u32,
+        i: u64
+    )
+        requires tn <= t0.length && tn <= t1.length && tn <= t2.length && vn <= root.length && vn <= cnt.length && i <= tn
+        terminates by tn - i
+        reaches none
+    {
+        match i < tn {
+            true -> {
+                let a: u32 = t0[i];
+                let b: u32 = t1[i];
+                let c: u32 = t2[i];
+                let valid: bool8 = a != b && b != c && c != a && (a as u64) < vn && (b as u64) < vn && (c as u64) < vn;
+                let keep: bool8 = match valid {
+                    false -> false,
+                    true -> {
+                        let r: u64 = root[a as u64] as u64;
+                        r < vn && (cnt[r] & 0x7fffffffu32) >= thresh
+                    }
+                };
+                match keep {
+                    true -> {
+                        let k: u64 = ($out_t) as u64;
+                        match k < tn {
+                            true -> {
+                                t0[k] = a;
+                                t1[k] = b;
+                                t2[k] = c;
+                                $out_t = ($out_t) +| 1u32;
+                                cnt[a as u64] = cnt[a as u64] | 0x80000000u32;
+                                cnt[b as u64] = cnt[b as u64] | 0x80000000u32;
+                                cnt[c as u64] = cnt[c as u64] | 0x80000000u32;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == tn {
+            true -> {},
+            false -> filter_tris(vn, tn, thresh, t0, t1, t2, root, cnt, out_t, i + 1u64)
+        }
+    }
+
+    machine compact_verts(
+        vn: u64,
+        vx: @mutable [f32],
+        vy: @mutable [f32],
+        vz: @mutable [f32],
+        rm: @mutable [u32],
+        nv: @mutable u32,
+        i: u64
+    )
+        requires vn <= vx.length && vn <= vy.length && vn <= vz.length && vn <= rm.length && i <= vn
+        terminates by vn - i
+        reaches none
+    {
+        match i < vn {
+            true ->
+                match (rm[i] & 0x80000000u32) != 0u32 {
+                    true -> {
+                        let dst: u32 = $nv;
+                        let du: u64 = dst as u64;
+                        match du < vn {
+                            true -> {
+                                vx[du] = vx[i];
+                                vy[du] = vy[i];
+                                vz[du] = vz[i];
+                                rm[i] = dst;
+                                $nv = dst +| 1u32;
+                            },
+                            false -> {
+                                rm[i] = |sd|::HASH_EMPTY;
+                            }
+                        };
+                    },
+                    false -> {
+                        rm[i] = |sd|::HASH_EMPTY;
+                    }
+                },
+            false -> {}
+        };
+        transition i == vn {
+            true -> {},
+            false -> compact_verts(vn, vx, vy, vz, rm, nv, i + 1u64)
+        }
+    }
+
+    machine remap_tris(
+        tn: u64,
+        vn: u64,
+        t0: @mutable [u32],
+        t1: @mutable [u32],
+        t2: @mutable [u32],
+        rm: @[u32],
+        i: u64
+    )
+        requires tn <= t0.length && tn <= t1.length && tn <= t2.length && vn <= rm.length && i <= tn
+        terminates by tn - i
+        reaches none
+    {
+        match i < tn {
+            true -> {
+                let a: u64 = t0[i] as u64;
+                let b: u64 = t1[i] as u64;
+                let c: u64 = t2[i] as u64;
+                match a < vn && b < vn && c < vn {
+                    true -> {
+                        t0[i] = rm[a];
+                        t1[i] = rm[b];
+                        t2[i] = rm[c];
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == tn {
+            true -> {},
+            false -> remap_tris(tn, vn, t0, t1, t2, rm, i + 1u64)
+        }
+    }
+}
+
+// Stage 5: Self-intersection-safe normal-offset hollowing (`thicken_shell_3d`).
+// Takes a compacted single-sheet exterior mesh (`vc, tc`), computes smooth outward vertex normals,
+// auto-clamps inward offset on double-walled features (Pak chimneys, louver slats) using a spatial
+// opposing-normal query, emits reversed inner shell vertices & triangles, and stitches every open
+// boundary edge into a watertight 2-manifold hollow solid (`0` open edges, 3D-printable).
+public machine thicken_shell_3d(
+    vc: u32,
+    tc: u32,
+    wall_mm: f64,
+    vx: @mutable [f32],
+    vy: @mutable [f32],
+    vz: @mutable [f32],
+    ti0: @mutable [u32],
+    ti1: @mutable [u32],
+    ti2: @mutable [u32],
+    vnx: @mutable [f64],
+    vny: @mutable [f64],
+    vnz: @mutable [f64],
+    w_loc: @mutable [f32],
+    w_tmp: @mutable [f32],
+    ht_keys: @mutable [u64],
+    ht_head: @mutable [u32],
+    v_next: @mutable [u32],
+    e_keys: @mutable [u64],
+    e_f0: @mutable [u32],
+    e_f1: @mutable [u32]
+) -> ThickenReport
+    reaches none
+{
+    let vn: u64 = vc as u64;
+    let tn: u64 = tc as u64;
+    let tcap: u64 = |math|::min_u64(ti0.length, |math|::min_u64(ti1.length, ti2.length));
+    mutable rep: ThickenReport = ThickenReport { outer_tris: tc, total_verts: vc, total_tris: tc, .. };
+    let ok: bool8 = vn >= 3u64 && tn >= 1u64 && wall_mm >= 0.25 && vn <= 500000000u64 && tn <= 500000000u64 && vn + vn <= vx.length && vn + vn <= vy.length
+        && vn + vn <= vz.length && vn <= vnx.length && vn <= vny.length && vn <= vnz.length && vn <= w_loc.length && vn <= w_tmp.length && vn <= v_next.length
+        && tn + tn < ti0.length && tn + tn < ti1.length && tn + tn < ti2.length && ht_keys.length >= 64u64 && ht_keys.length == ht_head.length
+        && e_keys.length >= 64u64 && e_keys.length == e_f0.length && e_keys.length == e_f1.length;
+    match ok {
+        true -> {
+            let wm: f64 = |core|::clamp_range(wall_mm, 0.30, 5.0);
+            zero_vn(vn, vnx, vny, vnz, 0u64);
+            accum_vn(vn, tn, vx, vy, vz, ti0, ti1, ti2, vnx, vny, vnz, 0u64);
+            norm_vn(vn, vnx, vny, vnz, 0u64);
+            let cell: f64 = |math|::max_f64(wm * 1.4, 2.5);
+            let inv_c: f64 = 1.0 / cell;
+            let hmask: u64 = ht_keys.length -| 1u64;
+            clear_u64_u32(ht_keys, ht_head, 0u64, ht_keys.length);
+            insert_spatial(vn, inv_c, hmask, vx, vy, vz, ht_keys, ht_head, v_next, 0u64);
+            compute_safe_wall(vn, wm, inv_c, hmask, vx, vy, vz, vnx, vny, vnz, ht_keys, ht_head, v_next, w_loc, @mutable rep, 0u64);
+            smooth_wall_pass(vn, tn, ti0, ti1, ti2, w_loc, w_tmp, 0u32, 2u32);
+            emit_inner_verts(vn, vx, vy, vz, vnx, vny, vnz, w_loc, 0u64);
+            emit_inner_tris(vn, tn, ti0, ti1, ti2, 0u64);
+            mutable nm: u32 = 0u32;
+            |faq|::build_edge_table(tn, ti0, ti1, ti2, e_keys, e_f0, e_f1, @mutable nm);
+            mutable out_t: u32 = |cv|::narrow_u64_to_u32_saturating(tn + tn);
+            stitch_open_rim(vn, tn, tcap, ti0, ti1, ti2, e_keys, e_f1, @mutable out_t, @mutable rep, 0u64);
+            rep.inner_tris = tc;
+            rep.total_verts = |cv|::narrow_u64_to_u32_saturating(vn + vn);
+            rep.total_tris = out_t;
+        },
+        false -> {}
+    };
+    rep
+
+    machine pack_cell(
+        ix: i64,
+        iy: i64,
+        iz: i64
+    ) -> u64
+        reaches none
+    {
+        let ux: u64 = ((ix +% 1048576) & 0x1fffff) as u64;
+        let uy: u64 = ((iy +% 1048576) & 0x1fffff) as u64;
+        let uz: u64 = ((iz +% 1048576) & 0x1fffff) as u64;
+        ux | (uy << 21u64) | (uz << 42u64) | (1u64 << 63u64)
+    }
+
+    machine hash_k(
+        k: u64,
+        mask: u64
+    ) -> u64
+        reaches none
+    {
+        let h1: u64 = (k ^ (k >> 30u64)) *% 0xbf58476d1ce4e5b9u64;
+        let h2: u64 = (h1 ^ (h1 >> 27u64)) *% 0x94d049bb133111ebu64;
+        (h2 ^ (h2 >> 31u64)) & mask
+    }
+
+    machine zero_vn(
+        n: u64,
+        nx: @mutable [f64],
+        ny: @mutable [f64],
+        nz: @mutable [f64],
+        i: u64
+    )
+        requires n <= nx.length && n <= ny.length && n <= nz.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n {
+            true -> {
+                nx[i] = 0.0;
+                ny[i] = 0.0;
+                nz[i] = 0.0;
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> zero_vn(n, nx, ny, nz, i + 1u64)
+        }
+    }
+
+    machine accum_vn(
+        vn: u64,
+        tn: u64,
+        vx: @[f32],
+        vy: @[f32],
+        vz: @[f32],
+        t0: @[u32],
+        t1: @[u32],
+        t2: @[u32],
+        nx: @mutable [f64],
+        ny: @mutable [f64],
+        nz: @mutable [f64],
+        i: u64
+    )
+        requires vn <= vx.length && vn <= vy.length && vn <= vz.length && vn <= nx.length && vn <= ny.length && vn <= nz.length
+        requires tn <= t0.length && tn <= t1.length && tn <= t2.length && i <= tn
+        terminates by tn - i
+        reaches none
+    {
+        match i < tn {
+            true -> {
+                let a: u64 = t0[i] as u64;
+                let b: u64 = t1[i] as u64;
+                let c: u64 = t2[i] as u64;
+                match a < vn && b < vn && c < vn {
+                    true -> {
+                        let p0: |core|::Vec3F = |core|::v3(|core|::f64_of(vx[a]), |core|::f64_of(vy[a]), |core|::f64_of(vz[a]));
+                        let p1: |core|::Vec3F = |core|::v3(|core|::f64_of(vx[b]), |core|::f64_of(vy[b]), |core|::f64_of(vz[b]));
+                        let p2: |core|::Vec3F = |core|::v3(|core|::f64_of(vx[c]), |core|::f64_of(vy[c]), |core|::f64_of(vz[c]));
+                        let cr: |core|::Vec3F = |core|::v3_cross(|core|::v3_sub(p1, p0), |core|::v3_sub(p2, p0));
+                        nx[a] = nx[a] + cr.x;
+                        ny[a] = ny[a] + cr.y;
+                        nz[a] = nz[a] + cr.z;
+                        nx[b] = nx[b] + cr.x;
+                        ny[b] = ny[b] + cr.y;
+                        nz[b] = nz[b] + cr.z;
+                        nx[c] = nx[c] + cr.x;
+                        ny[c] = ny[c] + cr.y;
+                        nz[c] = nz[c] + cr.z;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == tn {
+            true -> {},
+            false -> accum_vn(vn, tn, vx, vy, vz, t0, t1, t2, nx, ny, nz, i + 1u64)
+        }
+    }
+
+    machine norm_vn(
+        n: u64,
+        nx: @mutable [f64],
+        ny: @mutable [f64],
+        nz: @mutable [f64],
+        i: u64
+    )
+        requires n <= nx.length && n <= ny.length && n <= nz.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n {
+            true -> {
+                let l2: f64 = nx[i] * nx[i] + ny[i] * ny[i] + nz[i] * nz[i];
+                match l2 > 1.0e-18 {
+                    true -> {
+                        let inv: f64 = 1.0 / |math|::sqrt_f64(l2);
+                        nx[i] = nx[i] * inv;
+                        ny[i] = ny[i] * inv;
+                        nz[i] = nz[i] * inv;
+                    },
+                    false -> {
+                        nx[i] = 0.0;
+                        ny[i] = 1.0;
+                        nz[i] = 0.0;
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> norm_vn(n, nx, ny, nz, i + 1u64)
+        }
+    }
+
+    machine clear_u64_u32(
+        ks: @mutable [u64],
+        hs: @mutable [u32],
+        i: u64,
+        n: u64
+    )
+        requires n <= ks.length && n <= hs.length && i <= n
+        terminates by n - i
+        reaches none
+    {
+        match i < n {
+            true -> {
+                ks[i] = 0u64;
+                hs[i] = |sd|::HASH_EMPTY;
+            },
+            false -> {}
+        };
+        transition i == n {
+            true -> {},
+            false -> clear_u64_u32(ks, hs, i + 1u64, n)
+        }
+    }
+
+    machine insert_spatial(
+        vn: u64,
+        inv_c: f64,
+        mask: u64,
+        vx: @[f32],
+        vy: @[f32],
+        vz: @[f32],
+        ks: @mutable [u64],
+        hs: @mutable [u32],
+        nxt: @mutable [u32],
+        i: u64
+    )
+        requires vn <= vx.length && vn <= vy.length && vn <= vz.length && vn <= nxt.length && ks.length == hs.length && i <= vn
+        terminates by vn - i
+        reaches none
+    {
+        match i < vn {
+            true -> {
+                let k: u64 = pack_cell(
+                    floor_i64(|core|::f64_of(vx[i]) * inv_c),
+                    floor_i64(|core|::f64_of(vy[i]) * inv_c),
+                    floor_i64(|core|::f64_of(vz[i]) * inv_c)
+                );
+                put_v(k, |cv|::narrow_u64_to_u32_saturating(i), hash_k(k, mask), mask, ks, hs, nxt, 0u32);
+            },
+            false -> {}
+        };
+        transition i == vn {
+            true -> {},
+            false -> insert_spatial(vn, inv_c, mask, vx, vy, vz, ks, hs, nxt, i + 1u64)
+        }
+
+        machine put_v(
+            k: u64,
+            vid: u32,
+            slot: u64,
+            mask: u64,
+            ks: @mutable [u64],
+            hs: @mutable [u32],
+            nxt: @mutable [u32],
+            st: u32
+        )
+            requires st <= 64u32
+            terminates by 64u32 - st
+            reaches none
+        {
+            let inb: bool8 = slot < ks.length && slot < hs.length && (vid as u64) < nxt.length;
+            let done: bool8 = !inb || ks[slot] == 0u64 || ks[slot] == k;
+            match inb && (ks[slot] == 0u64 || ks[slot] == k) {
+                true -> {
+                    ks[slot] = k;
+                    nxt[vid as u64] = hs[slot];
+                    hs[slot] = vid;
+                },
+                false -> {}
+            };
+            transition done || st == 64u32 {
+                true -> {},
+                false -> put_v(k, vid, (slot +| 1u64) & mask, mask, ks, hs, nxt, st + 1u32)
+            }
+        }
+    }
+
+    machine compute_safe_wall(
+        vn: u64,
+        wm: f64,
+        inv_c: f64,
+        mask: u64,
+        vx: @[f32],
+        vy: @[f32],
+        vz: @[f32],
+        nx: @[f64],
+        ny: @[f64],
+        nz: @[f64],
+        ks: @[u64],
+        hs: @[u32],
+        nxt: @[u32],
+        wl: @mutable [f32],
+        rep: @mutable ThickenReport,
+        i: u64
+    )
+        requires vn <= vx.length
+            && vn <= vy.length
+            && vn <= vz.length
+            && vn <= nx.length
+            && vn <= ny.length
+            && vn <= nz.length
+            && vn <= nxt.length
+            && vn <= wl.length
+        requires ks.length == hs.length && i <= vn
+        terminates by vn - i
+        reaches none
+    {
+        match i < vn {
+            true -> {
+                let px: f64 = |core|::f64_of(vx[i]);
+                let py: f64 = |core|::f64_of(vy[i]);
+                let pz: f64 = |core|::f64_of(vz[i]);
+                let ix: i64 = floor_i64(px * inv_c);
+                let iy: i64 = floor_i64(py * inv_c);
+                let iz: i64 = floor_i64(pz * inv_c);
+                mutable best_w: f64 = wm;
+                scan_27(vn, wm, ix, iy, iz, px, py, pz, nx[i], ny[i], nz[i], mask, vx, vy, vz, nx, ny, nz, ks, hs, nxt, @mutable best_w, 0u32);
+                match best_w < wm - 0.05 {
+                    true -> {
+                        rep.clamped_verts = rep.clamped_verts +| 1u32;
+                    },
+                    false -> {}
+                };
+                wl[i] = |core|::f32_of(|math|::max_f64(best_w, 0.25));
+            },
+            false -> {}
+        };
+        transition i == vn {
+            true -> {},
+            false -> compute_safe_wall(vn, wm, inv_c, mask, vx, vy, vz, nx, ny, nz, ks, hs, nxt, wl, rep, i + 1u64)
+        }
+
+        machine scan_27(
+            vn: u64,
+            wm: f64,
+            ix: i64,
+            iy: i64,
+            iz: i64,
+            px: f64,
+            py: f64,
+            pz: f64,
+            nvx: f64,
+            nvy: f64,
+            nvz: f64,
+            mask: u64,
+            vx: @[f32],
+            vy: @[f32],
+            vz: @[f32],
+            nx: @[f64],
+            ny: @[f64],
+            nz: @[f64],
+            ks: @[u64],
+            hs: @[u32],
+            nxt: @[u32],
+            best_w: @mutable f64,
+            c: u32
+        )
+            requires c <= 27u32
+            terminates by 27u32 - c
+            reaches none
+        {
+            match c < 27u32 {
+                true -> {
+                    let dx: i64 = ((c % 3u32) as i64) - 1;
+                    let dy: i64 = (((c / 3u32) % 3u32) as i64) - 1;
+                    let dz: i64 = ((c / 9u32) as i64) - 1;
+                    let k: u64 = pack_cell(ix +% dx, iy +% dy, iz +% dz);
+                    let hd: u32 = find_head(k, hash_k(k, mask), mask, ks, hs, 0u32);
+                    walk_chain(vn, wm, px, py, pz, nvx, nvy, nvz, vx, vy, vz, nx, ny, nz, nxt, best_w, hd, 0u32);
+                },
+                false -> {}
+            };
+            transition c == 27u32 {
+                true -> {},
+                false -> scan_27(vn, wm, ix, iy, iz, px, py, pz, nvx, nvy, nvz, mask, vx, vy, vz, nx, ny, nz, ks, hs, nxt, best_w, c + 1u32)
+            }
+
+            machine find_head(
+                k: u64,
+                slot: u64,
+                mask: u64,
+                ks: @[u64],
+                hs: @[u32],
+                st: u32
+            ) -> u32
+                requires st <= 64u32
+                terminates by 64u32 - st
+                reaches none
+            {
+                let inb: bool8 = slot < ks.length && slot < hs.length;
+                let hit: bool8 = inb && ks[slot] == k;
+                let emp: bool8 = !inb || ks[slot] == 0u64;
+                let out: u32 = match hit {
+                    true -> hs[slot],
+                    false -> |sd|::HASH_EMPTY
+                };
+                transition hit || emp || st == 64u32 {
+                    true -> out,
+                    false -> find_head(k, (slot +| 1u64) & mask, mask, ks, hs, st + 1u32)
+                }
+            }
+
+            machine walk_chain(
+                vn: u64,
+                wm: f64,
+                px: f64,
+                py: f64,
+                pz: f64,
+                nvx: f64,
+                nvy: f64,
+                nvz: f64,
+                vx: @[f32],
+                vy: @[f32],
+                vz: @[f32],
+                nx: @[f64],
+                ny: @[f64],
+                nz: @[f64],
+                nxt: @[u32],
+                best_w: @mutable f64,
+                u: u32,
+                st: u32
+            )
+                requires st <= 32u32
+                terminates by 32u32 - st
+                reaches none
+            {
+                let uu: u64 = u as u64;
+                let ok_u: bool8 = u != |sd|::HASH_EMPTY && uu < vn && uu < vx.length && uu < vy.length && uu < vz.length && uu < nx.length && uu < ny.length
+                    && uu < nz.length && uu < nxt.length;
+                let nu: u32 = match ok_u {
+                    false -> |sd|::HASH_EMPTY,
+                    true -> {
+                        let nd: f64 = nvx * nx[uu] + nvy * ny[uu] + nvz * nz[uu];
+                        match nd < -0.45 {
+                            true -> {
+                                let dvx: f64 = |core|::f64_of(vx[uu]) - px;
+                                let dvy: f64 = |core|::f64_of(vy[uu]) - py;
+                                let dvz: f64 = |core|::f64_of(vz[uu]) - pz;
+                                let d_back: f64 = 0.0 - (dvx * nvx + dvy * nvy + dvz * nvz);
+                                let d2: f64 = dvx * dvx + dvy * dvy + dvz * dvz;
+                                let d_tan2: f64 = d2 - d_back * d_back;
+                                match d_back > 0.08 && d_back < wm * 2.6 && d_tan2 < d_back * d_back * 0.75 + 1.4 {
+                                    true -> {
+                                        let cw: f64 = d_back * 0.36;
+                                        match cw < ($best_w) {
+                                            true -> {
+                                                $best_w = cw;
+                                            },
+                                            false -> {}
+                                        };
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                        nxt[uu]
+                    }
+                };
+                transition !ok_u || nu == |sd|::HASH_EMPTY || st == 32u32 {
+                    true -> {},
+                    false -> walk_chain(vn, wm, px, py, pz, nvx, nvy, nvz, vx, vy, vz, nx, ny, nz, nxt, best_w, nu, st + 1u32)
+                }
+            }
+        }
+    }
+
+    machine smooth_wall_pass(
+        vn: u64,
+        tn: u64,
+        t0: @[u32],
+        t1: @[u32],
+        t2: @[u32],
+        wl: @mutable [f32],
+        wt: @mutable [f32],
+        it: u32,
+        mx: u32
+    )
+        requires vn <= wl.length && vn <= wt.length && tn <= t0.length && tn <= t1.length && tn <= t2.length && it <= mx
+        terminates by mx - it
+        reaches none
+    {
+        match it < mx {
+            true -> {
+                copy_w(vn, wl, wt, 0u64);
+                min_edges(vn, tn, t0, t1, t2, wt, wl, 0u64);
+            },
+            false -> {}
+        };
+        transition it == mx {
+            true -> {},
+            false -> smooth_wall_pass(vn, tn, t0, t1, t2, wl, wt, it + 1u32, mx)
+        }
+
+        machine copy_w(
+            n: u64,
+            s: @[f32],
+            d: @mutable [f32],
+            i: u64
+        )
+            requires n <= s.length && n <= d.length && i <= n
+            terminates by n - i
+            reaches none
+        {
+            match i < n {
+                true -> {
+                    d[i] = s[i];
+                },
+                false -> {}
+            };
+            transition i == n {
+                true -> {},
+                false -> copy_w(n, s, d, i + 1u64)
+            }
+        }
+
+        machine min_edges(
+            vn: u64,
+            tn: u64,
+            t0: @[u32],
+            t1: @[u32],
+            t2: @[u32],
+            src: @[f32],
+            dst: @mutable [f32],
+            i: u64
+        )
+            requires vn <= src.length && vn <= dst.length && tn <= t0.length && tn <= t1.length && tn <= t2.length && i <= tn
+            terminates by tn - i
+            reaches none
+        {
+            match i < tn {
+                true -> {
+                    let a: u64 = t0[i] as u64;
+                    let b: u64 = t1[i] as u64;
+                    let c: u64 = t2[i] as u64;
+                    match a < vn && b < vn && c < vn {
+                        true -> {
+                            let avg: f32 = |core|::f32_of((|core|::f64_of(src[a]) + |core|::f64_of(src[b]) + |core|::f64_of(src[c])) * 0.3333333333);
+                            match avg < dst[a] {
+                                true -> {
+                                    dst[a] = avg;
+                                },
+                                false -> {}
+                            };
+                            match avg < dst[b] {
+                                true -> {
+                                    dst[b] = avg;
+                                },
+                                false -> {}
+                            };
+                            match avg < dst[c] {
+                                true -> {
+                                    dst[c] = avg;
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition i == tn {
+                true -> {},
+                false -> min_edges(vn, tn, t0, t1, t2, src, dst, i + 1u64)
+            }
+        }
+    }
+
+    machine emit_inner_verts(
+        vn: u64,
+        vx: @mutable [f32],
+        vy: @mutable [f32],
+        vz: @mutable [f32],
+        nx: @[f64],
+        ny: @[f64],
+        nz: @[f64],
+        wl: @[f32],
+        i: u64
+    )
+        requires vn <= 500000000u64 && vn + vn <= vx.length && vn + vn <= vy.length && vn + vn <= vz.length
+        requires vn <= nx.length && vn <= ny.length && vn <= nz.length && vn <= wl.length && i <= vn
+        terminates by vn - i
+        reaches none
+    {
+        match i < vn {
+            true -> {
+                let d: f64 = |core|::f64_of(wl[i]);
+                let j: u64 = vn + i;
+                vx[j] = |core|::f32_of(|core|::f64_of(vx[i]) - nx[i] * d);
+                vy[j] = |core|::f32_of(|core|::f64_of(vy[i]) - ny[i] * d);
+                vz[j] = |core|::f32_of(|core|::f64_of(vz[i]) - nz[i] * d);
+            },
+            false -> {}
+        };
+        transition i == vn {
+            true -> {},
+            false -> emit_inner_verts(vn, vx, vy, vz, nx, ny, nz, wl, i + 1u64)
+        }
+    }
+
+    machine emit_inner_tris(
+        vn: u64,
+        tn: u64,
+        t0: @mutable [u32],
+        t1: @mutable [u32],
+        t2: @mutable [u32],
+        i: u64
+    )
+        requires tn <= 500000000u64 && tn + tn <= t0.length && tn + tn <= t1.length && tn + tn <= t2.length && i <= tn
+        terminates by tn - i
+        reaches none
+    {
+        match i < tn {
+            true -> {
+                let vo: u32 = |cv|::narrow_u64_to_u32_saturating(vn);
+                let j: u64 = tn + i;
+                t0[j] = vo +| t0[i];
+                t1[j] = vo +| t2[i];
+                t2[j] = vo +| t1[i];
+            },
+            false -> {}
+        };
+        transition i == tn {
+            true -> {},
+            false -> emit_inner_tris(vn, tn, t0, t1, t2, i + 1u64)
+        }
+    }
+
+    machine is_open_edge(
+        u: u32,
+        v: u32,
+        ek: @[u64],
+        ef1: @[u32]
+    ) -> bool8
+        reaches none
+    {
+        let key: u64 = |faq|::edge_key(u, v);
+        let mask: u64 = ek.length -| 1u64;
+        let h0: u64 = ((key ^ (key >> 33u64)) *% 0xff51afd7ed558ccdu64) & mask;
+        probe_e(key, h0, mask, ek, ef1, 0u32)
+
+        machine probe_e(
+            key: u64,
+            slot: u64,
+            mask: u64,
+            ek: @[u64],
+            ef1: @[u32],
+            st: u32
+        ) -> bool8
+            requires st <= 96u32
+            terminates by 96u32 - st
+            reaches none
+        {
+            let inb: bool8 = slot < ek.length && slot < ef1.length;
+            let hit: bool8 = inb && ek[slot] == key;
+            let emp: bool8 = !inb || ek[slot] == 0u64;
+            let res: bool8 = hit && ef1[slot] == |ce|::DEAD_TRI;
+            transition hit || emp || st == 96u32 {
+                true -> res,
+                false -> probe_e(key, (slot +| 1u64) & mask, mask, ek, ef1, st + 1u32)
+            }
+        }
+    }
+
+    machine stitch_edge(
+        vn: u32,
+        tcap: u64,
+        u: u32,
+        v: u32,
+        t0: @mutable [u32],
+        t1: @mutable [u32],
+        t2: @mutable [u32],
+        ek: @[u64],
+        ef1: @[u32],
+        out_t: @mutable u32,
+        rep: @mutable ThickenReport
+    )
+        reaches none
+    {
+        match is_open_edge(u, v, ek, ef1) {
+            true -> {
+                let k: u64 = ($out_t) as u64;
+                let k1: u64 = k +| 1u64;
+                match k < tcap && k1 < tcap && k1 < t0.length && k1 < t1.length && k1 < t2.length && k < k1 {
+                    true -> {
+                        let ui: u32 = vn +| u;
+                        let vi: u32 = vn +| v;
+                        t0[k] = u;
+                        t1[k] = ui;
+                        t2[k] = v;
+                        t0[k1] = v;
+                        t1[k1] = ui;
+                        t2[k1] = vi;
+                        $out_t = ($out_t) +| 2u32;
+                        rep.open_edges_stitched = rep.open_edges_stitched +| 1u32;
+                        rep.rim_tris = rep.rim_tris +| 2u32;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+    }
+
+    machine stitch_open_rim(
+        vn: u64,
+        tn: u64,
+        tcap: u64,
+        t0: @mutable [u32],
+        t1: @mutable [u32],
+        t2: @mutable [u32],
+        ek: @[u64],
+        ef1: @[u32],
+        out_t: @mutable u32,
+        rep: @mutable ThickenReport,
+        i: u64
+    )
+        requires tn <= t0.length && tn <= t1.length && tn <= t2.length && i <= tn
+        terminates by tn - i
+        reaches none
+    {
+        match i < tn {
+            true -> {
+                let a: u32 = t0[i];
+                let b: u32 = t1[i];
+                let c: u32 = t2[i];
+                let vo: u32 = |cv|::narrow_u64_to_u32_saturating(vn);
+                stitch_edge(vo, tcap, a, b, t0, t1, t2, ek, ef1, out_t, rep);
+                stitch_edge(vo, tcap, b, c, t0, t1, t2, ek, ef1, out_t, rep);
+                stitch_edge(vo, tcap, c, a, t0, t1, t2, ek, ef1, out_t, rep);
+            },
+            false -> {}
+        };
+        transition i == tn {
+            true -> {},
+            false -> stitch_open_rim(vn, tn, tcap, t0, t1, t2, ek, ef1, out_t, rep, i + 1u64)
+        }
+    }
+}
