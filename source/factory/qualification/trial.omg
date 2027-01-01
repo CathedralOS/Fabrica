@@ -1,0 +1,510 @@
+// FABTRIAL1 is a bounded, artifact-bound physical trial sheet. The exact
+// order, code, name, unit, comparator and limit come from the caller's plan.
+// An operator replaces '?' in the donor line and two reading columns only.
+// Canonical ASCII, one space between fields, LF after every line.
+// Measurements are unsigned integer micrometres followed by positive absolute
+// uncertainty. Flags are 0 or 1 followed by zero uncertainty.
+// Matching a digest binds the sheet to the caller's artifact. It does not
+// authenticate the operator, validate calibration or prove production yield.
+use {fabrica_design}/qualification/evidence.omg as ev;
+use {fabrica_design}/metrology/verdict.omg as v;
+use {omega}/language/core/float/float_operations.omg as floats;
+use core/text_fmt.omg as fmt;
+
+public const MAX_BYTES: u64 = 4096u64;
+public const MAX_DONOR: u64 = 48u64;
+public const MAX_RULES: u64 = 36u64;
+const MAX_UM: u32 = 9999999u32;
+const DONOR_START: u64 = 81u64;
+
+public data Rule [copy] {
+    code: u32;
+    part: u32;
+    feature: u32;
+    name: [u8; 64];
+    length: u64;
+    flag: bool8;
+    comparison: u8;
+    limit: u32;
+}
+
+public data Plan {
+    rules: [Rule; 36];
+    count: u64;
+    invalid: bool8;
+}
+
+public data Reading [copy] {
+    value: u32;
+    uncertainty: u32;
+}
+
+data Cursor [copy] {
+    pos: u64;
+    invalid: bool8;
+}
+
+public machine init(
+    plan: @mutable Plan
+)
+    reaches none
+{
+    plan.count = 0u64;
+    plan.invalid = false;
+}
+
+machine unique(
+    plan: @Plan,
+    code: u32,
+    count: u64
+) -> bool8
+    reaches none
+    terminates by count
+{
+    let more: bool8 = match count > 0u64 && count <= MAX_RULES {
+        true -> plan.rules[count - 1u64].code != code,
+        false -> false
+    };
+    transition more {
+        true -> unique(plan, code, count - 1u64),
+        false -> count == 0u64
+    }
+}
+
+machine valid_rule(
+    plan: @Plan,
+    rule: @Rule,
+    index: u64
+) -> bool8
+    reaches none
+{
+    let shape: bool8 = match rule.flag {
+        true -> rule.comparison == |ev|::EQUAL && rule.limit <= 1u32,
+        false -> (rule.comparison == |ev|::MINIMUM || rule.comparison == |ev|::MAXIMUM) && rule.limit <= MAX_UM
+    };
+    let token: bool8 = match rule.length > 0u64 && rule.length <= 55u64 {
+        true -> |ev|::token(@rule.name[..rule.length]),
+        false -> false
+    };
+    shape && token && rule.code > 0u32 && rule.part > 0u32 && unique(plan, rule.code, index)
+}
+
+// Plan construction is fail-closed. Invalid inputs and duplicate codes
+// invalidate the entire plan even if the caller ignores the return value.
+public machine require_reading(
+    plan: @mutable Plan,
+    code: u32,
+    name: @[u8],
+    part: u32,
+    feature: u32,
+    comparison: u8,
+    limit: u32,
+    flag: bool8
+) -> bool8
+    reaches none
+{
+    let index: u64 = plan.count;
+    mutable rule: Rule = Rule {
+        code: code,
+        part: part,
+        feature: feature,
+        length: name.length,
+        flag: flag,
+        comparison: comparison,
+        limit: limit,
+        ..
+    };
+    _ = |fmt|::copy_fixed_64(name, @mutable rule.name);
+    let ok: bool8 = !plan.invalid && index < MAX_RULES && valid_rule(@$plan, @rule, index);
+    match ok {
+        true -> {
+            plan.rules[index] = rule;
+            plan.count = index + 1u64;
+        },
+        false -> {
+            plan.invalid = true;
+        }
+    };
+    ok
+}
+
+machine hex(
+    digest: @[u8],
+    index: u64
+) -> bool8
+    reaches none
+    terminates by 64u64 -| index
+{
+    let digit: bool8 = match index < 64u64 && index < digest.length {
+        true -> {
+            let b: u8 = digest[index];
+            (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+        },
+        false -> false
+    };
+    transition digit {
+        true -> hex(digest, index + 1u64),
+        false -> index == 64u64 && digest.length == 64u64
+    }
+}
+
+machine ready(
+    plan: @Plan,
+    digest: @[u8]
+) -> bool8
+    reaches none
+{
+    !plan.invalid && plan.count > 0u64 && plan.count <= MAX_RULES && hex(digest, 0u64) && validate(plan, 0u64)
+
+    machine validate(
+        plan: @Plan,
+        index: u64
+    ) -> bool8
+        reaches none
+        terminates by MAX_RULES -| index
+    {
+        let valid: bool8 = match index < MAX_RULES && index < plan.count {
+            true -> valid_rule(plan, @plan.rules[index], index),
+            false -> false
+        };
+        transition valid {
+            true -> validate(plan, index + 1u64),
+            false -> index == plan.count
+        }
+    }
+}
+
+// The same serializer produces the parser's required row prefix. No sheet
+// can weaken its own limit, relabel an observation or change units.
+machine prefix(
+    rule: @Rule,
+    writer: @mutable |fmt|::BufWriter,
+    dst: @mutable [u8]
+)
+    reaches none
+{
+    |fmt|::bw_u32(writer, dst, rule.code);
+    |fmt|::bw_byte(writer, dst, 32u8);
+    match rule.length <= 55u64 {
+        true -> |fmt|::bw_bytes(writer, dst, @rule.name[..rule.length]),
+        false -> {
+            writer.overflow = true;
+        }
+    };
+    match rule.flag {
+        true -> |fmt|::bw_bytes(writer, dst, " flag eq "),
+        false ->
+            match rule.comparison == |ev|::MINIMUM {
+                true -> |fmt|::bw_bytes(writer, dst, " um min "),
+                false -> |fmt|::bw_bytes(writer, dst, " um max ")
+            }
+    };
+    |fmt|::bw_u32(writer, dst, rule.limit);
+    |fmt|::bw_byte(writer, dst, 32u8);
+}
+
+public machine template(
+    plan: @Plan,
+    digest: @[u8],
+    dst: @mutable [u8]
+) -> u64
+    reaches none
+{
+    let ok: bool8 = ready(plan, digest);
+    mutable writer: |fmt|::BufWriter = |fmt|::bw_init();
+    match ok {
+        true -> {
+            |fmt|::bw_bytes(@mutable writer, dst, "FABTRIAL1 ");
+            |fmt|::bw_bytes(@mutable writer, dst, digest);
+            |fmt|::bw_byte(@mutable writer, dst, 10u8);
+            |fmt|::bw_bytes(@mutable writer, dst, "DONOR ?");
+            |fmt|::bw_byte(@mutable writer, dst, 10u8);
+            lines(plan, @mutable writer, dst, 0u64);
+        },
+        false -> {}
+    };
+    transition ok && !writer.overflow && writer.pos <= MAX_BYTES {
+        true -> writer.pos,
+        false -> 0u64
+    }
+
+    machine lines(
+        plan: @Plan,
+        writer: @mutable |fmt|::BufWriter,
+        dst: @mutable [u8],
+        index: u64
+    )
+        reaches none
+        terminates by MAX_RULES -| index
+    {
+        let more: bool8 = index < plan.count && index < MAX_RULES;
+        match more {
+            true -> {
+                prefix(@plan.rules[index], writer, dst);
+                |fmt|::bw_bytes(writer, dst, "? ?");
+                |fmt|::bw_byte(writer, dst, 10u8);
+            },
+            false -> {}
+        };
+        transition more {
+            true -> lines(plan, writer, dst, index + 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine donor_length(
+    sheet: @[u8]
+) -> u64
+    reaches none
+{
+    let header: bool8 = sheet.length > DONOR_START && sheet.length <= MAX_BYTES && |fmt|::ascii_eq(@sheet[..10u64], "FABTRIAL1 ") && hex(
+        @sheet[10u64..74u64],
+        0u64
+    ) && sheet[74u64] == 10u8 && |fmt|::ascii_eq(@sheet[75u64..81u64], "DONOR ");
+    transition header {
+        true -> scan(sheet, 0u64),
+        false -> 0u64
+    }
+
+    machine scan(
+        sheet: @[u8],
+        length: u64
+    ) -> u64
+        reaches none
+        terminates by MAX_DONOR -| length
+    {
+        let pos: u64 = DONOR_START +| length;
+        let b: u8 = match pos < sheet.length {
+            true -> sheet[pos],
+            false -> 0u8
+        };
+        let alnum: bool8 = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8);
+        let valid: bool8 = alnum || (length > 0u64 && (b == 45u8 || b == 46u8 || b == 95u8));
+        transition {
+            b == 10u8 -> length,
+            valid && length < MAX_DONOR -> scan(sheet, length + 1u64),
+            _ -> 0u64
+        }
+    }
+}
+
+// Extract metadata only after a successful inspect. This operation checks
+// the header and destination capacity, not the measurement rows.
+public machine copy_donor(
+    sheet: @[u8],
+    dst: @mutable [u8]
+) -> u64
+    reaches none
+{
+    let n: u64 = donor_length(sheet);
+    let ready: bool8 = n > 0u64 && n <= dst.length && DONOR_START +| n < sheet.length;
+    match ready {
+        true -> copy(sheet, dst, n, 0u64),
+        false -> {}
+    };
+    transition ready {
+        true -> n,
+        false -> 0u64
+    }
+
+    machine copy(
+        sheet: @[u8],
+        dst: @mutable [u8],
+        n: u64,
+        i: u64
+    )
+        reaches none
+        terminates by n -| i
+    {
+        let pos: u64 = DONOR_START +| i;
+        match i < n && i < dst.length && pos < sheet.length {
+            true -> {
+                dst[i] = sheet[pos];
+            },
+            false -> {}
+        };
+        transition i < n {
+            true -> copy(sheet, dst, n, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine number(
+    sheet: @[u8],
+    cursor: @mutable Cursor,
+    delimiter: u8
+) -> u32
+    reaches none
+{
+    let start: u64 = cursor.pos;
+    let stop: u64 = find_end(sheet, start, 0u64);
+    let valid: bool8 = !cursor.invalid && start < stop && stop < sheet.length && start < sheet.length && sheet[stop] == delimiter && (stop -| start == 1u64
+        || sheet[start] != 48u8);
+    mutable parsed: bool8 = false;
+    let value: u32 = match valid {
+        true -> |fmt|::parse_u32_token(@sheet[start..stop], @mutable parsed),
+        false -> 0u32
+    };
+    cursor.invalid = !parsed || value > MAX_UM;
+    cursor.pos = stop +| 1u64;
+    value
+
+    machine find_end(
+        sheet: @[u8],
+        index: u64,
+        length: u64
+    ) -> u64
+        reaches none
+        terminates by 7u64 -| length
+    {
+        let more: bool8 = length < 7u64 && index < sheet.length && |fmt|::is_digit(sheet[index]);
+        transition more {
+            true -> find_end(sheet, index + 1u64, length + 1u64),
+            false -> index
+        }
+    }
+}
+
+machine read_rows(
+    plan: @Plan,
+    sheet: @[u8],
+    readings: @mutable [Reading; 36],
+    index: u64,
+    offset: u64
+) -> bool8
+    reaches none
+    terminates by MAX_RULES -| index
+{
+    mutable cursor: Cursor = Cursor { pos: offset, invalid: false };
+    let more: bool8 = index < MAX_RULES && index < plan.count;
+    match more {
+        true -> {
+            let rule: Rule = plan.rules[index];
+            mutable expected: [u8; 96];
+            mutable writer: |fmt|::BufWriter = |fmt|::bw_init();
+            prefix(@rule, @mutable writer, @mutable expected[..]);
+            let after: u64 = offset +| writer.pos;
+            let same: bool8 = !writer.overflow && writer.pos <= expected.length && offset <= after && after < sheet.length && |fmt|::ascii_eq(
+                @sheet[offset..after],
+                @expected[..writer.pos]
+            );
+            cursor.invalid = !same;
+            cursor.pos = after;
+            let value: u32 = number(sheet, @mutable cursor, 32u8);
+            let uncertainty: u32 = number(sheet, @mutable cursor, 10u8);
+            let valid: bool8 = match rule.flag {
+                true -> value <= 1u32 && uncertainty == 0u32,
+                false -> uncertainty > 0u32
+            };
+            cursor.invalid = cursor.invalid || !valid;
+            readings[index] = Reading { value: value, uncertainty: uncertainty };
+        },
+        false -> {}
+    };
+    transition {
+        cursor.invalid -> false,
+        more -> read_rows(plan, sheet, readings, index + 1u64, cursor.pos),
+        _ -> offset == sheet.length && index == plan.count
+    }
+}
+
+// For dimensional limits report the adverse bound in mm. Fail only when
+// even the favorable bound violates the limit. A straddling interval is
+// unresolved. Clear measurements remain finite observations of one article.
+machine emit(
+    out: @mutable |ev|::Report,
+    rule: @Rule,
+    entry: Reading,
+    present: bool8
+) -> bool8
+    reaches none
+{
+    let unit: u8 = match rule.flag {
+        true -> |ev|::COUNT,
+        false -> |ev|::MM
+    };
+    let scale: f64 = match rule.flag {
+        true -> 1.0,
+        false -> 0.001
+    };
+    let limit: f64 = |floats|::F64::from_u32(rule.limit) * scale;
+    let adverse: u32 = match rule.comparison == |ev|::MINIMUM {
+        true -> entry.value -| entry.uncertainty,
+        false -> entry.value +| entry.uncertainty
+    };
+    let favorable: u32 = match rule.comparison == |ev|::MINIMUM {
+        true -> entry.value +| entry.uncertainty,
+        false -> entry.value -| entry.uncertainty
+    };
+    let bound: f64 = |floats|::F64::from_u32(adverse) * scale;
+    let best: f64 = |floats|::F64::from_u32(favorable) * scale;
+    let within: bool8 = |ev|::meets(bound, limit, rule.comparison);
+    let excluded: bool8 = !|ev|::meets(best, limit, rule.comparison);
+    let clause: |v|::ClauseResult = match present && (within || excluded) {
+        true -> |v|::sampled_clause(within, bound, limit, rule.code),
+        false -> |v|::unverified_clause(bound, limit, rule.code)
+    };
+    let source: u8 = match present {
+        true -> |ev|::MEASURED,
+        false -> |ev|::UNVERIFIED
+    };
+    let samples: u32 = match present {
+        true -> 1u32,
+        false -> 0u32
+    };
+    let result: bool8 = match rule.length <= 55u64 {
+        true -> |ev|::record(out, @rule.name[..rule.length], rule.part, rule.feature, source, unit, rule.comparison, clause, samples),
+        false -> false
+    };
+    result
+}
+
+// An empty input means no physical trial was supplied. Invalid nonempty
+// input is rejected before adding any rows. The return value describes
+// execution. Consult the report for actual findings.
+public machine inspect(
+    plan: @Plan,
+    digest: @[u8],
+    sheet: @[u8],
+    out: @mutable |ev|::Report
+) -> bool8
+    reaches none
+{
+    mutable readings: [Reading; 36];
+    let donor: u64 = donor_length(sheet);
+    let first: u64 = DONOR_START +| donor +| 1u64;
+    let present: bool8 = sheet.length != 0u64;
+    let valid: bool8 = ready(plan, digest) && !out.invalid && out.count +| plan.count <= out.rows.length && (!present || (donor > 0u64 && sheet.length >= 74u64
+        && |fmt|::ascii_eq(@sheet[10u64..74u64], digest) && read_rows(plan, sheet, @mutable readings, 0u64, first)));
+    let done: bool8 = valid && publish(plan, @readings, present, out, 0u64);
+    out.invalid = out.invalid || !done;
+    done
+
+    machine publish(
+        plan: @Plan,
+        readings: @[Reading; 36],
+        present: bool8,
+        out: @mutable |ev|::Report,
+        index: u64
+    ) -> bool8
+        reaches none
+        terminates by MAX_RULES -| index
+    {
+        let more: bool8 = match index < plan.count && index < MAX_RULES {
+            true -> {
+                let reading: Reading = match present {
+                    true -> readings[index],
+                    false -> Reading { .. }
+                };
+                emit(out, @plan.rules[index], reading, present)
+            },
+            false -> false
+        };
+        transition more {
+            true -> publish(plan, readings, present, out, index + 1u64),
+            false -> index == plan.count
+        }
+    }
+}
