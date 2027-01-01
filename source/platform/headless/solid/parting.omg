@@ -6,6 +6,7 @@ use {geometry}/solid_kernel/ops/solid_parting.omg as part;
 use {geometry}/solid_kernel/boolean/boolean3.omg as op;
 use {geometry}/solid_kernel/core/features.omg;
 use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
 use solid/solid_arena.omg as arena;
 use {fabrica_design}/process/sections.omg;
 
@@ -301,13 +302,129 @@ public data Band [copy] {
     runout_mm: f64;
 }
 
-// Sample the same i00-i11 diagonal as solid_panel.close_grid.
+// Extra stock per mm of draw away from the joint's inner opening.
+// On a vertical wall slope is tan(draft). Check inclined walls and
+// the runout for blocked rays and actual minimum draft after splitting.
+public data CoreTaper [copy] {
+    slope: f64;
+    reach_mm: f64;
+    runout_mm: f64;
+}
+
+data Separation [copy] {
+    ok: bool8;
+    gap_mm: f64;
+}
+
+machine smooth(
+    t: f64
+) -> f64
+    reaches none
+{
+    let u: f64 = |g|::clamp_f64(t, 0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+machine remaining(
+    band: @Band,
+    vertical_mm: f64
+) -> f64
+    reaches none
+{
+    let distance: f64 = |math|::abs_f64(vertical_mm);
+    smooth(1.0 - (distance - band.full_mm) / band.runout_mm)
+}
+
 public machine fraction(
     grid: @Grid,
     heights: @[f64],
     band: @Band,
     p: |g|::Vec3
 ) -> f64
+    reaches none
+{
+    let d: Separation = separation(grid, heights, band, p);
+    transition d.ok {
+        true -> remaining(band, d.gap_mm),
+        false -> -1.0
+    }
+}
+
+machine usable(
+    spec: @CoreTaper
+) -> bool8
+    reaches none
+{
+    spec.slope > 0.0 && spec.reach_mm > 0.0 && spec.runout_mm > 0.0 && |floats|::F64::is_finite(spec.slope) && |floats|::F64::is_finite(spec.reach_mm)
+        && |floats|::F64::is_finite(spec.runout_mm)
+}
+
+// Relative gain over the existing inward offset. Never remove the
+// specified seam reinforcement. Round the added stock back to the skin
+// in a separate runout beyond the intended straight return.
+machine gain(
+    joint: @Joint,
+    band: @Band,
+    taper: @CoreTaper,
+    vertical_mm: f64,
+    weight: f64
+) -> f64
+    reaches none
+{
+    let extra: f64 = joint.wall_mm / band.skin_mm - 1.0;
+    let nominal: f64 = remaining(band, vertical_mm) * extra;
+    let result: f64 = match weight > 0.0 && weight <= 1.0 {
+        true -> {
+            let depth: f64 = |math|::abs_f64(vertical_mm + joint.overlap_mm);
+            let fraction_left: f64 = smooth(1.0 - (depth - taper.reach_mm) / taper.runout_mm);
+            let drafted: f64 = (extra + taper.slope * depth / band.skin_mm) * fraction_left;
+            nominal + weight * (|math|::max_f64(nominal, drafted) - nominal)
+        },
+        false ->
+            match weight == 0.0 {
+                true -> nominal,
+                false -> -1.0
+            }
+    };
+    let finite: bool8 = |floats|::F64::is_finite(result);
+    transition finite {
+        true -> result,
+        false -> -1.0
+    }
+}
+
+// Return a nominal normal offset, before miter compensation. A negative
+// answer indicates invalid input. Measure the resulting wall independently.
+public machine tapered_offset_mm(
+    joint: @Joint,
+    grid: @Grid,
+    heights: @[f64],
+    band: @Band,
+    taper: @CoreTaper,
+    point: |g|::Vec3,
+    weight: f64
+) -> f64
+    reaches none
+{
+    let d: Separation = separation(grid, heights, band, point);
+    let ok: bool8 = valid(joint) && band.skin_mm > 0.05 && joint.wall_mm >= band.skin_mm && usable(taper) && d.ok;
+    let added: f64 = match ok {
+        true -> gain(joint, band, taper, d.gap_mm, weight),
+        false -> -1.0
+    };
+    transition added >= 0.0 {
+        true -> band.skin_mm * (1.0 + added),
+        false -> -1.0
+    }
+}
+
+// Sample the same i00-i11 diagonal as solid_panel.close_grid.
+machine separation(
+    grid: @Grid,
+    heights: @[f64],
+    band: @Band,
+    p: |g|::Vec3
+) -> Separation
     reaches none
 {
     let valid_grid: bool8 = grid.nx > 0u32 && grid.nz > 0u32 && grid.x_max > grid.x_min && grid.z_max > grid.z_min && band.full_mm >= 0.0 && band.runout_mm > 0.0
@@ -342,14 +459,8 @@ public machine fraction(
             },
         false -> 0.0
     };
-    let t: f64 = match valid_grid {
-        true -> |g|::clamp_f64(1.0 - (|math|::abs_f64(p.y - h) - band.full_mm) / band.runout_mm, 0.0, 1.0),
-        false -> 0.0
-    };
-    transition valid_grid {
-        true -> t * t * (3.0 - 2.0 * t),
-        false -> -1.0
-    }
+    let gap: f64 = p.y - h;
+    Separation { ok: valid_grid && |floats|::F64::is_finite(gap), gap_mm: gap }
 }
 
 public machine cavity(
@@ -363,7 +474,45 @@ public machine cavity(
 ) -> |g|::SolidVerifyReport
     reaches none
 {
-    let ready: bool8 = valid(joint) && band.skin_mm > 0.05 && joint.wall_mm >= band.skin_mm && stock.hdr.paired;
+    let unused: CoreTaper = CoreTaper { .. };
+    let empty: [f64; 1] = [0.0];
+    form_cavity(stock, inner, w, joint, grid, heights, band, @unused, @empty[..0u64], false)
+}
+
+// One blend weight in [0,1] per master vertex. Zero retains the original
+// offset. The caller owns the patch boundary in its design frame.
+public machine tapered_cavity(
+    stock: @|arena|::SolidSlot,
+    inner: @mutable |arena|::SolidSlot,
+    w: @mutable |arena|::SolidCsgWork,
+    joint: @Joint,
+    grid: @Grid,
+    heights: @[f64],
+    band: @Band,
+    taper: @CoreTaper,
+    weights: @[f64]
+) -> |g|::SolidVerifyReport
+    reaches none
+{
+    form_cavity(stock, inner, w, joint, grid, heights, band, taper, weights, true)
+}
+
+machine form_cavity(
+    stock: @|arena|::SolidSlot,
+    inner: @mutable |arena|::SolidSlot,
+    w: @mutable |arena|::SolidCsgWork,
+    joint: @Joint,
+    grid: @Grid,
+    heights: @[f64],
+    band: @Band,
+    taper: @CoreTaper,
+    weights: @[f64],
+    active: bool8
+) -> |g|::SolidVerifyReport
+    reaches none
+{
+    let ready: bool8 = valid(joint) && band.skin_mm > 0.05 && joint.wall_mm >= band.skin_mm && stock.hdr.paired && (!active || (usable(taper)
+        && weights.length == (stock.hdr.vcount as u64)));
     let offset: |g|::SolidVerifyReport = match ready {
         true -> |arena|::slot_build_cavity(stock, band.skin_mm, joint.miter, 1u16, inner, w),
         false -> |g|::SolidVerifyReport { .. }
@@ -374,7 +523,9 @@ public machine cavity(
         grid,
         heights,
         band,
-        joint.wall_mm / band.skin_mm - 1.0,
+        joint,
+        taper,
+        weights,
         offset.vcount as u64,
         0u64
     );
@@ -392,26 +543,36 @@ public machine cavity(
         grid: @Grid,
         heights: @[f64],
         band: @Band,
-        gain: f64,
+        joint: @Joint,
+        taper: @CoreTaper,
+        weights: @[f64],
         n: u64,
         i: u64
     ) -> bool8
         reaches none
         terminates by n -| i
     {
-        let f: f64 = match i < n && i < src.length {
-            true -> fraction(grid, heights, band, src[i]),
+        let weight: f64 = match i < weights.length {
+            true -> weights[i],
+            false -> 0.0
+        };
+        let d: Separation = match i < n && i < src.length {
+            true -> separation(grid, heights, band, src[i]),
+            false -> Separation { .. }
+        };
+        let factor: f64 = match d.ok {
+            true -> gain(joint, band, taper, d.gap_mm, weight),
             false -> -1.0
         };
-        let ok: bool8 = f >= 0.0 && f <= 1.0 && i < n && i < src.length && i < dst.length;
+        let ok: bool8 = factor >= 0.0 && i < n && i < src.length && i < dst.length;
         match ok {
             true -> {
-                dst[i] = |g|::v3_add(dst[i], |g|::v3_scale(|g|::v3_sub(dst[i], src[i]), f * gain));
+                dst[i] = |g|::v3_add(dst[i], |g|::v3_scale(|g|::v3_sub(dst[i], src[i]), factor));
             },
             false -> {}
         };
         transition ok {
-            true -> scale(src, dst, grid, heights, band, gain, n, i + 1u64),
+            true -> scale(src, dst, grid, heights, band, joint, taper, weights, n, i + 1u64),
             false -> i == n
         }
     }
