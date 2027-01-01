@@ -825,19 +825,26 @@ public machine encode_base64(
 }
 
 // Direct O(1) random-access byte read from an unpadded/padded Base64 string (zero scratch buffer!).
+// Inverse RFC 4648 alphabet by ASCII code. Legacy random byte reads
+// return zero for padding, non-ASCII input and unassigned codes.
+const SEXTET: [u8; 128] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 62u8, 0u8, 0u8, 0u8, 63u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 59u8, 60u8, 61u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8,
+    23u8, 24u8, 25u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8, 33u8, 34u8, 35u8, 36u8, 37u8, 38u8, 39u8, 40u8, 41u8, 42u8, 43u8,
+    44u8, 45u8, 46u8, 47u8, 48u8, 49u8, 50u8, 51u8, 0u8, 0u8, 0u8, 0u8, 0u8
+];
+
 machine b64_val(
     c: u8
 ) -> u32
     ensures result < 64u32
     reaches none
 {
-    transition {
-        c >= 65u8 && c <= 90u8 -> (c - 65u8) as u32,
-        c >= 97u8 && c <= 122u8 -> ((c - 97u8) as u32) + 26u32,
-        c >= 48u8 && c <= 57u8 -> ((c - 48u8) as u32) + 52u32,
-        c == 43u8 -> 62u32,
-        c == 47u8 -> 63u32,
-        _ -> 0u32
+    let i: u64 = c as u64;
+    transition i < SEXTET.length {
+        true -> (SEXTET[i] as u32) & 63u32,
+        false -> 0u32
     }
 }
 
@@ -973,13 +980,22 @@ public machine vertex_mm(
     reaches none
 {
     let off: u64 = FCAD_HEADER_BYTES +| i *| h.stride;
+    // Three u16 fields fit in one six-byte window. The three f32
+    // fields occupy two such windows, split through the Y coordinate.
+    let lo: u64 = b64_window(b64, off, 6u64);
     let result: |core|::Vec3F = match h.stride == 14u64 {
-        true -> |core|::v3(b64_f32_le(b64, off), b64_f32_le(b64, off +| 4u64), b64_f32_le(b64, off +| 8u64)),
+        true -> {
+            let hi: u64 = b64_window(b64, off +| 6u64, 6u64);
+            let x: u32 = (lo & 0xffffffffu64) as u32;
+            let y: u32 = (((lo >> 32u8) & 65535u64) as u32) | (((hi & 65535u64) as u32) << 16u8);
+            let z: u32 = ((hi >> 16u8) & 0xffffffffu64) as u32;
+            |core|::v3(|core|::f64_of(f32_from_bits_le(x)), |core|::f64_of(f32_from_bits_le(y)), |core|::f64_of(f32_from_bits_le(z)))
+        },
         false ->
             |core|::v3(
-                h.min_x + |floats|::F64::from_u32(b64_u16_le(b64, off) as u32) * sx,
-                h.min_y + |floats|::F64::from_u32(b64_u16_le(b64, off +| 2u64) as u32) * sy,
-                h.min_z + |floats|::F64::from_u32(b64_u16_le(b64, off +| 4u64) as u32) * sz
+                h.min_x + |floats|::F64::from_u32((lo & 65535u64) as u32) * sx,
+                h.min_y + |floats|::F64::from_u32(((lo >> 16u8) & 65535u64) as u32) * sy,
+                h.min_z + |floats|::F64::from_u32(((lo >> 32u8) & 65535u64) as u32) * sz
             )
     };
     result
@@ -1102,6 +1118,42 @@ public machine fits_destination(
     h.valid && v <= vertex_slots && i <= index_slots && v <= 4294967295u64 && i <= 4294967295u64
 }
 
+// Both loft and direct rendering use the same physical transform and
+// normalized direction. Validate the header and destination before use.
+public data PlacedVertex [copy] {
+    point: |core|::Vec3F;
+    normal: |core|::Vec3F;
+}
+
+public machine placed_vertex(
+    b64: @[u8],
+    h: @FcadHeader,
+    f: @AssetFrame,
+    i: u64,
+    sx: f64,
+    sy: f64,
+    sz: f64
+) -> PlacedVertex
+    reaches none
+{
+    let p: |core|::Vec3F = vertex_mm(b64, $h, i, sx, sy, sz);
+    let lx: f64 = p.x;
+    let ly: f64 = p.y;
+    let lz: f64 = p.z;
+    let ln: |core|::Vec3F = vertex_normal(b64, $h, i);
+    let sc: f64 = f.mm_to_unit;
+    let px: f64 = f.ox_cm + (f.ux * lx + f.vx * ly + f.wx * lz) * sc;
+    let py: f64 = f.oy_cm + (f.uy * lx + f.vy * ly + f.wy * lz) * sc;
+    let pz: f64 = f.oz_cm + (f.uz * lx + f.vz * ly + f.wz * lz) * sc;
+    let wn: |core|::Vec3F = |core|::v3_norm(|core|::v3(
+        f.ux * ln.x + f.vx * ln.y + f.wx * ln.z,
+        f.uy * ln.x + f.vy * ln.y + f.wy * ln.z,
+        f.uz * ln.x + f.vz * ln.y + f.wz * ln.z
+    ));
+
+    PlacedVertex { point: |core|::v3(px, py, pz), normal: wn }
+}
+
 // Zero-alloc streaming decode of an embedded `FCAD` Base64 asset directly into `LoftVertex` + `u32`
 // indices under `AssetFrame` (preserving exact quantized positions and crease-split normals!).
 public machine decode_fcad_b64_to_loft(
@@ -1128,7 +1180,7 @@ public machine decode_fcad_b64_to_loft(
             let sx: f64 = (hdr.max_x - hdr.min_x) / 65535.0;
             let sy: f64 = (hdr.max_y - hdr.min_y) / 65535.0;
             let sz: f64 = (hdr.max_z - hdr.min_z) / 65535.0;
-            dec_verts(b64, hdr, frame, sx, sy, sz, verts, cur, 0u64, vc);
+            dec_verts(b64, @hdr, @frame, sx, sy, sz, verts, cur, 0u64, vc);
             dec_tris(b64, FCAD_HEADER_BYTES +| vc *| hdr.stride, base_v, hdr.vcount, indices, cur, 0u64, tc);
             !cur.overflow
         },
@@ -1138,8 +1190,8 @@ public machine decode_fcad_b64_to_loft(
 
     machine dec_verts(
         b64: @[u8],
-        h: FcadHeader,
-        f: AssetFrame,
+        h: @FcadHeader,
+        f: @AssetFrame,
         sx: f64,
         sy: f64,
         sz: f64,
@@ -1154,21 +1206,8 @@ public machine decode_fcad_b64_to_loft(
     {
         match i < vc && !cur.overflow {
             true -> {
-                let p: |core|::Vec3F = vertex_mm(b64, h, i, sx, sy, sz);
-                let lx: f64 = p.x;
-                let ly: f64 = p.y;
-                let lz: f64 = p.z;
-                let ln: |core|::Vec3F = vertex_normal(b64, h, i);
-                let sc: f64 = f.mm_to_unit;
-                let px: f64 = f.ox_cm + (f.ux * lx + f.vx * ly + f.wx * lz) * sc;
-                let py: f64 = f.oy_cm + (f.uy * lx + f.vy * ly + f.wy * lz) * sc;
-                let pz: f64 = f.oz_cm + (f.uz * lx + f.vz * ly + f.wz * lz) * sc;
-                let wn: |core|::Vec3F = |core|::v3_norm(|core|::v3(
-                    f.ux * ln.x + f.vx * ln.y + f.wx * ln.z,
-                    f.uy * ln.x + f.vy * ln.y + f.wy * ln.z,
-                    f.uz * ln.x + f.vz * ln.y + f.wz * ln.z
-                ));
-                _ = |core|::push_loft_vertex(verts, cur, px, py, pz, wn.x, wn.y, wn.z, 0.5, 0.5);
+                let v: PlacedVertex = placed_vertex(b64, h, f, i, sx, sy, sz);
+                _ = |core|::push_loft_vertex(verts, cur, v.point.x, v.point.y, v.point.z, v.normal.x, v.normal.y, v.normal.z, 0.5, 0.5);
             },
             false -> {}
         };
