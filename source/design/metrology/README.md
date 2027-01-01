@@ -5,6 +5,7 @@
 | Task | Implementation |
 | --- | --- |
 | Compare signed local sections and projected profiles | [profile_gate.omg](profile_gate.omg) |
+| Measure pitch, width and intervening material in a row of openings | [opening_row.omg](opening_row.omg) |
 | Trace an uninterrupted height change to a side wall | [step_reach.omg](step_reach.omg) |
 | Test a cutout or recess | [opening_gate.omg](opening_gate.omg), [groove_gate.omg](groove_gate.omg), [geom2d.omg](geom2d.omg) |
 | Check line of sight to an interior face | [cover.omg](cover.omg) |
@@ -30,6 +31,16 @@ Call `profile_gate.evaluate` with paired stations, a feature's `Limits`, a start
 Turn is the difference between the two adjacent tangent angles. This discrete integrated curvature depends on pitch. Compare the same stations at each revision. A sharp break displaced one station can cause large differences on both sides even with small overall RMS. Inspect the local signed errors before fairing a feature.
 
 A sampled violation yields a failure. An in-limit sample remains unknown with `sampled_pass` set. Invalid masks, bad dimensions, malformed spacing, insufficient capacity or missing observations remain unknown with that flag clear. Only use point errors when `stats.valid` is true. These comparisons cannot bound unsampled regions.
+
+## Rows of openings
+
+Use [opening_row.measure](opening_row.omg) to inspect a comb, vent row or connector strip. Intersect a line of sight with the finished part at ordered stations. Begin and end the trace in material. Include each station, even an undecidable one. Supply the station in millimetres and either `MATERIAL`, `AIR` or zero for unknown. Up to 1,048,576 stations are supported within ±1,000,000 mm.
+
+Provide caller storage for one `Opening` per uninterrupted run of air and a positive maximum sample step. The last material and first air samples bracket the leading edge. The last air and next material samples bracket the trailing edge. Each result records both limiting centres, width bounds and the confirmed material span before it. This span is zero for the first opening. A repeated, nonfinite, unknown or excessively spaced station invalidates the measurement. So does an unclosed opening or a short result buffer. Discard partial output on failure. An exactly full buffer is valid when all openings fit.
+
+Pass the reading and its original storage to `opening_row.inspect`. The required count is positive. Each centre bracket must lie within the allowed deviation from the first position plus the pitch times the zero-based index. Require both width bounds to fit and each intervening web to meet the minimum. Inspect `Measurement.sample` for a bad station or `Result.index` for the first failing opening. Summary extrema on failure only cover inspected openings.
+
+These intervals assume a single transition in each adjacent pair with different states and no hidden feature between equal states. They cannot rule out a narrower break than the sampling interval or prove that a passage continues through the part. Use additional sections or a swept gauge for those questions. See the [bounded and failing examples](../tests/qualification/opening_row_test.omg).
 
 ## Continuous step reach
 
