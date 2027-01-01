@@ -1,0 +1,388 @@
+// Planar cut through closed, oriented, indexed meshes in their supplied
+// positions. Intersect triangles in millimetres before any rasterisation.
+// Counts open rows and solves overlapping intervals at sampled row heights.
+// Use full XYZ clearance checks to qualify the product.
+use {geometry}/solid_kernel/core/types.omg as g;
+use {omega}/language/core/float/float_operations.omg as floats;
+use mesh/mesh_packet.omg as mp;
+
+public data View [copy] {
+    frame: |g|::Frame3;
+    width: u32;
+    height: u32;
+    pitch_mm: f64;
+    mm_per_unit: f64;
+    background: u32;
+}
+public data Report [copy] {
+    valid: bool8;
+    segments: u64;
+    painted: u64;
+    open_rows: u32;
+    reversed_rows: u32;
+    overlap_rows: u32;
+    widest_overlap_mm: f64;
+    first_overlap_y_mm: f64;
+    first_overlap_x_mm: f64;
+}
+
+data Edge [copy] {
+    a: |g|::Vec3;
+    b: |g|::Vec3;
+    entry: bool8;
+    rgba: u32;
+}
+data Cut {
+    edge: [Edge; 4096];
+    n: u64;
+    overflow: bool8;
+}
+data Hit [copy] {
+    x: f64;
+    entry: bool8;
+    rgba: u32;
+}
+data Row {
+    hit: [Hit; 512];
+    n: u64;
+    overflow: bool8;
+}
+
+machine project(
+    v: |mp|::MeshVertex,
+    view: @View
+) -> |g|::Vec3
+    reaches none
+{
+    let p: |g|::Vec3 = |g|::v3(|floats|::F64::from_f32(v.px), |floats|::F64::from_f32(v.py), |floats|::F64::from_f32(v.pz));
+    let d: |g|::Vec3 = |g|::v3_sub(|g|::v3_scale(p, view.mm_per_unit), view.frame.origin);
+    |g|::v3(|g|::v3_dot(d, view.frame.x_dir), |g|::v3_dot(d, view.frame.y_dir), |g|::v3_dot(d, view.frame.normal))
+}
+
+machine clip(
+    a: |g|::Vec3,
+    b: |g|::Vec3
+) -> |g|::Vec3
+    reaches none
+{
+    let t: f64 = a.z / (a.z - b.z);
+    |g|::v3_add(a, |g|::v3_scale(|g|::v3_sub(b, a), t))
+}
+
+machine segment(
+    out: @mutable Cut,
+    a: |g|::Vec3,
+    b: |g|::Vec3,
+    c: |g|::Vec3,
+    rgba: u32
+)
+    reaches none
+{
+    let p: |g|::Vec3 = clip(a, b);
+    let q: |g|::Vec3 = clip(a, c);
+    let slope: f64 = (b.y - a.y) * (c.z - a.z) - (b.z - a.z) * (c.y - a.y);
+    let i: u64 = out.n;
+    match {
+        p.y == q.y || slope == 0.0 -> {},
+        i < out.edge.length -> {
+            out.edge[i] = Edge { a: p, b: q, entry: slope < 0.0, rgba: rgba };
+            out.n = i + 1u64;
+        },
+        _ -> {
+            out.overflow = true;
+        }
+    };
+}
+
+machine slice(
+    out: @mutable Cut,
+    verts: @[|mp|::MeshVertex],
+    ix: @[u32],
+    view: @View,
+    face: u64
+)
+    terminates by ix.length -| face
+    reaches none
+{
+    let i: u64 = face *| 3u64;
+    let j: u64 = i +| 1u64;
+    let k: u64 = i +| 2u64;
+    let more: bool8 = !out.overflow && i < ix.length && j < ix.length && k < ix.length;
+    match more {
+        true -> {
+            let ia: u64 = ix[i] as u64;
+            let ib: u64 = ix[j] as u64;
+            let ic: u64 = ix[k] as u64;
+            match ia < verts.length && ib < verts.length && ic < verts.length {
+                true -> {
+                    let a: |g|::Vec3 = project(verts[ia], view);
+                    let b: |g|::Vec3 = project(verts[ib], view);
+                    let c: |g|::Vec3 = project(verts[ic], view);
+                    let ap: bool8 = a.z > 0.0;
+                    let bp: bool8 = b.z > 0.0;
+                    let cp: bool8 = c.z > 0.0;
+                    let ink: u32 = verts[ia].color_rgba;
+                    match {
+                        ap == bp && bp == cp -> {},
+                        bp == cp -> segment(out, a, b, c, ink),
+                        cp == ap -> segment(out, b, c, a, ink),
+                        _ -> segment(out, c, a, b, ink)
+                    };
+                },
+                false -> {
+                    out.overflow = true;
+                }
+            };
+        },
+        false -> {}
+    };
+    transition more && face < ix.length {
+        true -> slice(out, verts, ix, view, face + 1u64),
+        false -> {}
+    }
+}
+
+machine insert(
+    row: @mutable Row,
+    point: Hit,
+    i: u64
+)
+    requires i < row.hit.length
+    terminates by i
+    reaches none
+{
+    let prev: u64 = i -| 1u64;
+    let shift: bool8 = i > 0u64 && prev < row.hit.length && row.hit[prev].x > point.x;
+    match shift {
+        true -> {
+            row.hit[i] = row.hit[prev];
+        },
+        false -> {
+            row.hit[i] = point;
+        }
+    };
+    transition shift && i > 0u64 {
+        true -> insert(row, point, i - 1u64),
+        false -> {}
+    }
+}
+
+machine scan(
+    cut: @Cut,
+    y: f64,
+    row: @mutable Row,
+    i: u64
+)
+    terminates by cut.edge.length -| i
+    reaches none
+{
+    let active: bool8 = i < cut.n && i < cut.edge.length;
+    match active {
+        true -> {
+            let e: Edge = cut.edge[i];
+            let cross: bool8 = (e.a.y > y) != (e.b.y > y);
+            let n: u64 = row.n;
+            match {
+                cross && n < row.hit.length -> {
+                    let x: f64 = e.a.x + (y - e.a.y) * (e.b.x - e.a.x) / (e.b.y - e.a.y);
+                    insert(row, Hit { x: x, entry: e.entry, rgba: e.rgba }, n);
+                    row.n = n + 1u64;
+                },
+                cross -> {
+                    row.overflow = true;
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> scan(cut, y, row, i + 1u64),
+        false -> {}
+    }
+}
+
+// Row centre sampling. Dimensions and origin are independent of clipping
+// order. Widths reported below use the unrounded intersection positions.
+machine spans(
+    view: @View,
+    row: @Row,
+    y: f64,
+    out: @mutable [u8],
+    report: @mutable Report,
+    offset: u64,
+    i: u64,
+    col: u32,
+    depth: i32,
+    ink: u32,
+    reversed: bool8,
+    overlap: bool8,
+    remaining: u32
+)
+    terminates by remaining
+    reaches none
+{
+    let x: f64 = view.pitch_mm * (|floats|::F64::from_u32(col) + 0.5 - 0.5 * |floats|::F64::from_u32(view.width));
+    let hit: bool8 = i < row.n && i < row.hit.length && (row.hit[i].x <= x || col >= view.width);
+    mutable next_depth: i32 = depth;
+    mutable next_ink: u32 = ink;
+    mutable rev: bool8 = reversed;
+    mutable both: bool8 = overlap;
+    match {
+        hit && i < row.hit.length -> {
+            let a: Hit = row.hit[i];
+            next_depth = match a.entry {
+                true -> depth +| 1,
+                false -> depth -| 1
+            };
+            next_ink = match a.entry {
+                true -> a.rgba,
+                false -> ink
+            };
+            let k: u64 = i +| 1u64;
+            match k < row.n && k < row.hit.length {
+                true -> {
+                    let span: f64 = row.hit[k].x - a.x;
+                    // Ignore roundoff from the supplied f32 scene positions.
+                    match span > 0.00002 {
+                        true -> {
+                            rev = rev || next_depth < 0;
+                            match next_depth > 1 {
+                                true -> {
+                                    both = true;
+                                    match report.overlap_rows == 0u32 && !overlap {
+                                        true -> {
+                                            report.first_overlap_y_mm = y;
+                                            report.first_overlap_x_mm = a.x;
+                                        },
+                                        false -> {}
+                                    };
+                                    match span > report.widest_overlap_mm {
+                                        true -> {
+                                            report.widest_overlap_mm = span;
+                                        },
+                                        false -> {}
+                                    };
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        col < view.width -> {
+            let color: u32 = match {
+                depth == 0 -> view.background,
+                depth == 1 -> ink,
+                _ -> 0xff5036f0u32
+            };
+            match depth != 0 {
+                true -> {
+                    report.painted = report.painted +| 1u64;
+                },
+                false -> {}
+            };
+            let p: u64 = offset +| 4u64 *| (col as u64);
+            let q: u64 = p +| 1u64;
+            let r: u64 = p +| 2u64;
+            let t: u64 = p +| 3u64;
+            match p < out.length && q < out.length && r < out.length && t < out.length {
+                true -> {
+                    out[p] = (color & 255u32) as u8;
+                    out[q] = ((color >> 8u8) & 255u32) as u8;
+                    out[r] = ((color >> 16u8) & 255u32) as u8;
+                    out[t] = 255u8;
+                },
+                false -> {
+                    report.valid = false;
+                }
+            };
+        },
+        _ -> {
+            match depth != 0 {
+                true -> {
+                    report.open_rows = report.open_rows +| 1u32;
+                },
+                false -> {}
+            };
+            match rev {
+                true -> {
+                    report.reversed_rows = report.reversed_rows +| 1u32;
+                },
+                false -> {}
+            };
+            match both {
+                true -> {
+                    report.overlap_rows = report.overlap_rows +| 1u32;
+                },
+                false -> {}
+            };
+        }
+    };
+    transition {
+        remaining > 0u32 && hit && i < row.hit.length ->
+            spans(view, row, y, out, report, offset, i + 1u64, col, next_depth, next_ink, rev, both, remaining - 1u32),
+        remaining > 0u32 && col < view.width -> spans(view, row, y, out, report, offset, i, col + 1u32, depth, ink, rev, both, remaining - 1u32),
+        _ -> {}
+    }
+}
+
+public machine render(
+    view: @View,
+    verts: @[|mp|::MeshVertex],
+    ix: @[u32],
+    rgba: @mutable [u8]
+) -> Report
+    reaches none
+{
+    let bytes: u64 = 4u64 *| (view.width as u64) *| (view.height as u64);
+    let valid: bool8 = |g|::rigid_frame(@view.frame) && view.width > 0u32 && view.width <= 65536u32 && view.height > 0u32 && view.height <= 65536u32
+        && view.mm_per_unit > 0.0 && view.mm_per_unit < 1.0e6 && view.pitch_mm > 0.0 && view.pitch_mm < 1.0e6 && bytes <= rgba.length && ix.length > 0u64
+        && ix.length % 3u64 == 0u64;
+    mutable r: Report = Report { valid: valid, .. };
+    match valid {
+        true -> {
+            mutable cut: Cut;
+            slice(@mutable cut, verts, ix, view, 0u64);
+            r.segments = cut.n;
+            r.valid = !cut.overflow && cut.n > 0u64;
+            mutable row: Row;
+            rows(view, @cut, @mutable row, rgba, @mutable r, 0u32);
+            r.valid = r.valid && r.painted > 0u64;
+        },
+        false -> {}
+    };
+    r
+
+    machine rows(
+        view: @View,
+        cut: @Cut,
+        row: @mutable Row,
+        rgba: @mutable [u8],
+        report: @mutable Report,
+        j: u32
+    )
+        terminates by view.height -| j
+        reaches none
+    {
+        let next: bool8 = report.valid && j < view.height;
+        match next {
+            true -> {
+                row.n = 0u64;
+                let y: f64 = view.pitch_mm * (0.5 * |floats|::F64::from_u32(view.height) - |floats|::F64::from_u32(j) - 0.5);
+                scan(cut, y, row, 0u64);
+                report.valid = !row.overflow;
+                let offset: u64 = 4u64 *| (view.width as u64) *| (j as u64);
+                spans(view, row, y, rgba, report, offset, 0u64, 0u32, 0, view.background, false, false, view.width +| 512u32);
+            },
+            false -> {}
+        };
+        transition next {
+            true -> rows(view, cut, row, rgba, report, j + 1u32),
+            false -> {}
+        }
+    }
+}
