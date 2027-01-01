@@ -1,6 +1,7 @@
 // Formed cantilever contact in millimetres. Local X is distance from
 // the tongue centre plane. Local Y points along insertion and measures
 // from the contact crown. Extrude along +Z to the specified strip width.
+use {omega}/language/core/math/math.omg;
 use solid_kernel/core/types.omg as g;
 use solid_kernel/core/sketch2d.omg as sk;
 use solid_kernel/ops/solid_prims.omg as primitives;
@@ -121,7 +122,7 @@ machine consider(
     let d: f64 = c.tip - v.y;
     let land: bool8 = v.y <= c.tip - c.land_front && v.y >= c.tip - c.land_back;
     let r: f64 = match {
-        d < c.bevel -> c.tip_half + (c.half - c.tip_half) * d / c.bevel,
+        c.bevel > 0.0 && d < c.bevel -> c.tip_half + (c.half - c.tip_half) * d / c.bevel,
         land -> c.half + c.plating,
         _ -> c.half
     };
@@ -159,8 +160,9 @@ public machine solve(
 ) -> Load
     reaches none
 {
-    let ok: bool8 = valid(l) && c.bevel > 0.0 && c.half > 0.0 && c.tip_half > 0.0 && c.tip_half <= c.half && c.plating >= 0.0 && c.land_front >= c.bevel
-        && c.land_back > c.land_front && c.tip < l.length && c.tip > - 1.0e5 && c.half + c.plating + c.offset < l.entry_gap && c.tip_half + c.offset > 0.0;
+    let ok: bool8 = valid(l) && (c.bevel > 0.0 || (c.bevel == 0.0 && c.tip_half == c.half)) && c.half > 0.0 && c.tip_half > 0.0 && c.tip_half <= c.half
+        && c.plating >= 0.0 && c.land_front >= c.bevel && c.land_back > c.land_front && c.tip < l.length && c.tip > - 1.0e5 && c.half + c.plating + c.offset < l.entry_gap
+        && c.tip_half + c.offset > 0.0;
     mutable r: Load = Load { valid: ok, .. };
     match ok {
         true -> {
@@ -315,6 +317,97 @@ public machine section(
     }
 }
 
+// Bend the tail outwards into a flat SMT foot. tail_end is the first
+// tangent. In this frame the pad lies at tail_end + radius + thickness.
+public data Toe [copy] {
+    radius: f64;
+    length: f64;
+}
+
+const SECTORS: u32 = 8u32;
+
+public machine smt_section(
+    l: @Leaf,
+    r: @Load,
+    toe: @Toe,
+    s: @mutable |sk|::Sketch2D
+) -> bool8
+    reaches none
+{
+    let valid_tail: bool8 = section(l, r, s) && toe.radius > 0.0 && toe.radius < 1000.0 && toe.length > 0.0 && toe.length < 1000.0;
+    match valid_tail {
+        true -> {
+            // The two straight tail ends meet halfway through the CCW
+            // contour. Keep them as the two tangencies of the bend.
+            let step: u64 = COUNT as u64;
+            let insertion: u32 = 2u32 * (SECTORS + 1u32);
+            let c: |g|::Vec2 = |g|::v2(l.tail_offset + 0.5 * l.thickness + toe.radius, l.tail_end);
+            let ready: bool8 = step < s.pts.length && s.pts[step - 1u64].x > s.pts[step].x && ((s.count +| insertion) as u64) <= s.pts.length;
+            match ready {
+                true -> {
+                    shift(s, insertion, COUNT);
+                    arc(s, c, toe.radius, l.thickness, 1u32);
+                    let tip: u64 = step + (SECTORS as u64);
+                    s.pts[tip] = |g|::v2(c.x + toe.length, c.y + toe.radius);
+                    s.pts[tip + 1u64] = |g|::v2(c.x + toe.length, c.y + toe.radius + l.thickness);
+                    s.count = s.count +| insertion;
+                },
+                false -> {
+                    s.overflow = true;
+                }
+            };
+        },
+        false -> {}
+    };
+    valid_tail && !s.overflow
+
+    machine shift(
+        s: @mutable |sk|::Sketch2D,
+        count: u32,
+        i: u32
+    )
+        requires i > 0u32 && i <= COUNT
+        terminates by i
+        reaches none
+    {
+        let j: u64 = (COUNT + i - 1u32) as u64;
+        let out: u64 = j +| (count as u64);
+        match j < s.pts.length && out < s.pts.length {
+            true -> {
+                s.pts[out] = s.pts[j];
+            },
+            false -> {
+                s.overflow = true;
+            }
+        };
+        transition i > 1u32 {
+            true -> shift(s, count, i - 1u32),
+            false -> {}
+        }
+    }
+
+    machine arc(
+        s: @mutable |sk|::Sketch2D,
+        c: |g|::Vec2,
+        radius: f64,
+        t: f64,
+        i: u32
+    )
+        requires i >= 1u32 && i <= SECTORS
+        terminates by SECTORS - i
+        reaches none
+    {
+        let angle: f64 = 0.5 * |g|::PI * |g|::f64_u32(i) / |g|::f64_u32(SECTORS);
+        let u: |g|::Vec2 = |g|::v2(0.0 - |math|::cos(angle), |math|::sin(angle));
+        s.pts[(COUNT + i - 1u32) as u64] = |g|::v2(c.x + radius * u.x, c.y + radius * u.y);
+        s.pts[(COUNT + 2u32 * (SECTORS + 1u32) - i) as u64] = |g|::v2(c.x + (radius + t) * u.x, c.y + (radius + t) * u.y);
+        transition i < SECTORS {
+            true -> arc(s, c, radius, t, i + 1u32),
+            false -> {}
+        }
+    }
+}
+
 public machine build(
     spec: @Leaf,
     load: @Load,
@@ -329,9 +422,51 @@ public machine build(
 ) -> |g|::SolidVerifyReport
     reaches none
 {
+    let straight: Toe = Toe { .. };
+    form(spec, load, @straight, false, frame, hdr, v, he, t, surf, ht, material)
+}
+
+public machine build_smt(
+    spec: @Leaf,
+    load: @Load,
+    toe: @Toe,
+    frame: @|g|::Frame3,
+    hdr: @mutable |g|::SolidHeader,
+    v: @mutable [|g|::Vec3],
+    he: @mutable [|g|::HalfEdge],
+    t: @mutable [|g|::TriMeta],
+    surf: @mutable [|g|::SurfaceSpec],
+    ht: @mutable [|g|::EdgeHashSlot],
+    material: u16
+) -> |g|::SolidVerifyReport
+    reaches none
+{
+    form(spec, load, toe, true, frame, hdr, v, he, t, surf, ht, material)
+}
+
+machine form(
+    spec: @Leaf,
+    load: @Load,
+    toe: @Toe,
+    bent: bool8,
+    frame: @|g|::Frame3,
+    hdr: @mutable |g|::SolidHeader,
+    v: @mutable [|g|::Vec3],
+    he: @mutable [|g|::HalfEdge],
+    t: @mutable [|g|::TriMeta],
+    surf: @mutable [|g|::SurfaceSpec],
+    ht: @mutable [|g|::EdgeHashSlot],
+    material: u16
+) -> |g|::SolidVerifyReport
+    reaches none
+{
     |core|::init_solid(hdr, surf);
     mutable s: |sk|::Sketch2D;
-    let formed: bool8 = |g|::rigid_frame(frame) && section(spec, load, @mutable s);
+    let ready: bool8 = match bent {
+        true -> smt_section(spec, load, toe, @mutable s),
+        false -> section(spec, load, @mutable s)
+    };
+    let formed: bool8 = |g|::rigid_frame(frame) && ready;
     let report: |g|::SolidVerifyReport = match formed {
         true -> {
             |primitives|::extrude_sketch(hdr, v, he, t, surf, @s, frame, spec.width, material);
