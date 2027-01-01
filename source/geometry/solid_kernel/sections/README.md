@@ -11,6 +11,7 @@ Use these operations when a continuous cover must meet a wall at existing vertic
 | Interpolate a height survey | [profile.field](profile.omg) | Supply independent X and Z coordinates, Y in row-major order, and scratch knot slices of exactly the axis lengths. The operation interpolates each X row and then the Z column. Both interpolators reject extrapolation. |
 | Fit a row budget | [adaptive.select](adaptive.omg) | Select a common subset of stations with the smallest sampled peak interpolation error for the given row count and minimum pitch. |
 | Specify the join | [profile.join and trace](profile.omg) | A span has endpoints and local derivatives. For tangent continuity align the end derivative of one span with the start derivative of the next. Use distinct directions for a crease. The output slice sets the number of samples including both ends. |
+| Round a return | [profile.tangent_return](profile.omg) | Cut two meeting Hermite spans at local parameters strictly between 0 and 1. The result keeps the lead and tail at their original positions and connects them with a tangent cubic. Check `ok`, then sample the three spans with [trace](profile.omg), sharing endpoints. |
 | Set a local wall offset | [profile.inset](profile.omg) | Supply the outward normals of the two planes and a positive thickness. Their common inward displacement is limited by the requested miter ratio. Opposing normals, zero normals and over-limit miters fail. |
 | Follow a curved deck | [panel.station and rim](panel.omg) | A rounded rectangular grid with dedicated corner stations in a +Y frame. Use an inset to create a constant-width edge treatment. Supply the part's heights. The rim uses [grid-capped dome indexing](../ops/solid_csg_builder.omg). |
 | Cut or print identification marks | [glyph.contour](glyph.omg) | Request a centred outline by ASCII, ring and height in mm. Ring 0 is the boundary. Rings 1 and 2 are counters. Empty ring 0 means the glyph is unavailable. The same coordinates drive the [cutting dies](../../../platform/headless/solid/lettering.omg) and [print masks](../../../manufacturing/cad/print_mask.omg). |
@@ -21,6 +22,22 @@ Use these operations when a continuous cover must meet a wall at existing vertic
 | Refine a row of quad edges | [refine.build](refine.omg) | Insert one four-point interpolant on each selected edge and remesh both incident cells. Opposite splits continue a strip, single splits close it. |
 | Open a paired solid | [rim.open_prefix](rim.omg) | Work on a copy. The omitted faces must be the first N triangles. Supply one scratch link per original vertex and an exact-length index slice. The cut must produce a single boundary cycle from the given anchor. |
 | Sew two strips | [bridge.cell](bridge.omg) | Use matching index pairs a–b and c–d, with diagonal a–d. A shared endpoint may collapse one triangle at a pole. Set patch tags before sewing and reverse the winding for a mirror. |
+
+## Trim a corner
+
+For a pair of straight edges of lengths `a` and `b` meeting at their shared
+endpoint, cut back by distance `d` with parameters `1 − d/a` and `d/b`.
+The bend has endpoint derivative length
+`2 × chord / (1 + cos(turn/2))`. At a right angle this produces the usual
+cubic approximation of a quarter circle of radius `d`. For curved edges,
+the cuts use the original local parameters, and the endpoint tangents
+come from the derivatives there. Neither the speed nor the radius has
+to be constant. Check the section against the required radius.
+
+A gap, a stationary cut, opposing cut tangents or a reversal of a new
+control polygon projected on its chord fails the operation. The latter
+check is conservative. It cannot establish that adjacent sections form a
+regular surface. Inspect the final solid for folds, facets and wall thickness.
 
 ## Match a crown
 
