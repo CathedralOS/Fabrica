@@ -33,6 +33,12 @@ Additional blockers in the bake stay in their registered pose for lighting, incl
 
 The [emitter](mesh/cad_emit.omg) stores both channels in the unused UV fields of untextured FCAD vertices and sets group 15. Reserve that group for these samples on paired parts. The CPU, Metal, WGSL and GLSL vertex stages select a channel before interpolation. Packet sizes and draw counts stay unchanged. Compare the result with a [full assembly trace](studio/README.md) at rest and through the motion range. See the [pose tests](tests/shading_depth_test.omg).
 
+## Light a neutral indicator from a coloured source
+
+Keep the unpowered surface colour on the mesh. Set [PartJoint.emission_rgb](core/kinematics.omg) to the source display colour as `0xRRGGBB` and toggle [PART_STATE_EMISSIVE](mesh/mesh_packet.omg) in the joint flags before resolving the scene. Leave the source at zero to use the original vertex colour in either state. If a light guide disconnects from its source, turn off the receiving part independently. Power and colour stay local to each joint. Only visibility propagates through the parent chain.
+
+While powered, the resolver writes the alternate colour to word 18 of the 20-word part record. The CPU, Metal, WebGPU and WebGL vertex stages select it as emission input without changing vertex alpha, geometry or packet size. This models display state. Transmission, light loss and measured luminance remain separate optical design inputs. See [ShadingDepthTests](tests/shading_depth_test.omg).
+
 ## Mount a known package
 
 1. Make a board frame with [pcba_mesh.board_frame](parts/pcba_mesh.omg). Its origin is the lower left corner of the bottom face.
