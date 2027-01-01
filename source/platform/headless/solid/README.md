@@ -56,7 +56,21 @@ Pass the same spec, contact and successful fit to `build`. Check the finished so
 4. Measure the finished housing, build the plunger with the same spec and datum, then `add_tab`, engrave and finish. Call `inspect` on both paired solids. The prism sweep covers continuous axial travel of the tab with running clearance laterally and endplay axially. Its centre starts outside the upper wall.
 5. Check both signed stops. `blocked` samples a material column near the side of the tab. It rotates that column to the proposed angular limit and requires actual rail material there along the full stroke. Rays from the centre must exit beyond both ends. A short rail, missing tab, reversed side or unpaired solid cannot establish engagement. See [PlungerTests](../tests/plunger_test.omg).
 
+For continuous support, replace steps 2 and 3 with one `append_guided` call per station. The tool joins a sleeve and a rail pair in the same batch and uses one cavity scan. `sleeve` returns the planned axial limits and minimum radial stock. Supply the **outside radius of the drill** and a positive minimum wall in mm. The check accounts for the inscribed sleeve and flange polygons. The extension lowers both the sleeve and the rail ends from their original positions. Its lower bound is zero. The board keepout limits how far the rails can descend. Discard a partial batch on any failure. Verify the resulting wall and bore on the finished solids.
+
+A flat sleeve floor can set the retaining seat for the flange and tab simultaneously. For positive clearance include a seating reserve in the nominal plunger fit above the required axial clearance in `inspect`. A tab gauge tangent to a ceiling fails the sweep. Check that the lowered tab still engages at both travel limits.
+
 A blocked orientation on each side bounds free spin about the fixed axis. It does not measure contact torque, minimum load-bearing area, first-contact angle, tilted or laterally displaced motion, manufacturing error or tolerance buildup.
+
+## Direct paths through a sleeve
+
+Use [shroud.inspect](shroud.omg) on closed, outward-oriented mating solids in their rest frames. The axis runs from the retaining lip toward the visible end of the shaft. Choose a sleeve radius just outside the drill, shaft and lip radii inside the polygon flats, and a lip plane within the retaining flange. Pick the guide floor where a continuous sleeve begins. Set the upper limit below the crown roll at **full travel**. Enter all lengths in mm. Inspect the running fit and both axial limits separately.
+
+The verifier requires material across the entire retaining annulus, an inner cylindrical band on the shaft throughout motion and a fixed sleeve outside the passage. [Annulus occupancy](../../../design/assembly/bore.omg) rejects boundary intersections, voids and unresolved classifications. A 12-step search returns a lower bound on continuous engagement. The witness bands are 0.002 mm wide to avoid tangencies. They provide evidence of material occupancy, with wall thickness checked separately.
+
+For a straight path within the measured guide, let the inner and outer radii be *r* and *R*. At the two ends the projected points must lie within *R*. Their midpoint must stay outside *r*. These conditions bound the squared lateral span by 4(*R*² − *r*²). At the flange plane, the largest possible squared radius is bounded by *R*² + 4(*R*² − *r*²) *f* (1 + *f*), where *f* is the axial gap divided by engagement length. Full depression gives the greatest gap. A positive radial margin places every such ray within the verified flange. A nonpositive result is inconclusive. See [the ring fixture](../tests/plunger_test.omg).
+
+This bound covers centred axial motion including arbitrary yaw. It excludes lateral offsets, tilt, flex, tolerances, reflections and paths entering elsewhere on the assembly. Confirm complete assemblies separately with targeted sightlines.
 
 ## Drafted markings
 
