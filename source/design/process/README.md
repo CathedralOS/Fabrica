@@ -13,6 +13,7 @@ Run the checks on final, paired [solid kernel](../../geometry/solid_kernel/core/
 | Evaluate a shell | [surface.omg](surface.omg) | Thinnest sampled section and point, low-draft area, obstructed pull witnesses |
 | Locate straight-pull obstructions by manufacturing feature | [release.survey](release.omg) | Blocked area, projected area, opposed face labels and air gap |
 | Inspect a thin local feature | [sections.build_index](sections.omg), [surface.localized](surface.omg) | Every selected centroid, closest parallel wall, exit ID and excluded counts |
+| Measure raised lettering or a drafted rib | [surface.raised](surface.omg), [screen.relief](screen.omg) | Opposing flank widths and the backing beneath every tagged centroid |
 | Measure one sheet along an axis | [sheet.inspect](sheet.omg) | Thickness range, projected mean, overlapping layers and first failed station |
 | Check whether two threaded pilots can locate a board | [locator.omg](locator.omg) | Necessary diameter interval for registration and residual wall |
 | Check separate pin registration and rotation at distant contacts | [registration.omg](registration.omg) | Centered and floating seating, remote displacement with tolerance bands |
@@ -27,6 +28,16 @@ Every face contributes area and draft. Parallel faces within 1e−7 of zero cosi
 Use [screen.draw](screen.omg) to retain the all-centroid obstruction count as 5106 in qualification evidence even when the stratified 5104 misses an obstruction. A blocked pair records both triangle indices. Code 5107 stays unknown when the orientation of any first hit is uncertain. Both codes stay unknown when there are no usable nonparallel samples.
 
 Use the sum of projected areas to compare revisions under the same pull direction. Both sides of a trapped gap contribute and regions can overlap in projection. The area estimates classify whole triangles by their centres. A small obstruction can still lie between probes. Inspect sections and specify the tooling split separately.
+
+## Raised details
+
+Use [sections.build_index](sections.omg) on the finished solid. Pass its unchanged mesh and index to [surface.raised](surface.omg). Supply the positive detail's feature ID, role, outward draw direction and a search length large enough to cross the part. The tag must cover the top and positively drafted flanks down to the contact plane. Confirm feature survival separately. A role alone cannot identify a detail.
+
+- **Width** is the first transverse crossing from each flank centroid. The direction projects the inward normal onto the plane perpendicular to draw. Source normals must be within 30° of that plane. Accept opposite faces of the same tagged feature within 30° of the ray direction. Other first exits count as grazing exclusions. At least one width measurement is required.
+- **Backing** is measured from the lowest tagged vertex plane along the draw axis to the first inward exit beneath each tagged centroid. This common plane discounts the positive detail and gives a conservative bound on curved stock. An intervening pocket ends the measurement. A nonpositive bound fails the process screen. An exit on the detail itself, a reversed face, an ambiguous ray or a missed exit invalidates the survey.
+- **Evidence** from [screen.relief](screen.omg) retains the two face indices and source point of each minimum. Code 5201 tests a caller-supplied nominal width. Codes 5202 and 5203 apply the PA12 and ABS finished tolerance floors to the backing. Code 5204 leaves supplier detail capability unverified. These independent rows preserve the global 5101–5102 survey, including witnesses on the same detail.
+
+Centroid sampling can miss a narrow crest or a local void. These bounds do not certify tool release, resolution or strength. The [coupon regression](../tests/qualification/process_test.omg) varies stroke width and removes backing stock independently.
 
 ## Light guides
 
