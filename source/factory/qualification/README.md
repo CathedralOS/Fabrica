@@ -4,12 +4,17 @@
 
 | Operation | API | Failure |
 | --- | --- | --- |
+| Check exported bytes against later readback | [receipts](receipts.omg) · `start`, `record`, `verify`, `complete` | Reject duplicates, omissions, unexpected files or changed bytes |
 | Index solids and files | [manifest](manifest.omg) · `start`, `add`, `attach`, `finish` | False or zero length |
 | Serialize checks and signed measurements | [report](report.omg) · `fingerprint`, `json` | Zero length |
 | Plot observed sections | [sections](sections.omg) · `render` | Zero length |
 | Register a physical acceptance plan | [trial](trial.omg) · `init`, `require_reading`, `template`, `inspect`, `copy_donor` | False or zero length |
 
 Use one caller-owned buffer per artifact. Keep the manifest buffer unchanged until the report and trial sheet are complete. Discard all output on failure. These modules do no file I/O.
+
+## Checking a batch
+
+Start one `Book` per writer before emitting the first part. Each successful write records its exact path and payload with SHA-256. The headless [STL](../../platform/headless/solid/solid_arena.omg) and [STEP](../../platform/headless/solid/faceted_step.omg) writers can record up to 64 outputs each. Recording is off for a zeroed book. After the last part, read each expected file in any order, call `verify` once with its full path and bytes and require `complete`. Record nothing after the first verification. Start again for a fresh build. A failed read or write invalidates the build. This checks identity of the delivered bytes. Test geometry, format and assembly separately.
 
 ## Machine contracts
 
