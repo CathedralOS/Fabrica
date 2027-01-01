@@ -7,6 +7,7 @@ Select the subsystem for the measurement or part.
 | [`enclosure/`](enclosure/) | Port shrouds, stepped overlap lips, apertures, hinges, [swing keys](enclosure/swing_cap.omg), desk grounding, precision features | `port_shroud.omg`, `overlap_lip.omg`, `aperture.omg`, `hinge.omg`, `desk_ground.omg`, [pitch_support.omg](enclosure/pitch_support.omg), `precision_features.omg`, [leaf_follower.omg](enclosure/leaf_follower.omg) |
 | [`fasteners/`](fasteners/) | Process-aware fits, ISO metric bosses/inserts, PCB-driven mates, counterbored screw wells | `fits.omg`, `fit.omg`, `fasteners_cad.omg`, `enclosure_mates.omg`, `screw_well.omg` |
 | [`structural/`](structural/) | 3D-print DFM checks, statics, and structural stands | `dfm_print.omg`, `statics.omg`, `structural.omg`, [card_contact.omg](structural/card_contact.omg), [key_dome.omg](structural/key_dome.omg), [torsion_pin.omg](structural/torsion_pin.omg) |
+| [Right angle terminal](cables/angle_terminal.omg) | Sketch a single quarter turn in rectangular strip. Supply inside radius, centreline rise and run, tip bevel and maximum sag in mm. Extrude across `width`. Use [tail_fit](structural/card_contact.omg) to check the far corner against a plated bore. | `angle_terminal.omg` |
 | [`cables/`](cables/) | Socket-driven PBD wire harness, C² cubic B-splines, checked G¹ cable paths | `cable_harness.omg`, `cable_spline.omg`, [formed_lead.omg](cables/formed_lead.omg), [route.omg](cables/route.omg) |
 
 ## Seat a fastener
