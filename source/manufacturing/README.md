@@ -21,3 +21,9 @@ For a through-drilled rectangular fixture, supply a `StepPart` and minimum edge 
 The result contains the exported triangles in their unposed frame. Recovering an asset cannot restore its construction features, material assignments or analytic surfaces. Apply the assembly transform separately. No epsilon merge is applied. Restore and label each critical part separately so a failed check can name the colliding pair.
 
 [Tests](tests/recover_test.omg) exercise unit scale, split normals, a missing face and exhausted weld storage. Run `omega build --offline --compare-tests --group RecoverTests::run source/manufacturing/build.omg` from the repository root.
+
+## Print artwork
+
+Use [print_mask](cad/print_mask.omg) for a 1:1 SVG transfer on a planar face. Call `start` with the physical stock dimensions in millimetres. Call `begin` with a 24-bit RGB swatch, `contour` for each positive-area sketch including counters and `seal` to finish an even-odd path. Repeat for other shapes and colours. Coordinates are relative to the sheet centre with +Y up. The writer converts the coordinates to SVG and rounds to a micrometre. Reject the whole file if a call fails or `finish` returns zero. [Tests](tests/print_mask_test.omg) cover scale, orientation, counter registration and clipped, incomplete or empty work.
+
+Check the planar seat and edge clearance in the design. RGB swatches give intended appearance. The printing process, colour matching and allowable line width need separate qualification.
