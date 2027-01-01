@@ -8,6 +8,7 @@ Check the **finished paired solid** after Boolean operations, welding and cleanu
 | --- | --- |
 | Did a cut leave an enclosed pocket or detached piece? | [shells.diagnose](shells.omg) counts components and locates the smallest one by face count. |
 | Can non-neighboring triangles or two selected regions be separated? | [separation.omg](separation.omg) bounds projected gaps using a checked [BVH](../core/collider.omg). |
+| How close can a closed chord come to one triangle? | `segment_face` in [separation.omg](separation.omg) returns a conservative gap in mm, capped at the supplied search limit. Repeat the last triangle vertex to test two segments. Zero means unresolved. |
 | Does one connected surface reach both locations? | [reach.patch](reach.omg) follows triangles sharing a nonzero edge. |
 | Do two surfaces share an uninterrupted boundary? | [reach.seam](reach.omg) follows paired edges through their vertices. |
 | Does the path reach the measured silhouette? | [reach.rim](reach.omg) places a planar anchor at the outermost section of all faces at a given station. |
