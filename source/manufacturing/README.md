@@ -6,8 +6,16 @@ Diablo-style package map — `build.omg` + 5 focused doors:
 | --- | --- | --- |
 | [`archive/`](archive/) | CRC32, ZIP32, and complete JLCPCB fab-pack bundler | `crc32.omg`, `zip32.omg`, `fab_pack.omg` |
 | [`three_mf/`](three_mf/) | 3MF container, print-bed plates, shell & XML writers | `three_mf.omg`, `three_mf_shell.omg`, `three_mf_xml.omg`, `plate_3mf.omg` |
-| [`mesh/`](mesh/) | Exact position welding, binary STL and Wavefront OBJ exporters | `stl.omg`, `obj.omg`, `weld.omg` |
+| [`mesh/`](mesh/) | Exact position welding, binary STL and Wavefront OBJ exporters | `stl.omg`, `obj.omg`, `weld.omg`, [recover.omg](mesh/recover.omg) |
 | [`cad/`](cad/) | Analytic STEP AP214 & dimensioned SVG blueprints | [Validated drilled stock](cad/drill_plate.omg), `step_ap214.omg`, `solid_step.omg`, `svg_blueprint.omg` |
 | [`tests/`](tests/) | Export verification tests | [Gauge tests](tests/drill_plate_test.omg), `blueprint_step_test.omg`, `three_mf_test.omg` |
 
 For a through-drilled rectangular fixture, supply a `StepPart` and minimum edge and inter-hole web in integer micrometres to [drill_plate.write](cad/drill_plate.omg). Inspect `issue` before using the returned byte count. The exporter writes analytic AP214 cylinders and checks the shell and surface counts. Verify the resulting stock and seating path independently in the assembly.
+
+## Recheck an installed FCAD asset
+
+[recover.from_fcad](mesh/recover.omg) decodes the base64 asset using [cad_asset](../geometry/cad_ingest/cad_asset.omg) at unit scale in millimetres, [welds](mesh/weld.omg) vertices split on exactly equal positions and rebuilds paired halfedges. Supply decode and weld scratch for the render vertex count, a power-of-two slot count and remapping storage. Reserve at least three indices and three halfedges per triangle. Supply solid output buffers, a freeform surface slot and hash storage for pairing. Require the returned solid verification report to pass before performing a clearance check.
+
+The result contains the exported triangles in their unposed frame. Recovering an asset cannot restore its construction features, material assignments or analytic surfaces. Apply the assembly transform separately. No epsilon merge is applied. Restore and label each critical part separately so a failed check can name the colliding pair.
+
+[Tests](tests/recover_test.omg) exercise unit scale, split normals, a missing face and exhausted weld storage. Run `omega build --offline --compare-tests --group RecoverTests::run source/manufacturing/build.omg` from the repository root.
