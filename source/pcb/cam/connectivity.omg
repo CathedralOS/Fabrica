@@ -13,6 +13,8 @@ public data ConnectivityReport [copy] {
     passed: bool8;
     total_nets: u32;
     routed_nets: u32;
+    // Included in routed_nets for compatibility. No peer to verify.
+    single_terminal_nets: u32;
     open_net_count: u32;
     first_open_net: u32;
     short_count: u32;
@@ -29,6 +31,10 @@ data UnionFind {
 data NetList {
     ids: [u32; 96];
     count: u32;
+    total: [u32; 96];
+    largest: [u32; 96];
+    by_root: [u32; 1808];
+    overflow: bool8;
 }
 
 machine abs_i64(
@@ -880,35 +886,61 @@ machine process_zones(
     }
 }
 
-machine net_list_add(
+machine register(
     list: @mutable NetList,
-    net_id: u32
+    net_id: u32,
+    root: u32
 ) {
     match net_id != 0u32 {
-        true -> scan(list, net_id, 0),
+        true -> scan(list, net_id, root, 0u64),
         false -> {}
     };
 
     machine scan(
         list: @mutable NetList,
         net_id: u32,
+        root: u32,
         i: u64
     )
         terminates by list.ids.length -| i
     {
-        let count: u64 = list.count as u64;
-        let at_end: bool8 = i >= count || i >= list.ids.length;
-        let found: bool8 = !at_end && list.ids[i] == net_id;
-        match at_end && count < list.ids.length {
-            true -> {
-                list.ids[count] = net_id;
-                list.count = list.count +| 1u32;
+        let added: bool8 = i >= (list.count as u64);
+        let next: bool8 = i < list.ids.length && !added && list.ids[i] != net_id;
+        match {
+            i >= list.ids.length -> {
+                list.overflow = true;
             },
-            false -> {}
+            !next -> {
+                match added {
+                    true -> {
+                        list.ids[i] = net_id;
+                        list.count = list.count +| 1u32;
+                    },
+                    false -> {}
+                };
+                // link_or_short never unions copper of different nets. Each
+                // component therefore has one net, including plated pins.
+                let r: u64 = root as u64;
+                match r < list.by_root.length {
+                    true -> {
+                        list.total[i] = list.total[i] +| 1u32;
+                        let n: u32 = list.by_root[r] +| 1u32;
+                        list.by_root[r] = n;
+                        match n > list.largest[i] {
+                            true -> {
+                                list.largest[i] = n;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            _ -> {}
         };
-        transition {
-            found || at_end -> {},
-            _ -> scan(list, net_id, i + 1)
+        transition next {
+            true -> scan(list, net_id, root, i + 1),
+            false -> {}
         }
     }
 }
@@ -923,7 +955,7 @@ machine collect_declared_nets(
     let count: u64 = board.net_count as u64;
     let active: bool8 = i < count && i < board.nets.length;
     match active {
-        true -> net_list_add(list, board.nets[i].id),
+        true -> register(list, board.nets[i].id, MAX_ITEMS),
         false -> {}
     };
     transition active {
@@ -932,149 +964,72 @@ machine collect_declared_nets(
     }
 }
 
-machine collect_pad_nets(
+// One terminal per SMD pad or owned plated barrel. A routing via joins
+// layers but cannot turn a single disconnected pin into a routed pair.
+machine collect_pins(
     board: @|pcb|::Board,
+    uf: @UnionFind,
     list: @mutable NetList,
     i: u64
 )
     terminates by board.pads.length -| i
 {
-    let count: u64 = board.pad_count as u64;
-    let active: bool8 = i < count && i < board.pads.length;
-    match active {
-        true -> net_list_add(list, board.pads[i].net_id),
+    let pad: bool8 = i < (board.pad_count as u64) && i < board.pads.length;
+    let via: bool8 = i < (board.via_count as u64) && i < board.vias.length;
+    match pad {
+        true -> register(list, board.pads[i].net_id, uf_find(uf, PAD_OFFSET +| (i as u32))),
         false -> {}
     };
-    transition active {
-        true -> collect_pad_nets(board, list, i + 1),
+    match via && board.via_pin[i].footprint_id != 0u32 {
+        true -> register(list, board.vias[i].net_id, uf_find(uf, VIA_OFFSET +| (i as u32))),
         false -> {}
-    }
-}
-
-// Count how many pads of net_id share a given Union-Find root.
-machine count_pads_with_root(
-    board: @|pcb|::Board,
-    uf: @UnionFind,
-    net_id: u32,
-    root: u32,
-    i: u64,
-    acc: u32
-) -> u32
-    terminates by board.pads.length -| i
-{
-    let count: u64 = board.pad_count as u64;
-    let active: bool8 = i < count && i < board.pads.length;
-    let next_acc: u32 = match active && board.pads[i].net_id == net_id {
-        true -> {
-            let r: u32 = uf_find(uf, PAD_OFFSET +| (i as u32));
-            match r == root {
-                true -> acc +| 1u32,
-                false -> acc
-            }
-        },
-        false -> acc
     };
-    transition active {
-        true -> count_pads_with_root(board, uf, net_id, root, i + 1, next_acc),
-        false -> next_acc
-    }
-}
-
-data NetScanAcc [copy] {
-    total_pads: u32;
-    best_component: u32;
-}
-
-// Evaluate connectivity for a single net: find total pads on the net and the
-// size of its largest connected pad component.
-machine evaluate_net(
-    board: @|pcb|::Board,
-    uf: @UnionFind,
-    net_id: u32,
-    report: @mutable ConnectivityReport
-) {
-    mutable acc: NetScanAcc = NetScanAcc { total_pads: 0u32, best_component: 0u32 };
-    scan(board, uf, net_id, 0, @mutable acc);
-    report.total_nets = report.total_nets +| 1u32;
-    match acc.total_pads >= 2u32 {
-        true -> {
-            let disconnected: u32 = acc.total_pads -| acc.best_component;
-            match disconnected == 0u32 {
-                true -> {
-                    report.routed_nets = report.routed_nets +| 1u32;
-                },
-                false -> {
-                    match report.open_net_count == 0u32 {
-                        true -> {
-                            report.first_open_net = net_id;
-                        },
-                        false -> {}
-                    };
-                    report.open_net_count = report.open_net_count +| 1u32;
-                    report.disconnected_pad_count = report.disconnected_pad_count +| disconnected;
-                    report.passed = false;
-                }
-            };
-        },
-        false -> {
-            match acc.total_pads == 1u32 {
-                true -> {
-                    report.routed_nets = report.routed_nets +| 1u32;
-                },
-                false -> {}
-            };
-        }
-    };
-
-    machine scan(
-        board: @|pcb|::Board,
-        uf: @UnionFind,
-        net_id: u32,
-        i: u64,
-        acc: @mutable NetScanAcc
-    )
-        terminates by board.pads.length -| i
-    {
-        let count: u64 = board.pad_count as u64;
-        let active: bool8 = i < count && i < board.pads.length;
-        match active && board.pads[i].net_id == net_id {
-            true -> {
-                acc.total_pads = acc.total_pads +| 1u32;
-                let r: u32 = uf_find(uf, PAD_OFFSET +| (i as u32));
-                let comp_size: u32 = count_pads_with_root(board, uf, net_id, r, 0, 0u32);
-                match comp_size > acc.best_component {
-                    true -> {
-                        acc.best_component = comp_size;
-                    },
-                    false -> {}
-                };
-            },
-            false -> {}
-        };
-        transition active {
-            true -> scan(board, uf, net_id, i + 1, acc),
-            false -> {}
-        }
+    transition (pad || via) && i < board.pads.length {
+        true -> collect_pins(board, uf, list, i + 1),
+        false -> {}
     }
 }
 
 machine evaluate_all_nets(
-    board: @|pcb|::Board,
-    uf: @UnionFind,
     list: @NetList,
     report: @mutable ConnectivityReport,
     i: u64
 )
     terminates by list.ids.length -| i
 {
-    let count: u64 = list.count as u64;
-    let active: bool8 = i < count && i < list.ids.length;
+    let active: bool8 = i < (list.count as u64) && i < list.ids.length;
     match active {
-        true -> evaluate_net(board, uf, list.ids[i], report),
+        true -> {
+            report.total_nets = report.total_nets +| 1u32;
+            let disconnected: u32 = list.total[i] -| list.largest[i];
+            match {
+                disconnected > 0u32 -> {
+                    match report.open_net_count == 0u32 {
+                        true -> {
+                            report.first_open_net = list.ids[i];
+                        },
+                        false -> {}
+                    };
+                    report.open_net_count = report.open_net_count +| 1u32;
+                    report.disconnected_pad_count = report.disconnected_pad_count +| disconnected;
+                    report.passed = false;
+                },
+                list.total[i] > 0u32 -> {
+                    match list.total[i] == 1u32 {
+                        true -> {
+                            report.single_terminal_nets = report.single_terminal_nets +| 1u32;
+                        },
+                        false -> {}
+                    };
+                    report.routed_nets = report.routed_nets +| 1u32;
+                },
+                _ -> {}
+            };
+        },
         false -> {}
     };
     transition active {
-        true -> evaluate_all_nets(board, uf, list, report, i + 1),
+        true -> evaluate_all_nets(list, report, i + 1),
         false -> {}
     }
 }
@@ -1087,6 +1042,7 @@ public machine check_connectivity(
         passed: !board.overflow,
         total_nets: 0u32,
         routed_nets: 0u32,
+        single_terminal_nets: 0u32,
         open_net_count: 0u32,
         first_open_net: 0u32,
         short_count: 0u32,
@@ -1105,8 +1061,9 @@ public machine check_connectivity(
 
     mutable nets: NetList;
     collect_declared_nets(board, @mutable nets, 0);
-    collect_pad_nets(board, @mutable nets, 0);
-    evaluate_all_nets(board, @uf, @nets, @mutable report, 0);
+    collect_pins(board, @uf, @mutable nets, 0);
+    evaluate_all_nets(@nets, @mutable report, 0);
+    report.passed = report.passed && !nets.overflow;
 
     report
 }

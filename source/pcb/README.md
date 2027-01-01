@@ -11,6 +11,20 @@ Diablo-style package map — `build.omg` + 6 focused doors:
 | [`presets/`](presets/) | Reference multi-board presets | [handheld](presets/handheld.omg), [placement](presets/placement.omg), `concert_boards.omg` |
 | [`tests/`](tests/) | Pure-Omega Psi + native parity test suite | [profile agreement](tests/profile_test.omg), [contact tests](tests/contacts_test.omg), [plane artwork](tests/plane_artwork_test.omg), [electrical readback](tests/readback_test.omg), `board_test.omg`, `connectivity_kicad_test.omg`, `eda_advanced_test.omg`, `netlist_bind_test.omg`, `packages_test.omg`, `concert_boards_test.omg` |
 
+## Plated connector pins
+
+Use [`add_through_pad`](core/board.omg) with a positive drill diameter, radial annulus, net ID and a `Pin` containing the footprint ID and terminal number. Use `add_via` for an unnumbered routing via. Each barrel occupies a single entry in `Board.vias` and gets one drill hit. `via_count` includes both kinds. `pad_count` counts rectangular surface pads. [Artwork rules](cam/plot/README.md) describe mask and paste treatment.
+
+Resolve a unique surface or plated terminal with `pin_location`. Missing pins, repeated pins and aliases between surface and plated contacts cannot establish a connection. [Schematic binding](core/netlist_bind.omg), [cross-board links](core/interconnect.omg) and [ideal contacts](cam/contacts.omg) use the same resolution. The KiCad subset imports and exports circular plated pads under the owning footprint. Read the pad count in a KiCad import report as terminals parsed, including plated pads.
+
+[Copper continuity](cam/connectivity.omg) counts terminals within each connected component. Routing vias can connect the layers but cannot serve as endpoints. For compatibility, `routed_nets` includes nets with exactly one terminal. Subtract `single_terminal_nets` to count connected nets with a peer. Verify the expected pins against the schematic independently. An omitted terminal can leave a net that is electrically continuous and functionally useless.
+
+Run [terminal artwork](tests/profile_test.omg) and [binding tests](tests/netlist_bind_test.omg) from the repository root.
+
+```sh
+omega build --offline --compare-tests --group ProfileTests::run --group NetlistBindTests::run --psi-work-budget 300000000 source/pcb/build.omg
+```
+
 ## Switches and jumpers
 
 Run [copper continuity](cam/connectivity.omg) and [DRC](cam/drc.omg) first. They see the board before parts close conductive paths. To check a given state, pass [contacts](cam/contacts.omg) the reference designator and two pin numbers for each ideal contact, with its closed flag. Declare required or forbidden paths between net IDs. The report stops at the first mismatch and records the path. Empty queries, unresolved terminals including open switches, ambiguous identities and overflow invalidate the check. [Tests](tests/contacts_test.omg) demonstrate two series contacts joining three nets.
