@@ -14,6 +14,12 @@ Start at `build.omg` or choose the operation below.
 | [`diagnostics/`](diagnostics/) | Camera registration, silhouettes, depth and curvature inspection | [`registration.omg`](diagnostics/registration.omg), `rimcheck.omg`, `zebra_diag.omg`, `diag_mesh.omg` |
 | [`tests/`](tests/) | Pure-Omega rendering & depth-shading tests | `backend_test.omg`, `mesh_test.omg`, `pcba_test.omg`, `render_test.omg`, `shading_depth_test.omg` |
 
+## Select a surface
+
+Use [`MAT_MATTE`](mesh/primitives.omg) for plain ink or another uniform dielectric. Its value is zero, the unflagged base. Combine it with visibility flags such as `MAT_XRAY`. Use `MAT_WOOD_SATIN` for a grain finish.
+
+Older source declared both names as 1. Mesh packets still use bit 0 for satin wood in the CPU, Metal, WebGPU and WebGL 2 renderers. Rebuild any modules that emitted the old matte alias, including embedded Wasm. Old packets cannot distinguish the two names. To preserve an intentional wood finish select `MAT_WOOD_SATIN` explicitly. Test that bit for grain. A bitwise test of `MAT_MATTE` always returns zero.
+
 ## Mount printed stock
 
 [adhesive.border](parts/adhesive.omg) places the edge wall and two end caps against the bed at local Z = 0. Fill the remaining rectangular field once with `adhesive.patch` for each run of the [approved print plan](../manufacturing/README.md#print-and-cut-a-planar-label). All faces sit at the combined film and adhesive thickness. No triangles are emitted for the hidden adhesive bond. Use the host's part ID, local frame, material range and matching index buffer. Check [FilmTests](tests/adhesive_test.omg) for a substrate that hides in the X-ray pass.
