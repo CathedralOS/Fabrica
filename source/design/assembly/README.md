@@ -9,6 +9,7 @@
 | Does a screw engage without bottoming? | [Axial stack](fastener.omg) |
 | Does a shaft or swept plate edge clear the finished surface? | [Triangle clipping](bore.omg) |
 | What happens between the travel stops? | [Continuous motion checks](sweeps.omg) |
+| Will a rectangular part slide into an angled pocket? | [Insertion probe](#rectangular-insertion) · [regressions](../tests/qualification/rocking_test.omg) |
 | How close can a rocking or hinged part come to a housing? | [Continuous surface bound](rocking.omg) · [tests](../tests/qualification/rocking_test.omg) |
 | Can a spindle tilt in any direction inside its bearing? | [Conical motion](sweeps.omg) · [tests](../tests/qualification/rocking_test.omg) |
 | Which contacts close a circuit? | [Switch constraints](constraints.omg), [sockets](socket.omg) |
@@ -72,3 +73,13 @@ tolerances. The individual values identify the limiting envelope.
 An unused head has a large positive sentinel. A nonpositive bound is
 inconclusive. The proof covers surface separation. Independently establish
 initial seating, insertion order, retention, material and wear allowances.
+
+## Rectangular insertion
+
+Use [`sweeps.prism`](sweeps.omg) for a rectangular part moving along a straight line with fixed orientation. Place the frame origin at the starting centre. Specify positive half lengths along the frame's X, Y and normal axes and a world-space displacement in millimetres. An insertion can run in any direction relative to the part. Inflate selected half dimensions to test manufacturing allowances.
+
+The check intersects time windows over the three box axes, the face normal and all nine edge cross products for each fixed triangle. It counts touching as obstructed and uses a 0.0000001 mm outward numerical guard. Near-parallel edges can leave conservative candidates. Require `valid` and a free starting pose. If obstructed, inspect the earliest candidate triangle and fraction of travel. A clear path through a paired surface is meaningful only after excluding initial containment. End the path just short of an intentional stop and check the seat separately.
+
+```sh
+omega build --offline --compare-tests --group RockingTests::run --psi-work-budget 900000000 source/design/build.omg
+```
