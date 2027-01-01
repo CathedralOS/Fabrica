@@ -346,6 +346,280 @@ public machine solid_to_loft_mesh(
     solid_to_loft_mesh_filtered(hdr, verts, hes, tris, surfs, crease_deg, false, 0u16, out_verts, out_indices, cursor);
 }
 
+// Welded export (`solid_to_loft_mesh_welded`): welds corners sharing exact `(vert_id, oct_normal)`
+// in O(T) via caller-supplied hash table (`keys` & `vals` len >= pow2 >= 2 * expected_unique_verts),
+// keeping planar/cylinder/crease splits 100% sharp while reducing vertex count 3x-5x for FCAD v1!
+public machine solid_to_loft_mesh_welded(
+    hdr: @|ty|::SolidHeader,
+    verts: @[|ty|::Vec3],
+    hes: @[|ty|::HalfEdge],
+    tris: @[|ty|::TriMeta],
+    surfs: @[|ty|::SurfaceSpec],
+    crease_deg: f64,
+    hash_keys: @mutable [u64],
+    hash_vals: @mutable [u32],
+    out_verts: @mutable [|lc|::LoftVertex],
+    out_indices: @mutable [u32],
+    cursor: @mutable |lc|::MeshCursor
+)
+    reaches none
+{
+    let cos_cr: f64 = |math|::cos(|ty|::clamp_f64(crease_deg, 1.0, 179.0) * (|ty|::PI / 180.0));
+    let cap: u64 = pow2_floor_u64(|ty|::min_u64(hash_keys.length, hash_vals.length));
+    let use_hash: bool8 = cap >= 64u64;
+    match use_hash {
+        true -> {
+            clear_keys(hash_keys, cap, 0u64);
+            walk_w(hdr.tcount, verts, hes, tris, surfs, cos_cr, hash_keys, hash_vals, cap, cap -| 1u64, out_verts, out_indices, cursor, 0u32);
+        },
+        false -> solid_to_loft_mesh(hdr, verts, hes, tris, surfs, crease_deg, out_verts, out_indices, cursor)
+    };
+
+    machine pow2_floor_u64(
+        n: u64
+    ) -> u64
+        reaches none
+    {
+        step(n, 1u64, 63u32)
+
+        machine step(
+            n: u64,
+            p: u64,
+            rem: u32
+        ) -> u64
+            reaches none
+            terminates by rem
+        {
+            let nx: u64 = p *| 2u64;
+            transition rem > 0u32 && nx > p && nx <= n {
+                true -> step(n, nx, rem - 1u32),
+                false -> p
+            }
+        }
+    }
+
+    machine clear_keys(
+        ks: @mutable [u64],
+        n: u64,
+        i: u64
+    )
+        reaches none
+        terminates by n -| i
+    {
+        let act: bool8 = i < n && i < ks.length;
+        match act {
+            true -> {
+                ks[i] = |ty|::EMPTY_HASH_KEY;
+            },
+            false -> {}
+        };
+        transition act {
+            true -> clear_keys(ks, n, i + 1u64),
+            false -> {}
+        }
+    }
+
+    machine oct_pack(
+        n: |ty|::Vec3
+    ) -> u64
+        reaches none
+    {
+        let l1: f64 = |math|::abs_f64(n.x) + |math|::abs_f64(n.y) + |math|::abs_f64(n.z);
+        let px: f64 = match l1 > 1.0e-12 {
+            true -> n.x / l1,
+            false -> 0.0
+        };
+        let py: f64 = match l1 > 1.0e-12 {
+            true -> n.y / l1,
+            false -> 1.0
+        };
+        let pz: f64 = match l1 > 1.0e-12 {
+            true -> n.z / l1,
+            false -> 0.0
+        };
+        let sx: f64 = match px >= 0.0 {
+            true -> 1.0,
+            false -> -1.0
+        };
+        let sy: f64 = match py >= 0.0 {
+            true -> 1.0,
+            false -> -1.0
+        };
+        let ex: f64 = match pz < 0.0 {
+            true -> (1.0 - |math|::abs_f64(py)) * sx,
+            false -> px
+        };
+        let ey: f64 = match pz < 0.0 {
+            true -> (1.0 - |math|::abs_f64(px)) * sy,
+            false -> py
+        };
+        let qx_s: u32 in |numeric_policy|::Saturating = |floats|::U32::from_f64(|ty|::clamp_f64((ex * 0.5 + 0.5) * 255.0 + 0.5, 0.0, 255.0));
+        let qy_s: u32 in |numeric_policy|::Saturating = |floats|::U32::from_f64(|ty|::clamp_f64((ey * 0.5 + 0.5) * 255.0 + 0.5, 0.0, 255.0));
+        let qx: u64 = ((qx_s as - |numeric_policy|::Saturating) & 255u32) as u64;
+        let qy: u64 = ((qy_s as - |numeric_policy|::Saturating) & 255u32) as u64;
+        (qx << 8u64) | qy
+    }
+
+    machine mix64(
+        k: u64
+    ) -> u64
+        reaches none
+    {
+        let x1: u64 = (k ^ (k >> 30u64)) *| 0xbf58476d1ce4e5b9u64;
+        let x2: u64 = (x1 ^ (x1 >> 27u64)) *| 0x94d049bb133111ebu64;
+        x2 ^ (x2 >> 31u64)
+    }
+
+    machine get_or_add_vert(
+        vid: u64,
+        p_mm: |ty|::Vec3,
+        n: |ty|::Vec3,
+        ks: @mutable [u64],
+        vs: @mutable [u32],
+        cap: u64,
+        mask: u64,
+        out_verts: @mutable [|lc|::LoftVertex],
+        cursor: @mutable |lc|::MeshCursor
+    ) -> u32
+        reaches none
+    {
+        let key: u64 = ((vid & 0xffffffffu64) << 16u64) | oct_pack(n);
+        let slot0: u64 = mix64(key) & mask;
+        probe(key, p_mm, n, ks, vs, cap, mask, slot0, 0u64, out_verts, cursor)
+
+        machine probe(
+            key: u64,
+            p_mm: |ty|::Vec3,
+            n: |ty|::Vec3,
+            ks: @mutable [u64],
+            vs: @mutable [u32],
+            cap: u64,
+            mask: u64,
+            slot: u64,
+            steps: u64,
+            out_verts: @mutable [|lc|::LoftVertex],
+            cursor: @mutable |lc|::MeshCursor
+        ) -> u32
+            reaches none
+            terminates by cap -| steps
+        {
+            let act: bool8 = steps < cap && slot < ks.length && slot < vs.length;
+            let k: u64 = match act {
+                true -> ks[slot],
+                false -> |ty|::EMPTY_HASH_KEY
+            };
+            let hit: bool8 = act && k == key;
+            let empty: bool8 = !act || k == |ty|::EMPTY_HASH_KEY;
+            let res: u32 = match {
+                hit -> vs[slot],
+                empty -> {
+                    let vc: u32 = cursor.vcount;
+                    match (vc as u64) < out_verts.length {
+                        true -> {
+                            let p_cm: |ty|::Vec3 = |ty|::v3_scale(p_mm, MM_TO_CM);
+                            let uv: |ty|::Vec2 = triplanar_uv(p_cm, n);
+                            out_verts[vc as u64] = |lc|::LoftVertex {
+                                px: f32_of(p_cm.x),
+                                py: f32_of(p_cm.y),
+                                pz: f32_of(p_cm.z),
+                                nx: f32_of(n.x),
+                                ny: f32_of(n.y),
+                                nz: f32_of(n.z),
+                                u: f32_of(uv.x),
+                                v: f32_of(uv.y)
+                            };
+                            cursor.vcount = vc +| 1u32;
+                            match act {
+                                true -> {
+                                    ks[slot] = key;
+                                    vs[slot] = vc;
+                                },
+                                false -> {}
+                            };
+                            vc
+                        },
+                        false -> {
+                            cursor.overflow = true;
+                            0u32
+                        }
+                    }
+                },
+                _ -> 0u32
+            };
+            transition hit || empty {
+                true -> res,
+                false -> probe(key, p_mm, n, ks, vs, cap, mask, (slot +| 1u64) & mask, steps + 1u64, out_verts, cursor)
+            }
+        }
+    }
+
+    machine walk_w(
+        nt: u32,
+        verts: @[|ty|::Vec3],
+        hes: @[|ty|::HalfEdge],
+        tris: @[|ty|::TriMeta],
+        surfs: @[|ty|::SurfaceSpec],
+        cos_cr: f64,
+        ks: @mutable [u64],
+        vs: @mutable [u32],
+        cap: u64,
+        mask: u64,
+        out_verts: @mutable [|lc|::LoftVertex],
+        out_indices: @mutable [u32],
+        cursor: @mutable |lc|::MeshCursor,
+        t: u32
+    )
+        reaches none
+        terminates by nt -| t
+    {
+        let h0: u64 = (t as u64) *| 3u64;
+        let h1: u64 = h0 +| 1u64;
+        let h2: u64 = h0 +| 2u64;
+        let act: bool8 = t < nt && (t as u64) < tris.length && h0 < hes.length && h1 < hes.length && h2 < hes.length && !cursor.overflow;
+        match act {
+            true -> {
+                let v0: u64 = hes[h0].start_vert as u64;
+                let v1: u64 = hes[h1].start_vert as u64;
+                let v2: u64 = hes[h2].start_vert as u64;
+                match v0 < verts.length && v1 < verts.length && v2 < verts.length {
+                    true -> {
+                        let p0: |ty|::Vec3 = verts[v0];
+                        let p1: |ty|::Vec3 = verts[v1];
+                        let p2: |ty|::Vec3 = verts[v2];
+                        let h0_u: u32 = t *| 3u32;
+                        let n0: |ty|::Vec3 = compute_corner_normal(h0_u, t, p0, verts, hes, tris, surfs, cos_cr);
+                        let n1: |ty|::Vec3 = compute_corner_normal(h0_u +| 1u32, t, p1, verts, hes, tris, surfs, cos_cr);
+                        let n2: |ty|::Vec3 = compute_corner_normal(h0_u +| 2u32, t, p2, verts, hes, tris, surfs, cos_cr);
+                        let i0: u32 = get_or_add_vert(v0, p0, n0, ks, vs, cap, mask, out_verts, cursor);
+                        let i1: u32 = get_or_add_vert(v1, p1, n1, ks, vs, cap, mask, out_verts, cursor);
+                        let i2: u32 = get_or_add_vert(v2, p2, n2, ks, vs, cap, mask, out_verts, cursor);
+                        let ic: u64 = cursor.icount as u64;
+                        let ic1: u64 = ic +| 1u64;
+                        let ic2: u64 = ic +| 2u64;
+                        match ic < out_indices.length && ic1 < out_indices.length && ic2 < out_indices.length && !cursor.overflow {
+                            true -> {
+                                out_indices[ic] = i0;
+                                out_indices[ic1] = i1;
+                                out_indices[ic2] = i2;
+                                cursor.icount = cursor.icount +| 3u32;
+                            },
+                            false -> {
+                                cursor.overflow = true;
+                            }
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> walk_w(nt, verts, hes, tris, surfs, cos_cr, ks, vs, cap, mask, out_verts, out_indices, cursor, t + 1u32),
+            false -> {}
+        }
+    }
+}
+
 // === Direct Binary STL Export from `Solid` (f64 mm -> IEEE-754 LE Binary STL) ===
 
 machine put_u32_le(

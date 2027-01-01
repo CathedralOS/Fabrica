@@ -23,8 +23,6 @@ Pure-Omega (`reaches none`), zero-heap-allocation offline CAD ingestion, Class-A
 - `step/step_bspline.omg` — Clamped Cox-de Boor NURBS/B-spline surface evaluator with boundary-loop UV trimming.
 - `step/earclip_2d.omg` — Hole-bridging 2D ear-clipping triangulator for trimmed planar faces.
 
-### Scan-to-Class-A Analytic Skin & Marching-Squares Reconstructor (`cad_ingest/skin/`, 4 modules)
-- `skin/skin_cuts.omg` — `SkinConfig`, `SkinCut` (`CUT_CIRCLE`, `CUT_RRECT`, `CUT_VENTS`, `CUT_CRESCENT_VENTS`, `CUT_ERASE`, `CUT_POCKET`, `CUT_SEAM_ARCH`), and shared grid helpers.
-- `skin/skin_raster.omg` — Binary `.stl` mold-pull `(X, Z)` heightfield rasterizer, X-symmetry, outside flood-fill, and 8-pass Chamfer+Gaussian C2 outer silhouette SDF.
-- `skin/skin_fair.omg` — SOR harmonic cutout/trademark inpainter, parting-seam & mold-line side-port arch builder, second-order tangent-plane bilateral Class-A fairing, and rim smoothing.
-- `skin/skin_emit.omg` — Canonicalized 6-step Marching-Squares polygon clipper & watertight 2-manifold hollow shell emitter.
+### Offline Scan Exterior Extraction & Shell Helpers (`cad_ingest/skin/`, 2 modules)
+- `skin/exterior_3d.omg` — Multi-view 3D raycast exterior triangle classifier used offline to strip internal ribs/bosses from raw 1:1 OEM scans prior to fitting clean `solid_kernel` master solids.
+- `skin/shell_thicken.omg` — Offset shell thickening & boundary rim stitching helper.

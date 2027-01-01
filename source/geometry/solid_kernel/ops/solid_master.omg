@@ -1,0 +1,1023 @@
+// Clean Un-Holed Smooth MasterSolid Builders for Fabrica's Unified Solid Modeling Kernel:
+//   1. `build_structured_dome_solid`: Curvature-aligned `(n_theta x n_rings)` closed 2-manifold
+//      master solid with bottom/top center hubs and automatic `SURF_PLANE` tagging on flat rings —
+//      eliminating diagonal QEM slivers and fillet shading streaks on curved console shoulders!
+//   2. `subd_cage_to_solid`: Exact double-precision (f64 mm) creased Catmull-Clark SubD evaluator
+//      converting any closed all-quad `SubdCage` (1..2 levels, up to 256 quads -> 8,192 smooth tris)
+//      directly into a guaranteed-2-manifold `solid_kernel::Solid` (`chi = 2`, 0 open edges)!
+//
+// Zero heap allocation (`reaches none`), double-precision f64 mm, u32 halfedge indices.
+use {omega}/language/core/float/float_operations.omg as floats;
+use solid_kernel/core/types.omg as ty;
+use solid_kernel/core/solid_core.omg as core;
+use subd/subd.omg as sd;
+
+public const RING_SMOOTH: u8 = 0u8;
+public const RING_FLAT_BOT: u8 = 1u8;
+public const RING_FLAT_TOP: u8 = 2u8;
+
+const SUBD_NONE_U32: u32 = 0xffffffffu32;
+
+// ============================================================================
+// 1. Curvature-Aligned Structured Closed Master Solid (`build_structured_dome_solid`)
+//    Vertex layout:
+//      `bot_hub` at index 0
+//      `top_hub` at index 1
+//      ring `k in [0..n_rings-1]`, angular station `j in [0..n_theta-1]` at `2 + k * n_theta + j`
+//    Ring ordering (CCW when viewed from +Y looking down, so `+theta` goes X -> -Z -> -X -> +Z,
+//    or equivalently `(cos(th), -sin(th))` / standard polar where `j -> j+1` runs CCW around +Y):
+//      Wait: check right-hand normal! If `j -> j+1` runs CCW around `+Y` (i.e. `x = r*cos(th)`,
+//      `z = -r*sin(th)` as `th` goes `0 -> 2pi`), then:
+//        - Ring 0..n_rings-1 moves outward along bottom (`r` increases), UP side wall (`y` increases),
+//          and inward across top (`r` decreases).
+//        - For a side band `(r0+j, r0+jn, r1+jn, r1+j)`: `(r0+jn - r0+j)` is tangent `+theta` (CCW around +Y),
+//          `(r1+j - r0+j)` is `+up` (`+Y` on side wall, inward `-r` on top, outward `+r` on bottom):
+//            * On bottom (`+r`): `(+theta) x (+r) = -Y` (outward down!).
+//            * On side (`+Y`): `(+theta) x (+Y) = +r` (outward!).
+//            * On top (`-r`): `(+theta) x (-r) = +Y` (outward up!).
+//        - Bottom hub fan: `(bot_hub, r0+j, r0+jn)` -> `(+r) x (+theta)`? Wait:
+//          `(r0+j - bot) = +r`, `(r0+jn - r0+j) = +theta` -> `(+r) x (+theta) = +Y` (inward)!
+//          So bottom hub fan MUST be `(bot_hub, r0+jn, r0+j)` -> `(+theta) x (+r) = -Y` (outward down!),
+//          matching ring 0 edge `(r0+j -> r0+jn)` with opposite orientation `(r0+jn -> r0+j)`!
+//        - Top hub fan: `(top_hub, r_last+j, r_last+jn)` -> `(+r) x (+theta) = +Y` (outward up!),
+//          matching top band edge `(r_last+jn -> r_last+j)` with opposite orientation!
+//    Guaranteed `open_edges == 0 && non_manifold == 0 && euler_chi == 2`!
+// ============================================================================
+
+public machine build_structured_dome_solid(
+    hdr: @mutable |ty|::SolidHeader,
+    verts: @mutable [|ty|::Vec3],
+    hes: @mutable [|ty|::HalfEdge],
+    tris: @mutable [|ty|::TriMeta],
+    surfs: @mutable [|ty|::SurfaceSpec],
+    ht: @mutable [|ty|::EdgeHashSlot],
+    n_theta: u32,
+    n_rings: u32,
+    ring_pts: @[|ty|::Vec3],
+    ring_flags: @[u8],
+    bot_hub: |ty|::Vec3,
+    top_hub: |ty|::Vec3,
+    mat_id: u16
+) -> |ty|::SolidVerifyReport
+    reaches none
+{
+    |core|::init_solid(hdr, surfs);
+    let total_ring_v: u64 = (n_rings as u64) *| (n_theta as u64);
+    let valid: bool8 = n_theta >= 8u32 && n_rings >= 2u32 && total_ring_v <= ring_pts.length && (n_rings as u64) <= ring_flags.length;
+    match valid {
+        true -> {
+            let op: u32 = |core|::alloc_op(hdr);
+            let s_bot: u16 = |core|::add_surface(hdr, surfs, |ty|::surf_plane(bot_hub, |ty|::v3(0.0, -1.0, 0.0)));
+            let s_top: u16 = |core|::add_surface(hdr, surfs, |ty|::surf_plane(top_hub, |ty|::v3(0.0, 1.0, 0.0)));
+            let g_bot: u32 = |core|::alloc_group(hdr);
+            let g_top: u32 = |core|::alloc_group(hdr);
+            let g_skin: u32 = |core|::alloc_group(hdr);
+
+            let v_bot: u32 = |core|::add_vert(hdr, verts, bot_hub);
+            let v_top: u32 = |core|::add_vert(hdr, verts, top_hub);
+            let base: u32 = hdr.vcount;
+            dome_emit_pts(hdr, verts, ring_pts, total_ring_v, 0u64);
+
+            let bot_flat: bool8 = ring_flags[0u64] == RING_FLAT_BOT;
+            let top_flat: bool8 = ring_flags[(n_rings - 1u32) as u64] == RING_FLAT_TOP;
+            let s_bh: u16 = match bot_flat {
+                true -> s_bot,
+                false -> 0u16
+            };
+            let s_th: u16 = match top_flat {
+                true -> s_top,
+                false -> 0u16
+            };
+            let r_last: u32 = base +| ((n_rings - 1u32) *| n_theta);
+            dome_emit_hub_fans(hdr, @verts[..], hes, tris, v_bot, v_top, base, r_last, n_theta, g_bot, g_top, op, s_bh, s_th, mat_id, 0u32);
+            dome_emit_bands(hdr, @verts[..], hes, tris, ring_flags, base, n_theta, n_rings, g_bot, g_top, g_skin, op, s_bot, s_top, mat_id, 0u32);
+        },
+        false -> {
+            hdr.last_error = |ty|::ERR_INVALID_INPUT;
+        }
+    };
+    |core|::build_halfedge_pairs(hdr, @verts[..], hes, tris, ht)
+}
+
+public machine dome_emit_pts(
+    hdr: @mutable |ty|::SolidHeader,
+    verts: @mutable [|ty|::Vec3],
+    pts: @[|ty|::Vec3],
+    n: u64,
+    i: u64
+)
+    reaches none
+    terminates by n -| i
+{
+    let act: bool8 = i < n && i < pts.length;
+    match act {
+        true -> {
+            _ = |core|::add_vert(hdr, verts, pts[i]);
+        },
+        false -> {}
+    };
+    transition act {
+        true -> dome_emit_pts(hdr, verts, pts, n, i + 1u64),
+        false -> {}
+    }
+}
+
+machine dome_emit_hub_fans(
+    hdr: @mutable |ty|::SolidHeader,
+    verts: @[|ty|::Vec3],
+    hes: @mutable [|ty|::HalfEdge],
+    tris: @mutable [|ty|::TriMeta],
+    v_bot: u32,
+    v_top: u32,
+    r0: u32,
+    rl: u32,
+    nt: u32,
+    gb: u32,
+    gt: u32,
+    op: u32,
+    sb: u16,
+    st: u16,
+    mat: u16,
+    j: u32
+)
+    reaches none
+    terminates by nt -| j
+{
+    let act: bool8 = j < nt;
+    match act {
+        true -> {
+            let jn: u32 = match j + 1u32 < nt {
+                true -> j + 1u32,
+                false -> 0u32
+            };
+            _ = |core|::add_tri(hdr, verts, hes, tris, v_bot, r0 +| jn, r0 +| j, gb, op, |ty|::TAG_BOTTOM | |ty|::TAG_OUTER, sb, mat);
+            _ = |core|::add_tri(hdr, verts, hes, tris, v_top, rl +| j, rl +| jn, gt, op, |ty|::TAG_TOP | |ty|::TAG_OUTER, st, mat);
+        },
+        false -> {}
+    };
+    transition act {
+        true -> dome_emit_hub_fans(hdr, verts, hes, tris, v_bot, v_top, r0, rl, nt, gb, gt, op, sb, st, mat, j + 1u32),
+        false -> {}
+    }
+}
+
+machine dome_emit_band_row(
+    hdr: @mutable |ty|::SolidHeader,
+    verts: @[|ty|::Vec3],
+    hes: @mutable [|ty|::HalfEdge],
+    tris: @mutable [|ty|::TriMeta],
+    r0: u32,
+    r1: u32,
+    nt: u32,
+    g: u32,
+    op: u32,
+    tag: u32,
+    sid: u16,
+    mat: u16,
+    j: u32
+)
+    reaches none
+    terminates by nt -| j
+{
+    let act: bool8 = j < nt;
+    match act {
+        true -> {
+            let jn: u32 = match j + 1u32 < nt {
+                true -> j + 1u32,
+                false -> 0u32
+            };
+            let a: u32 = r0 +| j;
+            let b: u32 = r0 +| jn;
+            let c: u32 = r1 +| jn;
+            let d: u32 = r1 +| j;
+            let d_ac: f64 = match (a as u64) < verts.length && (c as u64) < verts.length {
+                true -> |ty|::v3_len2(|ty|::v3_sub(verts[c as u64], verts[a as u64])),
+                false -> 0.0
+            };
+            let d_bd: f64 = match (b as u64) < verts.length && (d as u64) < verts.length {
+                true -> |ty|::v3_len2(|ty|::v3_sub(verts[d as u64], verts[b as u64])),
+                false -> 0.0
+            };
+            match d_ac <= d_bd {
+                true -> {
+                    _ = |core|::add_tri(hdr, verts, hes, tris, a, b, c, g, op, tag, sid, mat);
+                    _ = |core|::add_tri(hdr, verts, hes, tris, a, c, d, g, op, tag, sid, mat);
+                },
+                false -> {
+                    _ = |core|::add_tri(hdr, verts, hes, tris, a, b, d, g, op, tag, sid, mat);
+                    _ = |core|::add_tri(hdr, verts, hes, tris, b, c, d, g, op, tag, sid, mat);
+                }
+            };
+        },
+        false -> {}
+    };
+    transition act {
+        true -> dome_emit_band_row(hdr, verts, hes, tris, r0, r1, nt, g, op, tag, sid, mat, j + 1u32),
+        false -> {}
+    }
+}
+
+public machine dome_emit_bands(
+    hdr: @mutable |ty|::SolidHeader,
+    verts: @[|ty|::Vec3],
+    hes: @mutable [|ty|::HalfEdge],
+    tris: @mutable [|ty|::TriMeta],
+    flags: @[u8],
+    base: u32,
+    nt: u32,
+    nr: u32,
+    gb: u32,
+    gt: u32,
+    gs: u32,
+    op: u32,
+    sb: u16,
+    st: u16,
+    mat: u16,
+    k: u32
+)
+    reaches none
+    terminates by nr -| k
+{
+    let act: bool8 = nr > 1u32 && k < nr - 1u32 && ((k + 1u32) as u64) < flags.length;
+    match act {
+        true -> {
+            let f0: u8 = flags[k as u64];
+            let f1: u8 = flags[(k + 1u32) as u64];
+            let is_fb: bool8 = f0 == RING_FLAT_BOT && f1 == RING_FLAT_BOT;
+            let is_ft: bool8 = f0 == RING_FLAT_TOP && f1 == RING_FLAT_TOP;
+            let sid: u16 = match {
+                is_fb -> sb,
+                is_ft -> st,
+                _ -> 0u16
+            };
+            let g: u32 = match {
+                is_fb -> gb,
+                is_ft -> gt,
+                _ -> gs
+            };
+            let tag: u32 = match {
+                is_fb -> |ty|::TAG_BOTTOM | |ty|::TAG_OUTER,
+                is_ft -> |ty|::TAG_TOP | |ty|::TAG_OUTER,
+                _ -> |ty|::TAG_SIDE | |ty|::TAG_OUTER
+            };
+            dome_emit_band_row(hdr, verts, hes, tris, base +| (k *| nt), base +| ((k + 1u32) *| nt), nt, g, op, tag, sid, mat, 0u32);
+        },
+        false -> {}
+    };
+    transition act {
+        true -> dome_emit_bands(hdr, verts, hes, tris, flags, base, nt, nr, gb, gt, gs, op, sb, st, mat, k + 1u32),
+        false -> {}
+    }
+}
+
+// ============================================================================
+// 2. Exact Double-Precision Creased Catmull-Clark SubD -> 2-Manifold `Solid`
+//    (`subd_cage_to_solid`): evaluates a closed `SubdCage` at 1 or 2 levels in f64 mm
+//    (zero f32 round-trip, exact vertex welding, shorter-diagonal quad triangulation)
+//    and returns a verified watertight 2-manifold `solid_kernel::Solid`!
+// ============================================================================
+
+public data Quad4 [copy] {
+    v0: u32;
+    v1: u32;
+    v2: u32;
+    v3: u32;
+}
+
+public data SubdEdgeF64 [copy] {
+    v0: u32;
+    v1: u32;
+    f0: u32;
+    f1: u32;
+    w: u8;
+}
+
+public data SubdCreaseF64 [copy] {
+    v0: u32;
+    v1: u32;
+    w: u8;
+}
+
+public data SubdVertAccF64 [copy] {
+    f: |ty|::Vec3;
+    c: |ty|::Vec3;
+    deg: u32;
+    ccnt: u32;
+}
+
+// Caller-allocated scratch (sized for Level 2 on up to 256-quad cages -> 4096 quads / 4608 verts):
+//   p_a/p_b: >= 4608, q_a/q_b: >= 4096, c_a/c_b: >= 4096,
+//   ehash: >= 16384, edges: >= 9216, f_edge: >= 4096, vacc: >= 4608.
+public machine subd_cage_to_solid(
+    cage: @|sd|::SubdCage,
+    levels: u32,
+    mat_id: u16,
+    hdr: @mutable |ty|::SolidHeader,
+    verts: @mutable [|ty|::Vec3],
+    hes: @mutable [|ty|::HalfEdge],
+    tris: @mutable [|ty|::TriMeta],
+    surfs: @mutable [|ty|::SurfaceSpec],
+    ht: @mutable [|ty|::EdgeHashSlot],
+    p_a: @mutable [|ty|::Vec3],
+    q_a: @mutable [Quad4],
+    c_a: @mutable [SubdCreaseF64],
+    p_b: @mutable [|ty|::Vec3],
+    q_b: @mutable [Quad4],
+    c_b: @mutable [SubdCreaseF64],
+    ehash: @mutable [u32],
+    edges: @mutable [SubdEdgeF64],
+    f_edge: @mutable [Quad4],
+    vacc: @mutable [SubdVertAccF64]
+) -> |ty|::SolidVerifyReport
+    reaches none
+{
+    |core|::init_solid(hdr, surfs);
+    let ok0: bool8 = !cage.overflow && cage.vcount >= 4u32 && cage.fcount >= 4u32 && levels >= 1u32 && levels <= 2u32 && (cage.vcount as u64) <= p_a.length
+        && (cage.fcount as u64) <= q_a.length && (cage.ecount as u64) <= c_a.length;
+    match ok0 {
+        true -> {
+            load_cage_f64(cage, p_a, q_a, c_a, 0u32);
+            mutable vc: u32 = cage.vcount;
+            mutable fc: u32 = cage.fcount;
+            mutable cc: u32 = cage.ecount;
+            let ok1: bool8 = cc_step_f64(
+                @p_a[..],
+                @q_a[..],
+                @c_a[..],
+                vc,
+                fc,
+                cc,
+                p_b,
+                q_b,
+                c_b,
+                @mutable vc,
+                @mutable fc,
+                @mutable cc,
+                ehash,
+                edges,
+                f_edge,
+                vacc
+            );
+            match ok1 {
+                true ->
+                    match levels == 1u32 {
+                        true -> emit_quads_to_solid(@p_b[..], vc, @q_b[..], fc, mat_id, hdr, verts, hes, tris),
+                        false -> {
+                            let ok2: bool8 = cc_step_f64(
+                                @p_b[..],
+                                @q_b[..],
+                                @c_b[..],
+                                vc,
+                                fc,
+                                cc,
+                                p_a,
+                                q_a,
+                                c_a,
+                                @mutable vc,
+                                @mutable fc,
+                                @mutable cc,
+                                ehash,
+                                edges,
+                                f_edge,
+                                vacc
+                            );
+                            match ok2 {
+                                true -> emit_quads_to_solid(@p_a[..], vc, @q_a[..], fc, mat_id, hdr, verts, hes, tris),
+                                false -> {
+                                    hdr.last_error = |ty|::ERR_OVERFLOW;
+                                }
+                            };
+                        }
+                    },
+                false -> {
+                    hdr.last_error = |ty|::ERR_OVERFLOW;
+                }
+            };
+        },
+        false -> {
+            hdr.last_error = |ty|::ERR_INVALID_INPUT;
+        }
+    };
+    |core|::build_halfedge_pairs(hdr, @verts[..], hes, tris, ht)
+
+    machine load_cage_f64(
+        cg: @|sd|::SubdCage,
+        pa: @mutable [|ty|::Vec3],
+        qa: @mutable [Quad4],
+        ca: @mutable [SubdCreaseF64],
+        i: u32
+    )
+        reaches none
+        terminates by 512u32 -| i
+    {
+        let act: bool8 = i < 512u32;
+        match act {
+            true -> {
+                let iu: u64 = i as u64;
+                match i < cg.vcount && iu < 256u64 && iu < pa.length {
+                    true -> {
+                        pa[iu] = |ty|::v3(cg.vx[iu], cg.vy[iu], cg.vz[iu]);
+                    },
+                    false -> {}
+                };
+                match i < cg.fcount && iu < 256u64 && iu < qa.length {
+                    true -> {
+                        let f: [u32; 4] = cg.faces[iu];
+                        qa[iu] = Quad4 { v0: f[0], v1: f[1], v2: f[2], v3: f[3] };
+                    },
+                    false -> {}
+                };
+                match i < cg.ecount && iu < 512u64 && iu < ca.length {
+                    true -> {
+                        ca[iu] = SubdCreaseF64 {
+                            v0: cg.edge_v0[iu],
+                            v1: cg.edge_v1[iu],
+                            w: cg.edge_crease[iu]
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition act {
+            true -> load_cage_f64(cg, pa, qa, ca, i + 1u32),
+            false -> {}
+        }
+    }
+
+    machine lookup_e(
+        a: u32,
+        b: u32,
+        do_ins: bool8,
+        fid: u32,
+        eh: @mutable [u32],
+        ed: @mutable [SubdEdgeF64],
+        ec: @mutable u32
+    ) -> u32
+        reaches none
+    {
+        let lo: u32 = |ty|::min_u32(a, b);
+        let hi: u32 = |ty|::max_u32(a, b);
+        let n: u64 = eh.length;
+        let res: u32 = match n == 0u64 {
+            true -> SUBD_NONE_U32,
+            false -> {
+                let s0: u64 = (((lo as u64) *| 2654435761u64) ^ ((hi as u64) *| 40503u64)) % n;
+                probe(lo, hi, do_ins, fid, eh, ed, ec, s0, 0u64)
+            }
+        };
+        res
+
+        machine probe(
+            lo: u32,
+            hi: u32,
+            do_ins: bool8,
+            fid: u32,
+            eh: @mutable [u32],
+            ed: @mutable [SubdEdgeF64],
+            ec: @mutable u32,
+            slot: u64,
+            steps: u64
+        ) -> u32
+            reaches none
+            terminates by eh.length -| steps
+        {
+            let act: bool8 = steps < eh.length && slot < eh.length;
+            let cur: u32 = match act {
+                true -> eh[slot],
+                false -> 0u32
+            };
+            let empty: bool8 = act && cur == 0u32;
+            let ei: u64 = match act && cur > 0u32 {
+                true -> (cur -| 1u32) as u64,
+                false -> 0u64
+            };
+            let hit: bool8 = act && cur > 0u32 && ei < ed.length && ed[ei].v0 == lo && ed[ei].v1 == hi;
+            let ins_id: u32 = match empty && do_ins {
+                true -> {
+                    let ne: u32 = $ec;
+                    match (ne as u64) < ed.length {
+                        true -> {
+                            ed[ne as u64] = SubdEdgeF64 { v0: lo, v1: hi, f0: fid, f1: SUBD_NONE_U32, w: 0u8 };
+                            eh[slot] = ne +| 1u32;
+                            $ec = ne +| 1u32;
+                            ne
+                        },
+                        false -> SUBD_NONE_U32
+                    }
+                },
+                false -> SUBD_NONE_U32
+            };
+            match hit && do_ins {
+                true -> {
+                    ed[ei].f1 = fid;
+                },
+                false -> {}
+            };
+            let nxt: u64 = match eh.length > 0u64 {
+                true -> (slot +| 1u64) % eh.length,
+                false -> 0u64
+            };
+            transition {
+                empty -> ins_id,
+                hit -> cur -| 1u32,
+                !act -> SUBD_NONE_U32,
+                _ -> probe(lo, hi, do_ins, fid, eh, ed, ec, nxt, steps + 1u64)
+            }
+        }
+    }
+
+    machine cc_step_f64(
+        sp: @[|ty|::Vec3],
+        sq: @[Quad4],
+        sc: @[SubdCreaseF64],
+        vc: u32,
+        fc: u32,
+        cc: u32,
+        dp: @mutable [|ty|::Vec3],
+        dq: @mutable [Quad4],
+        dc: @mutable [SubdCreaseF64],
+        out_vc: @mutable u32,
+        out_fc: @mutable u32,
+        out_cc: @mutable u32,
+        eh: @mutable [u32],
+        ed: @mutable [SubdEdgeF64],
+        fe: @mutable [Quad4],
+        va: @mutable [SubdVertAccF64]
+    ) -> bool8
+        reaches none
+    {
+        zero_eh(eh, 0u64);
+        mutable ec: u32 = 0u32;
+        let ok_t: bool8 = build_e(sq, fc, eh, ed, fe, @mutable ec, 0u32);
+        apply_cr(sc, cc, eh, ed, @mutable ec, 0u32);
+        let n_vc: u32 = vc +| ec +| fc;
+        let n_fc: u32 = fc *| 4u32;
+        let fit: bool8 = ok_t && (n_vc as u64) <= dp.length && (n_fc as u64) <= dq.length && (vc as u64) <= va.length;
+        match fit {
+            true -> {
+                zero_va(va, vc, 0u32);
+                let fp_base: u32 = vc +| ec;
+                do_fp(sp, sq, fc, fp_base, va, dp, 0u32);
+                do_ep(sp, @ed[..], ec, vc, fp_base, va, dp, 0u32);
+                do_vp(sp, @va[..], vc, dp, 0u32);
+                emit_q(sq, @fe[..], fc, vc, fp_base, dq, 0u32);
+                mutable ncc: u32 = 0u32;
+                emit_c(@ed[..], ec, vc, dc, @mutable ncc, 0u32);
+                $out_vc = n_vc;
+                $out_fc = n_fc;
+                $out_cc = ncc;
+            },
+            false -> {}
+        };
+        fit
+
+        machine zero_eh(
+            eh: @mutable [u32],
+            i: u64
+        )
+            reaches none
+            terminates by eh.length -| i
+        {
+            let a: bool8 = i < eh.length;
+            match a {
+                true -> {
+                    eh[i] = 0u32;
+                },
+                false -> {}
+            };
+            transition a {
+                true -> zero_eh(eh, i + 1u64),
+                false -> {}
+            }
+        }
+
+        machine zero_va(
+            va: @mutable [SubdVertAccF64],
+            n: u32,
+            i: u32
+        )
+            reaches none
+            terminates by n -| i
+        {
+            let a: bool8 = i < n && (i as u64) < va.length;
+            match a {
+                true -> {
+                    va[i as u64] = SubdVertAccF64 {
+                        f: |ty|::v3_zero(),
+                        c: |ty|::v3_zero(),
+                        deg: 0u32,
+                        ccnt: 0u32
+                    };
+                },
+                false -> {}
+            };
+            transition a {
+                true -> zero_va(va, n, i + 1u32),
+                false -> {}
+            }
+        }
+
+        machine build_e(
+            sq: @[Quad4],
+            fc: u32,
+            eh: @mutable [u32],
+            ed: @mutable [SubdEdgeF64],
+            fe: @mutable [Quad4],
+            ec: @mutable u32,
+            f: u32
+        ) -> bool8
+            reaches none
+            terminates by fc -| f
+        {
+            let a: bool8 = f < fc && (f as u64) < sq.length && (f as u64) < fe.length;
+            let ok: bool8 = match a {
+                true -> {
+                    let q: Quad4 = sq[f as u64];
+                    let e0: u32 = lookup_e(q.v0, q.v1, true, f, eh, ed, ec);
+                    let e1: u32 = lookup_e(q.v1, q.v2, true, f, eh, ed, ec);
+                    let e2: u32 = lookup_e(q.v2, q.v3, true, f, eh, ed, ec);
+                    let e3: u32 = lookup_e(q.v3, q.v0, true, f, eh, ed, ec);
+                    fe[f as u64] = Quad4 { v0: e0, v1: e1, v2: e2, v3: e3 };
+                    e0 != SUBD_NONE_U32 && e1 != SUBD_NONE_U32 && e2 != SUBD_NONE_U32 && e3 != SUBD_NONE_U32
+                },
+                false -> true
+            };
+            transition {
+                !a -> true,
+                !ok -> false,
+                _ -> build_e(sq, fc, eh, ed, fe, ec, f + 1u32)
+            }
+        }
+
+        machine apply_cr(
+            sc: @[SubdCreaseF64],
+            cc: u32,
+            eh: @mutable [u32],
+            ed: @mutable [SubdEdgeF64],
+            ec: @mutable u32,
+            i: u32
+        )
+            reaches none
+            terminates by cc -| i
+        {
+            let a: bool8 = i < cc && (i as u64) < sc.length;
+            match a {
+                true -> {
+                    let cr: SubdCreaseF64 = sc[i as u64];
+                    let ei: u32 = lookup_e(cr.v0, cr.v1, false, 0u32, eh, ed, ec);
+                    match ei != SUBD_NONE_U32 && (ei as u64) < ed.length {
+                        true -> {
+                            ed[ei as u64].w = cr.w;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition a {
+                true -> apply_cr(sc, cc, eh, ed, ec, i + 1u32),
+                false -> {}
+            }
+        }
+
+        machine acc_v(
+            va: @mutable [SubdVertAccF64],
+            vi: u32,
+            df: |ty|::Vec3,
+            dc: |ty|::Vec3,
+            dd: u32,
+            dcc: u32
+        )
+            reaches none
+        {
+            match (vi as u64) < va.length {
+                true -> {
+                    let cur: SubdVertAccF64 = va[vi as u64];
+                    va[vi as u64] = SubdVertAccF64 {
+                        f: |ty|::v3_add(cur.f, df),
+                        c: |ty|::v3_add(cur.c, dc),
+                        deg: cur.deg +| dd,
+                        ccnt: cur.ccnt +| dcc
+                    };
+                },
+                false -> {}
+            };
+        }
+
+        machine do_fp(
+            sp: @[|ty|::Vec3],
+            sq: @[Quad4],
+            fc: u32,
+            fp_base: u32,
+            va: @mutable [SubdVertAccF64],
+            dp: @mutable [|ty|::Vec3],
+            f: u32
+        )
+            reaches none
+            terminates by fc -| f
+        {
+            let a: bool8 = f < fc && (f as u64) < sq.length && ((fp_base +| f) as u64) < dp.length;
+            match a {
+                true -> {
+                    let q: Quad4 = sq[f as u64];
+                    match (q.v0 as u64) < sp.length && (q.v1 as u64) < sp.length && (q.v2 as u64) < sp.length && (q.v3 as u64) < sp.length {
+                        true -> {
+                            let fp: |ty|::Vec3 = |ty|::v3_scale(
+                                |ty|::v3_add(|ty|::v3_add(sp[q.v0 as u64], sp[q.v1 as u64]), |ty|::v3_add(sp[q.v2 as u64], sp[q.v3 as u64])),
+                                0.25
+                            );
+                            dp[(fp_base +| f) as u64] = fp;
+                            let z: |ty|::Vec3 = |ty|::v3_zero();
+                            acc_v(va, q.v0, fp, z, 0u32, 0u32);
+                            acc_v(va, q.v1, fp, z, 0u32, 0u32);
+                            acc_v(va, q.v2, fp, z, 0u32, 0u32);
+                            acc_v(va, q.v3, fp, z, 0u32, 0u32);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition a {
+                true -> do_fp(sp, sq, fc, fp_base, va, dp, f + 1u32),
+                false -> {}
+            }
+        }
+
+        machine do_ep(
+            sp: @[|ty|::Vec3],
+            ed: @[SubdEdgeF64],
+            ec: u32,
+            vc: u32,
+            fp_base: u32,
+            va: @mutable [SubdVertAccF64],
+            dp: @mutable [|ty|::Vec3],
+            e: u32
+        )
+            reaches none
+            terminates by ec -| e
+        {
+            let a: bool8 = e < ec && (e as u64) < ed.length && ((vc +| e) as u64) < dp.length;
+            match a {
+                true -> {
+                    let ee: SubdEdgeF64 = ed[e as u64];
+                    match (ee.v0 as u64) < sp.length && (ee.v1 as u64) < sp.length {
+                        true -> {
+                            let pu: |ty|::Vec3 = sp[ee.v0 as u64];
+                            let pv: |ty|::Vec3 = sp[ee.v1 as u64];
+                            let m2: |ty|::Vec3 = |ty|::v3_add(pu, pv);
+                            let mid: |ty|::Vec3 = |ty|::v3_scale(m2, 0.5);
+                            let sharp: bool8 = ee.w > 0u8 || ee.f1 == SUBD_NONE_U32;
+                            let z: |ty|::Vec3 = |ty|::v3_zero();
+                            let ci: u32 = match sharp {
+                                true -> 1u32,
+                                false -> 0u32
+                            };
+                            acc_v(
+                                va,
+                                ee.v0,
+                                m2,
+                                match sharp {
+                                    true -> pv,
+                                    false -> z
+                                },
+                                1u32,
+                                ci
+                            );
+                            acc_v(
+                                va,
+                                ee.v1,
+                                m2,
+                                match sharp {
+                                    true -> pu,
+                                    false -> z
+                                },
+                                1u32,
+                                ci
+                            );
+                            dp[(vc +| e) as u64] = match sharp {
+                                true -> mid,
+                                false -> {
+                                    let f0i: u64 = (fp_base +| ee.f0) as u64;
+                                    let f1i: u64 = (fp_base +| ee.f1) as u64;
+                                    match f0i < dp.length && f1i < dp.length {
+                                        true -> |ty|::v3_scale(|ty|::v3_add(m2, |ty|::v3_add(dp[f0i], dp[f1i])), 0.25),
+                                        false -> mid
+                                    }
+                                }
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition a {
+                true -> do_ep(sp, ed, ec, vc, fp_base, va, dp, e + 1u32),
+                false -> {}
+            }
+        }
+
+        machine do_vp(
+            sp: @[|ty|::Vec3],
+            va: @[SubdVertAccF64],
+            vc: u32,
+            dp: @mutable [|ty|::Vec3],
+            v: u32
+        )
+            reaches none
+            terminates by vc -| v
+        {
+            let a: bool8 = v < vc && (v as u64) < sp.length && (v as u64) < va.length && (v as u64) < dp.length;
+            match a {
+                true -> {
+                    let p: |ty|::Vec3 = sp[v as u64];
+                    let ac: SubdVertAccF64 = va[v as u64];
+                    dp[v as u64] = match {
+                        ac.ccnt >= 3u32 || ac.deg < 3u32 -> p,
+                        ac.ccnt == 2u32 -> |ty|::v3_scale(|ty|::v3_add(ac.c, |ty|::v3_scale(p, 6.0)), 0.125),
+                        _ -> {
+                            let nf: f64 = |floats|::F64::from_u32(ac.deg);
+                            |ty|::v3_scale(|ty|::v3_add(ac.f, |ty|::v3_scale(p, nf * (nf - 3.0))), 1.0 / (nf * nf))
+                        }
+                    };
+                },
+                false -> {}
+            };
+            transition a {
+                true -> do_vp(sp, va, vc, dp, v + 1u32),
+                false -> {}
+            }
+        }
+
+        machine emit_q(
+            sq: @[Quad4],
+            fe: @[Quad4],
+            fc: u32,
+            vc: u32,
+            fp_base: u32,
+            dq: @mutable [Quad4],
+            f: u32
+        )
+            reaches none
+            terminates by fc -| f
+        {
+            let b0: u64 = (f as u64) *| 4u64;
+            let b1: u64 = b0 +| 1u64;
+            let b2: u64 = b0 +| 2u64;
+            let b3: u64 = b0 +| 3u64;
+            let a: bool8 = f < fc && (f as u64) < sq.length && (f as u64) < fe.length && b0 < dq.length && b1 < dq.length && b2 < dq.length && b3 < dq.length;
+            match a {
+                true -> {
+                    let q: Quad4 = sq[f as u64];
+                    let eq: Quad4 = fe[f as u64];
+                    let e0: u32 = vc +| eq.v0;
+                    let e1: u32 = vc +| eq.v1;
+                    let e2: u32 = vc +| eq.v2;
+                    let e3: u32 = vc +| eq.v3;
+                    let fp: u32 = fp_base +| f;
+                    dq[b0] = Quad4 { v0: q.v0, v1: e0, v2: fp, v3: e3 };
+                    dq[b1] = Quad4 { v0: q.v1, v1: e1, v2: fp, v3: e0 };
+                    dq[b2] = Quad4 { v0: q.v2, v1: e2, v2: fp, v3: e1 };
+                    dq[b3] = Quad4 { v0: q.v3, v1: e3, v2: fp, v3: e2 };
+                },
+                false -> {}
+            };
+            transition a {
+                true -> emit_q(sq, fe, fc, vc, fp_base, dq, f + 1u32),
+                false -> {}
+            }
+        }
+
+        machine emit_c(
+            ed: @[SubdEdgeF64],
+            ec: u32,
+            vc: u32,
+            dc: @mutable [SubdCreaseF64],
+            ncc: @mutable u32,
+            e: u32
+        )
+            reaches none
+            terminates by ec -| e
+        {
+            let a: bool8 = e < ec && (e as u64) < ed.length;
+            match a {
+                true -> {
+                    let ee: SubdEdgeF64 = ed[e as u64];
+                    let cw: u8 = match {
+                        ee.w >= |sd|::CREASE_SHARP -> |sd|::CREASE_SHARP,
+                        ee.w > 0u8 -> ee.w -| 1u8,
+                        _ -> 0u8
+                    };
+                    let k: u32 = $ncc;
+                    let k0: u64 = k as u64;
+                    let k1: u64 = (k +| 1u32) as u64;
+                    match cw > 0u8 && k0 < dc.length && k1 < dc.length {
+                        true -> {
+                            let ep: u32 = vc +| e;
+                            dc[k0] = SubdCreaseF64 { v0: ee.v0, v1: ep, w: cw };
+                            dc[k1] = SubdCreaseF64 { v0: ep, v1: ee.v1, w: cw };
+                            $ncc = k +| 2u32;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition a {
+                true -> emit_c(ed, ec, vc, dc, ncc, e + 1u32),
+                false -> {}
+            }
+        }
+    }
+
+    machine emit_quads_to_solid(
+        pts: @[|ty|::Vec3],
+        vc: u32,
+        qs: @[Quad4],
+        fc: u32,
+        mat: u16,
+        hdr: @mutable |ty|::SolidHeader,
+        verts: @mutable [|ty|::Vec3],
+        hes: @mutable [|ty|::HalfEdge],
+        tris: @mutable [|ty|::TriMeta]
+    )
+        reaches none
+    {
+        let op: u32 = |core|::alloc_op(hdr);
+        let g: u32 = |core|::alloc_group(hdr);
+        add_vs(hdr, verts, pts, vc, 0u32);
+        add_qs(hdr, @verts[..], hes, tris, qs, fc, g, op, mat, 0u32);
+
+        machine add_vs(
+            hdr: @mutable |ty|::SolidHeader,
+            verts: @mutable [|ty|::Vec3],
+            pts: @[|ty|::Vec3],
+            vc: u32,
+            i: u32
+        )
+            reaches none
+            terminates by vc -| i
+        {
+            let a: bool8 = i < vc && (i as u64) < pts.length;
+            match a {
+                true -> {
+                    _ = |core|::add_vert(hdr, verts, pts[i as u64]);
+                },
+                false -> {}
+            };
+            transition a {
+                true -> add_vs(hdr, verts, pts, vc, i + 1u32),
+                false -> {}
+            }
+        }
+
+        machine add_qs(
+            hdr: @mutable |ty|::SolidHeader,
+            verts: @[|ty|::Vec3],
+            hes: @mutable [|ty|::HalfEdge],
+            tris: @mutable [|ty|::TriMeta],
+            qs: @[Quad4],
+            fc: u32,
+            g: u32,
+            op: u32,
+            mat: u16,
+            f: u32
+        )
+            reaches none
+            terminates by fc -| f
+        {
+            let a: bool8 = f < fc && (f as u64) < qs.length;
+            match a {
+                true -> {
+                    let q: Quad4 = qs[f as u64];
+                    let d02: f64 = match (q.v0 as u64) < verts.length && (q.v2 as u64) < verts.length {
+                        true -> |ty|::v3_len2(|ty|::v3_sub(verts[q.v2 as u64], verts[q.v0 as u64])),
+                        false -> 0.0
+                    };
+                    let d13: f64 = match (q.v1 as u64) < verts.length && (q.v3 as u64) < verts.length {
+                        true -> |ty|::v3_len2(|ty|::v3_sub(verts[q.v3 as u64], verts[q.v1 as u64])),
+                        false -> 0.0
+                    };
+                    match d02 <= d13 {
+                        true -> {
+                            _ = |core|::add_tri(hdr, verts, hes, tris, q.v0, q.v1, q.v2, g, op, |ty|::TAG_OUTER, 0u16, mat);
+                            _ = |core|::add_tri(hdr, verts, hes, tris, q.v0, q.v2, q.v3, g, op, |ty|::TAG_OUTER, 0u16, mat);
+                        },
+                        false -> {
+                            _ = |core|::add_tri(hdr, verts, hes, tris, q.v0, q.v1, q.v3, g, op, |ty|::TAG_OUTER, 0u16, mat);
+                            _ = |core|::add_tri(hdr, verts, hes, tris, q.v1, q.v2, q.v3, g, op, |ty|::TAG_OUTER, 0u16, mat);
+                        }
+                    };
+                },
+                false -> {}
+            };
+            transition a {
+                true -> add_qs(hdr, verts, hes, tris, qs, fc, g, op, mat, f + 1u32),
+                false -> {}
+            }
+        }
+    }
+}
