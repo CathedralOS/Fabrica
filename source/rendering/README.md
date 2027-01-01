@@ -6,7 +6,7 @@ Start at `build.omg` or choose the operation below.
 | --- | --- | --- |
 | [`core/`](core/) | 3D math, kinematic transforms, abstract scene & backend driver | `math3d.omg`, `kinematics.omg`, `scene.omg`, `backend.omg`, `render.omg` |
 | [`mesh/`](mesh/) | Mesh scenes, GPU vertex/uniform packets, X-Ray partitioning, CPU PBR rasterizer | `mesh_scene.omg`, `mesh_packet.omg`, `mesh_partition.omg`, `mesh_render.omg`, `mesh_shade_util.omg`, `primitives.omg` |
-| [`parts/`](parts/) | Procedural 3D IC/passive/connector/PCBA meshes, baked PCB textures, C² cable tubes | `parts_3d.omg`, `parts_connectors_3d.omg`, `parts_hardware_3d.omg`, `pcba_mesh.omg`, [`profile_board.omg`](parts/profile_board.omg), `pcb_texture.omg`, `cable_emit.omg` |
+| [`parts/`](parts/) | Procedural 3D IC/passive/connector/PCBA meshes, baked PCB textures, C² cable tubes | `parts_3d.omg`, `parts_connectors_3d.omg`, `parts_hardware_3d.omg`, `pcba_mesh.omg`, [`profile_board.omg`](parts/profile_board.omg), `pcb_texture.omg`, `cable_emit.omg`, [tube_sweep.omg](parts/tube_sweep.omg) |
 | [`studio/`](studio/) | Smooth vector molded etchings/decals & shared Studio PVM CRT bench prop | `decal_font.omg`, `decal_mesh.omg`, `studio_crt.omg` |
 | [`gpu/`](gpu/) | Native Metal & shared WGSL/GLSL shader generators | `metal_renderer.omg`, `mesh_shader.omg`, `web_shaders.omg`, ... |
 | [`diagnostics/`](diagnostics/) | Camera registration, silhouettes, depth and curvature inspection | [`registration.omg`](diagnostics/registration.omg), `rimcheck.omg`, `zebra_diag.omg`, `diag_mesh.omg` |
@@ -33,3 +33,7 @@ in pixels. See the [known-camera and rejection tests](tests/registration_test.om
 ## Inspecting an underside
 
 Turn the part and camera together with [turntable.invert](diagnostics/turntable.omg) before a CPU render. This half turn about X keeps camera coordinates unchanged while the studio lights illuminate the underside. Resolve all part matrices first. Call it again with the returned camera after the capture to restore the original scene. This inspection pass assumes no cutaway or clipping against world bounds. [The registration tests](tests/registration_test.omg) cover translation, orientation and the return trip.
+
+## Render a checked route
+
+[tube_sweep.emit_frames](parts/tube_sweep.omg) accepts the exact section frames returned by [the cable route screen](../geometry/mechanics/README.md#check-a-routed-cable). Supply a positive radius in millimetres and at least two right-handed frames. The mesh uses centimetres. Ring phase follows each frame’s X direction. The tube includes both end faces and writes to the opaque index stream. For n rings and m sides, reserve n × m vertices and 6 × (n × m − 2) indices. Check the return value and scene overflow. Run the [rendering checks](tests/shading_depth_test.omg) with `omega build --offline --compare-tests --group ShadingDepthTests::run --psi-work-budget 400000000 source/rendering/build.omg`.
