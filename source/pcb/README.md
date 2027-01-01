@@ -1,15 +1,24 @@
 # PCB & Multi-Board EDA (`source/pcb/`)
 
-Diablo-style package map — `build.omg` + 6 focused doors:
+Start with `build.omg` or select an operation.
 
 | Door | Purpose | Modules |
 | --- | --- | --- |
 | [`core/`](core/) | Board data, package footprints, netlist binding, interconnects, live signal masks | `board.omg`, [board profile](core/profile.omg), [segment distances](core/segments.omg), `domains.omg`, [package geometry](core/packages.omg), [BOM catalog](core/catalog.omg), `layouts.omg`, `netlist_bind.omg`, `signal_mask.omg`, `interconnect.omg` |
+| [`footprints/`](footprints/) | Pin geometry, folded strip and land fit | [rectangular QFP](footprints/qfp.omg), [gull-wing leads](footprints/gullwing.omg), [tests](footprints/qfp_test.omg) |
 | [`router/`](router/) | Deterministic Manhattan/wavefront auto-router & clearance grid | `router.omg`, `router_clearance.omg`, `router_grid.omg`, `router_strategies.omg` |
 | [`kicad/`](kicad/) | KiCad `.kicad_pcb` lexer, parser, and emitter | `kicad.omg`, [edge reconstruction](kicad/profile.omg), `kicad_emit.omg`, `kicad_lex.omg`, `kicad_parse.omg`, `kicad_parse_footprint.omg`, `kicad_parse_items.omg` |
 | [`cam/`](cam/) | Exact integer DRC, copper connectivity, RS-274X Gerbers, vector silkscreen | `drc.omg`, [routed perimeter](cam/perimeter.omg), `connectivity.omg`, [contact states](cam/contacts.omg), [membrane contacts](cam/membrane.omg), [artwork and drill checks](cam/plot/README.md), [post-pour readback](cam/readback/README.md), `gerber.omg`, `gerber_verify.omg`, `silk_font.omg` |
 | [`presets/`](presets/) | Reference multi-board presets | [handheld](presets/handheld.omg), [placement](presets/placement.omg), `concert_boards.omg` |
 | [`tests/`](tests/) | Pure-Omega Psi + native parity test suite | [profile agreement](tests/profile_test.omg), [contact tests](tests/contacts_test.omg), [plane artwork](tests/plane_artwork_test.omg), [electrical readback](tests/readback_test.omg), `board_test.omg`, `connectivity_kicad_test.omg`, `eda_advanced_test.omg`, `netlist_bind_test.omg`, `packages_test.omg`, `concert_boards_test.omg` |
+
+## Rectangular quad flat packs
+
+Use [qfp.land](footprints/qfp.omg) for centred rows of copper lands. Work in integer micrometres with X to the right and Y up on the component side. The first pin is on the bottom row at left, followed by the rest of the bottom row, right side, top row and left side. Supply counts **per edge**, pitch, distance from centre to each pair of rows and the narrow and long land dimensions. Reject a zero count or invalid land. Adjacent bounding boxes need positive separation and centred rows must fall on the micrometre grid.
+
+For [gullwing.seat](footprints/gullwing.omg), pass the nominal package, pattern, actual centre and pad. The lead exits the body at the pitch station and descends from the knee to the heel. The foot runs to the toe at copper height. Specify the two turns on the lower face. The upper face shifts at both turns by stock × tan(turn / 2) to preserve the strip thickness. The function rejects a missing root, a reversed bend or a foot outside the rectangular land. Inspect the signed side, heel and toe margins in micrometres. Check actual pin identity and mounting layer separately. This nominal model excludes bend radii, placement error, plating tolerances and solder fillets. It cannot qualify an assembly process.
+
+Run `omega build --offline --compare-tests --group QfpTests::run source/pcb/build.omg` from the repository root.
 
 ## Plated connector pins
 
