@@ -19,6 +19,12 @@ FCAD v3 adds one byte per split vertex after the unchanged geometry payload. The
 
 This is a local, static lighting estimate. Other bodies, contact shadows, moving elements, transmission and indirect bounces are outside the calculation. Never use it as a clearance or line-of-sight test.
 
+## Straight assembly paths
+
+Use `slot_straight_travel` in [solid_arena](solid_arena.omg) for two paired solids in the same frame. Supply a spare slot and the start and end translations of the moving part in millimetres. Establish a separate starting fit first. A part wholly inside a solid can have positive surface separation. The procedure advances by 85% of the lower bound remaining above the requested clearance. The displacement bounds the possible decrease anywhere on the moving surface. Each pose is made from the original geometry. The last report contains the distance along the path and the [separation result](../../../geometry/solid_kernel/relations/README.md), including limiting faces when available.
+
+The bound is capped by the search radius, which must exceed the requested clearance. A zero step, invalid query or 128-pose limit stops the check without a pass. Only the straight path is covered. Check contact stops separately from free travel.
+
 ## Captive plungers
 
 Use [plunger.measure](plunger.omg) on a paired housing with an open bore. Place the datum at the unpressed contact, normal toward the exterior. Size the probe just outside the bore for the local rim, and set the search ceiling beyond the proposed key face. A second probe covers the entire flange and its radial allowance. Their axial spans determine both stops and the rolled rim. Specify radii and travel in millimetres. The [fit tests](../tests/plunger_test.omg) cover missing stock, contact relief, binding and retention at the inradius of a polygonal flange.
