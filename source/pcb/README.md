@@ -149,6 +149,12 @@ Use `membrane.electrodes` to retrieve the two lands and `membrane.bridges` to ch
 
 Run [ProfileTests](tests/profile_test.omg) with `omega build --offline --compare-tests --group ProfileTests::run --psi-work-budget 1200000000 source/pcb/build.omg`.
 
+## Polarised can lands
+
+Use [electrolytic.land](footprints/electrolytic.omg) to derive the two rectangular lands from a package drawing and a required heel margin in micrometres. Place their centres at ±`offset_um` along the polar axis. Orient the longer dimension along that axis. The length may grow towards the centre to support the full round heel, with up to two extra micrometres of inward growth to keep the centre on the integer grid. The outer edge and width stay fixed. Reject a false `ok`, which includes an odd drawing pitch, an unmet toe reach or insufficient room between lands. Check the actual numbered pads with `seat` afterwards. Its `nominal_land` means exact agreement with the original rectangular drawing and can be false after a deliberate extension.
+
+Use [Gerber readback](cam/readback/gerber.omg) `decode_assembly(bytes, layer, paste, image)` for a second inspection of the emitted geometry. Choose an outer board layer and use true for paste or false for mask openings. The reader checks the header and face separately from the copper reader. The same doubled coordinates represent rectangle edges. Account for clear operations before using a flash as evidence. Run `PackagesTests::run` and `ReadbackTests::run` via [the PCB build](build.omg).
+
 ## Contact over drilling
 
 Pass the guaranteed rectangular contact patch in board micrometres to [bearing.inspect](footprints/bearing.omg), along with the real board and surface pad. For [gull-wing strips](footprints/gullwing.omg), use `Lead.contact` directly. The patch follows the lower flat between formed sections 6 and 7, including the actual lead width and placement. The inspection clips the patch to the pad and subtracts drilled area. Read `via_index` only if `via_hits` equals one. A centred circular via loses its disk. An axial slot loses both end caps and its stroke. A partial hit loses at most the smaller of the cutter area and the clipped bounding box. Summed deductions and clamping at zero give a conservative lower bound even on overlapping hits. The bounds use the recorded drill diameter before any process-specific fill.
