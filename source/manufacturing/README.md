@@ -50,6 +50,8 @@ The [grid type](cad/grid_font.omg) accepts capital letters, numbers, hyphens and
 
 Use [print_bands](cad/print_bands.omg) to cover a rectangular area in micrometres. Start with `open`. Set `colors` for subsequent rows of text and bars or supply a palette and a complete row of zero-based indices to `stripe`. The cell pitch must divide the field width exactly. Close with `finish`. The plan keeps the colour of each merged run.
 
+For assembly, call `coalesce` once on the finished rows before emitting any rectangles. It consumes that plan in place. It joins touching vertical neighbours only when both horizontal boundaries, RGB value and ink role match exactly. Every output extent stays in integer micrometres. The operation walks the rows in order with one 16-bit scratch index per input tile. A clipped or unclosed row invalidates the result. Keep the original plan for exports that need row order. `finish` leaves that order intact.
+
 For a two-colour rectangle, `print_mask.proof` uses the supplied paper and ink pair. For shaped stock, [on_stock](cad/print_mask.omg) writes the actual run colours. Pass a convex CCW die in millimetres and its translation relative to the sheet centre. The printed field must span two straight vertical edges. Specify its top left relative to the same centre, with Y up. Generate the cutting file with the same arguments and `outline_only` true. Its filled silhouette defines a single outside cut. Print at actual size. Choose bleed, ink, finish and cut tolerances with the supplier.
 
 Use the same die and each tile's RGB value for [assembly](../rendering/parts/adhesive.omg). Check mixed rows, registration and small output buffers with [MaskTests](tests/print_mask_test.omg).
