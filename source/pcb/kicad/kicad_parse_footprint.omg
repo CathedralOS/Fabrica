@@ -13,6 +13,7 @@ data StagedPad [copy] {
     net_id: u32;
     pin: u32;
     is_npth: bool8;
+    bank: bool8;
     is_tht: bool8;
     circular: bool8;
     rectangle: bool8;
@@ -77,6 +78,7 @@ machine infer_kind(
     sp: |lex|::TokSpan
 ) -> u32 {
     let kind: u32 = match {
+        |lex|::span_contains(src, sp, "Fabrica_CONTACT_BANK_") -> |pcb|::CONTACT_BANK,
         |lex|::span_contains(src, sp, "ELASTOMER_CONTACT") -> |pcb|::ELASTOMER_CONTACT,
         |lex|::span_contains(src, sp, "IC_QFP") || |lex|::span_contains(src, sp, "QFP") -> |pcb|::IC_QFP,
         |lex|::span_contains(src, sp, "IC_SOIC") || |lex|::span_contains(src, sp, "SOIC") -> |pcb|::IC_SOIC,
@@ -99,6 +101,7 @@ machine parse_pad_layers(
     src: @[u8],
     pos: u64,
     mask: u32,
+    bank: bool8,
     fuel: u64
 ) -> |lex|::U32Result
     terminates by fuel
@@ -114,12 +117,13 @@ machine parse_pad_layers(
         |lex|::span_eq(src, tok, "F.Cu") -> mask | 1u32,
         |lex|::span_eq(src, tok, "B.Cu") -> mask | 2u32,
         |lex|::span_eq(src, tok, "*.Cu") -> mask | 3u32,
+        bank -> mask | 4u32,
         _ -> mask
     };
     transition {
         at_close -> |lex|::U32Result { value: mask, ok: true },
         fuel == 0 || !tok.ok -> |lex|::U32Result { value: next_mask, ok: false },
-        _ -> parse_pad_layers(src, tok.next_pos, next_mask, fuel - 1)
+        _ -> parse_pad_layers(src, tok.next_pos, next_mask, bank, fuel - 1)
     }
 }
 
@@ -139,12 +143,21 @@ machine parse_pad_form(
                 true -> pin_res.value,
                 false -> (fp.pad_count +| 1u32)
             };
+            pad.bank = fp.kind == |pcb|::CONTACT_BANK;
             pad.is_npth = |lex|::span_eq(src, type_tok, "np_thru_hole");
             pad.is_tht = |lex|::span_eq(src, type_tok, "thru_hole");
             pad.circular = |lex|::span_eq(src, shape_tok, "circle");
             pad.rectangle = |lex|::span_eq(src, shape_tok, "rect");
             st.pos = shape_tok.next_pos;
             loop_children(src, st, @mutable pad, src.length);
+            let one: u32 = match fp.layer == |pcb|::LAYER_TOP {
+                true -> 1u32,
+                false -> 2u32
+            };
+            match pad.bank && (!|lex|::span_eq(src, type_tok, "connect") || !pad.rectangle || !pin_res.ok || pad.rotated || pad.layer_mask != one) {
+                true -> |lex|::fail_state(st, |lex|::KICAD_ERR_SYNTAX),
+                false -> {}
+            };
             match st.error_code == |lex|::KICAD_OK {
                 true -> {
                     let idx: u64 = fp.pad_count as u64;
@@ -250,7 +263,7 @@ machine parse_pad_form(
                         };
                     },
                     |lex|::span_eq(src, head, "layers") -> {
-                        let lr: |lex|::U32Result = parse_pad_layers(src, head.next_pos, 0u32, 32u64);
+                        let lr: |lex|::U32Result = parse_pad_layers(src, head.next_pos, 0u32, pad.bank, 32u64);
                         pad.layer_mask = lr.value;
                         let sk: |lex|::SkipResult = |lex|::skip_rest_of_list(src, head.next_pos);
                         match sk.ok {
@@ -305,13 +318,27 @@ machine parse_pad_form(
     }
 }
 
+data Window {
+    front: bool8;
+    back: bool8;
+    filled: bool8;
+    thin: bool8;
+}
+
 machine parse_fp_rect(
     src: @[u8],
     st: @mutable |lex|::ParseState,
     fp: @mutable StagedFootprint
 ) {
     mutable acc: |lex|::GrBoxAcc;
-    loop_children(src, st, @mutable acc, src.length);
+    mutable window: Window;
+    loop_children(src, st, @mutable acc, @mutable window, src.length);
+    let same: bool8 = (fp.layer == |pcb|::LAYER_TOP && window.front) || (fp.layer == |pcb|::LAYER_BOTTOM && window.back);
+    match fp.kind == |pcb|::CONTACT_BANK && (fp.has_crtyd || !same || !window.filled || !window.thin || acc.x0 >= 0 || acc.y0 >= 0 || acc.x0 +| acc.x1 != 0
+            || acc.y0 +| acc.y1 != 0) {
+        true -> |lex|::fail_state(st, |lex|::KICAD_ERR_SYNTAX),
+        false -> {}
+    };
     match st.error_code == |lex|::KICAD_OK && acc.has_start && acc.has_end && (acc.is_edge_cuts || !fp.has_crtyd) {
         true -> {
             let min_x: i32 = match acc.x0 < acc.x1 {
@@ -343,6 +370,7 @@ machine parse_fp_rect(
         src: @[u8],
         st: @mutable |lex|::ParseState,
         acc: @mutable |lex|::GrBoxAcc,
+        window: @mutable Window,
         fuel: u64
     )
         terminates by fuel
@@ -359,6 +387,27 @@ machine parse_fp_rect(
             src[p] == 40u8 -> {
                 let head: |lex|::TokSpan = |lex|::read_atom(src, p + 1);
                 match {
+                    |lex|::span_eq(src, head, "fill") || |lex|::span_eq(src, head, "stroke") -> {
+                        let key: |lex|::TokSpan = |lex|::read_atom(src, head.next_pos);
+                        match |lex|::span_eq(src, head, "fill") {
+                            true -> {
+                                window.filled = |lex|::span_eq(src, key, "yes") || |lex|::span_eq(src, key, "solid");
+                            },
+                            false -> {
+                                let label: |lex|::TokSpan = |lex|::read_atom(src, key.next_pos +| 1u64);
+                                let v: |lex|::TokSpan = |lex|::read_atom(src, label.next_pos);
+                                let width: |lex|::NumResult = |lex|::parse_mm_to_um(src, v);
+                                window.thin = |lex|::span_eq(src, label, "width") && width.ok && width.value == 0;
+                            }
+                        };
+                        let sk: |lex|::SkipResult = |lex|::skip_rest_of_list(src, head.next_pos);
+                        match sk.ok {
+                            true -> {
+                                st.pos = sk.pos;
+                            },
+                            false -> |lex|::fail_state(st, |lex|::KICAD_ERR_SYNTAX)
+                        };
+                    },
                     |lex|::span_eq(src, head, "start") -> {
                         let tx: |lex|::TokSpan = |lex|::read_atom(src, head.next_pos);
                         let ty: |lex|::TokSpan = |lex|::read_atom(src, tx.next_pos);
@@ -403,6 +452,8 @@ machine parse_fp_rect(
                     },
                     |lex|::span_eq(src, head, "layer") -> {
                         let tl: |lex|::TokSpan = |lex|::read_atom(src, head.next_pos);
+                        window.front = |lex|::span_eq(src, tl, "F.Mask");
+                        window.back = |lex|::span_eq(src, tl, "B.Mask");
                         match |lex|::span_eq(src, tl, "F.CrtYd") || |lex|::span_eq(src, tl, "B.CrtYd") {
                             true -> {
                                 acc.is_edge_cuts = true;
@@ -439,7 +490,7 @@ machine parse_fp_rect(
             }
         };
         transition cont && st.error_code == |lex|::KICAD_OK {
-            true -> loop_children(src, st, acc, fuel - 1),
+            true -> loop_children(src, st, acc, window, fuel - 1),
             false -> {}
         }
     }
@@ -861,6 +912,10 @@ public machine parse_footprint_form(
             fp.layer = |pcb|::LAYER_TOP;
             st.pos = lib_tok.next_pos;
             loop_children(src, st, @mutable fp, src.length);
+            match fp.kind == |pcb|::CONTACT_BANK && (!fp.has_crtyd || fp.rot_mdeg != 0 || fp.height_um != 0 || fp.pad_count == 0u32) {
+                true -> |lex|::fail_state(st, |lex|::KICAD_ERR_SYNTAX),
+                false -> {}
+            };
             match fp.pad_overflow {
                 true -> |lex|::fail_state(st, |lex|::KICAD_ERR_OVERFLOW),
                 false -> {}

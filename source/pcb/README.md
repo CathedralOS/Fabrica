@@ -5,7 +5,7 @@ Start with `build.omg` or select an operation.
 | Door | Purpose | Modules |
 | --- | --- | --- |
 | [`core/`](core/) | Board data, package footprints, netlist binding, interconnects, live signal masks | `board.omg`, [board profile](core/profile.omg), [segment distances](core/segments.omg), `domains.omg`, [package geometry](core/packages.omg), [catalogue suggestions](core/catalog.omg), `layouts.omg`, `netlist_bind.omg`, `signal_mask.omg`, `interconnect.omg` |
-| [`footprints/`](footprints/) | Pin geometry, folded strip and land fit | [rectangular QFP](footprints/qfp.omg), [gull-wing leads](footprints/gullwing.omg), [tests](footprints/qfp_test.omg) |
+| [`footprints/`](footprints/) | Pin geometry, folded strip and land fit | [bare contact banks](footprints/contact_bank.omg), [rectangular QFP](footprints/qfp.omg), [gull-wing leads](footprints/gullwing.omg), [tests](footprints/qfp_test.omg) |
 | [`router/`](router/) | [Dense two-face routing](router/dense/README.md), Manhattan and wavefront routing | `router.omg`, `router_clearance.omg`, `router_grid.omg`, `router_strategies.omg` |
 | [`kicad/`](kicad/) | KiCad `.kicad_pcb` lexer, parser, and emitter | `kicad.omg`, [PADS schematic terminals](kicad/pads.omg), [IPC-D-356A readback](kicad/ipc356.omg), [edge reconstruction](kicad/profile.omg), `kicad_emit.omg`, `kicad_lex.omg`, `kicad_parse.omg`, `kicad_parse_footprint.omg`, `kicad_parse_items.omg` |
 | [`cam/`](cam/) | Exact integer DRC, copper connectivity, RS-274X Gerbers, vector silkscreen and [reviewed assembly records](cam/plot/README.md#assembly-records) | `drc.omg`, [routed perimeter](cam/perimeter.omg), [through cuts](cam/rework.omg), `connectivity.omg`, [contact states](cam/contacts.omg), [membrane contacts](cam/membrane.omg), [artwork and drill checks](cam/plot/README.md), [post-pour readback](cam/readback/README.md), `gerber.omg`, `gerber_verify.omg`, `silk_font.omg` |
@@ -26,6 +26,16 @@ Export a board with `kicad-cli pcb export ipcd356 -o design.d356 design.kicad_pc
 - The pad record describes nominal access and mask flags. Inspect actual mask and copper plots, cut and drill files, stackup and continuity independently. Mask graphics, slot endpoints, radii, trace connectivity and 3D contact preload cannot be inferred from this data.
 
 Run `omega build --offline --compare-tests --group Ipc356Tests::run source/pcb/build.omg` for [parser regressions](kicad/netlist_test.omg).
+
+## Bare contact banks
+
+For card fingers and test contacts with a common rectangular mask opening, choose `CONTACT_BANK` on one outer layer per footprint. Set the footprint centre and positive even dimensions to the **finished mask opening** in micrometres, with zero body height. Give every pad a unique pin, a positive net ID, its own copper bounds and the same layer as the footprint. Name and number the banks independently on opposite faces. The board owns the terminal count. No nominal package, lead set or plating specification is inferred.
+
+- [Window validation](footprints/contact_bank.omg) checks pad centres and excludes unrelated copper, traces, holes and other openings. Run [DRC](cam/drc.omg) on the whole board. Preserve at least the mask expansion between traces and the opening. Terminate traces in the covered part of a land. A window can reach the routed edge while the normal copper clearance still applies to each land.
+- [CAM](cam/plot/assembly.omg) and [KiCad](kicad/kicad_emit.omg) expose one exact rectangle per bank. The pad tails can extend under the mask. Individual land apertures, stencil openings, package bodies and purchase lines are suppressed. KiCad receives unrotated `connect rect` pads, each with only its copper layer, and a filled mask rectangle. Re-import the generated subset and check exported Gerbers for the actual mask, finish and edge treatment.
+- Keep ordinary legacy references such as `EDGE1` unchanged on older products. Their prior catalogue and mask behaviour remains available. Select the bank kind explicitly on new designs.
+
+Run `omega build --offline --compare-tests --group ContactBankTests::run source/pcb/build.omg` for [CAM and interchange regressions](footprints/contact_bank_test.omg).
 
 ## Rectangular quad flat packs
 

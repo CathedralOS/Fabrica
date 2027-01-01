@@ -47,6 +47,8 @@ Use `emit_plated_drills` for vias, numbered through contacts and G85 slots, and 
 
 The [3D artwork](../../../rendering/artwork/README.md) and plotter share 150 µm courtyard and vector lettering strokes. Lower-face text is mirrored in board coordinates for reading from below. A 400 µm dot identifies a unique terminal 1 on a QFP, SOIC, connector, header or LED. The available locations sit beside the actual surface land or offset through-hole land. Suppress the dot when both locations lack material or encounter an exclusion. Generic resistors and capacitors carry no polarity assumption.
 
+[Bare contact banks](../../README.md#bare-contact-banks) use one exact rectangular mask opening. Their pads define copper only. The legend excludes the full bank and its lands and the stencil remains closed. Neither assembly placement nor a component order can be derived from a contact bank.
+
 After drawing the entire legend, switch the layer to clear polarity. Flash a rectangle around every open surface pad, solderable barrel and membrane window on that face. Include nonplated holes and the drill envelope of tented vias. The rectangle extends 200 µm past the mask opening or drill edge. This allocates 100 µm for relative placement error and 100 µm of space. Confirm the budget with the fabricator. Round odd extents outwards to integral coordinates.
 
 Count clear flashes separately from printed dots. In the handheld fixture, 61 generic corner marks become nine located marks. The remaining 256 flashes are exclusions. Verify both polarities in a CAM viewer. Clipping may shorten lettering, split a stroke or erase a small feature. This does not qualify minimum surviving ink width, full text legibility, edge trimming or stencil alignment.
