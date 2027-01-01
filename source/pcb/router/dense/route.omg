@@ -1,0 +1,180 @@
+// Offline routing. Caller owns one zero-initialized workspace and can
+// reuse it across jobs. A failed attempt never publishes partial copper.
+use core/board.omg as pcb;
+use cam/drc.omg;
+use cam/perimeter.omg;
+use cam/connectivity.omg as dc;
+use router/dense/grid.omg;
+use router/dense/queue.omg;
+use router/dense/plan.omg;
+use router/dense/search.omg;
+
+public const SUCCESS: u32 = 0u32;
+public const INPUT: u32 = 1u32;
+public const GRID: u32 = 2u32;
+public const UNREACHED: u32 = 3u32;
+public const EXHAUSTED: u32 = 4u32;
+public const INVALID: u32 = 5u32;
+
+public data Workspace {
+    grid: |grid|::Grid;
+    queue: |queue|::Queue;
+    plan: |plan|::Plan;
+    trial: |pcb|::Board;
+}
+
+public data Report [copy] {
+    status: u32;
+    terminals: u64;
+    pairs: u64;
+    passes: u32;
+    visited: u64;
+    missed: u64;
+    first_net: u32;
+    tracks: u32;
+    drilled: u32;
+    rules: |drc|::DrcReport;
+    copper: |dc|::ConnectivityReport;
+}
+
+public machine route(
+    b: @mutable |pcb|::Board,
+    w: @mutable Workspace,
+    r: |grid|::Rules,
+    passes: u32,
+    budget: u64
+) -> Report
+    reaches none
+{
+    let empty: [|perimeter|::Patch; 1] = [|perimeter|::Patch { .. }];
+    avoid(b, w, r, passes, budget, @empty[..0u64])
+}
+
+public machine avoid(
+    b: @mutable |pcb|::Board,
+    w: @mutable Workspace,
+    r: |grid|::Rules,
+    passes: u32,
+    budget: u64,
+    areas: @[|perimeter|::Patch]
+) -> Report
+    reaches none
+{
+    mutable result: Report = Report { status: INPUT, .. };
+    let input: bool8 = passes > 0u32 && budget > 0u64 && !b.overflow && b.trace_count == 0u32 && b.zone_count == 0u32 && b.outline.layer_count == 2u32
+        && (b.via_count as u64) <= b.vias.length && (b.pad_count as u64) <= b.pads.length && (b.hole_count as u64) <= b.holes.length && (b.net_count as u64) <= b.nets.length
+        && (b.footprint_count as u64) <= b.footprints.length && placed(@$b, 0u64);
+    match input {
+        true -> {
+            result.rules = |drc|::check_board(@$b);
+            match result.rules.passed && |plan|::build(@mutable w.plan, @$b, r.step_um) && w.plan.count > 0u64 {
+                true -> {
+                    result.terminals = w.plan.size;
+                    result.pairs = w.plan.count;
+                    attempt(@$b, w, r, passes, budget, areas, @mutable result);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    match result.status == SUCCESS {
+        true -> {
+            $b = w.trial;
+        },
+        false -> {}
+    };
+    result
+
+    machine placed(
+        b: @|pcb|::Board,
+        i: u64
+    ) -> bool8
+        reaches none
+        terminates by b.vias.length -| i
+    {
+        transition {
+            i >= (b.via_count as u64) -> true,
+            i < b.vias.length && b.via_pin[i].number != 0u32 -> placed(b, i + 1u64),
+            _ -> false
+        }
+    }
+}
+
+machine attempt(
+    b: @|pcb|::Board,
+    w: @mutable Workspace,
+    r: |grid|::Rules,
+    left: u32,
+    budget: u64,
+    areas: @[|perimeter|::Patch],
+    out: @mutable Report
+)
+    reaches none
+    terminates by left
+{
+    w.trial = $b;
+    out.passes = out.passes +| 1u32;
+    out.missed = 0u64;
+    out.first_net = 0u32;
+    let prepared: bool8 = |grid|::prepare(@mutable w.grid, b, r) && |grid|::avoid(@mutable w.grid, areas);
+    let complete: bool8 = prepared && pairs(w, out, budget, 0u64);
+    out.tracks = w.trial.trace_count;
+    out.drilled = w.trial.via_count -| b.via_count;
+    match complete {
+        true -> {
+            out.rules = |drc|::check_board(@w.trial);
+            out.copper = |dc|::check_connectivity(@w.trial);
+        },
+        false -> {}
+    };
+    out.status = match {
+        !prepared -> GRID,
+        !complete -> EXHAUSTED,
+        out.missed != 0u64 -> UNREACHED,
+        !out.rules.passed || !out.copper.passed -> INVALID,
+        _ -> SUCCESS
+    };
+    transition out.status == UNREACHED && left > 1u32 {
+        true -> attempt(b, w, r, left - 1u32, budget, areas, out),
+        false -> {}
+    }
+}
+
+machine pairs(
+    w: @mutable Workspace,
+    out: @mutable Report,
+    budget: u64,
+    i: u64
+) -> bool8
+    reaches none
+    terminates by 1024u64 -| i
+{
+    let live: bool8 = i < w.plan.count && i < 1024u64;
+    let ok: bool8 = match live {
+        true -> {
+            let link: |search|::Link = w.plan.links[i];
+            let v: u64 = |search|::find(@w.grid, @mutable w.queue, link, budget);
+            out.visited = out.visited +| w.queue.visits;
+            match v == |queue|::NONE {
+                true -> {
+                    match out.missed == 0u64 {
+                        true -> {
+                            out.first_net = link.net;
+                        },
+                        false -> {}
+                    };
+                    |plan|::promote(@mutable w.plan, i, i / 2u64);
+                    out.missed = out.missed +| 1u64;
+                    true
+                },
+                false -> |search|::write(@mutable w.grid, @w.queue, @mutable w.trial, link, v)
+            }
+        },
+        false -> true
+    };
+    transition live && ok {
+        true -> pairs(w, out, budget, i + 1u64),
+        false -> ok
+    }
+}
