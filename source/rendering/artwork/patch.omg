@@ -1,0 +1,231 @@
+// Sparse RGBA8 replacements from a changed event mask. Each band covers
+// a disjoint range of rows, with one minimal enclosing rectangle. Source
+// bytes come from the finished atlas so overlapping nets resolve as drawn.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use {fabrica_pcb}/core/signal_mask.omg as sig;
+use artwork/activity.omg as live;
+
+public data Band [copy] {
+    x0: u32;
+    y0: u32;
+    x1: u32;
+    y1: u32;
+}
+
+public machine reset(
+    out: @mutable [Band]
+)
+    reaches none
+{
+    zero(out, 0u64)
+
+    machine zero(
+        out: @mutable [Band],
+        i: u64
+    )
+        reaches none
+        terminates by out.length -| i
+    {
+        match i < out.length {
+            true -> {
+                out[i] = Band { .. };
+            },
+            false -> {}
+        };
+        transition i < out.length {
+            true -> zero(out, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+public machine append(
+    out: @mutable [Band],
+    width: u32,
+    height: u32,
+    hits: @[|live|::Hit],
+    index: |live|::Index,
+    changed: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = out.length > 0u64 && out.length <= 64u64 && width > 0u32 && width <= 8192u32 && height > 0u32 && height <= 8192u32 && !index.failed
+        && index.used <= hits.length;
+    transition {
+        !ok -> false,
+        (index.found & changed) == 0u64 -> true,
+        _ -> scan(out, width, height, hits, index.used, changed, 0u64)
+    }
+
+    machine scan(
+        out: @mutable [Band],
+        width: u32,
+        height: u32,
+        hits: @[|live|::Hit],
+        n: u64,
+        changed: u64,
+        i: u64
+    ) -> bool8
+        reaches none
+        terminates by n -| i
+    {
+        let valid: bool8 = match i < n && i < hits.length && width > 0u32 && height > 0u32 {
+            true -> {
+                let hit: |live|::Hit = hits[i];
+                match |sig|::net_is_active(changed, hit.net) {
+                    false -> true,
+                    true -> {
+                        let pixel: u32 = hit.at / 4u32;
+                        let x: u32 = pixel % width;
+                        let y: u32 = pixel / width;
+                        let slot: u64 = ((y as u64) *| out.length) / (height as u64);
+                        match hit.at % 4u32 == 0u32 && y < height && slot < out.length {
+                            false -> false,
+                            true -> {
+                                extend(@mutable out[slot], x, y);
+                                true
+                            }
+                        }
+                    }
+                }
+            },
+            false -> false
+        };
+        transition {
+            i >= n -> true,
+            i < n && valid -> scan(out, width, height, hits, n, changed, i + 1u64),
+            _ -> false
+        }
+    }
+}
+
+machine extend(
+    b: @mutable Band,
+    x: u32,
+    y: u32
+)
+    reaches none
+{
+    let first: bool8 = b.y1 == 0u32;
+    match first || x < b.x0 {
+        true -> {
+            b.x0 = x;
+        },
+        false -> {}
+    };
+    match first || y < b.y0 {
+        true -> {
+            b.y0 = y;
+        },
+        false -> {}
+    };
+    match x >= b.x1 {
+        true -> {
+            b.x1 = x +| 1u32;
+        },
+        false -> {}
+    };
+    match y >= b.y1 {
+        true -> {
+            b.y1 = y +| 1u32;
+        },
+        false -> {}
+    };
+}
+
+// LE32 total bytes, followed by (x,y,width,height, tightly packed RGBA8)
+// records. Zero return means the receiver must refresh from the full image.
+public machine pack(
+    bands: @[Band],
+    width: u32,
+    height: u32,
+    image: @[u8],
+    dst: @mutable [u8]
+) -> u64
+    reaches none
+{
+    let valid: bool8 = dst.length >= 4u64 && bands.length <= 64u64 && width > 0u32 && height > 0u32 && width <= 8192u32 && height <= 8192u32 && (width as u64) *| (height as u64) *| 4u64 <= image.length;
+    let used: u64 = match valid {
+        true -> records(bands, width, height, image, dst, 0u64, 4u64, 0u32),
+        false -> 0u64
+    };
+    let present: bool8 = used > 4u64 && used <= 0xffffffffu64;
+    match dst.length >= 4u64 {
+        true ->
+            |bytes|::store_u32_le(
+                dst,
+                0u64,
+                match present {
+                    true -> used as u32,
+                    false -> 0u32
+                }
+            ),
+        false -> {}
+    };
+    transition present {
+        true -> used,
+        false -> 0u64
+    }
+}
+
+machine records(
+    bands: @[Band],
+    width: u32,
+    height: u32,
+    image: @[u8],
+    dst: @mutable [u8],
+    i: u64,
+    cursor: u64,
+    prior: u32
+) -> u64
+    reaches none
+    terminates by 64u64 -| i
+{
+    let b: Band = match i < bands.length {
+        true -> bands[i],
+        false -> Band { .. }
+    };
+    let w: u32 = b.x1 -| b.x0;
+    let h: u32 = b.y1 -| b.y0;
+    let next: u64 = cursor +| 16u64 +| (w as u64) *| (h as u64) *| 4u64;
+    let empty: bool8 = b.x1 == 0u32 && b.y1 == 0u32 && b.x0 == 0u32 && b.y0 == 0u32;
+    let copied: bool8 = match w > 0u32 && h > 0u32 && b.y0 >= prior && b.x1 <= width && b.y1 <= height && cursor <= 0xffffffffu64 && next <= dst.length
+            && cursor + 16u64 <= dst.length {
+        true -> {
+            |bytes|::store_u32_le(dst, cursor, b.x0);
+            |bytes|::store_u32_le(dst, cursor + 4u64, b.y0);
+            |bytes|::store_u32_le(dst, cursor + 8u64, w);
+            |bytes|::store_u32_le(dst, cursor + 12u64, h);
+            let from: u64 = ((b.y0 as u64) *| (width as u64) +| (b.x0 as u64)) *| 4u64;
+            rows(image, dst, from, cursor + 16u64, (width as u64) *| 4u64, (w as u64) *| 4u64, h)
+        },
+        false -> false
+    };
+    transition {
+        i >= bands.length -> cursor,
+        empty && i < 64u64 -> records(bands, width, height, image, dst, i + 1u64, cursor, prior),
+        copied && i < 64u64 -> records(bands, width, height, image, dst, i + 1u64, next, b.y1),
+        _ -> 0u64
+    }
+}
+
+machine rows(
+    image: @[u8],
+    dst: @mutable [u8],
+    from: u64,
+    to: u64,
+    stride: u64,
+    length: u64,
+    count: u32
+) -> bool8
+    reaches none
+    terminates by count
+{
+    let ok: bool8 = count > 0u32 && |slice|::copy_bytes_range(image, dst, from, to, length);
+    transition {
+        count == 0u32 -> true,
+        !ok -> false,
+        _ -> rows(image, dst, from +| stride, to +| length, stride, length, count - 1u32)
+    }
+}

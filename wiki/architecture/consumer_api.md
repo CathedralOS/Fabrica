@@ -81,6 +81,7 @@ Material flags (`{fabrica_rendering}/primitives.omg`): `MAT_MATTE / MAT_WOOD_SAT
 | `mesh_indices_ptr`, `mesh_opaque_count`, `mesh_xray_count`, `mesh_trans_count` | `(state) -> u32` | Pointer to concatenated `[opaque \| xray \| trans]` `u32` indices and per-bucket index counts. |
 | `mesh_generation` | `(state) -> u32` | Monotonic generation counter; bump only when static vertex/index buffers change. |
 | `mesh_pcb_tex_ptr`, `mesh_pcb_tex_w`, `mesh_pcb_tex_h`, `mesh_pcb_tex_gen` | `(state) -> u32` | Optional 3D baked PCB RGBA8 texture pointer, dimensions, and generation counter (bump when `net_high_mask` changes). |
+| `mesh_pcb_patch` | `(state, previous) -> u32` | Optional [packed RGBA8 rectangles](../../source/rendering/artwork/README.md#send-an-incremental-atlas-update) for the previous texture generation. Return zero to request the full image. |
 | `gpu_screen_ptr`, `gpu_screen_len` | `(state) -> u32` | Optional live BGR555 framebuffer buffer for `MAT_SCREEN` display surfaces. |
 | `export_ptr`, `export_len`, `export_name_ptr`, `export_name_len`, `export_clear` | `(state) -> u32/u64` | Optional in-memory `.3mf` / `.stl` / `gerbers.zip` browser download trigger. |
 
