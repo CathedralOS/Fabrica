@@ -10,10 +10,20 @@ Run the checks on final, paired [solid kernel](../../geometry/solid_kernel/core/
 | Measure a section | [sections.omg](sections.omg) | First two forward crossings, normal sign, triangle IDs |
 | Trace one internal reflection | [optics.omg](optics.omg) | Measured entry, turning face, exit, outgoing direction and critical-angle margin |
 | Evaluate a shell | [surface.omg](surface.omg) | Thinnest sampled section and point, low-draft area, obstructed pull witnesses |
+| Locate straight-pull obstructions by manufacturing feature | [release.survey](release.omg) | Blocked area, projected area, opposed face labels and air gap |
 | Inspect a thin local feature | [sections.build_index](sections.omg), [surface.localized](surface.omg) | Every selected centroid, closest parallel wall, exit ID and excluded counts |
+| Measure one sheet along an axis | [sheet.inspect](sheet.omg) | Thickness range, projected mean, overlapping layers and first failed station |
 | Check whether two threaded pilots can locate a board | [locator.omg](locator.omg) | Necessary diameter interval for registration and residual wall |
 | Check separate pin registration and rotation at distant contacts | [registration.omg](registration.omg) | Centered and floating seating, remote displacement with tolerance bands |
 | Check a screw joint | [fasteners.omg](fasteners.omg) | Measured grip, pilot and boss radii, floor, tip, net tension and thread shear |
+
+## Straight-pull investigation
+
+Use `release.survey` after `surface.inspect` to localise problems. Supply the same paired mesh, pull axis and route with a nonzero draft requirement. Reserve one leaf, node and scratch hit per triangle, plus a bin for every feature index up to the largest used ID (2048 bins cover all IDs). ID zero includes untagged faces. Discard all bins on an invalid report.
+
+Every face contributes area and draft. Parallel faces within 1e−7 of zero cosine are excluded from the pull test and counted separately. Each other centroid casts outward along the corresponding sense of the axis across the whole part. Re-entry into material counts as blocked. A first grazing or exiting hit is uncertain. The witness records the longest blocked air gap, the two triangle indices, the source role and the obstructing feature ID and role. This distance does not specify slide travel.
+
+Use the sum of projected areas to compare revisions under the same pull direction. Both sides of a trapped gap contribute and regions can overlap in projection. The area estimates classify whole triangles by their centres. A small obstruction can still lie between probes. Inspect sections and specify the tooling split separately.
 
 ## Light guides
 
@@ -47,6 +57,14 @@ Use `rib` with the actual root section excluding its fillet, tip thickness, heig
 * `fasteners.measure` expects a point on the axis just outside the head and a direction toward the blind receiver. The bearing radius must traverse the head seat and receiver shoulder. It measures the seat, grip and blind floor, then radial sections at 10% and 90% of the pilot depth in each of 4–128 sectors. Use separate checks for tool access, shank passage and alignment.
 * `axial_margin` combines independent size extremes for the grip, pilot, outside diameter and screw length. The remaining radial section accounts for thread major diameter. Supply allowable stresses in MPa for the intended build and combined axial preload plus service demand in N. Thread capacity uses effective measured shear stress times π × minimum pilot diameter × minimum engagement. Net tension uses allowable stress times the annular area outside the major diameter. Subtract factored demand from the smaller capacity. A coupon must capture the thread form and engagement efficiency. This approximation excludes torsion, fatigue, bearing, creep, bending, crack initiation and local stress concentration.
 * Invalid input, an unresolved section or missing load data cannot yield a positive qualification. A failed sample disproves a bound. Favorable samples remain unknown under [three-valued metrology](../metrology/verdict.omg). A process choice and material ID do not establish material properties.
+
+## Verify a skin across a cutout
+
+Use [sheet.inspect](sheet.omg) on a paired panel or shell with a fresh [section index](sections.omg). Supply the closed box containing the region of interest and a nonzero axis. Every triangle centroid inside the box is eligible. Faces parallel to the axis within an absolute normal dot of 1e-7 are counted separately. Each other face must see air outward and one exit inward within the whole solid diagonal. This detects a second skin or overhang even outside the box. Pull clearance along a different tool path is a separate question.
+
+Check `valid` for usable inputs and at least one probe. Require `single` to exclude stacked, missing and ambiguous sections. Review the first rejection point and face. The minimum, maximum and mean include only accepted probes. The mean weights axial thickness by area projected perpendicular to the axis. Both skins contribute when both are in the box, so `projected_area_mm2` is the sum of sample weights. Measured, rejected and parallel areas use physical face area. All lengths are millimetres. No centroid survey certifies unsampled edges or true minimum wall thickness.
+
+Run the [tests](../tests/sheet_test.omg) from the Fabrica root with `omega build --offline --compare-tests --group SheetTests::run source/design/build.omg`.
 
 ## When registration competes with thread retention
 
