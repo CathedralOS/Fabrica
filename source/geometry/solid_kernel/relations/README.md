@@ -99,6 +99,18 @@ Run the [separation tests](../../tests/solid_kernel/separation_test.omg) from th
 omega build --offline --compare-tests --group SeparationTests::run --psi-work-budget 150000000 source/geometry/build.omg
 ```
 
+## Check rigid assembly travel
+
+[travel.screen](travel.omg) evaluates `straight` and `arc` paths between two paired solids in their common frame. Supply one spare point per moving vertex, plus the three scratch arrays used by `between_solids`. Establish the initial fit independently. A fully enclosed solid can have positive surface clearance.
+
+- For a translation, specify two offsets from the supplied geometry in millimetres.
+- For a hinge, specify a point on the axis in millimetres, a nonzero direction and start and end angles in radians within ±2π. The right hand rule applies. A decreasing angle reverses travel. The query uses the specified angular interval, including any zero crossing.
+- Each step advances at most 85% of the current separation lower bound above the requested minimum. For a hinge, the largest vertex radius times angular travel bounds the displacement of every point in each triangular face. Every pose uses the original vertices and fresh spatial bounds.
+
+Require `passed`. `at_mm` records linear travel or maximum arc travel, `at_rad` the current hinge angle and `separation` the last checked pose. A failed path can indicate insufficient scratch, the 128-pose limit, an increment below the separation guard or actual interference. Inspect the last bound and witnesses before drawing conclusions. The fixed face centroid identifies a triangle and can be far from the closest point.
+
+`SeparationTests` includes two clear end intervals that cross an obstruction when joined. Both motion directions and short scratch storage are exercised.
+
 ## Reach a moving edge
 
 Supply a window whose minimum and maximum agree along the station axis, then choose another axis and an outward sign. For a wing at a fixed Z, measure toward positive or negative X. The outermost projected X comes from all triangles intersecting that Z plane, including any widening of the unmarked base. The remaining Y bounds constrain the path endpoint. They do not limit the silhouette search.

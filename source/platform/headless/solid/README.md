@@ -28,9 +28,11 @@ Use [`weld_exact`](finish.omg) only when a paired Boolean result has coincident 
 
 [Stepped parting](parting.omg) attempts this repair only on a valid, tagged lip with zero-area splits after clipping. It then checks the measured lip area and the count of positive-area triangles for exact equality. The remaining tagged triangles must all have positive area. A collapsed lip, unrepaired collinear face or disconnected component still fails. See [count regressions](../tests/reduction_test.omg).
 
-## Straight assembly paths
+## Rigid assembly paths
 
 Use `slot_straight_travel` in [solid_arena](solid_arena.omg) for two paired solids in the same frame. Supply a spare slot and the start and end translations of the moving part in millimetres. Establish a separate starting fit first. A part wholly inside a solid can have positive surface separation. The procedure advances by 85% of the lower bound remaining above the requested clearance. The displacement bounds the possible decrease anywhere on the moving surface. Each pose is made from the original geometry. The last report contains the distance along the path and the [separation result](../../../geometry/solid_kernel/relations/README.md), including limiting faces when available.
+
+Use `slot_arc_travel` for a hinge. Supply its pivot in millimetres, a nonzero axis and two angles in radians. The largest vertex radius sets the conservative displacement bound. Both calls preserve the final checked placement in the scratch slot. See [rigid travel](../../../geometry/solid_kernel/relations/README.md#check-rigid-assembly-travel) for the failure modes and witness semantics.
 
 The bound is capped by the search radius, which must exceed the requested clearance. A zero step, invalid query or 128-pose limit stops the check without a pass. Only the straight path is covered. Check contact stops separately from free travel.
 

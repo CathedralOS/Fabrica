@@ -1,0 +1,219 @@
+// Conservative advancement on a translation or a rotation about a fixed line.
+// Give paired solids in common coordinates. A fully enclosed volume can
+// have positive surface distance, so establish the starting fit separately.
+use {omega}/language/core/math/math.omg;
+use solid_kernel/core/types.omg as g;
+use solid_kernel/core/collider.omg as bvh;
+use solid_kernel/relations/separation.omg as gap;
+
+public data Path [copy] {
+    angular: bool8;
+    origin: |g|::Vec3;
+    vector: |g|::Vec3;
+    from_rad: f64;
+    to_rad: f64;
+}
+
+public machine straight(
+    start: |g|::Vec3,
+    end: |g|::Vec3
+) -> Path
+    reaches none
+{
+    Path { origin: start, vector: |g|::v3_sub(end, start), .. }
+}
+
+public machine arc(
+    pivot: |g|::Vec3,
+    axis: |g|::Vec3,
+    from_rad: f64,
+    to_rad: f64
+) -> Path
+    reaches none
+{
+    Path {
+        angular: true,
+        origin: pivot,
+        vector: axis,
+        from_rad: from_rad,
+        to_rad: to_rad
+    }
+}
+
+public data Report [copy] {
+    passed: bool8;
+    checked: u32;
+    at_mm: f64;
+    at_rad: f64;
+    separation: |gap|::Result;
+}
+
+data Frame [copy] {
+    pivot: |g|::Vec3;
+    axis: |g|::Vec3;
+    shift: |g|::Vec3;
+    sin: f64;
+    cos: f64;
+}
+
+machine pose(
+    path: Path,
+    t: f64
+) -> Frame
+    reaches none
+{
+    let angle: f64 = path.from_rad + t * (path.to_rad - path.from_rad);
+    let f: Frame = match path.angular {
+        true -> Frame {
+                pivot: path.origin,
+                axis: |g|::v3_norm(path.vector),
+                sin: |math|::sin(angle),
+                cos: |math|::cos(angle),
+                ..
+            },
+        false -> Frame {
+                shift: |g|::v3_add(path.origin, |g|::v3_scale(path.vector, t)),
+                cos: 1.0,
+                ..
+            }
+    };
+    f
+}
+
+machine place(
+    points: @[|g|::Vec3],
+    scratch: @mutable [|g|::Vec3],
+    h: @mutable |g|::SolidHeader,
+    f: Frame,
+    n: u64,
+    i: u64
+)
+    reaches none
+    terminates by n -| i
+{
+    let live: bool8 = i < n && i < points.length && i < scratch.length;
+    match live {
+        true -> {
+            let v: |g|::Vec3 = |g|::v3_sub(points[i], f.pivot);
+            let along: |g|::Vec3 = |g|::v3_scale(f.axis, (1.0 - f.cos) * |g|::v3_dot(f.axis, v));
+            let swept: |g|::Vec3 = |g|::v3_add(|g|::v3_scale(v, f.cos), |g|::v3_scale(|g|::v3_cross(f.axis, v), f.sin));
+            scratch[i] = |g|::v3_add(|g|::v3_add(f.shift, f.pivot), |g|::v3_add(swept, along));
+            h.bounds = |g|::aabb_include(h.bounds, scratch[i]);
+        },
+        false -> {}
+    };
+    transition live {
+        true -> place(points, scratch, h, f, n, i + 1u64),
+        false -> {}
+    }
+}
+
+// Maximum distance to the rotation axis occurs at a vertex. The arc
+// length there upper-bounds every displacement on the moving triangles.
+machine radius(
+    points: @[|g|::Vec3],
+    f: Frame,
+    n: u64,
+    i: u64,
+    value: f64
+) -> f64
+    reaches none
+    terminates by n -| i
+{
+    let live: bool8 = i < n && i < points.length;
+    let next: f64 = match live {
+        true -> {
+            let p: |g|::Vec3 = |g|::v3_sub(points[i], f.pivot);
+            let d: f64 = |g|::v3_len(|g|::v3_cross(f.axis, p));
+            |math|::max_f64(value, d)
+        },
+        false -> value
+    };
+    transition live {
+        true -> radius(points, f, n, i + 1u64, next),
+        false -> value
+    }
+}
+
+public machine screen(
+    fixed: @|g|::SolidHeader,
+    av: @[|g|::Vec3],
+    ae: @[|g|::HalfEdge],
+    at: @[|g|::TriMeta],
+    moving: @|g|::SolidHeader,
+    bv: @[|g|::Vec3],
+    be: @[|g|::HalfEdge],
+    bt: @[|g|::TriMeta],
+    path: Path,
+    minimum_mm: f64,
+    search_mm: f64,
+    scratch: @mutable [|g|::Vec3],
+    leaves: @mutable [|bvh|::BvhLeaf],
+    nodes: @mutable [|bvh|::BvhNode],
+    hits: @mutable [u32]
+) -> Report
+    reaches none
+{
+    let n: u64 = moving.vcount as u64;
+    let scale: f64 = |g|::v3_len(path.vector);
+    let valid: bool8 = n > 0u64 && n <= bv.length && n <= scratch.length && minimum_mm >= 0.0 && search_mm > minimum_mm && scale >= 0.0 && scale <= 1.0e6
+        && |g|::v3_len(path.origin) <= 1.0e6 && (!path.angular || (scale >= 1.0e-6 && |math|::abs_f64(path.from_rad) <= |g|::TAU && |math|::abs_f64(path.to_rad) <= |g|::TAU));
+    let span: f64 = match valid && path.angular {
+        true -> radius(bv, pose(path, 0.0), n, 0u64, 0.0) * |math|::abs_f64(path.to_rad - path.from_rad),
+        false -> scale
+    };
+    transition valid && span >= 0.0 && span <= 1.0e6 {
+        true -> advance(fixed, av, ae, at, moving, bv, be, bt, path, minimum_mm, search_mm, scratch, leaves, nodes, hits, span, 0.0, 0u32),
+        false -> Report { .. }
+    }
+
+    machine advance(
+        a: @|g|::SolidHeader,
+        av: @[|g|::Vec3],
+        ae: @[|g|::HalfEdge],
+        at: @[|g|::TriMeta],
+        b: @|g|::SolidHeader,
+        bv: @[|g|::Vec3],
+        be: @[|g|::HalfEdge],
+        bt: @[|g|::TriMeta],
+        path: Path,
+        minimum: f64,
+        search: f64,
+        scratch: @mutable [|g|::Vec3],
+        leaves: @mutable [|bvh|::BvhLeaf],
+        nodes: @mutable [|bvh|::BvhNode],
+        hits: @mutable [u32],
+        span: f64,
+        distance: f64,
+        index: u32
+    ) -> Report
+        reaches none
+        terminates by 128u32 -| index
+    {
+        let t: f64 = match span > 0.0 {
+            true -> distance / span,
+            false -> 1.0
+        };
+        mutable h: |g|::SolidHeader = $b;
+        h.bounds = |g|::aabb_empty();
+        place(bv, scratch, @mutable h, pose(path, t), b.vcount as u64, 0u64);
+        let measure: |gap|::Result = |gap|::between_solids(a, av, ae, at, @h, @$scratch, be, bt, search, leaves, nodes, hits);
+        let step: f64 = 0.85 * (measure.lower_mm - minimum);
+        let safe: bool8 = measure.valid && step > 0.0;
+        let finished: bool8 = safe && distance >= span;
+        let next: f64 = |math|::min_f64(span, distance + step);
+        // Fail closed on approach to contact once the proposed increment
+        // reaches the guard scale of the separation query.
+        transition safe && !finished && next > distance && (step > 1.0e-7 || next >= span) && index < 127u32 {
+            true -> advance(a, av, ae, at, b, bv, be, bt, path, minimum, search, scratch, leaves, nodes, hits, span, next, index + 1u32),
+            false ->
+                Report {
+                    passed: finished,
+                    checked: index +| 1u32,
+                    at_mm: distance,
+                    at_rad: path.from_rad + t * (path.to_rad - path.from_rad),
+                    separation: measure
+                }
+        }
+    }
+}
