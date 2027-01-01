@@ -9,6 +9,7 @@ Run the checks on final, paired [solid kernel](../../geometry/solid_kernel/core/
 | Choose a process and material | [profile.omg](profile.omg) | Finished size interval, tool scale, taper and rib ratios |
 | Measure a section | [sections.omg](sections.omg) | First two forward crossings, normal sign, triangle IDs |
 | Evaluate a shell | [surface.omg](surface.omg) | Thinnest sampled section and point, low-draft area, obstructed pull witnesses |
+| Check whether two threaded pilots can locate a board | [locator.omg](locator.omg) | Necessary diameter interval for registration and residual wall |
 | Check a screw joint | [fasteners.omg](fasteners.omg) | Measured grip, pilot and boss radii, floor, tip, net tension and thread shear |
 
 ## Process inputs
@@ -33,6 +34,10 @@ Use `rib` with the actual root section excluding its fillet, tip thickness, heig
 * `fasteners.measure` expects a point on the axis just outside the head and a direction toward the blind receiver. The bearing radius must traverse the head seat and receiver shoulder. It measures the seat, grip and blind floor, then radial sections at 10% and 90% of the pilot depth in each of 4–128 sectors. Use separate checks for tool access, shank passage and alignment.
 * `axial_margin` combines independent size extremes for the grip, pilot, outside diameter and screw length. The remaining radial section accounts for thread major diameter. Supply allowable stresses in MPa for the intended build and combined axial preload plus service demand in N. Thread capacity uses effective measured shear stress times π × minimum pilot diameter × minimum engagement. Net tension uses allowable stress times the annular area outside the major diameter. Subtract factored demand from the smaller capacity. A coupon must capture the thread form and engagement efficiency. This approximation excludes torsion, fatigue, bearing, creep, bending, crack initiation and local stress concentration.
 * Invalid input, an unresolved section or missing load data cannot yield a positive qualification. A failed sample disproves a bound. Favorable samples remain unknown under [three-valued metrology](../metrology/verdict.omg). A process choice and material ID do not establish material properties.
+
+## When registration competes with thread retention
+
+Use [locator.interval](locator.omg) for two identical pins with the first centered. Fit the maximum pitch mismatch into the second pin's radial play. Include the board pitch error separately and use the smallest allowed drill. The wall calculation applies the process limits to the flats around the larger of the screw thread and pilot. Use an across-flats ratio of one for a cylinder or cos(π/n) for an even regular n-sided post. Check `valid` and `feasible` before proposing a diameter. A negative interval identifies incompatible requirements under this datum strategy. A feasible interval still needs thread, load, warp and assembly checks.
 
 ## Shared reporting policy
 

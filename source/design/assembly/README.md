@@ -9,6 +9,7 @@
 | Does a screw engage without bottoming? | [Axial stack](fastener.omg) |
 | Does a head or shaft clear the finished bore? | [Triangle clipping](bore.omg) |
 | What happens between the travel stops? | [Continuous motion checks](sweeps.omg) |
+| How close can a rocking part come to a housing? | [Continuous surface bound](rocking.omg) · [tests](../tests/qualification/rocking_test.omg) |
 | Which contacts close a circuit? | [Switch constraints](constraints.omg), [sockets](socket.omg) |
 | What defines the reference envelope? | [Reference features](reference_spec.omg) |
 
@@ -26,7 +27,8 @@ A margin is the remaining distance to the limiting bound after subtracting the w
 2. Establish a free starting point and a paired solid boundary before using `bore.inspect`. Provide only the active vertices and triangle count. The scanner clips every triangle to the axial band and evaluates the closest point in its projected polygon. Check both `valid` and `found`. The far radius includes the whole clipped face of each hit, so use a band excluding adjacent annular lands when measuring pilot walls. A boundary scan cannot distinguish an entirely enclosed path inside solid stock.
 3. Use `translate` for nonrotating world-aligned boxes. The signed separation is the largest of six affine slab distances. Checking endpoints and all pairwise breakpoints finds its minimum, including impacts between clear endpoints. This is an axis-aligned clearance metric. A collision between bounding boxes still needs confirmation on the parts.
 4. Use `rock_above_plane` for conservative clearance of all polyhedral vertices over a cone of orientations. A negative lower bound calls for a tighter sweep. It does not prove penetration. This test covers the specified plane only.
-5. Report model assumptions, sample counts and missing evidence. A successful sampled check stays unknown under the [metrology verdict rules](../metrology/verdict.omg). Verify actual production tolerances, connector travel and fastener pullout on physical hardware.
+5. Use `rocking.inspect` for a paired moving solid and a paired fixed solid. Establish initial seating independently. In a shared Y-up frame, apply rotations about X then Z within a disk of radius `angle_rad`, then plunge in −Y. At tilt fraction t the allowed plunge ranges from t × `coupled_mm` through `plunge_mm`. Supply at least one scratch record per moving triangle. The algorithm bounds moving triangles and refines nearby face pairs. The target controls refinement effort. Compare the resulting lower bound to your clearance limit. Insufficient separation of the bounds means unresolved, even if the reported gap is zero. The witness identifies a moving subtriangle at rest and its fixed neighbor.
+6. Report model assumptions, sample counts and missing evidence. A successful sampled check stays unknown under the [metrology verdict rules](../metrology/verdict.omg). Verify actual production tolerances, connector travel and fastener pullout on physical hardware.
 
 Run from the Fabrica root with the pinned Omega toolchain.
 
