@@ -4,9 +4,9 @@ Select the subsystem for the measurement or part.
 
 | Subsystem | Purpose | Modules |
 | --- | --- | --- |
-| [`enclosure/`](enclosure/) | Port shrouds, stepped overlap lips, apertures, hinges, [swing keys](enclosure/swing_cap.omg), desk grounding, precision features | `port_shroud.omg`, `overlap_lip.omg`, `aperture.omg`, `hinge.omg`, `desk_ground.omg`, [pitch_support.omg](enclosure/pitch_support.omg), `precision_features.omg` |
+| [`enclosure/`](enclosure/) | Port shrouds, stepped overlap lips, apertures, hinges, [swing keys](enclosure/swing_cap.omg), desk grounding, precision features | `port_shroud.omg`, `overlap_lip.omg`, `aperture.omg`, `hinge.omg`, `desk_ground.omg`, [pitch_support.omg](enclosure/pitch_support.omg), `precision_features.omg`, [leaf_follower.omg](enclosure/leaf_follower.omg) |
 | [`fasteners/`](fasteners/) | Process-aware fits, ISO metric bosses/inserts, PCB-driven mates, counterbored screw wells | `fits.omg`, `fit.omg`, `fasteners_cad.omg`, `enclosure_mates.omg`, `screw_well.omg` |
-| [`structural/`](structural/) | 3D-print DFM checks, statics, and structural stands | `dfm_print.omg`, `statics.omg`, `structural.omg`, [card_contact.omg](structural/card_contact.omg), [key_dome.omg](structural/key_dome.omg) |
+| [`structural/`](structural/) | 3D-print DFM checks, statics, and structural stands | `dfm_print.omg`, `statics.omg`, `structural.omg`, [card_contact.omg](structural/card_contact.omg), [key_dome.omg](structural/key_dome.omg), [torsion_pin.omg](structural/torsion_pin.omg) |
 | [`cables/`](cables/) | Socket-driven PBD wire harness, C² cubic B-splines, checked G¹ cable paths | `cable_harness.omg`, `cable_spline.omg`, [formed_lead.omg](cables/formed_lead.omg), [route.omg](cables/route.omg) |
 
 ## Seat a fastener
@@ -71,6 +71,8 @@ Use [leaf_follower.solve](enclosure/leaf_follower.omg) to find the smallest rota
 Trace the contacting side from above the pivot towards the leading edge, with both coordinates nondecreasing. Pass 2 to 64 distinct consecutive points and a signed translation along Y. The first point must stay at or above pivot height and beyond the hub but within the closed span. Cover all surfaces capable of driving the leaf. A finite blank that can escape past the pivot or a profile that can hook the follower needs a different contact model.
 
 Require `valid`. A driven result includes the angle in radians, translated contact point, zero-based segment and distance along the leaf face. A closed, undriven leaf returns zero angle. Each straight segment is clipped to the circle swept by the leading tip corner before solving for face contact. This finds a sidewall supporting the tip even if both segment endpoints are out of reach. See [SwingCapTests](../tests/mechanics/swing_cap_test.omg). Check the actual cam profile, stops, hub, lateral play, torsion, friction and adjacent solids separately.
+
+For a uniform circular torsion bar, use [torsion_pin.twist](structural/torsion_pin.omg) at total rotation including preload. Supply diameter, free span between two fixed ends and the shorter of the two concentric bond lengths in millimetres. Use shear modulus in MPa. The result gives signed applied torque in N·mm, maximum shaft shear and mean bond shear, both in MPa. The linear elastic estimate assumes pure twist. Check yield, adhesive edge stresses, working temperature, creep and fatigue separately. [Tests](../tests/mechanics/swing_cap_test.omg) cover reversal and invalid geometry.
 
 ## Check a routed cable
 
