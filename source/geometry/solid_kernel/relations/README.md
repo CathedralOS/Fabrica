@@ -6,13 +6,14 @@ Check the **finished paired solid** after Boolean operations, welding and cleanu
 
 | Question | Entry |
 | --- | --- |
+| Can non-neighboring triangles or two selected regions be separated? | [separation.omg](separation.omg) bounds projected gaps using a checked [BVH](../core/collider.omg). |
 | Does one connected surface reach both locations? | [reach.patch](reach.omg) follows triangles sharing a nonzero edge. |
 | Do two surfaces share an uninterrupted boundary? | [reach.seam](reach.omg) follows paired edges through their vertices. |
 | What counts as a hit? | [clip.omg](clip.omg) intersects triangles and segments with the anchor boxes and optional corridor. |
 | Can two islands impersonate one surface? | [forest.omg](forest.omg) joins by rank and stores independent endpoint marks per component. |
 | Can a duplicated shading normal hide a sharp edge? | [mesh.omg](mesh.omg) reconstructs geometric normals from the positions and checks reciprocal pairs. |
 
-## Ask a question
+## Ask about connectivity
 
 Import `{geometry}/solid_kernel/relations/reach.omg`. Start with `between(surface, from_box, to_box)`. For a headless solid slot `part` and request `r`, run the following.
 
@@ -30,7 +31,7 @@ Provide at least one scratch word per triangle for a patch or one per vertex for
 - By default `seam` follows the boundary of `surface` against its complement. For a specific pair, set `neighbor` to a second filter. An edge must match the pair in exactly one orientation. Enable `internal_edges` to also admit edges matching in both directions, counted once.
 - Require a geometric angle range with `min_deg` and `max_deg` on a seam. The angle between face normals ranges from 0° on a flat to 180° on a fold back onto itself. Use finite angular allowances for tessellated smooth surfaces. Set `require_crease` to also require the [protected boundary flag](../core/features.omg). A flag by itself supplies no dihedral constraint. The patch query rejects seam-specific filters.
 
-## Interpret the result
+## Interpret connectivity
 
 - `valid` requires a well-formed request, sufficient scratch and a paired model with reciprocal halfedges and nondegenerate faces. A seam additionally requires one incident fan per referenced vertex. Check the source manifold before calling. This query does not detect self-intersections.
 - `connected` requires one component reaching both boxes. When it is false, `from_hit` and `to_hit` can both be true for different islands. Each available witness has a point and a zero-based face number. Seam witnesses also carry the opposite face number. Absent face numbers use `INVALID_U32`.
@@ -38,3 +39,33 @@ Provide at least one scratch word per triangle for a patch or one per vertex for
 - Spatial clipping uses the supplied double-precision coordinates with no implicit gap tolerance. The result covers the input tessellation. Manufacturing variation and the accuracy of the original datums need separate checks.
 
 Run `omega build --offline --compare-tests --group RelationsTests::run source/geometry/build.omg` from the repository root.
+
+## Screen separation
+
+Import [separation.omg](separation.omg). Supply the finished header, vertices, halfedges and triangle metadata to one of the following queries. All three take the same final four arguments.
+
+| Function | Selection arguments after the mesh | Pairs |
+| --- | --- | --- |
+| `nonneighbors` | None | All unordered pairs without a common vertex index. Tags are ignored. |
+| `between` | `first_id, second_id` | All faces of two distinct feature IDs 1–2047. Shared edges and corners count. |
+| `against_base` | `first_id, required, forbidden` | One feature against faces with no feature metadata. Required and forbidden masks refer to the low 16 tag bits. |
+
+Use a positive `search_mm` up to 1,000,000. The bound is capped at this distance. Allocate one [BvhLeaf](../core/collider.omg), one BvhNode and one u32 per mesh triangle. Use one set of work buffers serially. For example, a headless caller can reuse the Boolean leaves and nodes after the last operation and the integer export buffer before export.
+
+```omega
+let gap: |separation|::Result = |separation|::between(
+    @part.hdr, @part.v[..], @part.he[..], @part.t[..], exterior_id, interior_id,
+    2.5, @mutable work.la[..], @mutable work.na[..], @mutable export_work.li[..]
+);
+```
+
+- Require `valid` first. An invalid mesh, missing feature, empty pair set, exhausted storage or incomplete tree invalidates the query. The tree must contain each primitive once. The inspector checks child references, enclosing boxes and an unpruned traversal before relying on the collider's fixed stack. A full output buffer is safe because its length covers every leaf.
+- `eligible` counts selected pairs. `tested` counts those requiring a triangle comparison after box pruning. Each such comparison uses face normals, edge cross products, in-plane edge normals and vertex-to-segment directions. Every proposed axis is evaluated against both complete triangles. The strongest projected gap contributes a lower bound. Arithmetic uses f64 in a ±1,000,000 mm workspace with a 0.0000001 mm numerical allowance.
+- A positive `lower_mm` bounds the minimum separation of the selected triangular surfaces within the search cap. A bound below the requested clearance leaves the clearance unresolved. `unresolved` counts pairs without a positive separating bound. A zero can indicate contact, intersection or a gap within numerical uncertainty. When `witness` is true, `first_face` and `second_face` identify a limiting pair, and `point` is the centroid of the first face for navigation.
+- A non-neighbor screen deliberately skips all pairs sharing an index, including possible folds through that vertex. Coincident positions with different indices stay in scope. The screen cannot establish absence of all self-intersections, minimum material thickness through a continuous wall or whether one solid surrounds another.
+
+Run the [separation tests](../../tests/solid_kernel/separation_test.omg) from the repository root.
+
+```sh
+omega build --offline --compare-tests --group SeparationTests::run --psi-work-budget 150000000 source/geometry/build.omg
+```

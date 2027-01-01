@@ -1,0 +1,558 @@
+// Bounded triangle separation on a finished paired mesh. Query all
+// non-neighbors or two tagged regions. See relations/README.md for scope.
+use {omega}/language/core/math/math.omg;
+use solid_kernel/core/types.omg as g;
+use solid_kernel/core/solid_core.omg as core;
+use solid_kernel/core/features.omg;
+use solid_kernel/core/collider.omg as bvh;
+use solid_kernel/relations/mesh.omg;
+
+public data Result [copy] {
+    valid: bool8;
+    lower_mm: f64;
+    first_count: u32;
+    second_count: u32;
+    eligible: u64;
+    tested: u64;
+    unresolved: u64;
+    witness: bool8;
+    first_face: u32;
+    second_face: u32;
+    point: |g|::Vec3;
+}
+
+data Query [copy] {
+    first: u32;
+    second: u32;
+    required: u32;
+    forbidden: u32;
+    search_mm: f64;
+}
+
+// Millimetre coordinates bounded by ±1e6. Shrink normalized directions
+// slightly and reserve an additional allowance for f64 dot products and
+// expanded boxes. Skip ill-conditioned axes. They can only improve the bound.
+const GUARD_MM: f64 = 1.0e-7;
+
+machine project(
+    a: |mesh|::Triangle,
+    b: |mesh|::Triangle,
+    direction: |g|::Vec3
+) -> f64
+    reaches none
+{
+    let size: f64 = |g|::v3_len(direction);
+    let bound: f64 = match size > 1.0e-18 {
+        true -> {
+            let axis: |g|::Vec3 = |g|::v3_scale(direction, 0.99999999999999 / size);
+            let a0: f64 = |g|::v3_dot(axis, a.a);
+            let a1: f64 = |g|::v3_dot(axis, a.b);
+            let a2: f64 = |g|::v3_dot(axis, a.c);
+            let b0: f64 = |g|::v3_dot(axis, b.a);
+            let b1: f64 = |g|::v3_dot(axis, b.b);
+            let b2: f64 = |g|::v3_dot(axis, b.c);
+            let ab: f64 = |math|::min_f64(b0, |math|::min_f64(b1, b2)) - |math|::max_f64(a0, |math|::max_f64(a1, a2));
+            let ba: f64 = |math|::min_f64(a0, |math|::min_f64(a1, a2)) - |math|::max_f64(b0, |math|::max_f64(b1, b2));
+            match |g|::v3_len2(axis) <= 1.0 {
+                true -> |math|::max_f64(0.0, |math|::max_f64(ab, ba) - GUARD_MM),
+                false -> 0.0
+            }
+        },
+        false -> 0.0
+    };
+    bound
+}
+
+// A vertex-to-segment vector also covers a vertex-to-vertex minimum when
+// the projection lies outside the segment. Any chosen direction must still
+// separate both complete triangles in project().
+machine radial(
+    point: |g|::Vec3,
+    origin: |g|::Vec3,
+    edge: |g|::Vec3
+) -> |g|::Vec3
+    reaches none
+{
+    let offset: |g|::Vec3 = |g|::v3_sub(point, origin);
+    let square: f64 = |g|::v3_len2(edge);
+    let fraction: f64 = match square > 0.0 {
+        true -> |g|::clamp_f64(|g|::v3_dot(offset, edge) / square, 0.0, 1.0),
+        false -> 0.0
+    };
+    |g|::v3_sub(offset, |g|::v3_scale(edge, fraction))
+}
+
+machine corner(
+    triangle: |mesh|::Triangle,
+    index: u32
+) -> |g|::Vec3
+    reaches none
+{
+    transition index % 3u32 {
+        0u32 -> triangle.a,
+        1u32 -> triangle.b,
+        _ -> triangle.c
+    }
+}
+
+machine edge(
+    triangle: |mesh|::Triangle,
+    index: u32
+) -> |g|::Vec3
+    reaches none
+{
+    |g|::v3_sub(corner(triangle, index +| 1u32), corner(triangle, index))
+}
+
+// Two face normals, nine edge cross products, six in-plane edge normals
+// (needed by coplanar faces) and both directions of nine vertex-edge pairs.
+machine axes(
+    a: |mesh|::Triangle,
+    b: |mesh|::Triangle,
+    limit: f64,
+    best: f64,
+    index: u32
+) -> f64
+    reaches none
+    terminates by 35u32 -| index
+{
+    let direction: |g|::Vec3 = match {
+        index == 0u32 -> a.normal,
+        index == 1u32 -> b.normal,
+        index < 11u32 -> |g|::v3_cross(edge(a, (index -| 2u32) / 3u32), edge(b, index)),
+        index < 14u32 -> |g|::v3_cross(a.normal, edge(a, index)),
+        index < 17u32 -> |g|::v3_cross(b.normal, edge(b, index)),
+        index < 26u32 -> radial(corner(a, (index -| 17u32) / 3u32), corner(b, index), edge(b, index)),
+        _ -> radial(corner(b, (index -| 26u32) / 3u32), corner(a, index), edge(a, index))
+    };
+    let distance: f64 = |math|::max_f64(best, project(a, b, direction));
+    transition distance < limit && index < 34u32 {
+        true -> axes(a, b, limit, distance, index + 1u32),
+        false -> distance
+    }
+}
+
+machine includes(
+    he: @[|g|::HalfEdge],
+    first: u32,
+    vertex: u32
+) -> bool8
+    reaches none
+{
+    |core|::he_start_vert(he, first) == vertex || |core|::he_start_vert(he, first +| 1u32) == vertex || |core|::he_start_vert(he, first +| 2u32) == vertex
+}
+
+machine adjacent(
+    he: @[|g|::HalfEdge],
+    a: u32,
+    b: u32
+) -> bool8
+    reaches none
+{
+    includes(he, a, |core|::he_start_vert(he, b)) || includes(he, a, |core|::he_start_vert(he, b +| 1u32)) || includes(
+        he,
+        a,
+        |core|::he_start_vert(he, b +| 2u32)
+    )
+}
+
+machine first_member(
+    tags: u32,
+    q: Query
+) -> bool8
+    reaches none
+{
+    q.first == 0u32 || |features|::id(tags) == q.first
+}
+
+machine second_member(
+    tags: u32,
+    q: Query
+) -> bool8
+    reaches none
+{
+    let selected: bool8 = match {
+        q.first == 0u32 -> true,
+        q.second != 0u32 -> |features|::id(tags) == q.second,
+        _ -> (tags & 0xffff0000u32) == 0u32 && (tags & q.required) == q.required && (tags & q.forbidden) == 0u32
+    };
+    selected
+}
+
+machine encloses(
+    parent: |g|::Aabb3,
+    box: |g|::Aabb3
+) -> bool8
+    reaches none
+{
+    parent.min.x <= box.min.x && parent.min.y <= box.min.y && parent.min.z <= box.min.z && parent.max.x >= box.max.x && parent.max.y >= box.max.y
+        && parent.max.z >= box.max.z
+}
+
+machine clear(
+    marks: @mutable [u32],
+    count: u64,
+    index: u64
+)
+    reaches none
+    terminates by count -| index
+{
+    let live: bool8 = index < count && index < marks.length;
+    match live {
+        true -> {
+            marks[index] = 0u32;
+        },
+        false -> {}
+    };
+    transition live {
+        true -> clear(marks, count, index + 1u64),
+        false -> {}
+    }
+}
+
+// Separate visited bits for primitive IDs, leaf slots and internal nodes.
+machine once(
+    marks: @mutable [u32],
+    index: u64,
+    bit: u32
+) -> bool8
+    reaches none
+{
+    let unique: bool8 = index < marks.length && (marks[index] & bit) == 0u32;
+    match unique && index < marks.length {
+        true -> {
+            marks[index] = marks[index] | bit;
+        },
+        false -> {}
+    };
+    unique
+}
+
+machine child(
+    tree: @|bvh|::BvhTree,
+    leaves: @[|bvh|::BvhLeaf],
+    nodes: @[|bvh|::BvhNode],
+    marks: @mutable [u32],
+    parent: u64,
+    box: |g|::Aabb3,
+    link: u32
+) -> bool8
+    reaches none
+{
+    let index: u64 = (link & 0x7fffffffu32) as u64;
+    let covered: bool8 = match (link & |bvh|::BVH_LEAF_BIT) != 0u32 {
+        true -> index < (tree.leaf_count as u64) && index < leaves.length && encloses(box, leaves[index].box) && once(marks, index, 2u32),
+        false -> parent < index && index < (tree.node_count as u64) && index < nodes.length && encloses(box, nodes[index].box) && once(marks, index, 4u32)
+    };
+    covered
+}
+
+// A tree with n leaves has n−1 internal nodes and 2n−2 child links. Require
+// each link to be unique, increasing along internal chains, and covered by
+// its parent. That accounts for every leaf and every internal node except root.
+machine coverage(
+    tree: @|bvh|::BvhTree,
+    leaves: @[|bvh|::BvhLeaf],
+    nodes: @[|bvh|::BvhNode],
+    marks: @mutable [u32],
+    index: u64
+) -> bool8
+    reaches none
+    terminates by leaves.length -| index
+{
+    let live: bool8 = index < (tree.leaf_count as u64) && index < leaves.length;
+    let ok: bool8 = match live {
+        true -> {
+            let face: u64 = leaves[index].prim_id as u64;
+            let links: bool8 = match index < (tree.node_count as u64) && index < nodes.length {
+                true -> {
+                    let node: |bvh|::BvhNode = nodes[index];
+                    child(tree, leaves, nodes, marks, index, node.box, node.left) && child(tree, leaves, nodes, marks, index, node.box, node.right)
+                },
+                false -> index == (tree.node_count as u64)
+            };
+            links && face < (tree.leaf_count as u64) && once(marks, face, 1u32)
+        },
+        false -> false
+    };
+    transition ok && index < (tree.leaf_count as u64) {
+        true -> coverage(tree, leaves, nodes, marks, index + 1u64),
+        false -> index == (tree.leaf_count as u64)
+    }
+}
+
+machine ready(
+    tree: @|bvh|::BvhTree,
+    leaves: @[|bvh|::BvhLeaf],
+    nodes: @[|bvh|::BvhNode],
+    hits: @mutable [u32],
+    count: u32
+) -> bool8
+    reaches none
+{
+    let n: u64 = count as u64;
+    let limits: |g|::Aabb3 = |g|::Aabb3 {
+        min: |g|::v3(-1.0e6, -1.0e6, -1.0e6),
+        max: |g|::v3(1.0e6, 1.0e6, 1.0e6)
+    };
+    clear(hits, n, 0u64);
+    // Full traversal is the worst case for the fixed collider stack. Any
+    // pruned query visits a subset. Exactly n outputs fit even at capacity.
+    !tree.overflow && count >= 2u32 && tree.leaf_count == count && tree.node_count == count - 1u32 && tree.root == 0u32 && n <= hits.length && n <= nodes.length
+        && n <= leaves.length && coverage(tree, leaves, nodes, hits, 0u64) && |bvh|::bvh_query_box(tree, leaves, nodes, limits, 0.0, hits) == count
+        && nodes.length > 0u64 && encloses(limits, nodes[0u64].box)
+}
+
+machine consider(
+    v: @[|g|::Vec3],
+    he: @[|g|::HalfEdge],
+    first: u32,
+    second: u32,
+    source: |mesh|::Triangle,
+    q: Query,
+    result: @mutable Result
+)
+    reaches none
+{
+    let next: |mesh|::Triangle = |mesh|::face(v, he, second *| 3u32);
+    let lower: f64 = axes(source, next, q.search_mm, 0.0, 0u32);
+    result.tested = result.tested +| 1u64;
+    match lower == 0.0 {
+        true -> {
+            result.unresolved = result.unresolved +| 1u64;
+        },
+        false -> {}
+    };
+    match lower < result.lower_mm {
+        true -> {
+            result.lower_mm = lower;
+            result.first_face = first;
+            result.second_face = second;
+            result.witness = true;
+            result.point = |g|::v3_scale(|g|::v3_add(source.a, |g|::v3_add(source.b, source.c)), 1.0 / 3.0);
+        },
+        false -> {}
+    };
+}
+
+machine candidates(
+    v: @[|g|::Vec3],
+    he: @[|g|::HalfEdge],
+    tris: @[|g|::TriMeta],
+    q: Query,
+    hits: @[u32],
+    count: u32,
+    first: u32,
+    source: |mesh|::Triangle,
+    result: @mutable Result,
+    index: u32
+) -> bool8
+    reaches none
+    terminates by count -| index
+{
+    let live: bool8 = index < count && (index as u64) < hits.length;
+    let ok: bool8 = match live {
+        true -> {
+            let second: u32 = hits[index as u64];
+            let all: bool8 = q.first == 0u32;
+            let selected: bool8 = (second as u64) < tris.length && (!all || second > first) && second_member(tris[second as u64].face_tags, q);
+            match {
+                selected && all && adjacent(he, first *| 3u32, second *| 3u32) -> {
+                    // Shared vertex implies overlapping boxes. Every such pair
+                    // is visited exactly once in non-neighbor mode.
+                    result.eligible = result.eligible -| 1u64;
+                },
+                selected -> consider(v, he, first, second, source, q, result),
+                _ -> {}
+            };
+            (second as u64) < tris.length
+        },
+        false -> false
+    };
+    transition ok && index < count {
+        true -> candidates(v, he, tris, q, hits, count, first, source, result, index + 1u32),
+        false -> index == count
+    }
+}
+
+machine scan(
+    v: @[|g|::Vec3],
+    he: @[|g|::HalfEdge],
+    tris: @[|g|::TriMeta],
+    q: Query,
+    tree: @|bvh|::BvhTree,
+    leaves: @[|bvh|::BvhLeaf],
+    nodes: @[|bvh|::BvhNode],
+    hits: @mutable [u32],
+    result: @mutable Result,
+    index: u64
+) -> bool8
+    reaches none
+    terminates by leaves.length -| index
+{
+    let live: bool8 = index < (tree.leaf_count as u64) && index < leaves.length;
+    let complete: bool8 = match live {
+        true -> {
+            let item: |bvh|::BvhLeaf = leaves[index];
+            let face: u64 = item.prim_id as u64;
+            match face < tris.length {
+                true -> {
+                    let tags: u32 = tris[face].face_tags;
+                    match second_member(tags, q) {
+                        true -> {
+                            result.second_count = result.second_count +| 1u32;
+                        },
+                        false -> {}
+                    };
+                    match first_member(tags, q) {
+                        true -> {
+                            result.first_count = result.first_count +| 1u32;
+                            let source: |mesh|::Triangle = |mesh|::face(v, he, item.prim_id *| 3u32);
+                            // bvh_query_box applies twice the supplied tolerance.
+                            let count: u32 = |bvh|::bvh_query_box(tree, leaves, nodes, item.box, 0.5 * (q.search_mm + GUARD_MM), hits);
+                            count > 0u32 && count <= tree.leaf_count && candidates(v, he, tris, q, @hits[..], count, item.prim_id, source, result, 0u32)
+                        },
+                        false -> true
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    };
+    transition complete && index < (tree.leaf_count as u64) {
+        true -> scan(v, he, tris, q, tree, leaves, nodes, hits, result, index + 1u64),
+        false -> index == (tree.leaf_count as u64)
+    }
+}
+
+machine inspect(
+    hdr: @|g|::SolidHeader,
+    v: @[|g|::Vec3],
+    he: @[|g|::HalfEdge],
+    tris: @[|g|::TriMeta],
+    q: Query,
+    leaves: @mutable [|bvh|::BvhLeaf],
+    nodes: @mutable [|bvh|::BvhNode],
+    hits: @mutable [u32]
+) -> Result
+    reaches none
+{
+    let n: u64 = hdr.tcount as u64;
+    let ok: bool8 = q.search_mm > 0.0 && q.search_mm <= 1.0e6 && n >= 2u64 && n <= hits.length && n <= leaves.length && n <= nodes.length && |mesh|::valid(
+        hdr,
+        v,
+        he,
+        tris
+    );
+    mutable result: Result = Result {
+        lower_mm: q.search_mm,
+        first_face: |g|::INVALID_U32,
+        second_face: |g|::INVALID_U32,
+        ..
+    };
+    match ok {
+        true -> {
+            let tree: |bvh|::BvhTree = |bvh|::build_solid_bvh(hdr, v, he, leaves, nodes);
+            result.eligible = n *| (n -| 1u64) / 2u64;
+            let complete: bool8 = ready(@tree, @leaves[..], @nodes[..], hits, hdr.tcount) && scan(
+                v,
+                he,
+                tris,
+                q,
+                @tree,
+                @leaves[..],
+                @nodes[..],
+                hits,
+                @mutable result,
+                0u64
+            );
+            match q.first != 0u32 {
+                true -> {
+                    result.eligible = (result.first_count as u64) *| (result.second_count as u64);
+                },
+                false -> {}
+            };
+            result.valid = complete && result.eligible > 0u64 && result.tested <= result.eligible;
+        },
+        false -> {}
+    };
+    transition result.valid {
+        true -> result,
+        false -> Result {
+                first_face: |g|::INVALID_U32,
+                second_face: |g|::INVALID_U32,
+                ..
+            }
+    }
+}
+
+// Check all unordered pairs that do not share a vertex index. Near-zero
+// separation remains unresolved. Shared corners and their folds are outside
+// the scope of this screen, even if the faces intersect elsewhere.
+public machine nonneighbors(
+    hdr: @|g|::SolidHeader,
+    v: @[|g|::Vec3],
+    he: @[|g|::HalfEdge],
+    tris: @[|g|::TriMeta],
+    search_mm: f64,
+    leaves: @mutable [|bvh|::BvhLeaf],
+    nodes: @mutable [|bvh|::BvhNode],
+    hits: @mutable [u32]
+) -> Result
+    reaches none
+{
+    inspect(hdr, v, he, tris, Query { search_mm: search_mm,.. }, leaves, nodes, hits)
+}
+
+// Compare two distinct manufactured features, including shared vertices.
+public machine between(
+    hdr: @|g|::SolidHeader,
+    v: @[|g|::Vec3],
+    he: @[|g|::HalfEdge],
+    tris: @[|g|::TriMeta],
+    first_id: u32,
+    second_id: u32,
+    search_mm: f64,
+    leaves: @mutable [|bvh|::BvhLeaf],
+    nodes: @mutable [|bvh|::BvhNode],
+    hits: @mutable [u32]
+) -> Result
+    reaches none
+{
+    let q: Query = Query { first: first_id, second: second_id, search_mm: search_mm, .. };
+    transition first_id > 0u32 && second_id > 0u32 && first_id != second_id && first_id <= 2047u32 && second_id <= 2047u32 {
+        true -> inspect(hdr, v, he, tris, q, leaves, nodes, hits),
+        false -> Result { .. }
+    }
+}
+
+// Select one feature against unstamped faces only. Required and forbidden
+// masks address the low 16 directional and machining tags on those faces.
+public machine against_base(
+    hdr: @|g|::SolidHeader,
+    v: @[|g|::Vec3],
+    he: @[|g|::HalfEdge],
+    tris: @[|g|::TriMeta],
+    first_id: u32,
+    required: u32,
+    forbidden: u32,
+    search_mm: f64,
+    leaves: @mutable [|bvh|::BvhLeaf],
+    nodes: @mutable [|bvh|::BvhNode],
+    hits: @mutable [u32]
+) -> Result
+    reaches none
+{
+    let q: Query = Query {
+        first: first_id,
+        required: required,
+        forbidden: forbidden,
+        search_mm: search_mm,
+        ..
+    };
+    transition first_id > 0u32 && first_id <= 2047u32 && (required & forbidden) == 0u32 && (required | forbidden) < 65536u32 {
+        true -> inspect(hdr, v, he, tris, q, leaves, nodes, hits),
+        false -> Result { .. }
+    }
+}
