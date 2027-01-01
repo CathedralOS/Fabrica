@@ -47,6 +47,10 @@ For uneven spacing use [gullwing.registered](footprints/gullwing.omg) with a fix
 
 Read signed side, heel and toe margins in micrometres. Check actual pin identity and mounting layer separately. [Section stations](footprints/gullwing.omg) include both tangencies and the midpoint of each bend. These dimensions describe nominal formed geometry. Qualify stock, minimum bend radius, springback, tolerances and solder fillets with the manufacturer.
 
+For a board with independent evidence, use [placement.quad](footprints/placement.omg) on a complete set of front surface points from the IPC reader. The pattern specifies rectangular **feet**. Give the oriented pattern ordinal corresponding to observed pin 1. The solver intersects all per-pin X and Y intervals for a single translation, with no independent adjustment of leads. Supply one scratch Boolean per terminal. Missing and repeated numbers, covered or non-SMD contacts and non-cardinal rotations invalidate the comparison.
+
+`valid` means the comparison ran. Require `covers(fit, margin_um)` separately. A negative reserve is the least unavoidable edge overhang along that axis. The two pin numbers identify the limiting bounds. Coordinates are in the unscaled IPC frame and the centre may lie between micrometres. For arbitrary rectangular footprints accumulate `contact` into a zeroed fit after establishing unique pin correspondence. Neither operation resolves rounded corners, drills, mask expansion, joint strength or part sourcing.
+
 Run `omega build --offline --compare-tests --group QfpTests::run source/pcb/build.omg` from the repository root.
 
 ## Plated connector pins
