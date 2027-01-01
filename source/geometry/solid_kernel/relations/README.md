@@ -49,6 +49,10 @@ Provide at least one scratch word per triangle for a patch or one per vertex for
 
 Run `omega build --offline --compare-tests --group RelationsTests::run source/geometry/build.omg` from the repository root.
 
+## Trace sightlines
+
+Use [sight.omg](sight.omg) for finite rays against two-sided triangle surfaces. Construct a `Facet` per triangle and call `index` with as many leaves, nodes and temporary IDs as there are facets. Keep the same facet order after indexing. Supply a unit direction and an open interval in the coordinates of the input faces. A nearest hit has an index and weights 1−u−v, u and v in vertex order. Set `first` for binary occlusion. Treat an invalid result or overflow as a failed measurement. This is a floating-point visibility test. It cannot certify material thickness or a clearance.
+
 ## Screen separation
 
 Import [separation.omg](separation.omg). Supply the finished header, vertices, halfedges and triangle metadata to one of the following queries. Every query takes the same final four arguments.
