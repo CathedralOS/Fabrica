@@ -4,6 +4,7 @@
 
 | Group | Examples |
 | --- | --- |
+| [CoverTests](cover_test.omg) | Closed and exposed patches, absent targets, rear walls and unusable views |
 | [EvidenceTests](evidence_test.omg) | Missing evidence, duplicates and unsupported release |
 | [MechanicalMatesTests](mechanical_mates_test.omg) | Tipped axes, contact permissions, intermediate collisions and bore clipping |
 | [RockingTests](rocking_test.omg) | Coupled plunge, tilt and unresolved contact |
