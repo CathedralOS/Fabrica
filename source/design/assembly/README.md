@@ -1,0 +1,35 @@
+# Mechanical assembly
+
+[Design map](../README.md) · [Evidence model](../qualification/README.md) · [Tests](../tests/qualification/mechanical_mates_test.omg)
+
+| Question | Entry point |
+| --- | --- |
+| Where does a part sit in the assembly tree? | [Assembly graph](assembly.omg) |
+| How far can two features be displaced, tipped or separated? | [Datum frames and mates](mates.omg) |
+| Does a screw engage without bottoming? | [Axial stack](fastener.omg) |
+| Does a head or shaft clear the finished bore? | [Triangle clipping](bore.omg) |
+| What happens between the travel stops? | [Continuous motion checks](sweeps.omg) |
+| Which contacts close a circuit? | [Switch constraints](constraints.omg), [sockets](socket.omg) |
+| What defines the reference envelope? | [Reference features](reference_spec.omg) |
+
+## Datum and contact conventions
+
+Use stable part and nonzero feature IDs. Assign a right-handed orthonormal frame to each feature. The assembly graph uses integer micrometers. The feature modules use millimeters and radians. Use `from_graph` to place a local datum in a translated graph node, or supply a world-space frame directly. The normal gives the insertion direction or outward bearing normal. Missing parts, reversed axes, malformed frames, same-part rules and swapped feature pairs invalidate the result.
+
+Give each directed feature pair its own rule. A positive gap separates parts. A negative gap means penetration. `SEPARATE` requires a strictly positive design allowance, `TOUCH` permits zero, and `SEATED` also bounds lift across the bearing patch. Only `THREAD` accepts a strictly negative interval. Keep the rules local to the contacting features. An approved seat grants no clearance waiver to the surrounding assembly.
+
+A margin is the remaining distance to the limiting bound after subtracting the worst-case dimensional uncertainty. Reject invalid results before reading any distance. `plane_seat` projects the full patch onto a support plane, bounding its footprint by a disk. `radial_fit` uses the larger of the endpoint eccentricities along a straight stroke. Provide a radius that encloses the moving profile perpendicular to the bore axis. Test the axial stops separately.
+
+## Inspection sequence
+
+1. For a screw stack use the head underside, pilot entrance and blind bottom in order along the insertion axis. The two pilot centers define the measured line. Subtract the unthreaded tip length from useful engagement. Account for screw, head-seat, entrance and blind-depth errors on their respective stacks. Inspect thread bite and the access path independently. These calculations omit material yield, preload and fatigue.
+2. Establish a free starting point and a paired solid boundary before using `bore.inspect`. Provide only the active vertices and triangle count. The scanner clips every triangle to the axial band and evaluates the closest point in its projected polygon. Check both `valid` and `found`. The far radius includes the whole clipped face of each hit, so use a band excluding adjacent annular lands when measuring pilot walls. A boundary scan cannot distinguish an entirely enclosed path inside solid stock.
+3. Use `translate` for nonrotating world-aligned boxes. The signed separation is the largest of six affine slab distances. Checking endpoints and all pairwise breakpoints finds its minimum, including impacts between clear endpoints. This is an axis-aligned clearance metric. A collision between bounding boxes still needs confirmation on the parts.
+4. Use `rock_above_plane` for conservative clearance of all polyhedral vertices over a cone of orientations. A negative lower bound calls for a tighter sweep. It does not prove penetration. This test covers the specified plane only.
+5. Report model assumptions, sample counts and missing evidence. A successful sampled check stays unknown under the [metrology verdict rules](../metrology/verdict.omg). Verify actual production tolerances, connector travel and fastener pullout on physical hardware.
+
+Run from the Fabrica root with the pinned Omega toolchain.
+
+```sh
+omega build --offline --compare-tests --group MechanicalMatesTests::run --psi-work-budget 900000000 source/design/build.omg
+```

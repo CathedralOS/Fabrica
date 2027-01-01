@@ -1,0 +1,12 @@
+# Qualification tests
+
+[Design](../../README.md) · [Registration](../../build.omg)
+
+| Group | Examples |
+| --- | --- |
+| [EvidenceTests](evidence_test.omg) | Missing evidence, duplicates and unsupported release |
+| [MechanicalMatesTests](mechanical_mates_test.omg) | Tipped axes, contact permissions, intermediate collisions and bore clipping |
+| [ProcessTests](process_test.omg) | Walls, blocked pull, unverified material properties and overload |
+| [ProfileGateTests](profile_gate_test.omg) | Signed sections, profile coverage and comparison failures |
+
+From the Fabrica root run `omega build --offline --compare-tests --group EvidenceTests::run source/design/build.omg`. Substitute the group under review.
