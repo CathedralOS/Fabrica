@@ -16,6 +16,8 @@ Start at `build.omg` or choose the operation below.
 
 Run [vertex_reuse.compact](mesh/vertex_reuse.omg) after finishing any edits that address vertices by offset. Supply the live scene, vertex array, all three index buckets and temporary storage of at least one word per original vertex plus one cache word for a nonempty scene. Reuse the GPU index staging buffer before packing. Up to 65,536 extra words improve locality. A collision only evicts a candidate. The pass compares all ten words, including UVs and normal bits. It validates index spans before the first edit, remaps the three buckets in place and updates `vcount`. It preserves primitive order and does not change CAD seams or merge nearby coordinates.
 
+For staged assembly, capture `vertex_reuse.prefix` after a completed stage. Pass it to `since` after appending the next group. This checks both index ranges but hashes and rewrites only the appended group. Earlier vertex references remain valid. Complete pose transforms that rely on emitter offsets before taking the prefix. See [append coverage](tests/coverage_test.omg).
+
 Repack GPU indices after the pass. Measure the one-time cost at build or boot, the active packet size and the per-frame vertex count separately. See [VertexReuseTests](tests/mesh_test.omg).
 
 ## Assembled lighting
