@@ -1,0 +1,316 @@
+// Provisional process screen for a finished binary STL in millimetres.
+// Keep input face order and origin. Never decimate, heal or infer a pull axis.
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/float/float.omg as fbits;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg as err;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {geometry}/solid_kernel/core/types.omg as g;
+use {geometry}/solid_kernel/core/solid_core.omg as core;
+use {geometry}/cad_ingest/scan_denoise.omg as sd;
+use {fabrica_design}/qualification/evidence.omg as ev;
+use {fabrica_design}/metrology/verdict.omg as v;
+use {fabrica_design}/process/profile.omg as routes;
+use {fabrica_design}/process/screen.omg;
+use {fabrica_factory}/qualification/manifest.omg;
+use {fabrica_factory}/qualification/report.omg;
+use cli/commands_cad.omg as cad;
+use factory/factory_mesh_io.omg as mesh;
+use solid/solid_arena.omg as arena;
+
+data Work {
+    solid: |arena|::SolidSlot;
+    hash: [|g|::EdgeHashSlot; 524288];
+    // One byte beyond 84 + 50 * 65536 to detect trailing input.
+    input: [u8; 3276885];
+    keys: [u64; 131072];
+    values: [u32; 131072];
+    x: [f64; 32768];
+    y: [f64; 32768];
+    z: [f64; 32768];
+    x3: [f32; 32768];
+    y3: [f32; 32768];
+    z3: [f32; 32768];
+    a: [u32; 65536];
+    b: [u32; 65536];
+    c: [u32; 65536];
+    meta: [u8; 32768];
+    json: [u8; 65536];
+    evidence: |ev|::Report;
+}
+
+machine word(
+    b: @[u8],
+    off: u64
+) -> u32
+    reaches none
+{
+    transition b.length >= 4u64 && off <= b.length - 4u64 {
+        true -> (b[off] as u32) | ((b[off + 1u64] as u32) << 8u32) | ((b[off + 2u64] as u32) << 16u32) | ((b[off + 3u64] as u32) << 24u32),
+        false -> 0u32
+    }
+}
+
+machine coordinate(
+    b: @[u8],
+    off: u64
+) -> f64
+    reaches none
+{
+    |floats|::F64::from_f32(|fbits|::from_bits(word(b, off)))
+}
+
+// Reject non-finite values before hashing, including supplied STL normals.
+machine valid_numbers(
+    b: @[u8],
+    off: u64,
+    field: u32,
+    remaining: u64
+) -> bool8
+    reaches none
+    terminates by remaining
+{
+    let value: f64 = coordinate(b, off);
+    transition {
+        remaining == 0u64 -> off == b.length,
+        !(value >= -1000000.0 && value <= 1000000.0) -> false,
+        field == 11u32 -> valid_numbers(b, off +| 6u64, 0u32, remaining - 1u64),
+        _ -> valid_numbers(b, off +| 4u64, field +| 1u32, remaining - 1u64)
+    }
+}
+
+machine vertices(
+    w: @mutable Work,
+    n: u64,
+    i: u64
+)
+    reaches none
+    terminates by n -| i
+{
+    let active: bool8 = i < n && i < 32768u64;
+    match active {
+        true -> {
+            let p: |g|::Vec3 = |g|::v3(w.x[i], w.y[i], w.z[i]);
+            _ = |core|::add_vert(@mutable w.solid.hdr, @mutable w.solid.v[..], p);
+        },
+        false -> {}
+    };
+    transition active {
+        true -> vertices(w, n, i + 1u64),
+        false -> {}
+    }
+}
+
+// The shared welder hashes on a fine spatial grid. Reject any merge that
+// actually changes an imported position or would break the face ID mapping.
+machine same(
+    w: @Work,
+    index: u32,
+    off: u64
+) -> bool8
+    reaches none
+{
+    let i: u64 = index as u64;
+    i < 32768u64 && index < w.solid.hdr.vcount && w.x[i] == coordinate(@w.input[..], off) && w.y[i] == coordinate(@w.input[..], off +| 4u64) && w.z[i] == coordinate(
+        @w.input[..],
+        off +| 8u64
+    )
+}
+
+machine triangles(
+    w: @mutable Work,
+    n: u64,
+    i: u64
+)
+    reaches none
+    terminates by n -| i
+{
+    let off: u64 = 96u64 +| i *| 50u64;
+    let active: bool8 = i < n && i < 65536u64 && same(w, w.a[i], off) && same(w, w.b[i], off +| 12u64) && same(w, w.c[i], off +| 24u64);
+    match active {
+        true -> {
+            _ = |core|::add_tri(
+                @mutable w.solid.hdr,
+                @w.solid.v[..],
+                @mutable w.solid.he[..],
+                @mutable w.solid.t[..],
+                w.a[i],
+                w.b[i],
+                w.c[i],
+                0u32,
+                0u32,
+                0u32,
+                0u16,
+                0u16
+            );
+        },
+        false -> {}
+    };
+    transition active {
+        true -> triangles(w, n, i + 1u64),
+        false -> {}
+    }
+}
+
+machine ingest(
+    w: @mutable Work,
+    n: u64
+) -> bool8
+    reaches none
+{
+    let count: u32 = word(@w.input[..], 80u64);
+    let ready: bool8 = count >= 4u32 && count <= 65536u32 && n == 84u64 +| (count as u64) *| 50u64 && n < w.input.length && valid_numbers(
+        @w.input[..n],
+        84u64,
+        0u32,
+        (count as u64) *| 12u64
+    );
+    mutable ok: bool8 = false;
+    match ready && n < w.input.length {
+        true -> {
+            let xf: |sd|::IngestTransform = |sd|::IngestTransform { scale: 1.0, .. };
+            let counts: |sd|::IndexedCounts = |mesh|::weld_binary_stl_exact(
+                @w.input[..n],
+                xf,
+                @mutable w.keys[..],
+                @mutable w.values[..],
+                @mutable w.x[..],
+                @mutable w.y[..],
+                @mutable w.z[..],
+                @mutable w.x3[..],
+                @mutable w.y3[..],
+                @mutable w.z3[..],
+                @mutable w.a[..],
+                @mutable w.b[..],
+                @mutable w.c[..]
+            );
+            match !counts.overflow && counts.vcount >= 4u32 && counts.tcount == count {
+                true -> {
+                    |arena|::slot_init(@mutable w.solid);
+                    vertices(w, counts.vcount as u64, 0u64);
+                    triangles(w, count as u64, 0u64);
+                    let topology: |g|::SolidVerifyReport = |core|::build_halfedge_pairs(
+                        @mutable w.solid.hdr,
+                        @w.solid.v[..],
+                        @mutable w.solid.he[..],
+                        @mutable w.solid.t[..],
+                        @mutable w.hash[..]
+                    );
+                    ok = topology.ok && topology.degenerate_tris == 0u32 && topology.tcount == count && topology.vcount == counts.vcount;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    ok
+}
+
+machine basename(
+    path: @[u8],
+    end: u64
+) -> u64
+    reaches none
+    terminates by end
+{
+    transition end > 0u64 && end <= path.length && path[end - 1u64] != 47u8 && path[end - 1u64] != 92u8 {
+        true -> basename(path, end - 1u64),
+        false -> end
+    }
+}
+
+machine output_path(
+    prefix: @[u8],
+    suffix: @[u8],
+    dst: @mutable [u8]
+) -> u64
+    reaches none
+{
+    _ = |slice|::copy_range::<u8>(prefix, dst, 0u64, 0u64, prefix.length);
+    _ = |slice|::copy_range::<u8>(suffix, dst, 0u64, prefix.length, suffix.length);
+    prefix.length +| suffix.length
+}
+
+machine execute(
+    input: @[u8],
+    prefix: @[u8],
+    w: @mutable Work
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable mp: [u8; 2080];
+    mutable rp: [u8; 2080];
+    let ml: u64 = output_path(prefix, ".manifest.json", @mutable mp[..]);
+    let rl: u64 = output_path(prefix, ".report.json", @mutable rp[..]);
+    let start: u64 = basename(input, input.length);
+    let rd: |cad|::FileReadResult = blocks? |cad|::read_file_bytes(input, @mutable w.input[..]);
+    let rc: i32 = match {
+        !rd.ok || !ingest(w, rd.length) -> {
+            |err|::ErrorConsole::write_line("qualify requires a readable, closed, consistently wound binary STL within mesh capacity");
+            2i32
+        },
+        start < input.length && rd.length < w.input.length && ml <= mp.length && rl <= rp.length && !|slice|::bytes_equal(input, @mp[..ml]) && !|slice|::bytes_equal(input, @rp[..rl]) -> {
+            |ev|::init(@mutable w.evidence, |v|::FID_FEATURE_PRESERVING_MESH);
+            let prototype: |routes|::Route = |routes|::mjf_pa12();
+            let tool: |routes|::Route = |routes|::injection_abs();
+            let measured: bool8 = |screen|::skin(@w.solid.hdr, @w.solid.v[..], @w.solid.he[..], 1u32, 0u32, @prototype, @tool, @mutable w.evidence);
+            let count: u64 = w.solid.hdr.tcount as u64;
+            mutable m: |manifest|::Manifest;
+            let ready: bool8 = measured && count <= w.solid.t.length && |manifest|::start(@mutable m, "binary-mm-pull-y-v1", @mutable w.meta[..])
+                && |manifest|::add(@mutable m, @mutable w.meta[..], 1u32, @input[start..], @w.input[..rd.length], @w.solid.t[..count]);
+            let size: u64 = match ready {
+                true -> |manifest|::finish(@mutable m, @mutable w.meta[..]),
+                false -> 0u64
+            };
+            let len: u64 = match size > 0u64 && size <= w.meta.length {
+                true -> |report|::json(@w.evidence, @w.meta[..size], "", @mutable w.json[..]),
+                false -> 0u64
+            };
+            match len > 0u64 && len <= w.json.length && size <= w.meta.length && blocks? |cad|::write_file_bytes(@mp[..ml], @w.meta[..size]) && blocks? |cad|::write_file_bytes(
+                    @rp[..rl],
+                    @w.json[..len]
+                ) {
+                true -> {
+                    |console|::Console::write_line("Wrote manifest and provisional +/-Y screen. Manufacturing release withheld.");
+                    0i32
+                },
+                false -> {
+                    |err|::ErrorConsole::write_line("qualify failed to screen or write evidence. Check the input basename and output directory.");
+                    2i32
+                }
+            }
+        },
+        _ -> 2i32
+    };
+    rc
+}
+
+public machine run(
+    input: @[u8],
+    prefix: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let rc: i32 = match |pages|::allocate_zeroed::<Work>(1u64) {
+        |pages|::ZeroedAllocation::Failed -> 2i32,
+        |pages|::ZeroedAllocation::Ready { storage as own } -> {
+            mutable page: |pages|::PageBuffer<Work> = move own;
+            let data: @mutable [Work] = |pages|::as_mut_slice::<Work>(@mutable page);
+            let result: i32 = match data.length > 0u64 {
+                true -> blocks? execute(input, prefix, @mutable data[0]),
+                false -> 2i32
+            };
+            |pages|::release_plain::<Work>(move page);
+            result
+        }
+    };
+    rc
+}
