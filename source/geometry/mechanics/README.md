@@ -9,6 +9,12 @@ Select the subsystem for the measurement or part.
 | [`structural/`](structural/) | 3D-print DFM checks, statics, and structural stands | `dfm_print.omg`, `statics.omg`, `structural.omg`, [card_contact.omg](structural/card_contact.omg), [key_dome.omg](structural/key_dome.omg) |
 | [`cables/`](cables/) | Socket-driven PBD wire harness, C² cubic B-splines, checked G¹ cable paths | `cable_harness.omg`, `cable_spline.omg`, [formed_lead.omg](cables/formed_lead.omg), [route.omg](cables/route.omg) |
 
+## Seat a fastener
+
+Use [screw_well.emit_screw](fasteners/screw_well.omg) for an installation model. Place the origin on the bearing face or supply its signed offset. The selected axis and sign point toward the driver. Specify a positive shank length and root radius to include the core. Set both to zero for the head alone. Measure clearance separately with the major diameter. The mesh has no thread flanks.
+
+The three- and four-arm recesses have tapered walls and a floor at half the head height. The models give nominal tool envelopes. Verify the drive gauge, torque, pilot and thread form against supplier data. Inputs are millimetres, loft vertices are centimetres. The segment count rounds down to a multiple of twice the arm count within the supported range of four stations per arm to 36 total. [Tests](../tests/mold_subd/clamshell_subd_test.omg) check closed edges, the root, bearing and drive floor.
+
 ## Check a bonded switch membrane
 
 [key_dome](structural/key_dome.omg) defines an open annular web, a tapered head and a separate conductive insert. Use millimetres and a rigid frame with +Z pointing away from the board. Supply the plating height at the bottom of the initial gap. Call `build` once per material, selecting the insert for the second call. The solids share only the bond face. At 16 sides they cost 160 and 64 triangles. Require both pairing reports to pass.
