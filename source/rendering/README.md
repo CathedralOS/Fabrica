@@ -1,6 +1,6 @@
 # 3D PBR Rendering & PCBA Mesh (`source/rendering/`)
 
-Diablo-style package map — `build.omg` + 6 focused doors:
+Start at `build.omg` or choose the operation below.
 
 | Door | Purpose | Modules |
 | --- | --- | --- |
@@ -9,4 +9,23 @@ Diablo-style package map — `build.omg` + 6 focused doors:
 | [`parts/`](parts/) | Procedural 3D IC/passive/connector/PCBA meshes, baked PCB textures, C² cable tubes | `parts_3d.omg`, `parts_connectors_3d.omg`, `parts_hardware_3d.omg`, `pcba_mesh.omg`, [`profile_board.omg`](parts/profile_board.omg), `pcb_texture.omg`, `cable_emit.omg` |
 | [`studio/`](studio/) | Smooth vector molded etchings/decals & shared Studio PVM CRT bench prop | `decal_font.omg`, `decal_mesh.omg`, `studio_crt.omg` |
 | [`gpu/`](gpu/) | Native Metal & shared WGSL/GLSL shader generators | `metal_renderer.omg`, `mesh_shader.omg`, `web_shaders.omg`, ... |
+| [`diagnostics/`](diagnostics/) | Camera registration, silhouettes, depth and curvature inspection | [`registration.omg`](diagnostics/registration.omg), `rimcheck.omg`, `zebra_diag.omg`, `diag_mesh.omg` |
 | [`tests/`](tests/) | Pure-Omega rendering & depth-shading tests | `backend_test.omg`, `mesh_test.omg`, `pcba_test.omg`, `render_test.omg`, `shading_depth_test.omg` |
+
+## Comparing an assembly with a photograph
+
+Give [register](diagnostics/registration.omg) at least four well-spaced
+3D datums and their observed pixel centres, indexed from zero at the upper left.
+Keep the features being evaluated out of the fit. Use a consistent length unit
+for the datums, origin and distance range. Start with a plausible vector from
+the object toward the camera. The solver searches locally for the viewing
+direction and distance and solves for roll, focal length and lateral shift at
+each step. The pinhole camera assumes square pixels and a centred principal
+point. It does not correct lens distortion.
+
+Check `valid`, the worst landmark, RMS and whether distance reached either
+bound. Coplanar observations or a long lens can leave depth ambiguous even at
+low RMS. Pass the fitted basis to `mesh_render.render_from_camera` for a
+frame or `registration.project` to inspect held-out points. Apply the same
+rigid pose and unit conversion to the camera as the model. Keep focal length
+in pixels. See the [known-camera and rejection tests](tests/registration_test.omg).
