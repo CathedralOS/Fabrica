@@ -21,6 +21,10 @@ All inputs use integer micrometres. Supply writable byte storage. A zero return 
 
 Use at least the board's minimum clearance. Raise it to each affected zone's requirement where larger. Different-net zones require separation and all planes need a positive net ID and board edge margin. The overlap screen uses rectangular bounds, including the swept bounds of diagonal traces. At a split, a single clear mark may cut a same-net plane as well as clearing another. This unsupported case returns zero until the layout or the artwork is clipped. No unbounded region subdivision is attempted.
 
+## Through-hole terminals
+
+An owned circular barrel flashes its full outside diameter on each copper layer and adds a mask opening on both sides with 75 µm radial expansion. These parts get no paste aperture. Unowned vias keep the existing tented mask policy. Code 22 indicates a missing, invalid or ambiguous drill parent. The combined Excellon stream records tool diameters and positions. Its coordinates alone cannot establish which drills need plating. Confirm plating, mask dams and finished hole tolerances separately.
+
 ## Verification boundaries
 
 Check the [DRC](../drc.omg) and [connectivity](../connectivity.omg) reports before writing. The drill check measures from round via pads and unconnected mechanical drill walls to traces, rectangular pads and other via pads on every layer. Code 14 flags unseparated zones. Codes 15–17 identify the hole index and the pad, trace or via index. Codes 18–19 identify the via and the pad or trace index. Code 20 identifies two via drills with touching or overlapping walls, including repeated hits on one net. Code 21 identifies two touching or overlapping mechanical drills. A positive gap is required. The Excellon writer rejects drill conflicts and more than 32 distinct tool diameters. This nominal overlap check cannot establish a process-specific minimum drill web. A copper export rejects drill collisions before imaging, including a dark route that would be drawn back across a cleared hole.
