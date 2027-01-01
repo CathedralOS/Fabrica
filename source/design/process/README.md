@@ -7,6 +7,7 @@ Run the checks on final, paired [solid kernel](../../geometry/solid_kernel/core/
 | Task | Entry point | Inspect |
 | --- | --- | --- |
 | Choose a process and material | [profile.omg](profile.omg) | Finished size interval, tool scale, taper and rib ratios |
+| Probe a decoded loft at several stations | [sections.loft_vertical](sections.omg) | Upward or downward crossings from known positions in millimetres |
 | Measure a section | [sections.omg](sections.omg) | First two forward crossings, normal sign, triangle IDs |
 | Trace one internal reflection | [optics.omg](optics.omg) | Measured entry, turning face, exit, outgoing direction and critical-angle margin |
 | Evaluate a shell | [surface.omg](surface.omg) | Thinnest sampled section and point, low-draft area, obstructed pull witnesses |
@@ -95,3 +96,7 @@ Use [registration.fit](registration.omg) for parallel round pins and round holes
 Use [registration.drift](registration.omg) at every contact or aperture in the assembled plane. Use coordinates from the first pin, positive along the line to the second. The bound includes loose translation and rotation about either end, even when assembly starts with the first pin centered. Add all residual station, fixture and frame errors at that point in millimetres. Check `valid` before reading `maximum_mm`. A failed floating fit has no drift bound.
 
 For actual pitches p and h, the squared difference between their vectors is (p − h)² + ph × (2 sin(θ/2))². The vector difference is bounded by the sum of the two maximum radial plays. Dividing that sum by the square root of the minimum pitch product bounds the rotation chord per unit distance. The second-origin estimate also includes pitch mismatch. A bound above a target leaves alignment unresolved. The estimate makes no allowance for elastic deformation, tilted pins, frictional locking or external stops.
+
+## Delivered mesh sections
+
+Pass only the active vertex and index slices to `loft_vertical`. Loft positions are in centimetres. Origins and returned distances are in millimetres. Provide one result per origin and choose the sign of the vertical axis. The scanner reuses the section crossing rules, including coincident diagonals and opposed tangent hits. It does not reconstruct topology. Verify solidity separately. For a joint with an overlapping wall, place opposing rays on the actual load-bearing seats and measure each clearance individually. The two global bounds cannot locate the bearing plane.
