@@ -31,6 +31,12 @@ Use [engrave](engrave.omg) with a closed sketch at the nominal surface, a right-
 
 [Lettering](lettering.omg) provides centred solid tooling for a small set of uppercase symbols (A, B, C, L, R, S, T). The nominal height controls the pitch. Unknown glyphs fail. Other marks can supply their own outlines. [MarkingTests](../tests/marking_test.omg) check draft direction for the die and both counters, invalid tooling and missing contours.
 
+## Reducing redundant cuts
+
+Call `lean_mm` in place of `finish_mm` to reduce planar subdivisions after finishing. It allows 24 rounds. `lean_mm_with_budget` accepts a round limit, with zero running just the finishing stage. Each round selects [disjoint collapses](redundant.omg) on planar faces and straight edges. Retained points stay fixed. The full fan must preserve winding, satisfy the two common neighbours test and keep old and replacement planes within 2.5% of the specified tolerance at the opposing points. Each round checks vertex and face counts, pairing, degeneracy and Euler characteristic. The last check includes connectedness.
+
+These are local bounds. Compare the two surfaces in both directions and repeat feature checks before publishing. [ReductionTests](../tests/reduction_test.omg) cover plane error, collapsed triangles and reversed winding.
+
 ## Bounds and failure modes
 
 Allocate scratch storage once outside the runtime hot path. A slot holds up to 32,768 vertices and 65,536 triangles. The packed format has a 16-bit vertex index. The STEP buffer holds 32 MiB. Check counts, overflow state and return values. Publish a manifest only after all requested outputs succeed. A failed run may have written a subset.
