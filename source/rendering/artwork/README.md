@@ -5,7 +5,7 @@
 1. Allocate an RGBA8 atlas once. Give each board face a nonoverlapping [Tile](atlas.omg) in the same image. Record the shared stride and row count in pixels. The first and last sample centres represent the lower and upper limits of each board axis. Budget a minimum of two centres per axis.
 2. Call [copper.face](copper.omg) for each outer layer. Use `labeled_face` with a nominal ink colour to include the printed legend. Supply the [material colours](finish.omg) in sRGB and the footprint IDs whose surface pads already have geometric thickness. Even when a raised pad owns its metal, the solder mask aperture remains. A zero-length list draws all pad lands. Treat a false return as an unusable tile.
 3. Record the scene vertex count. Emit a textured [profile_board](../parts/profile_board.omg) substrate, then call [atlas.place](atlas.omg) once on that fresh range with its top normal and pair of tiles. Opposite normals select opposite layers. Keep the same board-local coordinates on both faces. Do this before vertex reuse or transforming parts for the view.
-4. Upload on assembly or material changes. Signal changes do not affect physical colours. The CPU and GPU sample with linear filtering and edge clamping.
+4. Upload on assembly or material changes. For an interactive display, optionally [index selected nets](#input-activity) after the bake. The CPU and GPU sample with linear filtering and edge clamping.
 
 The [subpixel rasterizer](coverage.omg) uses two 16-bit masks in each output word for a 4 × 4 coverage grid. Copper pours, clearance tools and positive copper use the Gerber writer’s marks and relief rule. Covered and open samples use the actual solder-mask expansion, including owned barrels and membrane windows. Routing vias are tented. Resolve colours only after compositing. Overlapping strokes on the same net do not thicken each other. Material alpha follows the PCB shader convention.
 
@@ -16,3 +16,11 @@ The [legend pass](legend.omg) preserves masked, bare and exposed area counts in 
 This is a visual approximation. Edges are accurate only to the sample grid. The mesh owns drilling, cutouts and component geometry. Use CAM verification for electrical isolation, edge clearance and minimum feature size. Reject unsupported split-plane cuts. Neither the colours nor the metal response certify a particular vendor’s stackup.
 
 Run `omega build --offline --compare-tests --group ArtworkTests::run --psi-work-budget 350000000 source/rendering/build.omg` from the repository root.
+
+## Input activity
+
+[activity.append](activity.omg) indexes pads, via lands and traces on one outer face of a finished RGBA8 atlas. Supply an empty `Index`, caller-owned `Hit` storage and a [signal mask](../../pcb/core/signal_mask.omg) of local net IDs 1 through 63. Append the opposite face into the same index. Use separate indexes on disjoint tiles for different boards. A repeated net number on two boards has no implied connection. Verify `!failed` and check the `found` bits against the nets expected to have visible artwork. Each hit stores one mark's 4 × 4 sample mask at one texel. Allow room for repeated strokes. Rebuild after a layout or material change.
+
+On a mask change call `activity.show` with that board's records, the same atlas, the active bits and an RGB accent. Publish a new texture generation only after a successful update. Zero restores the original RGB bytes. The four passes borrow two colour bytes during the call, combine subpixel coverage by union, then restore or tint the colour. Nothing reads or changes the metallic channel. An invalid index or short buffer fails before any pixel writes. Hold the atlas exclusively while updating it.
+
+The caller supplies the meaning of the events. A lit route identifies the copper associated with an event. It cannot establish connectivity, direction, voltage or current. The overlay omits pours, inner layers and unrouted connections. Raised components can occlude a textured land. Use the ordinary material bake for physical views and leave inspection colours out of fabrication exports.
