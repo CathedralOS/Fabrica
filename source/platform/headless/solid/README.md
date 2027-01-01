@@ -61,3 +61,13 @@ Allocate scratch storage once outside the runtime hot path. A slot holds up to 3
 Finishing merges very short connected edges with a bounded vertex displacement. It can flip a diagonal to improve a sliver. The displacement bound applies to merged vertices. It is not a surface-error guarantee. Recheck topology, orientation, degeneracy, connectedness and Euler characteristic. An internally paired surface can still intersect itself, lose a recess or collide with another part. Test nominal parts and entire motion envelopes independently.
 
 No material behavior, molding process, machining setup or physical qualification is inferred from a file format. Validate threaded features, tool access, tolerances, wall thickness, draft, shrinkage and any reference alignment separately.
+
+## Splitting a housing on a stepped seam
+
+Use [parting](parting.omg) for a paired master in the positive Y draw frame. Supply one height grid covering the complete stock, in row-major Z then X order. Use millimetres throughout.
+
+1. Set the skin thickness and the wall needed by the joint. The lip widths at a straight side are inset minus half the side clearance, and wall minus inset minus half the side clearance. Net engagement on a straight side equals overlap minus axial clearance.
+2. Call `cavity` on the unsplit master. The band keeps its full width out to the specified vertical distance on both sides of the parting surface. A smooth runout returns to the skin thickness. The field uses the [same triangle diagonal](../../../geometry/solid_kernel/ops/solid_panel.omg) as the cutter. Its resolution depends on the master vertices. The build rejects flipped offset faces.
+3. Call `prepare` once per half before changing either skin. Keep the two prepared solids distinct. Any later change to a panel must leave the parting band intact.
+4. Call `split` with the same parameters and upper/lower choice used to prepare that slot. Supply separate scratch slots and a shift buffer of at least (nx + 1) × (nz + 1) entries. Success replaces the prepared solid with its half. Check both results, subtract the common cavity and finish the parts.
+5. Inspect the actual STEP feature on both halves, post-cut wall thickness, self-intersections, board clearance and the closing path. Side clearance is an offset difference, not a bound on separation during assembly. Curvature and further cuts change local dimensions. See [tests](../tests/parting_test.omg) for joint limits and grid interpolation.
