@@ -8,6 +8,7 @@
 | Compare two STL files | [ref_diff.omg](ref_diff.omg) | Area sampling, surface distance and raster silhouettes |
 | Follow STL comparison internals | [mesh_source.omg](mesh_source.omg), [sampling.omg](sampling.omg), [distance.omg](distance.omg), [silhouette.omg](silhouette.omg), [numeric.omg](numeric.omg) | Import, sample, search, project and format numerical data |
 | Probe finished kernel triangles | [section_profile.omg](section_profile.omg) | Orthographic extremum or intersection at one fixed station |
+| Measure how abruptly a section drops | [section_profile.peak_drop](section_profile.omg) | Largest sampled fall over a fixed span and its fraction of the full drop |
 | Compare local curves | [profile_diff.omg](profile_diff.omg) | Signed point-to-segment distances in both directions, displacement, RMS and change in turning angle |
 
 ## Local coordinates
@@ -15,6 +16,16 @@
 Give `outermost` an orthonormal right-handed frame in millimetres. Its station follows `x_dir`, the transverse dimension follows `y_dir` and the measured height increases along `normal`. In silhouette mode the algorithm checks all edges crossing the station and takes the greatest height over the full transverse span. In section mode the transverse coordinate is zero. It intersects that ray with the triangles. Recover a surface point with `frame_point(frame, u, hit.transverse, hit.height)`.
 
 Use a closed verified solid and its live vertex and triangle counts. The sampler consumes consecutive half-edge triples. Invalid indices, nonfinite vertices, zero-area triangles and invalid frames invalidate the query. A valid query can miss. Preserve that distinction when recording a bore, gap or absent surface. An outermost intersection cannot establish thickness or identify an undercut. Probe from other directions or use a closed section loop when needed.
+
+## Measure a local drop
+
+Collect `outermost` hits in equally spaced order from the high side to the low side and call `peak_drop(samples, span)`. The span counts intervals. With 21 samples at 0.2 mm spacing, a span of 5 compares the steepest 1 mm fall to the net drop over 4 mm. The caller controls spacing and direction.
+
+- `valid` requires a positive span smaller than the sample count, valid queries and finite arithmetic. `found` requires coverage at every station. The operation never bridges a missing observation.
+- `total_mm` is the first height minus the last. `peak_mm` is the largest nonnegative drop over any span, zero if no span drops. For a positive peak, the earliest maximizing pair is `samples[first]` and `samples[first + span]`.
+- `has_fraction` requires a positive total. The ratio `fraction = peak_mm / total_mm` may exceed one when a section rises partway along its path. The result describes the sampled profile. It cannot bound steeper slopes between observations or establish a fillet radius.
+
+Run the [section tests](../tests/mechanics/section_profile_test.omg) with `omega build --offline --compare-tests --group SectionProfileTests::run source/geometry/build.omg`.
 
 ## Signed error
 
