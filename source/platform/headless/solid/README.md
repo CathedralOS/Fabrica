@@ -25,6 +25,17 @@ Use [plunger.measure](plunger.omg) on a paired housing with an open bore. Place 
 
 Pass the same spec, contact and successful fit to `build`. Check the finished solid again after cutting markings. The radial bound covers the rigid axial stroke on that axis. Retention compares the inscribed flange to the nearest material. Check distributed seating, adjacent keys, side loads, rotation, tolerances and membrane response separately. A relief around the stem allows the switch to extend into the skirt during compression.
 
+## Guided plungers
+
+[Keyway](keyway.omg) adds a tab to a circular flange and two rails to a housing. The contact datum's X direction points along the tab. Keep engravings in a separate frame if their orientation differs.
+
+1. Choose a guide with its root inside the inscribed flange and beyond the bell. Use `separation` on each pair of parallel stations. This conservative projected gap includes the flange, tab and rails. A negative result may mean the centre-line axis cannot separate the outlines.
+2. Use `append_rails` on each station **before** removing the cavity from the housing. The lower limit of its search must be inside the cavity and above obstructions. The roof in the flange cylinder sets the rail length. Verify that the cutters are disjoint, subtract the batch from the cavity tool and check the volume removed and topology.
+3. Measure the finished housing, build the plunger with the same spec and datum, then `add_tab`, engrave and finish. Call `inspect` on both paired solids. The prism sweep covers continuous axial travel of the tab with running clearance laterally and endplay axially. Its centre starts outside the upper wall.
+4. Check both signed stops. `blocked` samples a material column near the side of the tab. It rotates that column to the proposed angular limit and requires actual rail material there along the full stroke. Rays from the centre must exit beyond both ends. A short rail, missing tab, reversed side or unpaired solid cannot establish engagement. See [PlungerTests](../tests/plunger_test.omg).
+
+A blocked orientation on each side bounds free spin about the fixed axis. It does not measure contact torque, minimum load-bearing area, first-contact angle, tilted or laterally displaced motion, manufacturing error or tolerance buildup.
+
 ## Drafted markings
 
 Use [engrave](engrave.omg) with a closed sketch at the nominal surface, a right-handed frame, depth, positive overrun and draft slope in millimetres per millimetre. Build the outer cutter with `outline`. For each preserved island use `counter` with a positive extension past both ends. Each hole must remove material and reduce the tool Euler characteristic by two. Require `cut` to remove a positive minimum volume while preserving the part Euler characteristic. Discard the scratch result on failure. Finish and inspect intersections, residual walls, dimensions, tool access and draft after cutting.
