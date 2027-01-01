@@ -13,7 +13,16 @@
 | How close can a rocking or hinged part come to a housing? | [Continuous surface bound](rocking.omg) · [tests](../tests/qualification/rocking_test.omg) |
 | Can a spindle tilt in any direction inside its bearing? | [Conical motion](sweeps.omg) · [tests](../tests/qualification/rocking_test.omg) |
 | Which contacts close a circuit? | [Switch constraints](constraints.omg), [sockets](socket.omg) |
+| Are components supported by the top of the board? | [Seating](seating.omg) · [scene adapter](../lint/realism_lint.omg) · [regressions](../tests/realism_lint_test.omg) |
 | What defines the reference envelope? | [Reference features](reference_spec.omg) |
+
+## PCBA seating
+
+`check_pcba_flush_seating` checks opaque triangles in world millimetres. Specify a horizontal board, its part ID, top Y, allowable air gap and inspection height. A wall with vertical span at least 0.35 mm and minimum Y between 0.20 mm below the PCB top and the inspection height above it triggers inspection of the entire connected surface. Faces sharing a complete edge at 1 µm precision belong to one component. A rim above the height band can connect a recess to a seated outer wall. Sharing a point or a part ID does not join two bodies.
+
+The gap is the distance to the upper endpoint of the lowest complete edge. A lone tip touching the plane cannot support a package. Reported floating triangles are the inspected walls belonging to unsupported components. The check fails if there are no candidate walls, if a retained board coordinate exceeds the weld range of −1048.576 to 1048.575 mm or if the graph exceeds 16,384 faces or its edge probe limit.
+
+This tests support against the board plane. Check the actual substrate boundary, pad locations, lead compliance, solder height and joint loads separately. Open seams and nonconforming triangulation can split components.
 
 ## Datum and contact conventions
 
