@@ -38,3 +38,5 @@ Run the focused comparisons from the repository root.
 ```sh
 omega build --offline --compare-tests --group PlaneArtworkTests::run --group EdaAdvancedTests::run --psi-work-budget 300000000 source/pcb/build.omg
 ```
+
+[Membrane contacts](../../README.md#verify-a-membrane-switch) require explicitly numbered copper pads. The shared circular mask aperture leaves both isolated electrodes exposed under a moving pill. The legend writer clears a rectangle 0.20 mm beyond that opening to exclude neighbouring text. A generic tactile switch's body dimensions no longer cut an additional aperture. Exposed contact artwork must be declared by the board. Verify any legacy contact design before ordering.
