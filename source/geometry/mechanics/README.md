@@ -7,7 +7,7 @@ Select the subsystem for the measurement or part.
 | [`enclosure/`](enclosure/) | Port shrouds, stepped overlap lips, apertures, hinges, [swing keys](enclosure/swing_cap.omg), desk grounding, precision features | `port_shroud.omg`, `overlap_lip.omg`, `aperture.omg`, `hinge.omg`, `desk_ground.omg`, [pitch_support.omg](enclosure/pitch_support.omg), `precision_features.omg` |
 | [`fasteners/`](fasteners/) | Process-aware fits, ISO metric bosses/inserts, PCB-driven mates, counterbored screw wells | `fits.omg`, `fit.omg`, `fasteners_cad.omg`, `enclosure_mates.omg`, `screw_well.omg` |
 | [`structural/`](structural/) | 3D-print DFM checks, statics, and structural stands | `dfm_print.omg`, `statics.omg`, `structural.omg` |
-| [`cables/`](cables/) | Socket-driven PBD wire harness & C² cubic B-spline routing | `cable_harness.omg`, `cable_spline.omg`, [formed_lead.omg](cables/formed_lead.omg) |
+| [`cables/`](cables/) | Socket-driven PBD wire harness, C² cubic B-splines, checked G¹ cable paths | `cable_harness.omg`, `cable_spline.omg`, [formed_lead.omg](cables/formed_lead.omg), [route.omg](cables/route.omg) |
 
 ## Form a conductor onto a solder pad
 
@@ -43,3 +43,18 @@ Require both `ok` and `stable`. Missing or invalid geometry, no front or rear sp
 At each station the centre of a moving section stays within `2(d + s) sin(|throw| / 4)` of its mid-stroke position, where d is the pivot offset magnitude and s is centreline distance. Expanding each disk by that amount plus the running gap encloses every intermediate position. The cutter joins the tangents of these expanding disks and pads the result for chord error on both polygons. This conservative estimate can leave more space near a tip than a tightly fitted stop requires. The operation rejects excessive curvature, bends over 90°, rotations over 0.35 rad and profiles that would fold inward.
 
 [SwingCapTests](../tests/mechanics/swing_cap_test.omg) check straight, reflected and offset levers, impose a gap against the polygon edges at three positions and reject an undersized stationary opening.
+
+## Check a routed cable
+
+Use [route.omg](cables/route.omg) when a cable follows specified guides, a coil or a laid-out service loop. Supply cubic spans in millimetres. `join` takes unit tangent directions along the route and handle lengths. Each pair of adjoining spans must meet at the same point with the same directed tangent. Use `point` and `direction` to sample the same curve for a section sweep.
+
+1. Call `measure` with a positive subdivision count and caller-owned scratch for one `Piece` per subdivision per span, up to 65,536. Require a valid report. Each piece stores the subcurve including both Bézier handles, its bounding box and cumulative upper lengths. A degenerate tangent or a nonpositive speed bound rejects the path.
+2. Require the whole interval from `short_mm` to `long_mm` to fall within the desired length range. Chords bound the arc below and control polygons bound it above. Require `bend_mm` to exceed the minimum allowable centreline bend radius. The curvature bound uses speed squared divided by acceleration norm for the radius. The smallest projection of the three velocity controls onto the chord bounds speed below. The two acceleration controls bound acceleration above. `tightest` identifies the limiting piece.
+3. Pass the same report and unchanged pieces to `clear_of` once per obstacle box. Include required clearance in the supplied jacket radius. The check compares boxes around the entire control hull, including regions between station points. Tangency to the supplied allowance fails.
+4. Call `spaced` with the jacket diameter plus the desired gap between runs. It requires a larger bend bound. Pieces separated by less than one radian of possible turn, counting the entire intervening arc and both pieces, are treated as local neighbours. Every remaining pair needs a separating plane between the control hulls with at least the requested separation. On failure inspect the `first` and `second` indices. This pairwise screen has quadratic worst-case cost.
+
+After qualification, `frames` evaluates the exact endpoint tangents and transports the section orientation by double reflection. The stride must divide the number of measured pieces. Set `reverse` to orient the first frame from the far socket. Check the returned station count before calling [sweep_frames](../solid_kernel/ops/solid_sweep.omg) with one closed profile or [emit_frames](../../rendering/parts/tube_sweep.omg) with a circular jacket. Neither operation relaxes the path. A coarse stride may shortcut the curve. Verify the final faceted solid separately.
+
+A failed clearance or radius check can mean the bounds are too coarse. Increase subdivisions before changing geometry. Bounds use ordinary floating point, so retain a numerical margin. This is a geometric screen for a stationary open path. It does not simulate gravity, strain, friction, a moving harness or the assembly sequence.
+
+Run `omega build --offline --compare-tests --group RoutedCableTests::run --psi-work-budget 200000000 source/geometry/build.omg` at the repository root to exercise the [route checks](../tests/mechanics/cable_harness_test.omg).

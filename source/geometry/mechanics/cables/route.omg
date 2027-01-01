@@ -1,0 +1,493 @@
+// G1 cubic cable centreline, mm. Caller owns all storage. A segment
+// is a piece of the cubic itself, never just the chord between samples.
+use solid_kernel/core/types.omg as g;
+use solid_kernel/ops/solid_sweep.omg as sweep;
+use {omega}/language/core/math/math.omg;
+
+public data Span [copy] {
+    a: |g|::Vec3;
+    b: |g|::Vec3;
+    c: |g|::Vec3;
+    d: |g|::Vec3;
+}
+
+public data Box [copy] {
+    low: |g|::Vec3;
+    high: |g|::Vec3;
+}
+
+public data Piece [copy] {
+    curve: Span;
+    bounds: Box;
+    // Upper arc length at either end measured from the start of the route.
+    before: f64;
+    after: f64;
+}
+
+public data Report [copy] {
+    valid: bool8;
+    count: u64;
+    short_mm: f64;
+    long_mm: f64;
+    bend_mm: f64;
+    tightest: u64;
+}
+
+public data Check [copy] {
+    clear: bool8;
+    first: u64;
+    second: u64;
+}
+
+public machine cubic(
+    a: |g|::Vec3,
+    b: |g|::Vec3,
+    c: |g|::Vec3,
+    d: |g|::Vec3
+) -> Span
+    reaches none
+{
+    Span { a: a, b: b, c: c, d: d }
+}
+
+// Hermite data in physical coordinates. Each handle has units of mm.
+public machine join(
+    a: |g|::Vec3,
+    outgoing: |g|::Vec3,
+    start_mm: f64,
+    incoming: |g|::Vec3,
+    end_mm: f64,
+    d: |g|::Vec3
+) -> Span
+    reaches none
+{
+    cubic(a, |g|::v3_add(a, |g|::v3_scale(outgoing, start_mm)), |g|::v3_sub(d, |g|::v3_scale(incoming, end_mm)), d)
+}
+
+public machine point(
+    s: Span,
+    t: f64
+) -> |g|::Vec3
+    reaches none
+{
+    let m: |g|::Vec3 = |g|::v3_lerp(s.b, s.c, t);
+    let l: |g|::Vec3 = |g|::v3_lerp(|g|::v3_lerp(s.a, s.b, t), m, t);
+    let r: |g|::Vec3 = |g|::v3_lerp(m, |g|::v3_lerp(s.c, s.d, t), t);
+    transition {
+        t == 0.0 -> s.a,
+        t == 1.0 -> s.d,
+        _ -> |g|::v3_lerp(l, r, t)
+    }
+}
+
+// One third of the derivative.
+machine velocity(
+    s: Span,
+    t: f64
+) -> |g|::Vec3
+    reaches none
+{
+    let x: |g|::Vec3 = |g|::v3_sub(s.b, s.a);
+    let y: |g|::Vec3 = |g|::v3_sub(s.c, s.b);
+    let z: |g|::Vec3 = |g|::v3_sub(s.d, s.c);
+    |g|::v3_lerp(|g|::v3_lerp(x, y, t), |g|::v3_lerp(y, z, t), t)
+}
+
+public machine direction(
+    s: Span,
+    t: f64
+) -> |g|::Vec3
+    reaches none
+{
+    |g|::v3_norm(velocity(s, t))
+}
+
+machine interval(
+    s: Span,
+    i: u32,
+    n: u32
+) -> Span
+    reaches none
+{
+    let start: f64 = |g|::f64_u32(i) / |g|::f64_u32(n);
+    let end: f64 = |g|::f64_u32(i +| 1u32) / |g|::f64_u32(n);
+    join(point(s, start), velocity(s, start), end - start, velocity(s, end), end - start, point(s, end))
+}
+
+machine min4(
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64
+) -> f64
+    reaches none
+{
+    |math|::min_f64(|math|::min_f64(a, b), |math|::min_f64(c, d))
+}
+
+machine max4(
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64
+) -> f64
+    reaches none
+{
+    |math|::max_f64(|math|::max_f64(a, b), |math|::max_f64(c, d))
+}
+
+machine hull(
+    s: Span
+) -> Box
+    reaches none
+{
+    Box {
+        low: |g|::v3(min4(s.a.x, s.b.x, s.c.x, s.d.x), min4(s.a.y, s.b.y, s.c.y, s.d.y), min4(s.a.z, s.b.z, s.c.z, s.d.z)),
+        high: |g|::v3(max4(s.a.x, s.b.x, s.c.x, s.d.x), max4(s.a.y, s.b.y, s.c.y, s.d.y), max4(s.a.z, s.b.z, s.c.z, s.d.z))
+    }
+}
+
+machine finite(
+    p: |g|::Vec3
+) -> bool8
+    reaches none
+{
+    |math|::abs_f64(p.x) <= 1.0e6 && |math|::abs_f64(p.y) <= 1.0e6 && |math|::abs_f64(p.z) <= 1.0e6
+}
+
+machine valid_box(
+    b: Box
+) -> bool8
+    reaches none
+{
+    finite(b.low) && finite(b.high) && b.low.x <= b.high.x && b.low.y <= b.high.y && b.low.z <= b.high.z
+}
+
+machine connected(
+    left: Span,
+    right: Span
+) -> bool8
+    reaches none
+{
+    |g|::v3_dist(left.d, right.a) <= 1.0e-9 && |g|::v3_dist(direction(left, 1.0), direction(right, 0.0)) <= 1.0e-8
+}
+
+machine add(
+    s: Span,
+    piece: @mutable Piece,
+    report: @mutable Report
+)
+    reaches none
+{
+    let x: |g|::Vec3 = |g|::v3_sub(s.b, s.a);
+    let y: |g|::Vec3 = |g|::v3_sub(s.c, s.b);
+    let z: |g|::Vec3 = |g|::v3_sub(s.d, s.c);
+    let axis: |g|::Vec3 = |g|::v3_norm(|g|::v3_sub(s.d, s.a));
+    // Velocity lies in the convex hull of 3x, 3y, 3z. Its
+    // projection on the chord bounds the speed from below. The
+    // acceleration is linear, so its largest norm occurs at a tip.
+    let speed: f64 = 3.0 * |math|::min_f64(|g|::v3_dot(axis, x), |math|::min_f64(|g|::v3_dot(axis, y), |g|::v3_dot(axis, z)));
+    let acceleration: f64 = 6.0 * |math|::max_f64(|g|::v3_dist(x, y), |g|::v3_dist(y, z));
+    let radius: f64 = speed * speed / |math|::max_f64(acceleration, 1.0e-14);
+    let poly: f64 = |g|::v3_len(x) + |g|::v3_len(y) + |g|::v3_len(z);
+    let box: Box = hull(s);
+    $piece = Piece {
+        curve: s,
+        bounds: box,
+        before: report.long_mm,
+        after: report.long_mm + poly
+    };
+    report.long_mm = report.long_mm + poly;
+    report.short_mm = report.short_mm + |g|::v3_dist(s.a, s.d);
+    report.valid = report.valid && valid_box(box) && speed > 1.0e-8;
+    match radius < report.bend_mm {
+        true -> {
+            report.bend_mm = radius;
+            report.tightest = report.count;
+        },
+        false -> {}
+    };
+    report.count = report.count +| 1u64;
+}
+
+// Supply at least spans.length * divisions pieces. Too few subdivisions
+// can make a bend bound pessimistic or the speed bound nonpositive.
+public machine measure(
+    spans: @[Span],
+    divisions: u32,
+    pieces: @mutable [Piece]
+) -> Report
+    reaches none
+{
+    let need: u64 = spans.length *| (divisions as u64);
+    let valid: bool8 = divisions > 0u32 && need > 0u64 && need <= pieces.length && need <= 65536u64;
+    mutable result: Report = Report { valid: valid, bend_mm: 1.0e12, .. };
+    match valid {
+        true -> sweep(spans, divisions, pieces, @mutable result, 0u64, 0u32, 0u64),
+        false -> {}
+    };
+    result
+
+    machine sweep(
+        spans: @[Span],
+        n: u32,
+        pieces: @mutable [Piece],
+        out: @mutable Report,
+        i: u64,
+        j: u32,
+        k: u64
+    )
+        reaches none
+        requires k <= pieces.length
+        terminates by pieces.length - k
+    {
+        match i < spans.length && j < n && k < pieces.length {
+            true -> {
+                let source: Span = spans[i];
+                let prev: u64 = i -| 1u64;
+                let ready: bool8 = j > 0u32 || (finite(source.a) && finite(source.b) && finite(source.c) && finite(source.d) && (i == 0u64 || (prev < spans.length
+                    && connected(spans[prev], source))));
+                out.valid = out.valid && ready;
+                add(interval(source, j, n), @mutable pieces[k], out);
+            },
+            false -> {
+                out.valid = false;
+            }
+        };
+        let next: bool8 = j +| 1u32 == n;
+        transition {
+            k >= pieces.length || !out.valid || (next && i +| 1u64 >= spans.length) -> {},
+            next -> sweep(spans, n, pieces, out, i +| 1u64, 0u32, k + 1u64),
+            _ -> sweep(spans, n, pieces, out, i, j +| 1u32, k + 1u64)
+        }
+    }
+}
+
+machine gap(
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64
+) -> f64
+    reaches none
+{
+    |math|::max_f64(0.0, |math|::max_f64(a - d, c - b))
+}
+
+machine apart(
+    a: Box,
+    b: Box,
+    width: f64
+) -> bool8
+    reaches none
+{
+    let x: f64 = gap(a.low.x, a.high.x, b.low.x, b.high.x);
+    let y: f64 = gap(a.low.y, a.high.y, b.low.y, b.high.y);
+    let z: f64 = gap(a.low.z, a.high.z, b.low.z, b.high.z);
+    x * x + y * y + z * z > width * width
+}
+
+public machine clear_of(
+    report: Report,
+    pieces: @[Piece],
+    box: Box,
+    radius_mm: f64
+) -> Check
+    reaches none
+{
+    let ok: bool8 = report.valid && report.count > 0u64 && report.count <= pieces.length && valid_box(box) && radius_mm > 0.0;
+    transition ok {
+        true -> step(pieces, report.count, box, radius_mm, 0u64),
+        false -> Check { .. }
+    }
+
+    machine step(
+        pieces: @[Piece],
+        count: u64,
+        box: Box,
+        r: f64,
+        i: u64
+    ) -> Check
+        reaches none
+        requires i <= count
+        terminates by count - i
+    {
+        let ok: bool8 = i < pieces.length && apart(pieces[i].bounds, box, r);
+        transition {
+            i >= count -> Check { clear: true, .. },
+            i < count && ok -> step(pieces, count, box, r, i + 1u64),
+            _ -> Check { first: i, .. }
+        }
+    }
+}
+
+// A separating plane on any axis is sufficient. Try the component
+// of the centre-to-centre vector perpendicular to the first chord.
+machine project(
+    a: Span,
+    b: Span,
+    width: f64
+) -> bool8
+    reaches none
+{
+    let delta: |g|::Vec3 = |g|::v3_sub(|g|::v3_lerp(b.a, b.d, 0.5), |g|::v3_lerp(a.a, a.d, 0.5));
+    let axis: |g|::Vec3 = |g|::v3_norm(|g|::v3_sub(a.d, a.a));
+    let n: |g|::Vec3 = |g|::v3_norm(|g|::v3_sub(delta, |g|::v3_scale(axis, |g|::v3_dot(delta, axis))));
+    let high: f64 = max4(|g|::v3_dot(a.a, n), |g|::v3_dot(a.b, n), |g|::v3_dot(a.c, n), |g|::v3_dot(a.d, n));
+    let low: f64 = min4(|g|::v3_dot(b.a, n), |g|::v3_dot(b.b, n), |g|::v3_dot(b.c, n), |g|::v3_dot(b.d, n));
+    low - high > width
+}
+
+// For arcs shorter than the bend bound, total turn is below one radian.
+// Those neighbouring sections use the bend test. Require an explicit
+// hull separation for every other pair. A failure can be inconclusive.
+public machine spaced(
+    report: Report,
+    pieces: @[Piece],
+    diameter_mm: f64
+) -> Check
+    reaches none
+{
+    transition report.valid && report.count > 0u64 && report.count <= pieces.length && diameter_mm > 0.0 && report.bend_mm > diameter_mm {
+        true -> outer(pieces, report.count, report.bend_mm, diameter_mm, 0u64),
+        false -> Check { .. }
+    }
+
+    machine outer(
+        pieces: @[Piece],
+        count: u64,
+        bend: f64,
+        width: f64,
+        i: u64
+    ) -> Check
+        reaches none
+        requires i <= count
+        terminates by count - i
+    {
+        let test: Check = match i < count && i < pieces.length {
+            true -> inner(pieces, count, pieces[i], bend, width, i, i + 1u64),
+            false -> Check { clear: true, .. }
+        };
+        transition test.clear && i < count {
+            true -> outer(pieces, count, bend, width, i + 1u64),
+            false -> test
+        }
+    }
+
+    machine inner(
+        pieces: @[Piece],
+        count: u64,
+        a: Piece,
+        bend: f64,
+        width: f64,
+        i: u64,
+        j: u64
+    ) -> Check
+        reaches none
+        requires j <= count
+        terminates by count - j
+    {
+        let ok: bool8 = match j < count && j < pieces.length {
+            true -> {
+                let b: Piece = pieces[j];
+                b.after - a.before < bend || apart(a.bounds, b.bounds, width) || project(a.curve, b.curve, width) || project(b.curve, a.curve, width)
+            },
+            false -> true
+        };
+        transition ok && j < count {
+            true -> inner(pieces, count, a, bend, width, i, j + 1u64),
+            false -> Check { clear: ok, first: i, second: j }
+        }
+    }
+}
+
+// Sample a measured guide without changing its analytic tangents.
+// Reverse sets the section phase at the far socket and swaps end normals.
+public machine frames(
+    report: Report,
+    pieces: @[Piece],
+    stride: u64,
+    reverse: bool8,
+    x_hint: |g|::Vec3,
+    out: @mutable [|g|::Frame3]
+) -> u64
+    reaches none
+{
+    let ok: bool8 = report.valid && report.count > 0u64 && report.count <= pieces.length && stride > 0u64 && finite(x_hint);
+    let n: u64 = match ok && stride > 0u64 {
+        true ->
+            match report.count % stride == 0u64 {
+                true -> report.count / stride,
+                false -> 0u64
+            },
+        false -> 0u64
+    };
+    transition n > 0u64 && n < out.length {
+        true -> sample(pieces, report.count, stride, n, reverse, x_hint, out, 0u64),
+        false -> 0u64
+    }
+
+    machine sample(
+        pieces: @[Piece],
+        count: u64,
+        stride: u64,
+        n: u64,
+        reverse: bool8,
+        hint: |g|::Vec3,
+        out: @mutable [|g|::Frame3],
+        i: u64
+    ) -> u64
+        requires i <= n && n < out.length
+        reaches none
+        terminates by n - i
+    {
+        let step: u64 = i *| stride;
+        let j: u64 = match reverse {
+            true -> count -| step,
+            false -> step
+        };
+        let idx: u64 = match j < count {
+            true -> j,
+            false -> j -| 1u64
+        };
+        let ok: bool8 = match idx < pieces.length {
+            true -> {
+                let span: Span = pieces[idx].curve;
+                let p: |g|::Vec3 = match j < count {
+                    true -> span.a,
+                    false -> span.d
+                };
+                let t: |g|::Vec3 = match j < count {
+                    true -> |g|::v3_sub(span.b, span.a),
+                    false -> |g|::v3_sub(span.d, span.c)
+                };
+                let axis: |g|::Vec3 = |g|::v3_norm(
+                    match reverse {
+                        true -> |g|::v3_neg(t),
+                        false -> t
+                    }
+                );
+                let next: |g|::Frame3 = match i == 0u64 {
+                    true -> |g|::frame_from_normal(p, axis, hint),
+                    false -> |sweep|::transport(out[i - 1u64], p, axis)
+                };
+                let forward: bool8 = match i == 0u64 {
+                    true -> true,
+                    false -> {
+                        let prev: |g|::Frame3 = out[i - 1u64];
+                        let delta: |g|::Vec3 = |g|::v3_sub(p, prev.origin);
+                        |g|::v3_dot(delta, axis) > 0.0 && |g|::v3_dot(delta, prev.normal) > 0.0 && |g|::v3_dot(axis, prev.normal) > 0.0
+                    }
+                };
+                out[i] = next;
+                forward
+            },
+            false -> false
+        };
+        transition {
+            !ok -> 0u64,
+            i < n -> sample(pieces, count, stride, n, reverse, hint, out, i + 1u64),
+            _ -> n + 1u64
+        }
+    }
+}
