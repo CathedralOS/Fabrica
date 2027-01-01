@@ -79,3 +79,26 @@ Use [parting](parting.omg) for a paired master in the positive Y draw frame. Sup
 7. Inspect the actual STEP feature on both halves, post-cut wall thickness, self-intersections, board clearance and the closing path. Side clearance is an offset difference, not a bound on separation during assembly. Curvature and further cuts change local dimensions. See [tests](../tests/parting_test.omg) for joint limits, grid interpolation and edge breaks.
 
 `bevel_band` expects a simple XZ polygon of 3 to 512 points in either winding, without a repeated endpoint. Supply three rows of storage and populate XZ of the first row. Generate the reference with `exterior=false` and the exterior with `exterior=true` from the same contour and joint. Each part retains `break_mm` on its lip after the split removes the middle axial gap. The cutter rejects local reversals, excessive miters and overcuts at the nominal shoulder. Discard the buffer on failure. Concavities can still cause distant parts of the offset to cross, so inspect the resulting solids.
+
+### Avoid narrowing the cavity mouth
+
+A thick seam that quickly returns to normal stock on a near-vertical
+wall can trap a rigid mold core. Inspect transverse cuts. The available
+opening should grow towards the seam. More material behind the lip can
+restore that taper without cutting the visible skin or thinning the joint.
+
+Use `tapered_cavity` in step 2 for these returns. Supply a
+`CoreTaper` and one weight from 0 to 1 per master vertex, in vertex order.
+Zero preserves the standard band. At full weight, a straight wall gains
+`slope` mm of thickness per mm of vertical distance from the inner lip
+plane, on both sides. The plane follows the grid minus `overlap_mm`.
+The added stock continues through `reach_mm` and tapers back over
+`runout_mm`. The ordinary band remains a lower bound at every weight.
+Blend patch boundaries in the product frame.
+
+`tapered_offset_mm` queries the nominal thickness before miter compensation.
+A negative result signals invalid input. [Parting tests](../tests/parting_test.omg)
+compare both draw directions, partial and zero weights, runout and
+invalid profiles. On curved walls the actual draft depends on the
+profile, tessellation and seam slope. Check the finished tool path and
+thickness on both parts, especially where the reinforcement ends.
