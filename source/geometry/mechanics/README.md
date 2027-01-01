@@ -35,6 +35,16 @@ Use `card_contact.tail_fit` for a rectangular tail passing perpendicularly throu
 
 For a square edge, use zero bevel with equal tip and body half thickness. For a surface-mounted contact, use `smt_section` or `build_smt`. Specify the inside heel radius and straight foot length with `Toe`. The straight tail ends at the bend tangent. The mating plane is at Y = tail_end + radius + thickness, with the flat starting at X = tail_offset + radius + thickness / 2. Both arcs use eight chords, so mid-chord stock is cos(π/32) times the bend stock. Provide at least 108 vertices, 636 half-edges and 212 triangle slots. Check the heel, solder joint, placement tolerances and land runout separately.
 
+### Check a range of manufactured dimensions
+
+Use [card_screen](structural/card_screen.omg) for a square-ended card in a guided slot. `Design` takes nominal bare core thickness, metal buildup per land, exposed interval from the leading edge, seated crown depth, half slot gap (`rail`) and half width of a single spring opening (`window`). Enter all lengths in millimetres. The jaw bears directly on bare laminate. Include additional layers, bias and angular errors conservatively in the input measurements.
+
+`stops` compares the moving and formed-section estimates at both extremes of transverse play. Check `Limit.valid` before using the values. The preload reserve is expressed in µm at fixed linear stiffness. Check actual marginal pressure and wear separately.
+
+`corners` accepts symmetric half ranges for core, buildup, half slot, free gap, strip width, strip thickness and modulus. It visits all 128 endpoint combinations at both stops and both depth limits. Use a positive `step_mm` and 1–1024 `steps`, ending at a fully released card. Choose enough samples to cover the working stroke. Each sweep requires continuous engagement through `duty_mm`, force at least `min_force_n` there, stress below `max_stress_mpa` throughout and no re-engagement. The crown must stay within the exposed interval after accounting for both depth errors and the first-order deflection along insertion.
+
+This is a sampled engineering screen. Check lateral pad coverage, carrier strength, insertion angle and the actual solid geometry independently. Use measured tolerances and verify material response before ordering a die. See the [fault and closed-form cases](../tests/mechanics/formed_lead_test.omg).
+
 ## Form a conductor onto a solder pad
 
 [formed_lead.omg](cables/formed_lead.omg) builds a constant rectangular section from a pin to a flat, centred foot. The land frame uses millimetres, with +X across the pad, +Y in the direction of the toe and +normal up from the copper. Supply the centre of the pin-side end and the initial lateral slope dX/dY in this frame. The horizontal fanout ends tangent to a pair of opposite quarter bends. Both specified radii apply at the centre line.
