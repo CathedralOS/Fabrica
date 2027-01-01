@@ -1,0 +1,24 @@
+# Section lofts
+
+[Solid kernel](../README.md) · [Tests](../../tests/solid_kernel/sections_test.omg)
+
+Use these operations when a continuous cover must meet a wall at existing vertices. Work in one product frame. Keep the survey, dimensional assumptions, independent sections and limits in the product.
+
+| Task | Operation | Contract |
+| --- | --- | --- |
+| Interpolate a 3D guide | [profile.sample](profile.omg) | Finite knots at strictly increasing parameters. Each component uses monotone cubic Hermite interpolation with secant end slopes and weighted harmonic means in the interior. A component turning point has zero derivative. |
+| Interpolate a height survey | [profile.field](profile.omg) | Supply independent X and Z coordinates, Y in row-major order, and scratch knot slices of exactly the axis lengths. The operation interpolates each X row and then the Z column. Both interpolators reject extrapolation. |
+| Specify the join | [profile.join and trace](profile.omg) | A span has endpoints and local derivatives. For tangent continuity align the end derivative of one span with the start derivative of the next. Use distinct directions for a crease. The output slice sets the number of samples including both ends. |
+| Set a local wall offset | [profile.inset](profile.omg) | Supply the outward normals of the two planes and a positive thickness. Their common inward displacement is limited by the requested miter ratio. Opposing normals, zero normals and over-limit miters fail. |
+| Open a paired solid | [rim.open_prefix](rim.omg) | Work on a copy. The omitted faces must be the first N triangles. Supply one scratch link per original vertex and an exact-length index slice. The cut must produce a single boundary cycle from the given anchor. |
+| Sew two strips | [bridge.cell](bridge.omg) | Use matching index pairs a–b and c–d, with diagonal a–d. A shared endpoint may collapse one triangle at a pole. Set patch tags before sewing and reverse the winding for a mirror. |
+
+## Complete a replacement
+
+1. Check the cut result. The returned loop follows the retained halfedges in order from the relocated anchor. Its indices refer to the compacted vertex array. Read the boundary stations there.
+2. Interpolate the interior guides and sweep the chosen cross sections. Use the returned indices directly at the boundary. Reuse an index where two sections share a pole.
+3. Check every cell. For a projected region provide an outward vector. Both triangle normals must face it. A zero vector permits a free turn. The diagonal always rejects a collapsed triangle from distinct vertices or normals separated by 90° or more.
+4. Run [build_halfedge_pairs](../core/solid_core.omg) after all new faces and check the topology. Discard the working copy on any failure. The cut and cell operations are in-place and may have written a partial result.
+5. Measure the completed geometry. The miter is a local plane constraint. It cannot establish a wall bound on curved surfaces. Use [separation](../relations/separation.omg) for opposing surfaces and non-neighbor pairs, and [section profiles](../../reference/section_profile.omg) for holdout locations.
+
+The componentwise interpolator preserves the range of each coordinate between knots. It does not certify arc-length spacing, global surface injectivity or dimensional agreement with a donor. Explicit derivatives can overshoot. Choose sampling density using section error and verify the resulting triangles.
