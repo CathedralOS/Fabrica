@@ -1,0 +1,463 @@
+// Reachability in the finished, paired solid. The query is deliberately
+// independent of the data used to generate the part. No alignment or weld.
+use solid_kernel/core/types.omg as ty;
+use solid_kernel/core/solid_core.omg as core;
+use solid_kernel/core/features.omg;
+use solid_kernel/relations/clip.omg;
+use solid_kernel/relations/mesh.omg;
+use solid_kernel/relations/forest.omg;
+
+public data Filter [copy] {
+    id: u32;
+    role: u32;
+    required: u32;
+    forbidden: u32;
+    oriented: bool8;
+    axis: |ty|::Vec3;
+    min_cos: f64;
+    max_cos: f64;
+}
+
+public data Request [copy] {
+    surface: Filter;
+    from_box: |ty|::Aabb3;
+    to_box: |ty|::Aabb3;
+    bounded: bool8;
+    corridor: |ty|::Aabb3;
+    // Seam-only criteria.
+    neighbor: Filter;
+    require_crease: bool8;
+    internal_edges: bool8;
+    min_deg: f64;
+    max_deg: f64;
+}
+
+public data Result [copy] {
+    valid: bool8;
+    connected: bool8;
+    from_hit: bool8;
+    to_hit: bool8;
+    components: u32;
+    selected: u32;
+    length_mm: f64;
+    connected_length_mm: f64;
+    from_face: u32;
+    to_face: u32;
+    from_opposite: u32;
+    to_opposite: u32;
+    from_point: |ty|::Vec3;
+    to_point: |ty|::Vec3;
+}
+
+public machine feature(
+    id: u32,
+    role: u32
+) -> Filter
+    reaches none
+{
+    Filter { id: id, role: role, .. }
+}
+
+public machine orient(
+    filter: Filter,
+    axis: |ty|::Vec3,
+    min_cos: f64,
+    max_cos: f64
+) -> Filter
+    reaches none
+{
+    mutable out: Filter = filter;
+    out.oriented = true;
+    out.axis = axis;
+    out.min_cos = min_cos;
+    out.max_cos = max_cos;
+    out
+}
+
+public machine between(
+    surface: Filter,
+    from_box: |ty|::Aabb3,
+    to_box: |ty|::Aabb3
+) -> Request
+    reaches none
+{
+    Request {
+        surface: surface,
+        from_box: from_box,
+        to_box: to_box,
+        max_deg: 180.0,
+        ..
+    }
+}
+
+machine valid_region(
+    b: |ty|::Aabb3
+) -> bool8
+    reaches none
+{
+    |mesh|::finite(b.min) && |mesh|::finite(b.max) && |clip|::ordered(b)
+}
+
+machine valid_filter(
+    f: Filter
+) -> bool8
+    reaches none
+{
+    let l: f64 = |ty|::v3_len2(f.axis);
+    f.id <= 2047u32 && f.role <= |features|::BODY && f.required <= 65535u32 && f.forbidden <= 65535u32 && (f.required & f.forbidden) == 0u32 && (!f.oriented
+        || (l > 0.999999999 && l < 1.000000001 && f.min_cos >= -1.0 && f.min_cos <= f.max_cos && f.max_cos <= 1.0))
+}
+
+machine valid_request(
+    r: @Request,
+    boundary: bool8
+) -> bool8
+    reaches none
+{
+    let n: Filter = r.neighbor;
+    let edge: bool8 = match boundary {
+        true -> valid_filter(n) && r.min_deg >= 0.0 && r.min_deg <= r.max_deg && r.max_deg <= 180.0,
+        false ->
+            !r.require_crease && !r.internal_edges && n.id == 0u32 && n.role == 0u32 && n.required == 0u32 && n.forbidden == 0u32 && !n.oriented
+                && r.min_deg == 0.0 && (r.max_deg == 180.0 || r.max_deg == 0.0)
+    };
+    edge && valid_filter(r.surface) && valid_region(r.from_box) && valid_region(r.to_box) && !|ty|::aabb_overlaps(r.from_box, r.to_box) && (!r.bounded
+        || valid_region(r.corridor))
+}
+
+machine accepts(
+    f: Filter,
+    tags: u32,
+    normal: |ty|::Vec3
+) -> bool8
+    reaches none
+{
+    let cos: f64 = |ty|::clamp_f64(|ty|::v3_dot(f.axis, normal), -1.0, 1.0);
+    (f.id == 0u32 || f.id == |features|::id(tags)) && (f.role == 0u32 || f.role == |features|::role(tags)) && (tags & f.required) == f.required
+        && (tags & f.forbidden) == 0u32 && (!f.oriented || (cos >= f.min_cos && cos <= f.max_cos))
+}
+
+// Use one scratch word per face. Connectivity requires a nonzero shared
+// edge inside the corridor. Two faces meeting at a point cannot bridge it.
+public machine patch(
+    hdr: @|ty|::SolidHeader,
+    v: @[|ty|::Vec3],
+    he: @[|ty|::HalfEdge],
+    tris: @[|ty|::TriMeta],
+    request: @Request,
+    scratch: @mutable [u32]
+) -> Result
+    reaches none
+{
+    evaluate(hdr, v, he, tris, request, scratch, false)
+}
+
+// Use one scratch word per vertex. Connectivity follows selected edges
+// through their original vertices within the corridor.
+public machine seam(
+    hdr: @|ty|::SolidHeader,
+    v: @[|ty|::Vec3],
+    he: @[|ty|::HalfEdge],
+    tris: @[|ty|::TriMeta],
+    request: @Request,
+    scratch: @mutable [u32]
+) -> Result
+    reaches none
+{
+    evaluate(hdr, v, he, tris, request, scratch, true)
+}
+
+machine evaluate(
+    hdr: @|ty|::SolidHeader,
+    v: @[|ty|::Vec3],
+    he: @[|ty|::HalfEdge],
+    tris: @[|ty|::TriMeta],
+    request: @Request,
+    scratch: @mutable [u32],
+    boundary: bool8
+) -> Result
+    reaches none
+{
+    let n: u64 = match boundary {
+        true -> hdr.vcount as u64,
+        false -> hdr.tcount as u64
+    };
+    let prepared: bool8 = n <= scratch.length && valid_request(request, boundary) && |mesh|::valid(hdr, v, he, tris);
+    let ok: bool8 = match prepared && boundary {
+        true -> {
+            |forest|::clear(scratch, n, 0u64);
+            |mesh|::single_fans(he, scratch, hdr.tcount *| 3u32)
+        },
+        false -> prepared
+    };
+    let none: u32 = |ty|::INVALID_U32;
+    mutable out: Result = Result {
+        valid: ok,
+        from_face: none,
+        to_face: none,
+        from_opposite: none,
+        to_opposite: none,
+        ..
+    };
+    match ok {
+        true -> {
+            mutable r: Request = $request;
+            match r.bounded {
+                true -> {
+                    r.from_box = |clip|::overlap(r.from_box, r.corridor);
+                    r.to_box = |clip|::overlap(r.to_box, r.corridor);
+                },
+                false -> {}
+            };
+            |forest|::clear(scratch, n, 0u64);
+            scan(v, he, tris, @r, scratch, boundary, hdr.tcount, none, @mutable out, 0u32);
+            // If an isolated clipped edge spans both boxes its two witnesses
+            // were recorded together and there is no retained vertex to look up.
+            let root: u32 = |forest|::spanning_root(@scratch[..], n, 0u64);
+            match !out.connected && root != none {
+                true -> {
+                    out.from_hit = false;
+                    out.to_hit = false;
+                    scan(v, he, tris, @r, scratch, boundary, hdr.tcount, root, @mutable out, 0u32);
+                    out.connected = out.from_hit && out.to_hit;
+                    out.valid = out.connected;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    out
+}
+
+machine scan(
+    v: @[|ty|::Vec3],
+    he: @[|ty|::HalfEdge],
+    tris: @[|ty|::TriMeta],
+    r: @Request,
+    nodes: @mutable [u32],
+    boundary: bool8,
+    count: u32,
+    winner: u32,
+    out: @mutable Result,
+    i: u32
+)
+    reaches none
+    terminates by count -| i
+{
+    let k: u64 = i as u64;
+    let h: u32 = i *| 3u32;
+    let first: bool8 = winner == |ty|::INVALID_U32;
+    match k < tris.length {
+        true -> {
+            let tags: u32 = tris[k].face_tags;
+            let tri: |mesh|::Triangle = |mesh|::face(v, he, h);
+            let selected: bool8 = accepts(r.surface, tags, tri.normal);
+            match {
+                boundary -> {
+                    edge(v, he, tris, r, nodes, winner, out, h, tags, tri.normal, selected);
+                    edge(v, he, tris, r, nodes, winner, out, h +| 1u32, tags, tri.normal, selected);
+                    edge(v, he, tris, r, nodes, winner, out, h +| 2u32, tags, tri.normal, selected);
+                },
+                selected && (first || |forest|::root(@nodes[..], i) == winner) -> patch_face(he, r, nodes, winner, out, i, tri),
+                _ -> {}
+            }
+        },
+        false -> {}
+    };
+    transition i < count && i +| 1u32 < count {
+        true -> scan(v, he, tris, r, nodes, boundary, count, winner, out, i + 1u32),
+        false -> {}
+    }
+}
+
+machine patch_face(
+    he: @[|ty|::HalfEdge],
+    r: @Request,
+    nodes: @mutable [u32],
+    winner: u32,
+    out: @mutable Result,
+    i: u32,
+    tri: |mesh|::Triangle
+)
+    reaches none
+{
+    let active: bool8 = !r.bounded || |clip|::triangle(tri.a, tri.b, tri.c, r.corridor).substantial;
+    match active {
+        true -> {
+            let start: |clip|::Hit = |clip|::triangle(tri.a, tri.b, tri.c, r.from_box);
+            let finish: |clip|::Hit = |clip|::triangle(tri.a, tri.b, tri.c, r.to_box);
+            match winner == |ty|::INVALID_U32 {
+                true -> {
+                    let h: u32 = i *| 3u32;
+                    out.selected = out.selected +| 1u32;
+                    out.components = out.components +| |forest|::insert(nodes, i);
+                    out.components = out.components -| link(he, r, nodes, h, tri.a, tri.b);
+                    out.components = out.components -| link(he, r, nodes, h +| 1u32, tri.b, tri.c);
+                    out.components = out.components -| link(he, r, nodes, h +| 2u32, tri.c, tri.a);
+                    |forest|::mark(nodes, i, start.found, finish.found);
+                },
+                false -> {}
+            };
+            observe(out, i, |ty|::INVALID_U32, start, finish);
+        },
+        false -> {}
+    };
+}
+
+machine link(
+    he: @[|ty|::HalfEdge],
+    r: @Request,
+    nodes: @mutable [u32],
+    h: u32,
+    a: |ty|::Vec3,
+    b: |ty|::Vec3
+) -> u32
+    reaches none
+{
+    let u: u32 = h / 3u32;
+    let v: u32 = |mesh|::pair(he, h) / 3u32;
+    let eligible: bool8 = v < u && |forest|::present(@nodes[..], v) && (!r.bounded || |clip|::segment(a, b, r.corridor).substantial);
+    transition eligible {
+        true -> |forest|::join(nodes, u, v),
+        false -> 0u32
+    }
+}
+
+machine edge(
+    v: @[|ty|::Vec3],
+    he: @[|ty|::HalfEdge],
+    tris: @[|ty|::TriMeta],
+    r: @Request,
+    nodes: @mutable [u32],
+    winner: u32,
+    out: @mutable Result,
+    h: u32,
+    left_tags: u32,
+    left_normal: |ty|::Vec3,
+    primary: bool8
+)
+    reaches none
+{
+    let p: u32 = |mesh|::pair(he, h);
+    let k: u64 = (p / 3u32) as u64;
+    match primary && k < tris.length {
+        true -> {
+            let right: |mesh|::Triangle = |mesh|::face(v, he, p -| (p % 3u32));
+            let right_tags: u32 = tris[k].face_tags;
+            let reverse: bool8 = accepts(r.surface, right_tags, right.normal) && accepts(r.neighbor, left_tags, left_normal);
+            let distinct: bool8 = !reverse || (r.internal_edges && h < p);
+            let marked: bool8 = !r.require_crease || |features|::protected_edge(left_tags, right_tags);
+            let angle: f64 = |ty|::acos_f64(|ty|::v3_dot(left_normal, right.normal)) * (180.0 / |ty|::PI);
+            let qualify: bool8 = distinct && marked && accepts(r.neighbor, right_tags, right.normal) && angle >= r.min_deg && angle <= r.max_deg;
+            match qualify {
+                true -> join_edge(he, r, nodes, winner, out, h, p, |mesh|::vertex(v, he, h), |mesh|::vertex(v, he, p)),
+                false -> {}
+            }
+        },
+        false -> {}
+    };
+}
+
+machine join_edge(
+    he: @[|ty|::HalfEdge],
+    r: @Request,
+    nodes: @mutable [u32],
+    winner: u32,
+    out: @mutable Result,
+    h: u32,
+    p: u32,
+    a: |ty|::Vec3,
+    b: |ty|::Vec3
+)
+    reaches none
+{
+    let u: u32 = |core|::he_start_vert(he, h);
+    let v: u32 = |core|::he_start_vert(he, p);
+    let keep_a: bool8 = !r.bounded || |clip|::inside(a, r.corridor);
+    let keep_b: bool8 = !r.bounded || |clip|::inside(b, r.corridor);
+    let live: bool8 = keep_a || keep_b;
+    let node: u32 = match keep_a {
+        true -> u,
+        false -> v
+    };
+    let first: bool8 = winner == |ty|::INVALID_U32;
+    let clipped: |clip|::Hit = match r.bounded {
+        true -> |clip|::segment(a, b, r.corridor),
+        false -> |clip|::Hit { found: true, substantial: true, point: a, last: b }
+    };
+    match clipped.substantial && (first || (live && |forest|::root(@nodes[..], node) == winner)) {
+        true -> {
+            let start: |clip|::Hit = |clip|::segment(a, b, r.from_box);
+            let finish: |clip|::Hit = |clip|::segment(a, b, r.to_box);
+            let length: f64 = |ty|::v3_dist(clipped.point, clipped.last);
+            match first {
+                true -> {
+                    out.selected = out.selected +| 1u32;
+                    out.length_mm = out.length_mm + length;
+                    match live {
+                        true -> {
+                            out.components = out.components +| |forest|::insert(nodes, node);
+                            match keep_a && keep_b {
+                                true -> {
+                                    out.components = out.components +| |forest|::insert(nodes, v);
+                                    out.components = out.components -| |forest|::join(nodes, u, v);
+                                },
+                                false -> {}
+                            };
+                            |forest|::mark(nodes, node, start.found, finish.found);
+                        },
+                        false -> {
+                            // A segment wholly crossing the corridor can span
+                            // both anchors, but cannot join an edge outside it.
+                            out.components = out.components +| 1u32;
+                            match !out.connected && start.found && finish.found {
+                                true -> {
+                                    out.from_hit = false;
+                                    out.to_hit = false;
+                                    out.connected = true;
+                                    out.connected_length_mm = length;
+                                },
+                                false -> {}
+                            }
+                        }
+                    }
+                },
+                false -> {
+                    out.connected_length_mm = out.connected_length_mm + length;
+                }
+            };
+            observe(out, h / 3u32, p / 3u32, start, finish);
+        },
+        false -> {}
+    };
+}
+
+machine observe(
+    out: @mutable Result,
+    face: u32,
+    other: u32,
+    start: |clip|::Hit,
+    finish: |clip|::Hit
+)
+    reaches none
+{
+    match !out.from_hit && start.found {
+        true -> {
+            out.from_hit = true;
+            out.from_face = face;
+            out.from_opposite = other;
+            out.from_point = start.point;
+        },
+        false -> {}
+    };
+    match !out.to_hit && finish.found {
+        true -> {
+            out.to_hit = true;
+            out.to_face = face;
+            out.to_opposite = other;
+            out.to_point = finish.point;
+        },
+        false -> {}
+    };
+}
