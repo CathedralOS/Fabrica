@@ -17,6 +17,7 @@ Use these operations when a continuous cover must meet a wall at existing vertic
 | Measure a rim | [nesting.land](nesting.omg) | Compare concentric or offset rings at a common station. For each outer edge, test every inner vertex against the inward half-plane translated by the required positive width in mm. |
 | Register film or lettering on a formed face | [nesting.register](nesting.omg) | Pass the exact face section, orthonormal frame and finished vertices. The signed minimum margin uses the inward half-planes of all edges. Low and high offsets are measured from the face station along its normal. Require a valid result and compare all three measurements with the application tolerances. This bounds the whole triangle batch on a convex face. Check disconnected components separately for seat contact. |
 | Check exterior draw | [nesting.draft](nesting.omg) | Supply only the run of receding outer rings in increasing station order. Set a positive angle in degrees, strictly below 90°. Each span needs a signed setback of at least its axial run times the tangent of that angle. |
+| Refine a row of quad edges | [refine.build](refine.omg) | Insert one four-point interpolant on each selected edge and remesh both incident cells. Opposite splits continue a strip, single splits close it. |
 | Open a paired solid | [rim.open_prefix](rim.omg) | Work on a copy. The omitted faces must be the first N triangles. Supply one scratch link per original vertex and an exact-length index slice. The cut must produce a single boundary cycle from the given anchor. |
 | Sew two strips | [bridge.cell](bridge.omg) | Use matching index pairs a–b and c–d, with diagonal a–d. A shared endpoint may collapse one triangle at a pole. Set patch tags before sewing and reverse the winding for a mirror. |
 
@@ -35,6 +36,16 @@ For each admissible span, `select` tests the linear interpolant at skipped sampl
 Use an orthonormal frame. Both checks measure the 48-point profiles used in the loft, including the bow and flare. Check `valid` and `passed` before using the dimensions. `draft` identifies the smallest signed slope by its first row index, projected gap and axial run. With `reverse` clear, the reported edge belongs to that row and the vertex belongs to the next. The reverse check measures the outer endpoints against the corresponding edge on the smaller ring. This covers both possible diagonals of each ruled cell as corner radii change.
 
 An offset half-plane test is conservative on concave sections. The measurements apply to the supplied profiles before cutting or joining. They make no claim about internal returns, tooling access, released parts or final wall thickness. Run `SectionLoftTests::run` in [the geometry build](../../build.omg) for straight, bowed and flared examples.
+
+## Refine selected edges
+
+Use [refine.build](refine.omg) for local angular resolution on an all-quad master before offsetting, splitting or assigning face metadata. Pass only the active point and quad prefixes. Each `Span` names four distinct consecutive IDs on a smooth, uniformly parameterized guide. Supply only the middle edge once, in either direction. The new vertex at the halfway parameter is `(9(a+b) − before − after) / 16`. This four-point interpolation retains the original samples. A sharp corner needs a different guide.
+
+In [the Catmull–Clark evaluator](../ops/solid_master.omg), level two leaves the active quads and points in the A buffers. `level_two` reads a vertex ID on the 4 × 4 patch of a parent quad by following its rotated children. The coordinates of the parent's four vertices are (0,0), (4,0), (4,4), (0,4). The parent must have all sixteen child quads in the supplied slice.
+
+Pass one scratch `Quad4` per input face. For Q quads, V points and S spans allow V+S vertices, 2(Q+S) triangles and three halfedges per triangle. Each span scans the faces to verify its neighboring guide edges and both windings of the split edge. Use this for bounded local strips in the compiler. The two incident quads share one new ID. Continue a row by splitting the opposite edge of a cell. End the row in a three-triangle fan. Splits on adjacent edges of one cell, duplicates, missing neighbors, reversed midpoint progression and child facets facing away from the parent fail. A failure invalidates the output.
+
+Check the returned topology, intersections and offset orientation. Interpolation can overshoot a tight bend. The stencil checks cannot determine which edges follow a design guide or certify global clearance. The [cube regression](../../tests/solid_kernel/sections_test.omg) spans two rows and checks their shared edge, signed volume and invalid requests.
 
 ## Complete a replacement
 
