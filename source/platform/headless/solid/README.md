@@ -11,6 +11,12 @@ A product compiler owns its dimensions, mating frames, operations and physical p
 | Exchange | [faceted_step.omg](faceted_step.omg) | `encode` exposes the byte buffer for verification. `export_faceted_step` writes the same paired solid as planar STEP faces. A STEP reader can import it as a solid. The feature history remains in source. |
 | Consume | [FCAD](../../../geometry/cad_ingest/cad_asset.omg), [STL](../../../manufacturing/mesh/stl.omg), [3MF](../../../manufacturing/three_mf/plate_3mf.omg) | V2 stores float32 millimetres. V1 remains readable. Weld identical positions separately for each 3MF object to preserve contact between distinct solids. |
 
+## Captive plungers
+
+Use [plunger.measure](plunger.omg) on a paired housing with an open bore. Place the datum at the unpressed contact, normal toward the exterior. Size the probe just outside the bore for the local rim, and set the search ceiling beyond the proposed key face. A second probe covers the entire flange and its radial allowance. Their axial spans determine both stops and the rolled rim. Specify radii and travel in millimetres. The [fit tests](../tests/plunger_test.omg) cover missing stock, contact relief, binding and retention at the inradius of a polygonal flange.
+
+Pass the same spec, contact and successful fit to `build`. Check the finished solid again after cutting markings. The radial bound covers the rigid axial stroke on that axis. Retention compares the inscribed flange to the nearest material. Check distributed seating, adjacent keys, side loads, rotation, tolerances and membrane response separately. A relief around the stem allows the switch to extend into the skirt during compression.
+
 ## Bounds and failure modes
 
 Allocate scratch storage once outside the runtime hot path. A slot holds up to 32,768 vertices and 65,536 triangles. The packed format has a 16-bit vertex index. The STEP buffer holds 32 MiB. Check counts, overflow state and return values. Publish a manifest only after all requested outputs succeed. A failed run may have written a subset.
