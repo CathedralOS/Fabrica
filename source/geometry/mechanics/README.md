@@ -68,6 +68,8 @@ Each iteration fits a line through the lowest points on opposite sides of the ma
 
 Require both `ok` and `stable`. Missing or invalid geometry, no front or rear span, and exhaustion of the iteration budget give an invalid result. Stability requires a triangle of actual contacts enclosing the projected mass centre, including its boundary. The returned witnesses use the unrotated frame. The 0.000001 mm contact tolerance only handles arithmetic error. Check separately for load, compliance and rocking. The solver tests the lateral extremes of the front and rear contacts and can leave more complex footprints unresolved. Use [desk_ground](enclosure/desk_ground.omg) to investigate a pose that also requires roll.
 
+For one point in millimetres, use `apply_bench_rest_pose_mm`. For a batch, call [desk_ground.prepare](enclosure/desk_ground.omg) once on the solved pose. Pass the resulting `BenchTransform` to `point_mm` for positions and `rotate` for directions. These preserve the X then Z order. Only positions receive the vertical offset. Prepare another transform after any pose change.
+
 [DeskGroundTests](../tests/mechanics/desk_ground_test.omg) include mixed units, a narrow foot among 1,025 vertices, permutation and an off-centre load.
 
 
