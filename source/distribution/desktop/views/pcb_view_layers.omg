@@ -1,6 +1,6 @@
 // 2-layer and 4-layer PCB vector layer rendering helpers: copper pour zones,
 // traces, pads, vias, mounting holes, board notches, footprints/silkscreen,
-// ENIG gold card-edge fingers & button combs, layer toggle pills, and legend.
+// routed slots, layer toggle pills and legend.
 use {omega}/language/core/numeric/numeric_conversion.omg as cv;
 use {gui}/ui.omg;
 use {gui_software}/painter.omg;
@@ -9,6 +9,9 @@ use {illumination}/path.omg;
 use {illumination}/stroke.omg;
 use {fabrica_pcb}/core/board.omg as pcb;
 use {fabrica_pcb}/core/packages.omg;
+use {fabrica_pcb}/core/profile.omg;
+use {fabrica_pcb}/core/segments.omg as metric;
+use {fabrica_pcb}/core/signal_mask.omg as signal;
 use chrome/chrome_core.omg as chrome;
 
 // Layer visibility bitmask flags for PcbViewOptions.layer_mask (0 = show all).
@@ -48,21 +51,14 @@ const COL_ZONE_IN2: u32 = 0xb388eb40u32;
 const COL_ZONE_IN2_EDGE: u32 = 0xb388ebaau32;
 public const COL_CROSS_PROBE: u32 = 0x5ce1e6ffu32;
 const COL_CROSS_PROBE_GLOW: u32 = 0x5ce1e655u32;
-const COL_PAD_GOLD_EDGE: u32 = 0xb38a28ffu32;
 const COL_PAD: u32 = 0xe8c052ffu32;
-const COL_PAD_SHEEN: u32 = 0xfae084ffu32;
+public const COL_FINGER_GOLD: u32 = COL_PAD;
 const COL_PAD_HI: u32 = 0x72ff9effu32;
 const COL_VIA_RING: u32 = 0xd9b366ffu32;
-const COL_HOLE_RING: u32 = 0x9aa9bdffu32;
-const COL_FP_BODY: u32 = 0x161b24e4u32;
 const COL_FP_BORDER: u32 = 0xb8c5d9ffu32;
 const COL_FP_BOT_BORDER: u32 = 0x6280a6ccu32;
 const COL_SILK_TOP: u32 = 0xeef4faccu32;
 const COL_SILK_BOT: u32 = 0x8aa2bf88u32;
-const COL_SILK_DOT: u32 = 0xf5f9ffffu32;
-public const COL_FINGER_GOLD: u32 = 0xf0c954ffu32;
-const COL_FINGER_TIP: u32 = 0xffe896ffu32;
-const COL_FINGER_HI: u32 = 0x5ce1e6ffu32;
 
 // Fixed-point transform from board micrometres (Y-up) to 26.6 and integer pixels.
 public data BoardView [copy] {
@@ -166,12 +162,12 @@ public machine um_to_px_len(
     |cv|::narrow_i64_to_i32_saturating(clamped)
 }
 
+// Compatibility entry point for external hosts. Net zero is unowned.
 public machine net_is_high(
     mask: u64,
     net_id: u32
 ) -> bool8 {
-    let bit: u64 = net_id as u64;
-    bit < 64u64 && ((mask >> bit) & 1u64) != 0u64
+    |signal|::net_is_active(mask, net_id)
 }
 
 public machine footprint_rect(
@@ -235,35 +231,94 @@ public machine stroke_rect_outline(
     ok
 }
 
-public machine paint_notches(
+// Edge.Cuts, including internal loops, follow the same ordered paths
+// as CAM. Projecting the perimeter once avoids a rectangular substitute.
+public machine paint_substrate(
     p: @mutable |painter|::Painter,
     s: |draw|::Surface,
     v: @BoardView,
-    board: @|pcb|::Board,
-    edge_rgba: u32,
-    i: u64
+    b: @|pcb|::Board,
+    mask: u32,
+    edge: u32
 ) -> bool8
     terminates?
 {
-    let count: u64 = board.outline.notch_count as u64;
-    let active: bool8 = i < count && i < board.outline.notches.length;
-    let ok: bool8 = match active {
-        false -> true,
+    let outline: |profile|::Profile = |profile|::for_board(b);
+    mutable path: [|path|::Edge; |pcb|::MAX_PERIMETER];
+    mutable work: [i32; 4096];
+    let n: u64 = outline.count;
+    let ok: bool8 = match outline.valid && n >= 3u64 && n <= path.length {
         true -> {
-            let n: |pcb|::BoardNotch = board.outline.notches[i];
-            let x0: i32 = um_to_px_x(v, n.x_um);
-            let x1: i32 = um_to_px_x(v, n.x_um +| n.w_um);
-            let y_top: i32 = um_to_px_y(v, n.y_um +| n.h_um);
-            let y_bot: i32 = um_to_px_y(v, n.y_um);
-            let rw: i32 = max_i32(2, x1 -% x0);
-            let rh: i32 = max_i32(2, y_bot -% y_top);
-            let nr: |ui|::Rect = |ui|::rect(x0, y_top, rw, rh +% 2);
-            |painter|::fill(p, s, nr, 0, |chrome|::COL_BG) && stroke_rect_outline(p, s, |ui|::rect(x0, y_top, rw, rh), edge_rgba)
-        }
+            edges(@outline, v, @mutable path[..], 0u64);
+            |draw|::fill(p.pixels, s, @path[..n], true, mask, @mutable work[..]) && border(p, s, @path[..n], edge, 0u64)
+        },
+        false -> false
     };
-    transition active && ok {
-        true -> paint_notches(p, s, v, board, edge_rgba, i +| 1u64),
-        false -> ok
+    ok
+
+    machine edges(
+        outline: @|profile|::Profile,
+        v: @BoardView,
+        path: @mutable [|path|::Edge],
+        i: u64
+    )
+        terminates by path.length -| i
+    {
+        let more: bool8 = i < outline.count && i < outline.edges.length && i < path.length;
+        match more {
+            true -> {
+                let e: |profile|::Edge = outline.edges[i];
+                path[i] = |path|::Edge {
+                    x0: um_to_sub_x(v, e.x0),
+                    y0: um_to_sub_y(v, e.y0),
+                    x1: um_to_sub_x(v, e.x1),
+                    y1: um_to_sub_y(v, e.y1)
+                };
+            },
+            false -> {}
+        };
+        transition more {
+            true -> edges(outline, v, path, i + 1u64),
+            false -> {}
+        }
+    }
+
+    machine border(
+        p: @mutable |painter|::Painter,
+        s: |draw|::Surface,
+        path: @[|path|::Edge],
+        edge: u32,
+        i: u64
+    ) -> bool8
+        terminates?
+    {
+        let ok: bool8 = match i < path.length {
+            true -> capsule(p, s, path[i], 32, edge),
+            false -> true
+        };
+        transition i < path.length && ok {
+            true -> border(p, s, path, edge, i + 1u64),
+            false -> ok
+        }
+    }
+}
+
+machine capsule(
+    p: @mutable |painter|::Painter,
+    s: |draw|::Surface,
+    line: |path|::Edge,
+    r: i32,
+    colour: u32
+) -> bool8
+    terminates?
+{
+    let span: [|path|::Edge; 1] = [line];
+    mutable edges: [|path|::Edge; 256];
+    mutable work: [i32; 3072];
+    let n: u64 = |stroke|::round(@span[..], r, @mutable edges[..]);
+    transition n <= edges.length {
+        true -> |draw|::fill(p.pixels, s, @edges[..n], false, colour, @mutable work[..]),
+        false -> false
     }
 }
 
@@ -281,12 +336,7 @@ public machine paint_holes(
     let ok: bool8 = match active {
         false -> true,
         true -> {
-            let h: |pcb|::Hole = board.holes[i];
-            let cx: i32 = um_to_sub_x(v, h.x_um);
-            let cy: i32 = um_to_sub_y(v, h.y_um);
-            let r: i32 = um_to_sub_len(v, h.diameter_um / 2);
-            let ring_r: i32 = r +% 96;
-            fill_disk(p, s, cx, cy, ring_r, COL_HOLE_RING) && fill_disk(p, s, cx, cy, r, |chrome|::COL_BG)
+            paint_envelope(p, s, v, |metric|::nonplated(board.holes[i]), |chrome|::COL_BG)
         }
     };
     transition active && ok {
@@ -319,6 +369,8 @@ machine zone_edge_color(
     }
 }
 
+// Translucent requested zone extents. Final relief geometry and islands
+// are checked on the emitted Gerber primitives by the CAM reader.
 public machine paint_zones_layer(
     p: @mutable |painter|::Painter,
     s: |draw|::Surface,
@@ -347,7 +399,7 @@ public machine paint_zones_layer(
                     let rw: i32 = max_i32(2, x1 -% x0);
                     let rh: i32 = max_i32(2, y1 -% y0);
                     let zr: |ui|::Rect = |ui|::rect(x0, y0, rw, rh);
-                    let hi: bool8 = (highlight_net != 0u32 && z.net_id == highlight_net) || net_is_high(net_high_mask, z.net_id);
+                    let hi: bool8 = (highlight_net != 0u32 && z.net_id == highlight_net) || |signal|::net_is_active(net_high_mask, z.net_id);
                     let fill_col: u32 = zone_fill_color(layer);
                     let edge_col: u32 = zone_edge_color(layer, hi);
                     |draw|::rect(p.pixels, s, zr.x, zr.y, zr.w, zr.h, 2, fill_col) && stroke_rect_outline(p, s, zr, edge_col)
@@ -413,15 +465,9 @@ public machine paint_traces_layer(
                         true -> r0 +% 48,
                         false -> r0
                     };
-                    let hi: bool8 = net_is_high(net_high_mask, t.net_id);
+                    let hi: bool8 = |signal|::net_is_active(net_high_mask, t.net_id);
                     let col: u32 = trace_color_for_layer(layer, hi, probe_hi);
-                    mutable edges: [|path|::Edge; 256];
-                    mutable work: [i32; 3072];
-                    let n: u64 = |stroke|::round(@seg[..], r, @mutable edges[..]);
-                    match n <= edges.length {
-                        true -> |draw|::fill(p.pixels, s, @edges[..n], false, col, @mutable work[..]),
-                        false -> false
-                    }
+                    capsule(p, s, seg[0], r, col)
                 }
             }
         }
@@ -453,36 +499,14 @@ public machine paint_pads_layer(
             match pad.layer == layer {
                 false -> true,
                 true -> {
-                    let w: i32 = um_to_px_len(v, pad.w_um);
-                    let h: i32 = um_to_px_len(v, pad.h_um);
-                    let x: i32 = um_to_px_x(v, pad.x_um) -% w / 2;
-                    let y: i32 = um_to_px_y(v, pad.y_um) -% h / 2;
                     let probe_hi: bool8 = highlight_net != 0u32 && pad.net_id == highlight_net;
-                    let hi: bool8 = probe_hi || net_is_high(net_high_mask, pad.net_id);
+                    let hi: bool8 = probe_hi || |signal|::net_is_active(net_high_mask, pad.net_id);
                     let base_col: u32 = match {
                         probe_hi -> COL_CROSS_PROBE,
                         hi -> COL_PAD_HI,
                         _ -> COL_PAD
                     };
-                    let outer_ok: bool8 = match !hi && w >= 4 && h >= 4 {
-                        true ->
-                            |draw|::rect(p.pixels, s, x, y, w, h, 1, COL_PAD_GOLD_EDGE) && |draw|::rect(
-                                p.pixels,
-                                s,
-                                x +% 1,
-                                y +% 1,
-                                w -% 2,
-                                h -% 2,
-                                1,
-                                base_col
-                            ),
-                        false -> |draw|::rect(p.pixels, s, x, y, w, h, 1, base_col)
-                    };
-                    // Subtle bright ENIG metallic sheen highlight on wider exposed gold pads.
-                    outer_ok && match !hi && w >= 6 && h >= 6 {
-                        true -> |draw|::rect(p.pixels, s, x +% 2, y +% 2, w -% 4, max_i32(1, (h -% 4) / 2), 0, COL_PAD_SHEEN),
-                        false -> true
-                    }
+                    paint_envelope(p, s, v, |metric|::rectangle(pad), base_col)
                 }
             }
         }
@@ -490,6 +514,54 @@ public machine paint_pads_layer(
     transition active && ok {
         true -> paint_pads_layer(p, s, v, board, layer, net_high_mask, highlight_net, i +| 1u64),
         false -> ok
+    }
+}
+
+// Use the actual copper envelope, including each rectangular offset
+// annulus. A hit inside the bore selects the surrounding terminal too.
+public machine pick_barrel(
+    v: @BoardView,
+    board: @|pcb|::Board,
+    px: i32,
+    py: i32,
+    i: u64
+) -> u64
+    terminates by board.vias.length -| i
+{
+    let more: bool8 = i < (board.via_count as u64) && i < board.vias.length;
+    let hit: bool8 = match more {
+        true -> {
+            hit_envelope(v, |metric|::copper(board.vias[i], board.slot[i]), px, py)
+        },
+        false -> false
+    };
+    transition {
+        !more -> board.vias.length,
+        hit -> i,
+        _ -> pick_barrel(v, board, px, py, i + 1u64)
+    }
+}
+
+public machine pick_hole(
+    v: @BoardView,
+    board: @|pcb|::Board,
+    px: i32,
+    py: i32,
+    i: u64
+) -> u64
+    terminates by board.holes.length -| i
+{
+    let more: bool8 = i < (board.hole_count as u64) && i < board.holes.length;
+    let hit: bool8 = match more {
+        true -> {
+            hit_envelope(v, |metric|::nonplated(board.holes[i]), px, py)
+        },
+        false -> false
+    };
+    transition {
+        !more -> board.holes.length,
+        hit -> i,
+        _ -> pick_hole(v, board, px, py, i + 1u64)
     }
 }
 
@@ -510,17 +582,19 @@ public machine paint_vias(
         false -> true,
         true -> {
             let via: |pcb|::Via = board.vias[i];
-            let cx: i32 = um_to_sub_x(v, via.x_um);
-            let cy: i32 = um_to_sub_y(v, via.y_um);
-            let outer_r: i32 = um_to_sub_len(v, via.drill_um / 2 +| via.annular_um);
-            let drill_r: i32 = um_to_sub_len(v, via.drill_um / 2);
             let probe_hi: bool8 = highlight_net != 0u32 && via.net_id == highlight_net;
             let ring_col: u32 = match {
                 probe_hi -> COL_CROSS_PROBE,
-                net_is_high(net_high_mask, via.net_id) -> COL_PAD_HI,
+                |signal|::net_is_active(net_high_mask, via.net_id) -> COL_PAD_HI,
                 _ -> COL_VIA_RING
             };
-            fill_disk(p, s, cx, cy, outer_r, ring_col) && fill_disk(p, s, cx, cy, drill_r, |chrome|::COL_BG)
+            paint_envelope(p, s, v, |metric|::copper(via, board.slot[i]), ring_col) && paint_envelope(
+                p,
+                s,
+                v,
+                |metric|::drill(via, board.slot[i]),
+                |chrome|::COL_BG
+            )
         }
     };
     transition active && ok {
@@ -529,118 +603,59 @@ public machine paint_vias(
     }
 }
 
-machine footprint_has_active_net(
-    board: @|pcb|::Board,
-    fp_id: u32,
-    net_high_mask: u64,
-    i: u64
-) -> bool8
-    terminates by board.pads.length -| i
-{
-    let count: u64 = board.pad_count as u64;
-    let active: bool8 = i < count && i < board.pads.length;
-    let hit: bool8 = active && board.pads[i].footprint_id == fp_id && net_is_high(net_high_mask, board.pads[i].net_id);
-    transition {
-        !active -> false,
-        hit -> true,
-        _ -> footprint_has_active_net(board, fp_id, net_high_mask, i + 1u64)
-    }
-}
-
-// Render 32-pin (or width-scaled) ENIG gold card-edge fingers across a CART_CONNECTOR footprint.
-machine paint_cart_edge_fingers(
+// All terminal geometry is dimensioned in board micrometres by
+// segments.omg. The vector inspector, hit test, texture and DRC share
+// the same rectangular lands, circular barrels and rounded drill strokes.
+machine paint_envelope(
     p: @mutable |painter|::Painter,
     s: |draw|::Surface,
-    r: |ui|::Rect,
-    any_high: bool8
+    v: @BoardView,
+    shape: |metric|::Envelope,
+    colour: u32
 ) -> bool8
     terminates?
 {
-    let inner_w: i32 = r.w -% 6;
-    let inner_h: i32 = r.h -% 4;
-    let fingers: i32 = match {
-        inner_w >= 96 -> 32,
-        inner_w >= 48 -> 16,
-        inner_w >= 24 -> 8,
-        inner_w >= 12 -> 4,
-        _ -> 0
+    let x: i32 = um_to_sub_x(v, shape.x);
+    let y: i32 = um_to_sub_y(v, shape.y);
+    let w: i32 = match shape.w > 0 {
+        true -> um_to_sub_len(v, shape.w) / 2,
+        false -> 0
     };
-    let fx0: i32 = r.x +% 3;
-    let fy: i32 = r.y +% 2;
-    let fh: i32 = max_i32(2, inner_h);
-    let tip_h: i32 = max_i32(1, fh / 3);
-    paint_step(p, s, fx0, fy, inner_w, fh, tip_h, fingers, any_high, 0)
-
-    machine paint_step(
-        p: @mutable |painter|::Painter,
-        s: |draw|::Surface,
-        x0: i32,
-        y: i32,
-        span_w: i32,
-        h: i32,
-        tip_h: i32,
-        count: i32,
-        any_high: bool8,
-        idx: i32
-    ) -> bool8
-        terminates?
-    {
-        let active: bool8 = count > 0 && idx < count;
-        let ok: bool8 = match active {
-            false -> true,
-            true -> {
-                let px0: i32 = x0 +% ((idx *% span_w) / count);
-                let px1: i32 = x0 +% (((idx +% 1) *% span_w) / count);
-                let slot_w: i32 = px1 -% px0;
-                let fw: i32 = max_i32(1, slot_w -% 1);
-                let hi_pin: bool8 = any_high && (idx == 0 || (idx >= 2 && idx <= 5) || ((idx % 3) == 0));
-                let body_col: u32 = match hi_pin {
-                    true -> COL_FINGER_HI,
-                    false -> COL_FINGER_GOLD
-                };
-                let tip_col: u32 = match hi_pin {
-                    true -> COL_PAD_HI,
-                    false -> COL_FINGER_TIP
-                };
-                |draw|::rect(p.pixels, s, px0, y, fw, h, 0, body_col) && |draw|::rect(p.pixels, s, px0, y, fw, tip_h, 0, tip_col)
-            }
-        };
-        transition active && ok {
-            true -> paint_step(p, s, x0, y, span_w, h, tip_h, count, any_high, idx +% 1),
-            false -> ok
-        }
-    }
-}
-
-// Render exposed ENIG gold interdigitated elastomer contact pads inside tactile switch footprints.
-machine paint_enig_button_pad(
-    p: @mutable |painter|::Painter,
-    s: |draw|::Surface,
-    r: |ui|::Rect
-) -> bool8
-    terminates?
-{
-    let inner: |ui|::Rect = |ui|::inset(r, 2, 2);
-    let ok: bool8 = match inner.w >= 4 && inner.h >= 4 {
-        false -> true,
-        true -> {
-            let strip_h: i32 = max_i32(1, inner.h / 5);
-            let y1: i32 = inner.y +% strip_h;
-            let y2: i32 = inner.y +% strip_h *% 3;
-            let half_w: i32 = max_i32(1, (inner.w *% 3) / 4);
-            |draw|::rect(p.pixels, s, inner.x, y1, half_w, strip_h, 0, COL_FINGER_GOLD) && |draw|::rect(
-                p.pixels,
-                s,
-                |ui|::right(inner) -% half_w,
-                y2,
-                half_w,
-                strip_h,
-                0,
-                COL_FINGER_TIP
-            )
-        }
+    let h: i32 = match shape.h > 0 {
+        true -> um_to_sub_len(v, shape.h) / 2,
+        false -> 0
+    };
+    let r: i32 = um_to_sub_len(v, shape.diameter) / 2;
+    let ok: bool8 = match {
+        shape.diameter > 0 && w == 0 && h == 0 -> fill_disk(p, s, x, y, r, colour),
+        shape.diameter > 0 && (w == 0 || h == 0) -> capsule(p, s, |path|::Edge { x0: x -| w, y0: y -| h, x1: x +| w, y1: y +| h }, r, colour),
+        shape.diameter == 0 && w > 0 && h > 0 -> {
+            let box: [|path|::Edge; 4] = [
+                |path|::Edge { x0: x -| w, y0: y -| h, x1: x +| w, y1: y -| h },
+                |path|::Edge { x0: x +| w, y0: y -| h, x1: x +| w, y1: y +| h },
+                |path|::Edge { x0: x +| w, y0: y +| h, x1: x -| w, y1: y +| h },
+                |path|::Edge { x0: x -| w, y0: y +| h, x1: x -| w, y1: y -| h }
+            ];
+            mutable work: [i32; 3072];
+            |draw|::fill(p.pixels, s, @box[..], false, colour, @mutable work[..])
+        },
+        _ -> false
     };
     ok
+}
+
+public machine hit_envelope(
+    v: @BoardView,
+    shape: |metric|::Envelope,
+    px: i32,
+    py: i32
+) -> bool8 {
+    let den: i64 = 2 *| v.scale_num;
+    let sx: i64 = 2 *| ((px as i64) -| (v.ox_px as i64)) +| 1;
+    let sy: i64 = 2 *| ((py as i64) -| (v.oy_px as i64)) +| 1;
+    let x: i32 = |cv|::narrow_i64_to_i32_saturating(div_pos(sx *| v.scale_den, den));
+    let y: i32 = v.height_um -| |cv|::narrow_i64_to_i32_saturating(div_pos(sy *| v.scale_den, den));
+    v.valid && |metric|::contains (shape, x, y)
 }
 
 machine paint_cross_probe_box(
@@ -731,7 +746,6 @@ public machine paint_footprints(
                 false -> true,
                 true -> {
                     let r: |ui|::Rect = footprint_rect(v, @fp);
-                    let pkg: |packages|::PackageSpec = |packages|::package_for_footprint(@fp);
                     let is_probe: bool8 = i == highlight_fp_idx;
                     let sel: bool8 = is_probe || (selected_part_id != 0u32 && fp.part_id == selected_part_id);
                     let is_bot: bool8 = fp.layer == |pcb|::LAYER_BOTTOM;
@@ -744,70 +758,42 @@ public machine paint_footprints(
                         is_bot -> COL_FP_BOT_BORDER,
                         _ -> COL_FP_BORDER
                     };
-                    let body: u32 = match sel {
-                        true -> 0x3b2f1fe8u32,
-                        false -> COL_FP_BODY
-                    };
-                    // 1. Crisp white silkscreen courtyard outline outside the footprint body.
+                    // Crisp white silkscreen courtyard outline outside the footprint body.
                     let cm_px: i32 = min_i32(5, max_i32(2, um_to_px_len(v, |packages|::COURTYARD_MARGIN_UM)));
                     let court_r: |ui|::Rect = |ui|::rect(r.x -% cm_px, r.y -% cm_px, r.w +% cm_px *% 2, r.h +% cm_px *% 2);
-                    let court_ok: bool8 = match show_silk {
+                    let court_ok: bool8 = match show_silk && sel {
                         true -> stroke_rect_outline(p, s, court_r, silk_col),
                         false -> true
                     };
 
-                    // 2. Optional selection / cross-probe halo + footprint epoxy/connector body.
+                    // Inspection outlines leave model copper visible. Only data from
+                    // pads, barrels and tracks may produce terminal geometry.
                     let halo_ok: bool8 = court_ok && match sel {
                         true -> paint_cross_probe_box(p, s, r, pulse_phase),
                         false -> true
                     };
-                    let box_ok: bool8 = halo_ok && |chrome|::bordered_rect(p, s, r, 2, body, border);
-
-                    // 3. Exposed ENIG gold arrays for CART_CONNECTOR and elastomer button pads.
-                    let special_ok: bool8 = box_ok && match {
-                        fp.kind == |pcb|::CART_CONNECTOR -> paint_cart_edge_fingers(p, s, r, footprint_has_active_net(board, fp.id, net_high_mask, 0u64)),
-                        pkg.is_gold_enig -> paint_enig_button_pad(p, s, r),
-                        _ -> true
-                    };
-
-                    // 4. Crisp white silkscreen Pin-1 dot on polarized ICs / connectors.
-                    let wants_pin1: bool8 = show_silk && (pkg.has_pin1_dot || fp.kind == |pcb|::IC_QFP || fp.kind == |pcb|::IC_SOIC || fp.kind == |pcb|::CART_CONNECTOR
-                        || fp.kind == |pcb|::LCD_HEADER || fp.kind == |pcb|::LED_SMD);
-                    let dot_sz: i32 = match r.w >= 28 && r.h >= 20 {
-                        true -> 4,
-                        false -> 3
-                    };
-                    let pin1_ok: bool8 = special_ok && match wants_pin1 && r.w >= 9 && r.h >= 9 {
-                        true -> |draw|::rect(p.pixels, s, r.x +% 3, r.y +% 3, dot_sz, dot_sz, dot_sz / 2, COL_SILK_DOT),
+                    let box_ok: bool8 = halo_ok && match sel || show_silk {
+                        true -> stroke_rect_outline(p, s, r, border),
                         false -> true
                     };
-
-                    // 5. Refdes silkscreen label.
                     let len: u64 = match (fp.ref_des.used as u64) <= fp.ref_des.bytes.length {
                         true -> fp.ref_des.used as u64,
                         false -> fp.ref_des.bytes.length
                     };
                     let fg: u32 = match {
                         sel -> |chrome|::COL_ACCENT,
-                        fp.kind == |pcb|::CART_CONNECTOR -> 0x10141bffu32,
                         _ -> |chrome|::COL_TEXT
                     };
-                    let font_px: u64 = match r.w >= 26 && r.h >= 16 {
+                    let font_px: u64 = match r.w >= 26 && r.h >= 16 && (r.w as i64) >= (len as i64) *| 7 {
                         true -> 11u64,
                         false -> 9u64
                     };
-                    let label_bg_ok: bool8 = pin1_ok && match show_silk && fp.kind == |pcb|::CART_CONNECTOR && len > 0u64 && r.w >= 24 && r.h >= 12 {
-                        true -> {
-                            let pill_w: i32 = min_i32(r.w -% 6, 30);
-                            let pill_h: i32 = min_i32(r.h -% 2, 13);
-                            let px: i32 = r.x +% (r.w -% pill_w) / 2;
-                            let py: i32 = r.y +% (r.h -% pill_h) / 2;
-                            |draw|::rect(p.pixels, s, px, py, pill_w, pill_h, 2, 0xeef4fae0u32)
-                        },
-                        false -> true
+                    let label: |ui|::Rect = match fp.kind == |pcb|::CART_CONNECTOR {
+                        true -> |ui|::rect(r.x, r.y -| cm_px -| 15, r.w, 14),
+                        false -> r
                     };
-                    label_bg_ok && match show_silk && len > 0u64 && r.w >= 14 && r.h >= 10 {
-                        true -> |painter|::centered(p, s, r, @fp.ref_des.bytes[..len], font_px, fg),
+                    box_ok && match show_silk && len > 0u64 && r.w >= 14 && r.h >= 10 {
+                        true -> |painter|::centered(p, s, label, @fp.ref_des.bytes[..len], font_px, fg),
                         false -> true
                     }
                 }
@@ -846,7 +832,7 @@ machine pcb_layer_pill_label(
         1 -> "In1",
         2 -> "In2",
         3 -> "B.Cu",
-        4 -> "Pours",
+        4 -> "Zones",
         _ -> "Silk"
     }
 }
@@ -1038,15 +1024,8 @@ public machine paint_layer_legend(
                 ly,
                 11u64,
                 |chrome|::COL_MUTED
-            ) && |draw|::rect(p.pixels, s, lx +% 136, ly -% 8, 10, 6, 2, COL_FINGER_GOLD) && |painter|::text(
-                p,
-                s,
-                "ENIG",
-                lx +% 150,
-                ly,
-                11u64,
-                |chrome|::COL_MUTED
-            ) && |draw|::rect(p.pixels, s, lx +% 192, ly -% 8, 10, 6, 2, COL_TRACE_TOP_HI) && |painter|::text(
+            ) && |draw|::rect(p.pixels, s, lx +% 136, ly -% 8, 10, 6, 2, COL_PAD) && |painter|::text(p, s, "Pads", lx +% 150, ly, 11u64, |chrome|::COL_MUTED)
+                && |draw|::rect(p.pixels, s, lx +% 192, ly -% 8, 10, 6, 2, COL_TRACE_TOP_HI) && |painter|::text(
                 p,
                 s,
                 "Live High",

@@ -12,6 +12,12 @@ Start at `build.omg` or choose the operation below.
 | [`diagnostics/`](diagnostics/) | Camera registration, silhouettes, depth and curvature inspection | [`registration.omg`](diagnostics/registration.omg), `rimcheck.omg`, `zebra_diag.omg`, `diag_mesh.omg` |
 | [`tests/`](tests/) | Pure-Omega rendering & depth-shading tests | `backend_test.omg`, `mesh_test.omg`, `pcba_test.omg`, `render_test.omg`, `shading_depth_test.omg` |
 
+## Bake the PCB preview
+
+[pcb_texture.bake_pcb_texture](parts/pcb_texture.omg) and the [inspector](../distribution/desktop/views/pcb_view_layers.omg) use the same [DRC envelopes](../pcb/core/segments.omg) and [live net lookup](../pcb/core/signal_mask.omg). Specify each SMD pad, plated drill and slot in the board. The texture samples these shapes at texel centres. A missing land has no contact finish, even inside a named connector or button footprint. A nonplated hole has no annulus. Pin labels and reference outlines are annotations.
+
+Choose texture dimensions that resolve the narrowest pad and annulus. Subpixel details may disappear. Traces have a minimum display width. The surface preview does not model plating thickness, mask apertures or poured copper. Mesh profiles and bores determine actual substrate removal. Use the CAM outputs for conductor inspection. Run [BoardTextureTests](tests/board_texture_test.omg) with `omega build --offline --compare-tests --group BoardTextureTests::run --psi-work-budget 900000000 source/rendering/build.omg`.
+
 ## Cut bores in a profiled board
 
 Use [profile_board.emit_drilled](parts/profile_board.omg) with a counterclockwise outline in millimetres and the populated board. `MECHANICAL` is the nonplated gauge, also available through `emit_substrate`. `COMPONENTS` adds owned pins and plated mounting slots. `ALL_DRILLS` also cuts ordinary routing vias. The slot follows the drill stroke. Offsets of the surrounding copper leave the cutting path unchanged. This mesh represents substrate removal only. Validate annuli, copper connectivity and plating separately.
