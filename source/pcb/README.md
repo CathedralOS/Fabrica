@@ -4,12 +4,18 @@ Diablo-style package map — `build.omg` + 6 focused doors:
 
 | Door | Purpose | Modules |
 | --- | --- | --- |
-| [`core/`](core/) | Board data, package footprints, netlist binding, interconnects, live signal masks | `board.omg`, `domains.omg`, `packages.omg`, `layouts.omg`, `netlist_bind.omg`, `signal_mask.omg`, `interconnect.omg` |
+| [`core/`](core/) | Board data, package footprints, netlist binding, interconnects, live signal masks | `board.omg`, `domains.omg`, [package geometry](core/packages.omg), [BOM catalog](core/catalog.omg), `layouts.omg`, `netlist_bind.omg`, `signal_mask.omg`, `interconnect.omg` |
 | [`router/`](router/) | Deterministic Manhattan/wavefront auto-router & clearance grid | `router.omg`, `router_clearance.omg`, `router_grid.omg`, `router_strategies.omg` |
 | [`kicad/`](kicad/) | KiCad `.kicad_pcb` lexer, parser, and emitter | `kicad.omg`, `kicad_emit.omg`, `kicad_lex.omg`, `kicad_parse.omg`, `kicad_parse_footprint.omg`, `kicad_parse_items.omg` |
-| [`cam/`](cam/) | Exact integer DRC, copper connectivity, RS-274X Gerbers, vector silkscreen | `drc.omg`, `connectivity.omg`, `gerber.omg`, `gerber_verify.omg`, `silk_font.omg` |
+| [`cam/`](cam/) | Exact integer DRC, copper connectivity, RS-274X Gerbers, vector silkscreen | `drc.omg`, `connectivity.omg`, [contact states](cam/contacts.omg), `gerber.omg`, `gerber_verify.omg`, `silk_font.omg` |
 | [`presets/`](presets/) | Reference multi-board presets | `concert_boards.omg` |
-| [`tests/`](tests/) | Pure-Omega Psi + native parity test suite | `board_test.omg`, `connectivity_kicad_test.omg`, `eda_advanced_test.omg`, `netlist_bind_test.omg`, `packages_test.omg`, `concert_boards_test.omg` |
+| [`tests/`](tests/) | Pure-Omega Psi + native parity test suite | [contact tests](tests/contacts_test.omg), `board_test.omg`, `connectivity_kicad_test.omg`, `eda_advanced_test.omg`, `netlist_bind_test.omg`, `packages_test.omg`, `concert_boards_test.omg` |
+
+## Switches and jumpers
+
+Run [copper continuity](cam/connectivity.omg) and [DRC](cam/drc.omg) first. They see the board before parts close conductive paths. To check a given state, pass [contacts](cam/contacts.omg) the reference designator and two pin numbers for each ideal contact, with its closed flag. Declare required or forbidden paths between net IDs. The report stops at the first mismatch and records the path. Empty queries, unresolved terminals including open switches, ambiguous identities and overflow invalidate the check. [Tests](tests/contacts_test.omg) demonstrate two series contacts joining three nets.
+
+Repeat for other switch positions. Only explicitly supplied contacts conduct. This model does not infer pin pairs, solve current, model leakage, validate a switch rating or inspect exported copper.
 
 ## Unpowered fixtures
 
