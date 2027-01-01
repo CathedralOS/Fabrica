@@ -24,6 +24,24 @@ Use these operations when a continuous cover must meet a wall at existing vertic
 | Refine a row of quad edges | [refine.build](refine.omg) | Insert one four-point interpolant on each selected edge and remesh both incident cells. Opposite splits continue a strip, single splits close it. |
 | Open a paired solid | [rim.open_prefix](rim.omg) | Work on a copy. The omitted faces must be the first N triangles. Supply one scratch link per original vertex and an exact-length index slice. The cut must produce a single boundary cycle from the given anchor. |
 | Sew two strips | [bridge.cell](bridge.omg) | Use matching index pairs a–b and c–d, with diagonal a–d. A shared endpoint may collapse one triangle at a pole. Set patch tags before sewing and reverse the winding for a mirror. |
+| Select a diagonal on a smooth strip | [bridge.sew_cell](bridge.omg) | Use the same arguments as `cell`. Set the last argument `minimize_turn` to true to compare both legal diagonals and retain the smaller angle between face normals. |
+
+## Sew a smooth strip
+
+On a warped cell the diagonal determines which two planes form the surface.
+Use `cell` for a prescribed split or an intentional crease. For a smooth
+strip `sew_cell` with `minimize_turn` first requires the same valid a–d
+split. It keeps that split at a shared pole, when the b–c split fails
+the winding or fold checks, or when the gain in normal cosine is at most
+10⁻¹². On a reflected strip reverse the patch as for `cell`.
+
+This preserves the four boundary edges and the patch metadata. It can
+move the surface **between** the input vertices. Choosing a smaller
+angle within one cell need not improve the angle across its neighbors.
+Measure section heights, slopes and clearances on the complete loft.
+[The tests](../../tests/solid_kernel/sections_test.omg) include a warped
+strip, a flat tie, an outward direction that vetoes a lower angle, a
+fold and a mirror.
 
 ## Trim a corner
 
