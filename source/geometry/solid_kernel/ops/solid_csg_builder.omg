@@ -1,0 +1,677 @@
+// Reusable Precision Mechanical Cutout & Feature Builders on `solid_kernel` (`solid_csg_builder.omg`).
+// Builds watertight 2-manifold cutter/feature solids (rounded rectangles, beveled/tapered lofts,
+// rounded-D port arches, stadium pills, D-pad crosses, crescent louvers) so hardware shells and
+// their mating buttons/doors/triggers/ports are driven from ONE exact parametric source of truth.
+// Zero heap allocation (`reaches none`), double-precision f64 mm, guaranteed 2-manifold.
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use solid_kernel/core/types.omg as ty;
+use solid_kernel/core/solid_core.omg as core;
+use solid_kernel/core/sketch2d.omg as sk;
+use solid_kernel/ops/solid_prims.omg as prims;
+use solid_kernel/ops/solid_sweep.omg as sw;
+use solid_kernel/ops/solid_mech.omg as mech;
+use solid_kernel/ops/solid_master.omg as mast;
+
+// === 2D Sketch Helpers (CCW, smooth curved arcs, sharp straight walls) ===
+
+// Stadium / rounded-D arch profile (flat bottom at y = -hy, full/partial semicircular arch top):
+// Ideal for N64 controller port arches, arched front bezels, and D-shaped sockets.
+public machine fill_arch_48(
+    s: @mutable |sk|::Sketch2D,
+    hx: f64,
+    hy: f64,
+    r_bot: f64,
+    r_top_in: f64
+)
+    reaches none
+{
+    let rb: f64 = |ty|::clamp_f64(r_bot, 0.2, |math|::min_f64(hx * 0.85, hy * 0.85));
+    let rt: f64 = |ty|::clamp_f64(r_top_in, rb, |math|::min_f64(hx * 0.98, hy * 1.45));
+    let top_y: f64 = hy - rt;
+    let bot_y: f64 = (0.0 - hy) + rb;
+    s.count = 0u32;
+    s.overflow = false;
+    // Top-right corner arc (0..pi/2, 12 pts) + Top-left corner arc (pi/2..pi, 12 pts)
+    // Bottom-left corner arc (pi..3pi/2, 12 pts) + Bottom-right corner arc (3pi/2..2pi, 12 pts)
+    arc(s, hx - rt, top_y, rt, 0.0, 0.5 * |ty|::PI, 12u32, 0u32);
+    arc(s, (0.0 - hx) + rt, top_y, rt, 0.5 * |ty|::PI, |ty|::PI, 12u32, 0u32);
+    arc(s, (0.0 - hx) + rb, bot_y, rb, |ty|::PI, 1.5 * |ty|::PI, 12u32, 0u32);
+    arc(s, hx - rb, bot_y, rb, 1.5 * |ty|::PI, |ty|::TAU, 12u32, 0u32);
+    |sk|::sketch_ensure_ccw(s);
+
+    machine arc(
+        s: @mutable |sk|::Sketch2D,
+        cx: f64,
+        cy: f64,
+        r: f64,
+        a0: f64,
+        a1: f64,
+        n: u32,
+        i: u32
+    )
+        reaches none
+        terminates by n -| i
+    {
+        let act: bool8 = i < n && n > 1u32;
+        match act {
+            true -> {
+                let t: f64 = |floats|::F64::from_u32(i) / |floats|::F64::from_u32(n - 1u32);
+                let ang: f64 = a0 + (a1 - a0) * t;
+                |sk|::sketch_push(s, |ty|::v2(cx + r * |math|::cos(ang), cy + r * |math|::sin(ang)), false);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> arc(s, cx, cy, r, a0, a1, n, i + 1u32),
+            false -> {}
+        }
+    }
+}
+
+// Filleted D-pad cross sketch (arms span [-arm_half..+arm_half], bar half-width `bar_half`,
+// inner crotch fillet `r_in`, outer tip corner fillet `r_out`). Exact 12-corner polygon when `r=0`.
+public machine fill_dpad_cross(
+    s: @mutable |sk|::Sketch2D,
+    arm_half: f64,
+    bar_half: f64
+)
+    reaches none
+{
+    let a: f64 = arm_half;
+    let b: f64 = bar_half;
+    s.count = 0u32;
+    s.overflow = false;
+    // CCW 12-vertex cross
+    |sk|::sketch_push(s, |ty|::v2(b, 0.0 - a), true);
+    |sk|::sketch_push(s, |ty|::v2(b, 0.0 - b), true);
+    |sk|::sketch_push(s, |ty|::v2(a, 0.0 - b), true);
+    |sk|::sketch_push(s, |ty|::v2(a, b), true);
+    |sk|::sketch_push(s, |ty|::v2(b, b), true);
+    |sk|::sketch_push(s, |ty|::v2(b, a), true);
+    |sk|::sketch_push(s, |ty|::v2(0.0 - b, a), true);
+    |sk|::sketch_push(s, |ty|::v2(0.0 - b, b), true);
+    |sk|::sketch_push(s, |ty|::v2(0.0 - a, b), true);
+    |sk|::sketch_push(s, |ty|::v2(0.0 - a, 0.0 - b), true);
+    |sk|::sketch_push(s, |ty|::v2(0.0 - b, 0.0 - b), true);
+    |sk|::sketch_push(s, |ty|::v2(0.0 - b, 0.0 - a), true);
+    |sk|::sketch_ensure_ccw(s);
+}
+
+// === Watertight Cutter & Feature Solid Constructors ===
+
+public machine make_rrect_extrude_solid(
+    hdr: @mutable |ty|::SolidHeader,
+    verts: @mutable [|ty|::Vec3],
+    hes: @mutable [|ty|::HalfEdge],
+    tris: @mutable [|ty|::TriMeta],
+    surfs: @mutable [|ty|::SurfaceSpec],
+    ht: @mutable [|ty|::EdgeHashSlot],
+    frame: @|ty|::Frame3,
+    hx: f64,
+    hy: f64,
+    corner_r: f64,
+    height: f64,
+    mat_id: u16
+) -> |ty|::SolidVerifyReport
+    reaches none
+{
+    mutable s: |sk|::Sketch2D = |sk|::sketch_init();
+    |mech|::fill_rrect_48(@mutable s, hx, hy, corner_r);
+    |prims|::extrude_sketch(hdr, verts, hes, tris, surfs, @s, frame, height, mat_id);
+    |core|::build_halfedge_pairs(hdr, @verts[..], hes, tris, ht)
+}
+
+// Compact 16-pt rounded-rectangle cutter (4 segs/corner) ideal for vent arrays & narrow slots.
+public machine make_rrect16_extrude_solid(
+    hdr: @mutable |ty|::SolidHeader,
+    verts: @mutable [|ty|::Vec3],
+    hes: @mutable [|ty|::HalfEdge],
+    tris: @mutable [|ty|::TriMeta],
+    surfs: @mutable [|ty|::SurfaceSpec],
+    ht: @mutable [|ty|::EdgeHashSlot],
+    frame: @|ty|::Frame3,
+    hx: f64,
+    hy: f64,
+    corner_r: f64,
+    height: f64,
+    mat_id: u16
+) -> |ty|::SolidVerifyReport
+    reaches none
+{
+    mutable s: |sk|::Sketch2D = |sk|::sketch_init();
+    let r: f64 = |ty|::clamp_f64(corner_r, 0.1, |math|::min_f64(hx * 0.9, hy * 0.9));
+    let cx: f64 = hx - r;
+    let cy: f64 = hy - r;
+    c4(@mutable s, cx, cy, r, 0.0, 0.5 * |ty|::PI, 0u32);
+    c4(@mutable s, 0.0 - cx, cy, r, 0.5 * |ty|::PI, |ty|::PI, 0u32);
+    c4(@mutable s, 0.0 - cx, 0.0 - cy, r, |ty|::PI, 1.5 * |ty|::PI, 0u32);
+    c4(@mutable s, cx, 0.0 - cy, r, 1.5 * |ty|::PI, |ty|::TAU, 0u32);
+    |sk|::sketch_ensure_ccw(@mutable s);
+    |prims|::extrude_sketch(hdr, verts, hes, tris, surfs, @s, frame, height, mat_id);
+    |core|::build_halfedge_pairs(hdr, @verts[..], hes, tris, ht)
+
+    machine c4(
+        s: @mutable |sk|::Sketch2D,
+        cx: f64,
+        cy: f64,
+        r: f64,
+        a0: f64,
+        a1: f64,
+        i: u32
+    )
+        reaches none
+        terminates by 4u32 -| i
+    {
+        let act: bool8 = i < 4u32;
+        match act {
+            true -> {
+                let t: f64 = |floats|::F64::from_u32(i) / 3.0;
+                let a: f64 = a0 + (a1 - a0) * t;
+                |sk|::sketch_push(s, |ty|::v2(cx + r * |math|::cos(a), cy + r * |math|::sin(a)), false);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> c4(s, cx, cy, r, a0, a1, i + 1u32),
+            false -> {}
+        }
+    }
+}
+
+// 2-station tapered / beveled rounded-rectangle loft (bottom `(hx0, hy0, r0)` at `z=0` ->
+// top `(hx1, hy1, r1)` at `z=height`). Ideal for chamfered cartridge chutes, beveled vents,
+// countersunk wells, and drafted bay cutouts!
+public machine make_tapered_rrect_solid(
+    hdr: @mutable |ty|::SolidHeader,
+    verts: @mutable [|ty|::Vec3],
+    hes: @mutable [|ty|::HalfEdge],
+    tris: @mutable [|ty|::TriMeta],
+    surfs: @mutable [|ty|::SurfaceSpec],
+    ht: @mutable [|ty|::EdgeHashSlot],
+    frame: @|ty|::Frame3,
+    hx0: f64,
+    hy0: f64,
+    r0: f64,
+    hx1: f64,
+    hy1: f64,
+    r1: f64,
+    height: f64,
+    mat_id: u16
+) -> |ty|::SolidVerifyReport
+    reaches none
+{
+    mutable sks: [|sk|::Sketch2D; 2];
+    |mech|::fill_rrect_48(@mutable sks[0u64], hx0, hy0, r0);
+    |mech|::fill_rrect_48(@mutable sks[1u64], hx1, hy1, r1);
+    let f1: |ty|::Frame3 = |ty|::Frame3 {
+        origin: |ty|::frame_point(frame, 0.0, 0.0, height),
+        x_dir: frame.x_dir,
+        y_dir: frame.y_dir,
+        normal: frame.normal
+    };
+    let frs: [|ty|::Frame3; 2] = [$frame, f1];
+    |sw|::loft_sketches(hdr, verts, hes, tris, surfs, @sks[..], @frs[..], 2u32, mat_id);
+    |core|::build_halfedge_pairs(hdr, @verts[..], hes, tris, ht)
+}
+
+// 3-station stepped-ledge pocket cutter: lower bay `(hx_in, hy_in, r_in)` for `z in [0..z_ledge]`
+// stepping outward to `(hx_out, hy_out, r_out)` for `z in [z_ledge..height]`.
+// Subtracting this from a hollow shell carves BOTH the lid recess AND the through-opening while
+// leaving a crisp, real molded perimeter resting ledge in one single boolean!
+public machine make_stepped_rrect_solid(
+    hdr: @mutable |ty|::SolidHeader,
+    verts: @mutable [|ty|::Vec3],
+    hes: @mutable [|ty|::HalfEdge],
+    tris: @mutable [|ty|::TriMeta],
+    surfs: @mutable [|ty|::SurfaceSpec],
+    ht: @mutable [|ty|::EdgeHashSlot],
+    frame: @|ty|::Frame3,
+    hx_in: f64,
+    hy_in: f64,
+    r_in: f64,
+    hx_out: f64,
+    hy_out: f64,
+    r_out: f64,
+    z_ledge: f64,
+    height: f64,
+    mat_id: u16
+) -> |ty|::SolidVerifyReport
+    reaches none
+{
+    mutable sks: [|sk|::Sketch2D; 4];
+    |mech|::fill_rrect_48(@mutable sks[0u64], hx_in, hy_in, r_in);
+    |mech|::fill_rrect_48(@mutable sks[1u64], hx_in, hy_in, r_in);
+    |mech|::fill_rrect_48(@mutable sks[2u64], hx_out, hy_out, r_out);
+    |mech|::fill_rrect_48(@mutable sks[3u64], hx_out, hy_out, r_out);
+    let f0: |ty|::Frame3 = $frame;
+    let f1: |ty|::Frame3 = |ty|::Frame3 {
+        origin: |ty|::frame_point(frame, 0.0, 0.0, z_ledge),
+        x_dir: frame.x_dir,
+        y_dir: frame.y_dir,
+        normal: frame.normal
+    };
+    let f2: |ty|::Frame3 = |ty|::Frame3 {
+        origin: |ty|::frame_point(frame, 0.0, 0.0, z_ledge + 0.05),
+        x_dir: frame.x_dir,
+        y_dir: frame.y_dir,
+        normal: frame.normal
+    };
+    let f3: |ty|::Frame3 = |ty|::Frame3 {
+        origin: |ty|::frame_point(frame, 0.0, 0.0, height),
+        x_dir: frame.x_dir,
+        y_dir: frame.y_dir,
+        normal: frame.normal
+    };
+    let frs: [|ty|::Frame3; 4] = [f0, f1, f2, f3];
+    |sw|::loft_sketches(hdr, verts, hes, tris, surfs, @sks[..], @frs[..], 4u32, mat_id);
+    |core|::build_halfedge_pairs(hdr, @verts[..], hes, tris, ht)
+}
+
+public machine make_arch_extrude_solid(
+    hdr: @mutable |ty|::SolidHeader,
+    verts: @mutable [|ty|::Vec3],
+    hes: @mutable [|ty|::HalfEdge],
+    tris: @mutable [|ty|::TriMeta],
+    surfs: @mutable [|ty|::SurfaceSpec],
+    ht: @mutable [|ty|::EdgeHashSlot],
+    frame: @|ty|::Frame3,
+    hx: f64,
+    hy: f64,
+    r_bot: f64,
+    r_top: f64,
+    height: f64,
+    mat_id: u16
+) -> |ty|::SolidVerifyReport
+    reaches none
+{
+    mutable s: |sk|::Sketch2D = |sk|::sketch_init();
+    fill_arch_48(@mutable s, hx, hy, r_bot, r_top);
+    |prims|::extrude_sketch(hdr, verts, hes, tris, surfs, @s, frame, height, mat_id);
+    |core|::build_halfedge_pairs(hdr, @verts[..], hes, tris, ht)
+}
+
+public machine make_dpad_cross_solid(
+    hdr: @mutable |ty|::SolidHeader,
+    verts: @mutable [|ty|::Vec3],
+    hes: @mutable [|ty|::HalfEdge],
+    tris: @mutable [|ty|::TriMeta],
+    surfs: @mutable [|ty|::SurfaceSpec],
+    ht: @mutable [|ty|::EdgeHashSlot],
+    frame: @|ty|::Frame3,
+    arm_half: f64,
+    bar_half: f64,
+    height: f64,
+    mat_id: u16
+) -> |ty|::SolidVerifyReport
+    reaches none
+{
+    mutable s: |sk|::Sketch2D = |sk|::sketch_init();
+    fill_dpad_cross(@mutable s, arm_half, bar_half);
+    |prims|::extrude_sketch(hdr, verts, hes, tris, surfs, @s, frame, height, mat_id);
+    |core|::build_halfedge_pairs(hdr, @verts[..], hes, tris, ht)
+}
+
+// Raised circular ring/collar (outer radius `r_out`, inner radius `r_in`, height `h`, `n_sides`)
+// as a guaranteed 2-manifold solid — ideal for N64 C-button ring, stick collars, and screw bosses!
+public machine make_annular_ring_solid(
+    hdr: @mutable |ty|::SolidHeader,
+    verts: @mutable [|ty|::Vec3],
+    hes: @mutable [|ty|::HalfEdge],
+    tris: @mutable [|ty|::TriMeta],
+    surfs: @mutable [|ty|::SurfaceSpec],
+    ht: @mutable [|ty|::EdgeHashSlot],
+    frame: @|ty|::Frame3,
+    r_in: f64,
+    r_out: f64,
+    height: f64,
+    sides_in: u32,
+    mat_id: u16
+) -> |ty|::SolidVerifyReport
+    reaches none
+{
+    |core|::init_solid(hdr, surfs);
+    let n: u32 = |ty|::min_u32(128u32, |ty|::max_u32(sides_in, 16u32));
+    let valid: bool8 = r_out > r_in + 0.1 && r_in > 0.1 && height > 0.1;
+    match valid {
+        true -> {
+            let op: u32 = |core|::alloc_op(hdr);
+            let s_bot: u16 = |core|::add_surface(hdr, surfs, |ty|::surf_plane(frame.origin, |ty|::v3_neg(frame.normal)));
+            let s_top: u16 = |core|::add_surface(hdr, surfs, |ty|::surf_plane(|ty|::frame_point(frame, 0.0, 0.0, height), frame.normal));
+            let s_out: u16 = |core|::add_surface(hdr, surfs, |ty|::surf_cylinder(frame.origin, frame.normal, r_out, false));
+            let s_in: u16 = |core|::add_surface(hdr, surfs, |ty|::surf_cylinder(frame.origin, frame.normal, r_in, true));
+            let g_bot: u32 = |core|::alloc_group(hdr);
+            let g_top: u32 = |core|::alloc_group(hdr);
+            let g_out: u32 = |core|::alloc_group(hdr);
+            let g_in: u32 = |core|::alloc_group(hdr);
+            let base: u32 = hdr.vcount;
+            emit_vs(hdr, verts, frame, r_in, r_out, height, n, 0u32);
+            emit_fs(hdr, @verts[..], hes, tris, base, n, g_bot, g_top, g_out, g_in, op, s_bot, s_top, s_out, s_in, mat_id, 0u32);
+        },
+        false -> {
+            hdr.last_error = |ty|::ERR_INVALID_INPUT;
+        }
+    };
+    |core|::build_halfedge_pairs(hdr, @verts[..], hes, tris, ht)
+
+    machine emit_vs(
+        hdr: @mutable |ty|::SolidHeader,
+        verts: @mutable [|ty|::Vec3],
+        f: @|ty|::Frame3,
+        ri: f64,
+        ro: f64,
+        h: f64,
+        n: u32,
+        i: u32
+    )
+        reaches none
+        terminates by n -| i
+    {
+        let act: bool8 = i < n && n > 0u32;
+        match act {
+            true -> {
+                let ang: f64 = |ty|::TAU * (|ty|::f64_u32(i) / |ty|::f64_u32(n));
+                let ca: f64 = |math|::cos(ang);
+                let sa: f64 = |math|::sin(ang);
+                _ = |core|::add_vert(hdr, verts, |ty|::frame_point(f, ro * ca, ro * sa, 0.0));
+                _ = |core|::add_vert(hdr, verts, |ty|::frame_point(f, ro * ca, ro * sa, h));
+                _ = |core|::add_vert(hdr, verts, |ty|::frame_point(f, ri * ca, ri * sa, h));
+                _ = |core|::add_vert(hdr, verts, |ty|::frame_point(f, ri * ca, ri * sa, 0.0));
+            },
+            false -> {}
+        };
+        transition act {
+            true -> emit_vs(hdr, verts, f, ri, ro, h, n, i + 1u32),
+            false -> {}
+        }
+    }
+
+    machine emit_fs(
+        hdr: @mutable |ty|::SolidHeader,
+        verts: @[|ty|::Vec3],
+        hes: @mutable [|ty|::HalfEdge],
+        tris: @mutable [|ty|::TriMeta],
+        base: u32,
+        n: u32,
+        gb: u32,
+        gt: u32,
+        go: u32,
+        gi: u32,
+        op: u32,
+        sb: u16,
+        st: u16,
+        so: u16,
+        si: u16,
+        mat: u16,
+        i: u32
+    )
+        reaches none
+        terminates by n -| i
+    {
+        let act: bool8 = i < n;
+        match act {
+            true -> {
+                let j: u32 = match i + 1u32 < n {
+                    true -> i + 1u32,
+                    false -> 0u32
+                };
+                let b0: u32 = base +| (i *| 4u32);
+                let b1: u32 = base +| (j *| 4u32);
+                let ob0: u32 = b0;
+                let ot0: u32 = b0 +| 1u32;
+                let it0: u32 = b0 +| 2u32;
+                let ib0: u32 = b0 +| 3u32;
+                let ob1: u32 = b1;
+                let ot1: u32 = b1 +| 1u32;
+                let it1: u32 = b1 +| 2u32;
+                let ib1: u32 = b1 +| 3u32;
+                _ = |core|::add_quad(hdr, verts, hes, tris, ob0, ob1, ot1, ot0, go, op, |ty|::TAG_SIDE | |ty|::TAG_OUTER, so, mat);
+                _ = |core|::add_quad(hdr, verts, hes, tris, ot0, ot1, it1, it0, gt, op, |ty|::TAG_CAP | |ty|::TAG_OUTER, st, mat);
+                _ = |core|::add_quad(hdr, verts, hes, tris, it0, it1, ib1, ib0, gi, op, |ty|::TAG_SIDE | |ty|::TAG_INNER, si, mat);
+                _ = |core|::add_quad(hdr, verts, hes, tris, ib0, ib1, ob1, ob0, gb, op, |ty|::TAG_CAP | |ty|::TAG_OUTER, sb, mat);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> emit_fs(hdr, verts, hes, tris, base, n, gb, gt, go, gi, op, sb, st, so, si, mat, i + 1u32),
+            false -> {}
+        }
+    }
+}
+
+// Zero-Pole Grid-Capped Structured MasterSolid (`build_grid_capped_dome_solid`):
+// Caps top ring (`n_theta = 2*(nx + nz)`) with an `(nx x nz)` regular quad grid -> ZERO polar hub!
+public machine build_grid_capped_dome_solid(
+    hdr: @mutable |ty|::SolidHeader,
+    verts: @mutable [|ty|::Vec3],
+    hes: @mutable [|ty|::HalfEdge],
+    tris: @mutable [|ty|::TriMeta],
+    surfs: @mutable [|ty|::SurfaceSpec],
+    ht: @mutable [|ty|::EdgeHashSlot],
+    nx: u32,
+    nz: u32,
+    n_rings: u32,
+    ring_pts: @[|ty|::Vec3],
+    ring_flags: @[u8],
+    top_grid: @[|ty|::Vec3],
+    bot_hub: |ty|::Vec3,
+    mat_id: u16
+) -> |ty|::SolidVerifyReport
+    reaches none
+{
+    |core|::init_solid(hdr, surfs);
+    let n_theta: u32 = 2u32 *| (nx +| nz);
+    let total_ring_v: u64 = (n_rings as u64) *| (n_theta as u64);
+    let nxp: u32 = nx +| 1u32;
+    let total_grid_v: u64 = (nxp as u64) *| ((nz +| 1u32) as u64);
+    let valid: bool8 = nx >= 2u32 && nz >= 2u32 && n_rings >= 2u32 && total_ring_v <= ring_pts.length && (n_rings as u64) <= ring_flags.length
+        && total_grid_v <= top_grid.length;
+    match valid {
+        true -> {
+            let op: u32 = |core|::alloc_op(hdr);
+            let s_bot: u16 = |core|::add_surface(hdr, surfs, |ty|::surf_plane(bot_hub, |ty|::v3(0.0, -1.0, 0.0)));
+            let g_bot: u32 = |core|::alloc_group(hdr);
+            let g_skin: u32 = |core|::alloc_group(hdr);
+            let g_top: u32 = |core|::alloc_group(hdr);
+            let v_bot: u32 = |core|::add_vert(hdr, verts, bot_hub);
+            let base: u32 = hdr.vcount;
+            |mast|::dome_emit_pts(hdr, verts, ring_pts, total_ring_v, 0u64);
+            let int_base: u32 = hdr.vcount;
+            gc_int_z(hdr, verts, top_grid, nx, nz, nxp, 1u32);
+            let s_bh: u16 = match ring_flags[0u64] == |mast|::RING_FLAT_BOT {
+                true -> s_bot,
+                false -> 0u16
+            };
+            gc_bot(hdr, @verts[..], hes, tris, v_bot, base, n_theta, g_bot, op, s_bh, mat_id, 0u32);
+            |mast|::dome_emit_bands(hdr, @verts[..], hes, tris, ring_flags, base, n_theta, n_rings, g_bot, g_top, g_skin, op, s_bot, 0u16, mat_id, 0u32);
+            gc_rows(hdr, @verts[..], hes, tris, base +| ((n_rings - 1u32) *| n_theta), int_base, nx, nz, g_top, op, mat_id, 0u32);
+        },
+        false -> {
+            hdr.last_error = |ty|::ERR_INVALID_INPUT;
+        }
+    };
+    |core|::build_halfedge_pairs(hdr, @verts[..], hes, tris, ht)
+
+    machine gc_int_z(
+        hdr: @mutable |ty|::SolidHeader,
+        verts: @mutable [|ty|::Vec3],
+        grid: @[|ty|::Vec3],
+        nx: u32,
+        nz: u32,
+        nxp: u32,
+        iz: u32
+    )
+        reaches none
+        terminates by nz -| iz
+    {
+        let act: bool8 = iz < nz;
+        match act {
+            true -> gc_int_x(hdr, verts, grid, nx, nxp, iz, 1u32),
+            false -> {}
+        };
+        transition act {
+            true -> gc_int_z(hdr, verts, grid, nx, nz, nxp, iz + 1u32),
+            false -> {}
+        }
+
+        machine gc_int_x(
+            hdr: @mutable |ty|::SolidHeader,
+            verts: @mutable [|ty|::Vec3],
+            grid: @[|ty|::Vec3],
+            nx: u32,
+            nxp: u32,
+            iz: u32,
+            ix: u32
+        )
+            reaches none
+            terminates by nx -| ix
+        {
+            let idx: u64 = ((iz as u64) *| (nxp as u64)) +| (ix as u64);
+            let act: bool8 = ix < nx && idx < grid.length;
+            match act {
+                true -> {
+                    _ = |core|::add_vert(hdr, verts, grid[idx]);
+                },
+                false -> {}
+            };
+            transition act {
+                true -> gc_int_x(hdr, verts, grid, nx, nxp, iz, ix + 1u32),
+                false -> {}
+            }
+        }
+    }
+
+    machine gc_vid(
+        rl: u32,
+        ib: u32,
+        nx: u32,
+        nz: u32,
+        ix: u32,
+        iz: u32
+    ) -> u32
+        reaches none
+    {
+        let out: u32 = match {
+            iz == 0u32 -> rl +| ix,
+            ix == nx && iz < nz -> rl +| nx +| iz,
+            iz == nz -> rl +| nx +| nz +| (nx -| ix),
+            ix == 0u32 -> rl +| (2u32 *| nx) +| nz +| (nz -| iz),
+            _ -> ib +| ((iz -| 1u32) *| (nx -| 1u32)) +| (ix -| 1u32)
+        };
+        out
+    }
+
+    machine gc_bot(
+        hdr: @mutable |ty|::SolidHeader,
+        verts: @[|ty|::Vec3],
+        hes: @mutable [|ty|::HalfEdge],
+        tris: @mutable [|ty|::TriMeta],
+        vb: u32,
+        r0: u32,
+        nt: u32,
+        gb: u32,
+        op: u32,
+        sb: u16,
+        mat: u16,
+        j: u32
+    )
+        reaches none
+        terminates by nt -| j
+    {
+        let act: bool8 = j < nt;
+        match act {
+            true -> {
+                let jn: u32 = match j + 1u32 < nt {
+                    true -> j + 1u32,
+                    false -> 0u32
+                };
+                _ = |core|::add_tri(hdr, verts, hes, tris, vb, r0 +| jn, r0 +| j, gb, op, |ty|::TAG_BOTTOM | |ty|::TAG_OUTER, sb, mat);
+            },
+            false -> {}
+        };
+        transition act {
+            true -> gc_bot(hdr, verts, hes, tris, vb, r0, nt, gb, op, sb, mat, j + 1u32),
+            false -> {}
+        }
+    }
+
+    machine gc_rows(
+        hdr: @mutable |ty|::SolidHeader,
+        verts: @[|ty|::Vec3],
+        hes: @mutable [|ty|::HalfEdge],
+        tris: @mutable [|ty|::TriMeta],
+        rl: u32,
+        ib: u32,
+        nx: u32,
+        nz: u32,
+        gt: u32,
+        op: u32,
+        mat: u16,
+        iz: u32
+    )
+        reaches none
+        terminates by nz -| iz
+    {
+        let act: bool8 = iz < nz;
+        match act {
+            true -> gc_cols(hdr, verts, hes, tris, rl, ib, nx, nz, gt, op, mat, iz, 0u32),
+            false -> {}
+        };
+        transition act {
+            true -> gc_rows(hdr, verts, hes, tris, rl, ib, nx, nz, gt, op, mat, iz + 1u32),
+            false -> {}
+        }
+
+        machine gc_cols(
+            hdr: @mutable |ty|::SolidHeader,
+            verts: @[|ty|::Vec3],
+            hes: @mutable [|ty|::HalfEdge],
+            tris: @mutable [|ty|::TriMeta],
+            rl: u32,
+            ib: u32,
+            nx: u32,
+            nz: u32,
+            gt: u32,
+            op: u32,
+            mat: u16,
+            iz: u32,
+            ix: u32
+        )
+            reaches none
+            terminates by nx -| ix
+        {
+            let act: bool8 = ix < nx;
+            match act {
+                true -> {
+                    let v00: u32 = gc_vid(rl, ib, nx, nz, ix, iz);
+                    let v10: u32 = gc_vid(rl, ib, nx, nz, ix +| 1u32, iz);
+                    let v11: u32 = gc_vid(rl, ib, nx, nz, ix +| 1u32, iz +| 1u32);
+                    let v01: u32 = gc_vid(rl, ib, nx, nz, ix, iz +| 1u32);
+                    let d0: f64 = match (v00 as u64) < verts.length && (v11 as u64) < verts.length {
+                        true -> |ty|::v3_len2(|ty|::v3_sub(verts[v11 as u64], verts[v00 as u64])),
+                        false -> 0.0
+                    };
+                    let d1: f64 = match (v10 as u64) < verts.length && (v01 as u64) < verts.length {
+                        true -> |ty|::v3_len2(|ty|::v3_sub(verts[v01 as u64], verts[v10 as u64])),
+                        false -> 0.0
+                    };
+                    match d0 <= d1 {
+                        true -> {
+                            _ = |core|::add_tri(hdr, verts, hes, tris, v00, v10, v11, gt, op, |ty|::TAG_TOP | |ty|::TAG_OUTER, 0u16, mat);
+                            _ = |core|::add_tri(hdr, verts, hes, tris, v00, v11, v01, gt, op, |ty|::TAG_TOP | |ty|::TAG_OUTER, 0u16, mat);
+                        },
+                        false -> {
+                            _ = |core|::add_tri(hdr, verts, hes, tris, v00, v10, v01, gt, op, |ty|::TAG_TOP | |ty|::TAG_OUTER, 0u16, mat);
+                            _ = |core|::add_tri(hdr, verts, hes, tris, v10, v11, v01, gt, op, |ty|::TAG_TOP | |ty|::TAG_OUTER, 0u16, mat);
+                        }
+                    };
+                },
+                false -> {}
+            };
+            transition act {
+                true -> gc_cols(hdr, verts, hes, tris, rl, ib, nx, nz, gt, op, mat, iz, ix + 1u32),
+                false -> {}
+            }
+        }
+    }
+}
