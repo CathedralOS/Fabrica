@@ -13,6 +13,7 @@ Use these operations when a continuous cover must meet a wall at existing vertic
 | Specify the join | [profile.join and trace](profile.omg) | A span has endpoints and local derivatives. For tangent continuity align the end derivative of one span with the start derivative of the next. Use distinct directions for a crease. The output slice sets the number of samples including both ends. |
 | Distribute stations on a return | [profile.trace_by_turn](profile.omg) | Keep a fixed vertex count and spend more stations where the tangent changes quickly. |
 | Sweep a recess | [profile.recess](profile.omg) | Supply nonnegative distance from a point or path, run to the rim, depth at centre and convex lip radius. Returns positive drop and its signed derivative. Check `ok`. Both arcs are tangent at the join and horizontal at the ends. |
+| Round an inclined land | [profile.inclined_land and arc_point](profile.omg) | Join three directed lines with two circular arcs. The radii can differ and the turns can have either sign. [Check the available runs](#inclined-lands) before lofting. |
 | Round a return | [profile.tangent_return](profile.omg) | Cut two meeting Hermite spans at local parameters strictly between 0 and 1. The result keeps the lead and tail at their original positions and connects them with a tangent cubic. Check `ok`, then sample the three spans with [trace](profile.omg), sharing endpoints. |
 | Set a local wall offset | [profile.inset](profile.omg) | Supply the outward normals of the two planes and a positive thickness. Their common inward displacement is limited by the requested miter ratio. Opposing normals, zero normals and over-limit miters fail. |
 | Follow a curved deck | [panel.station and rim](panel.omg) | A rounded rectangular grid with dedicated corner stations in a +Y frame. Use an inset to create a constant-width edge treatment. Supply the part's heights. The rim uses [grid-capped dome indexing](../ops/solid_csg_builder.omg). |
@@ -177,6 +178,12 @@ feature, crease threshold and displacement limit.
 5. Measure the completed geometry. The miter is a local plane constraint. It cannot establish a wall bound on curved surfaces. Use [separation](../relations/separation.omg) for opposing surfaces and non-neighbor pairs, and [section profiles](../../reference/section_profile.omg) for holdout locations.
 
 The componentwise interpolator preserves the range of each coordinate between knots. It does not certify arc-length spacing, global surface injectivity or dimensional agreement with a donor. Explicit derivatives can overshoot. Choose sampling density using section error and verify the resulting triangles.
+
+### Inclined lands
+
+Give `inclined_land(a, b, c, d, first_mm, second_mm)` four ordered 2D points in millimetres. The sharp corners at B and C define the slope of the shelf between them. A and D bound the available wall lengths. Each radius uses a setback of `r × tan(|turn| / 2)` along each neighboring line. Check `Land.ok` before using the result. Nonfinite inputs, nonpositive radii, collinear directions, unresolvable tangencies, exhausted runs and intersecting arms fail. All three remaining straight runs and both setbacks must exceed 1e−10 mm. The absolute sine of each turn must exceed 1e−12.
+
+Follow A to `first.start`, sample the first arc, retain the `length_mm` straight from `first.finish` to `second.start`, sample the second arc and continue from `second.finish` to D. Pass each returned arc to `arc_point(arc, t)` for a fraction of its signed sweep between 0 and 1 inclusive. Check `ArcPoint.ok` for each point and unit tangent. End samples reuse the stored tangent points. Positive turns run counterclockwise. Check the lofted triangles separately for draft, wall and folds, especially where adjacent profiles have different radii.
 
 ### Circular recesses
 
