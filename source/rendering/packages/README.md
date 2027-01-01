@@ -1,0 +1,11 @@
+# Physical package surfaces
+
+[Rendering](../README.md) · [Mechanical placement](../parts/package_mount.omg) · [Land geometry](../../pcb/footprints/electrolytic.omg)
+
+Use [electrolytic.emit](electrolytic.omg) for a square-carrier, polarised SMD aluminium can. The caller supplies the case drawing in micrometres, footprint owner, expected nets, cardinal direction to pin 1 and frame at the board underside. Locate the top face by board thickness. Exclude that owner's raised pads from the board texture. The board face closes the lower pad boundaries. Discard the packet if placement, contact or output capacity fails.
+
+Call `seat` independently on each numbered land. Its `bearing` result requires a centred rectangular pad on the correct net and side, full width across the tab and positive axial overlap beyond the half-round. The gross area excludes the entire half-round. Pass the returned contact window to [bearing.inspect](../../pcb/footprints/bearing.omg) for deductions from board drills. The emitter refuses unsupported or wrong-net seats and non-plated holes in contact. It permits a same-net barrel with residual support. Any cut fully covered by the tab is internal to the assembled display. A negative toe or heel margin indicates unsupported metal. `nominal_land` compares the published bounding dimensions and pitch. Neither result validates paste, mask, corner shape, reflow, voltage or component availability.
+
+The assembled exterior shares edges at the copper, terminal, carrier and cup. A drawing supplies the chamfer, roll radius, bead centre and depth. The section samples both rolls and the bead before revolving the skin in sixteen sectors. The cathode chord occupies its own part of the flat lid at 30% of the can radius. There is no overlay. The display uses the bounding rectangle for the round-ended terminal, a chord at the rounded carrier corners and a flat carrier top. Raised moulding ears, seal, internal winding and solder are outside this model.
+
+Run [CanTests](electrolytic_test.omg) with `omega build --offline --compare-tests --group CanTests::run --psi-work-budget 1000000000 source/rendering/build.omg` from the repository root. Cases exercise the actual vertex stream, winding, bearing, opposite polarity, off-centre seats, malformed stock, capacity and recommended land dimensions.
