@@ -3,6 +3,7 @@
 | Task | Entry |
 | --- | --- |
 | Inspect a resolved opaque assembly under soft lighting | [scene_trace.prepare](scene_trace.omg) and [study.render](study.omg) |
+| Inspect fine seams at four samples per pixel | [sampling.four and sampling.resolve](sampling.omg) |
 | Emit vector strokes in a part frame | [decal_mesh](decal_mesh.omg) and [decal_font](decal_font.omg) |
 | Add a CRT to the bench | [studio_crt](studio_crt.omg) |
 
@@ -15,3 +16,6 @@ Supply 1–128 samples per directional source and 1–128 cosine-weighted sky sa
 Pass the original camera and texture to `study.render`. Check its result before reading RGBA, owner and depth. Each pixel tests one ray through its centre against actual faces. Owner 255 means background. Hit depth is distance along the ray in centimetres. Do not unproject it as raster depth. The study omits screen content, transparency and decal depth bias. Review fine edges up close because an individual ray can miss a subpixel seam.
 
 This pass can reveal obscured holes, floating markings and bad transitions. Use section measurements and mechanical tests for clearances and wall thickness.
+
+
+For an opaque raster or study, `sampling.four` doubles the dimensions and focal length together. Allocate colour, owner and depth for the larger frame. Count exposed samples and inspect ownership at full resolution before calling `sampling.resolve`. It averages four linear light values per output pixel and writes display RGB into the front quarter of the same buffer. Discard the buffer on failure, including any nonopaque input. The original camera describes the resolved colour frame only.
