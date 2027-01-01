@@ -4,10 +4,10 @@ Diablo-style package map — `build.omg` + 6 focused doors:
 
 | Door | Purpose | Modules |
 | --- | --- | --- |
-| [`core/`](core/) | Board data, package footprints, netlist binding, interconnects, live signal masks | `board.omg`, [board profile](core/profile.omg), `domains.omg`, [package geometry](core/packages.omg), [BOM catalog](core/catalog.omg), `layouts.omg`, `netlist_bind.omg`, `signal_mask.omg`, `interconnect.omg` |
+| [`core/`](core/) | Board data, package footprints, netlist binding, interconnects, live signal masks | `board.omg`, [board profile](core/profile.omg), [segment distances](core/segments.omg), `domains.omg`, [package geometry](core/packages.omg), [BOM catalog](core/catalog.omg), `layouts.omg`, `netlist_bind.omg`, `signal_mask.omg`, `interconnect.omg` |
 | [`router/`](router/) | Deterministic Manhattan/wavefront auto-router & clearance grid | `router.omg`, `router_clearance.omg`, `router_grid.omg`, `router_strategies.omg` |
 | [`kicad/`](kicad/) | KiCad `.kicad_pcb` lexer, parser, and emitter | `kicad.omg`, [edge reconstruction](kicad/profile.omg), `kicad_emit.omg`, `kicad_lex.omg`, `kicad_parse.omg`, `kicad_parse_footprint.omg`, `kicad_parse_items.omg` |
-| [`cam/`](cam/) | Exact integer DRC, copper connectivity, RS-274X Gerbers, vector silkscreen | `drc.omg`, `connectivity.omg`, [contact states](cam/contacts.omg), [artwork and drill checks](cam/plot/README.md), [post-pour readback](cam/readback/README.md), `gerber.omg`, `gerber_verify.omg`, `silk_font.omg` |
+| [`cam/`](cam/) | Exact integer DRC, copper connectivity, RS-274X Gerbers, vector silkscreen | `drc.omg`, [routed perimeter](cam/perimeter.omg), `connectivity.omg`, [contact states](cam/contacts.omg), [artwork and drill checks](cam/plot/README.md), [post-pour readback](cam/readback/README.md), `gerber.omg`, `gerber_verify.omg`, `silk_font.omg` |
 | [`presets/`](presets/) | Reference multi-board presets | [handheld](presets/handheld.omg), [placement](presets/placement.omg), `concert_boards.omg` |
 | [`tests/`](tests/) | Pure-Omega Psi + native parity test suite | [profile agreement](tests/profile_test.omg), [contact tests](tests/contacts_test.omg), [plane artwork](tests/plane_artwork_test.omg), [electrical readback](tests/readback_test.omg), `board_test.omg`, `connectivity_kicad_test.omg`, `eda_advanced_test.omg`, `netlist_bind_test.omg`, `packages_test.omg`, `concert_boards_test.omg` |
 
@@ -26,6 +26,16 @@ Use [`emit_fit_gauge`](kicad/kicad.omg) with a board and a single perimeter loop
 The origin is the lower-left corner of the board's bounding rectangle. Positive Y runs up the board. Gerber, Excellon and the placement model use that frame. Both KiCad writers convert to top-left coordinates. The reader converts back by subtracting the smallest X and reflecting Y from the largest Y. This applies to footprints, pad offsets, vias, traces, mechanical holes, zones and edge cuts. Files emitted with the older unreflected coordinate convention need review before reuse.
 
 [The contour builder](core/profile.omg) orders a counterclockwise exterior and clockwise internal windows. It supports up to eight separated rectangular cuts in any order. Each cut may remove a corner, a segment of one edge, or an internal rectangle. Touching or overlapping cuts and cuts spanning the entire board fail. The KiCad reader reconstructs the supported line profiles and compares every segment to the rebuilt contour. This subset cannot reconstruct arbitrary routed arcs. Use the reviewed mechanical source when those features matter.
+
+### Routed boards
+
+For a nonrectangular board, call `set_perimeter` from [board.omg](core/board.omg) with 3–128 ordered vertices in integer micrometres. Omit the closing point. Use one simple counterclockwise loop spanning the full declared width and height. Do not combine it with rectangular notches. The profile builder rejects repeated vertices, overlapping segments, self-intersections and reversed loops. Use `profile::for_board` to consume the complete contour. The rectangular-only `profile::build` takes the smaller `BoardOutline` alone.
+
+The [perimeter check](cam/perimeter.omg) tests every track capsule, annulus, mechanical drill, rectangular land and zone against the edges and tests containment with a half-open ray. Entire zones must fit inside the profile. Package boxes use the board's minimum clearance. Specify an equal or larger clearance to the edge for artwork and drilling. A threshold match passes. This check runs in the board DRC and before copper and Excellon output. It supports up to 1 m per board side, 100 mm capsule diameter and 50 mm edge allowance. Inspect the first failing kind and zero-based index in the perimeter report.
+
+Both writers use the same ordered micrometre endpoints. KiCad carries the explicit edge allowance in the `Fabrica.EdgeClearanceUm` board property. This property preserves the value on reimport. Set the external project's actual design rules separately. The reader also accepts one ordered CCW polygon with sloped edges and assumes 500 µm if the property is missing. It rejects curved edges and multiple unsupported contours. Match chord error separately to the manufacturing process.
+
+For a nonplated hole belonging to a connector, use `add_mounting_hole` with the connector's nonzero footprint ID. Keep coordinates absolute. The KiCad writer emits the local offset under that footprint, rejecting missing or duplicate owners. Excellon and copper-free gauges keep the same absolute drill locations. Use `add_hole` for independent holes.
 
 KiCad zone polygons define fill intent. Refill zones in KiCad and run its DRC before using its CAM exporter. The plotted Gerber readback applies to Fabrica's own output. It does not certify another tool's zone fill or settings.
 
