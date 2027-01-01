@@ -12,6 +12,12 @@ Start at `build.omg` or choose the operation below.
 | [`diagnostics/`](diagnostics/) | Camera registration, silhouettes, depth and curvature inspection | [`registration.omg`](diagnostics/registration.omg), `rimcheck.omg`, `zebra_diag.omg`, `diag_mesh.omg` |
 | [`tests/`](tests/) | Pure-Omega rendering & depth-shading tests | `backend_test.omg`, `mesh_test.omg`, `pcba_test.omg`, `render_test.omg`, `shading_depth_test.omg` |
 
+## Assembled lighting
+
+For two opaque parts with [FCAD v4 visibility](../platform/headless/solid/README.md#local-visibility-for-real-time-views), register their IDs with [pair_visibility](core/kinematics.omg) on `scene.visibility_mate` after initializing the scene. Check the return value. Resolve the pose after changing a joint or the visibility flags. Declared pairs use the seated samples only when their matrices coincide and the view is opaque and uncut. The solo samples apply when the halves separate or a mate is hidden. This assumes both parts share the rest frame. Additional blockers in the bake stay in their registered pose for lighting, including during small key motions.
+
+The [emitter](mesh/cad_emit.omg) stores both channels in the unused UV fields of untextured FCAD vertices and sets group 15. Reserve that group for these samples on paired parts. The CPU, Metal, WGSL and GLSL vertex stages select a channel before interpolation. Packet sizes and draw counts stay unchanged. Compare the result with a [full assembly trace](studio/README.md) at rest and through the motion range. See the [pose tests](tests/shading_depth_test.omg).
+
 ## Mount a known package
 
 1. Make a board frame with [pcba_mesh.board_frame](parts/pcba_mesh.omg). Its origin is the lower left corner of the bottom face.
