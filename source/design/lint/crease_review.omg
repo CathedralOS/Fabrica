@@ -1,0 +1,213 @@
+// Reconcile a strict curvature report against *independent* design edges.
+// A declaration covers one edge and only one in the actual edge table.
+// Always retain the raw gate and surface the unexplained count.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use {geometry}/solid_kernel/core/types.omg as ty;
+use lint/scene_lint.omg as scene;
+
+public data Corner [copy] {
+    part_id: u32;
+    start_mm: |ty|::Vec3;
+    end_mm: |ty|::Vec3;
+    turn_deg: f64;
+}
+
+public data Review [copy] {
+    valid: bool8;
+    resolved: bool8;
+    observed: u32;
+    matched: u32;
+    unexpected: u32;
+    missing: u32;
+    ambiguous: u32;
+    first_unexpected: Corner;
+}
+
+// Measured scene edges are rounded to a micrometre and millidegree. Allow
+// f32 placement error as well. These are mesh readback bounds, not fit data.
+const POSITION_MM: f64 = 0.002;
+const TURN_DEG: f64 = 0.05;
+
+machine axis(
+    key: u64
+) -> f64
+    reaches none
+{
+    (|floats|::F64::from_u64(key & (|scene|::POS_MAX_UM as u64)) - |floats|::F64::from_i64(|scene|::POS_BIAS_UM)) * 0.001
+}
+
+machine unpack(
+    key: u64
+) -> |ty|::Vec3
+    reaches none
+{
+    |ty|::v3(axis(key), axis(key >> 21u64), axis(key >> 42u64))
+}
+
+machine inside(
+    p: |ty|::Vec3
+) -> bool8
+    reaches none
+{
+    let cap: f64 = |floats|::F64::from_i64(|scene|::POS_BIAS_UM) * 0.001 - 0.002;
+    |math|::abs_f64(p.x) < cap && |math|::abs_f64(p.y) < cap && |math|::abs_f64(p.z) < cap
+}
+
+machine near(
+    p: |ty|::Vec3,
+    q: |ty|::Vec3
+) -> bool8
+    reaches none
+{
+    |ty|::v3_len2(|ty|::v3_sub(p, q)) <= POSITION_MM * POSITION_MM
+}
+
+machine matches(
+    a: @Corner,
+    b: @Corner
+) -> bool8
+    reaches none
+{
+    a.part_id == b.part_id && |math|::abs_f64(a.turn_deg - b.turn_deg) <= TURN_DEG && ((near(a.start_mm, b.start_mm) && near(a.end_mm, b.end_mm))
+        || (near(a.start_mm, b.end_mm) && near(a.end_mm, b.start_mm)))
+}
+
+public machine flagged_angle(
+    edge: @|scene|::SceneEdgeSlot,
+    report: @|scene|::SceneLintReport
+) -> u32
+    reaches none
+{
+    let angle: i32 = (edge.meta & |scene|::META_THETA_MASK) as i32;
+    let flag: bool8 = (edge.meta >> |scene|::META_COUNT_SHIFT) == 2u32 && angle >|scene|::COPLANAR_CUTOFF_MDEG && angle > report.smooth_limit_mdeg
+        && angle < report.crease_limit_mdeg;
+    transition flag {
+        true -> angle as u32,
+        false -> 0u32
+    }
+}
+
+public machine compare(
+    report: @|scene|::SceneLintReport,
+    table: @[|scene|::SceneEdgeSlot],
+    corners: @[Corner],
+    used: @mutable [u8]
+) -> Review
+    reaches none
+{
+    let valid: bool8 = !report.edge_table_overflow && report.smooth_limit_mdeg >= 0 && report.crease_limit_mdeg > report.smooth_limit_mdeg && table.length > 0u64
+        && corners.length <= used.length && corners.length <= 0xffffffffu64 && prepare(corners, used, 0u64);
+    mutable result: Review = Review { valid: valid, .. };
+    match valid && corners.length <= 0xffffffffu64 {
+        true -> {
+            scan(report, table, corners, used, @mutable result, 0u64);
+            result.missing = (corners.length as u32) -| result.matched;
+            result.valid = result.observed == report.faceted_edges;
+            result.resolved = result.valid && result.unexpected == 0u32 && result.ambiguous == 0u32 && result.missing == 0u32;
+        },
+        false -> {}
+    };
+    result
+}
+
+machine prepare(
+    corners: @[Corner],
+    used: @mutable [u8],
+    index: u64
+) -> bool8
+    reaches none
+    terminates by corners.length -| index
+{
+    let valid: bool8 = match index < corners.length && index < used.length {
+        true -> {
+            let expected: Corner = corners[index];
+            used[index] = 0u8;
+            inside(expected.start_mm) && inside(expected.end_mm) && |ty|::v3_dist(expected.start_mm, expected.end_mm) > 2.0 * POSITION_MM && expected.turn_deg > 0.0
+                && expected.turn_deg <= 180.0
+        },
+        false -> false
+    };
+    transition valid && index < corners.length {
+        true -> prepare(corners, used, index + 1u64),
+        false -> index == corners.length
+    }
+}
+
+machine scan(
+    report: @|scene|::SceneLintReport,
+    table: @[|scene|::SceneEdgeSlot],
+    corners: @[Corner],
+    used: @mutable [u8],
+    result: @mutable Review,
+    index: u64
+)
+    reaches none
+    terminates by table.length -| index
+{
+    match index < table.length {
+        true -> {
+            let slot: |scene|::SceneEdgeSlot = table[index];
+            let angle: u32 = flagged_angle(@slot, report);
+            match angle > 0u32 {
+                true -> {
+                    result.observed = result.observed +| 1u32;
+                    let edge: Corner = Corner {
+                        part_id: slot.part_id,
+                        start_mm: unpack(slot.lo),
+                        end_mm: unpack(slot.hi),
+                        turn_deg: |floats|::F64::from_u32(angle) * 0.001
+                    };
+                    let match_index: u64 = find(@edge, corners, 0u64, corners.length);
+                    match {
+                        match_index == corners.length || !inside(edge.start_mm) || !inside(edge.end_mm) -> {
+                            match result.unexpected == 0u32 {
+                                true -> {
+                                    result.first_unexpected = edge;
+                                },
+                                false -> {}
+                            };
+                            result.unexpected = result.unexpected +| 1u32;
+                        },
+                        match_index < corners.length && match_index < used.length && used[match_index] == 0u8 -> {
+                            used[match_index] = 1u8;
+                            result.matched = result.matched +| 1u32;
+                        },
+                        _ -> {
+                            result.ambiguous = result.ambiguous +| 1u32;
+                        }
+                    }
+                },
+                false -> {}
+            }
+        },
+        false -> {}
+    };
+    transition index < table.length {
+        true -> scan(report, table, corners, used, result, index + 1u64),
+        false -> {}
+    }
+}
+
+// Returning length means no matching declaration. A larger value indicates
+// multiple compatible declarations, even if one has already been used.
+machine find(
+    edge: @Corner,
+    corners: @[Corner],
+    index: u64,
+    found: u64
+) -> u64
+    reaches none
+    terminates by corners.length -| index
+{
+    let hit: bool8 = index < corners.length && matches(edge, @corners[index]);
+    let next: u64 = match hit {
+        true -> index,
+        false -> found
+    };
+    transition {
+        hit && found < corners.length -> corners.length +| 1u64,
+        index < corners.length -> find(edge, corners, index + 1u64, next),
+        _ -> found
+    }
+}
