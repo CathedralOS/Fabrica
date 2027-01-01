@@ -4,13 +4,24 @@ Select an export below or start at `build.omg`.
 
 | Door | Purpose | Modules |
 | --- | --- | --- |
-| [`archive/`](archive/) | CRC32, ZIP32, and complete JLCPCB fab-pack bundler | `crc32.omg`, `zip32.omg`, `fab_pack.omg` |
+| [`archive/`](archive/) | Read and write stored ZIP32, direct Gerber and drill packages | `crc32.omg`, `zip32.omg`, [Reader](archive/stored.omg), [Plotter](archive/fab_pack.omg) |
 | [`three_mf/`](three_mf/) | 3MF container, print-bed plates, shell & XML writers | `three_mf.omg`, `three_mf_shell.omg`, `three_mf_xml.omg`, `plate_3mf.omg` |
 | [`mesh/`](mesh/) | Exact position welding, binary STL and Wavefront OBJ exporters | `stl.omg`, `obj.omg`, `weld.omg`, [recover.omg](mesh/recover.omg) |
 | [`cad/`](cad/) | Analytic STEP AP214 & dimensioned SVG blueprints | [Validated drilled stock](cad/drill_plate.omg), `step_ap214.omg`, `solid_step.omg`, `svg_blueprint.omg` |
-| [`tests/`](tests/) | Export verification tests | [Gauge tests](tests/drill_plate_test.omg), `blueprint_step_test.omg`, `three_mf_test.omg` |
+| [`tests/`](tests/) | Export verification tests | [ZIP and CAM tests](tests/archive_test.omg), [Gauge tests](tests/drill_plate_test.omg), `blueprint_step_test.omg`, `three_mf_test.omg` |
 
-[Gerber ZIPs](archive/fab_pack.omg) contain 12 entries for two-layer boards and 14 for four-layer boards. `pth-drill.drl` contains plated holes and G85 slots. `npth-drill.drl` contains mechanical holes. Both use metric coordinates, independent tool tables and the Gerber origin. An unused class gets a file with no hits. When upgrading, replace any earlier combined `drill.drl` in the job. Mixing the two sets can double-drill a board. Use the exported `ZIP_ENTRIES_2L` and `ZIP_ENTRIES_4L` constants for archive checks. Run [electrical readback](../pcb/cam/readback/README.md) on the plotted files and verify process rules independently before manufacture.
+## Bare-board Gerbers and machining
+
+Use [fab_pack.write_board_zip](archive/fab_pack.omg) for a board without sourcing or placement instructions. Provide a mutable byte buffer. A zero return means an export failed. Two layers produce nine members, four layers eleven. Both stacks include every copper layer, two masks, two legends, the profile and two Excellon files.
+
+* `pth-drill.drl` contains plated holes and G85 slots. `npth-drill.drl` contains mechanical holes. Both use metric coordinates, independent tool tables and the Gerber origin. An unused class gets a file with no hits. Remove any earlier combined `drill.drl` from the job to avoid double drilling.
+* Pass only the written bytes to `verify_board_zip(board, pitch_um, bytes)`. The [stored ZIP reader](archive/stored.omg) checks the directory, unique names, local records, lengths and checksums in the single-disk, uncompressed subset Fabrica emits. The [electrical inspection](../pcb/cam/readback/README.md) then decodes the archived copper and both drill classes. Always report sample pitch. Presence and CRC checks alone cannot verify a profile, mask or legend.
+* Use `matches_layout(reimported, bytes, scratch)` with a board read back from an independent document. This reproduces the profile, copper and mask plots byte for byte and matches drill hits by class, tool diameter and endpoints. It requires consistent plot order for Gerber layers. Tool numbering and drill order can differ. Check printed legends visually. Verify the process limits and tolerances separately.
+* Legacy assembly callers use `write_gerber_zip` and `verify_gerber_zip`. These include additional top paste, BOM and placement files for a total of 12 or 14 members. The catalogue can infer incorrect parts and supplier numbers from labels and package classes. Never use these suggestions as ordering or assembly instructions without independent part verification.
+
+```sh
+omega build --offline --compare-tests --group ArchiveTests::run --psi-work-budget 750000000 source/manufacturing/build.omg
+```
 
 For a through-drilled rectangular fixture, supply a `StepPart` and minimum edge and inter-hole web in integer micrometres to [drill_plate.write](cad/drill_plate.omg). Inspect `issue` before using the returned byte count. The exporter writes analytic AP214 cylinders and checks the shell and surface counts. Verify the resulting stock and seating path independently in the assembly.
 
