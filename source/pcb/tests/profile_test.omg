@@ -1,6 +1,8 @@
 use core/board.omg as pcb;
 use core/profile.omg;
 use cam/gerber.omg;
+use cam/drc.omg;
+use cam/perimeter.omg;
 use kicad/kicad.omg;
 use {strings}/operations/search.omg;
 
@@ -203,12 +205,150 @@ public machine drill_survey_is_independent_of_perimeter_import()
 {
     mutable b: |pcb|::Board = mixed();
     _ = |pcb|::add_hole(@mutable b, |pcb|::Hole { x_um: 9100, y_um: 7600, diameter_um: 2100 });
+    // Deliberately crossed. Ordered, simple diagonal loops now import.
     let x: [i32; 5] = [0, 60000, 60000, 51000, 0];
-    let y: [i32; 5] = [0, 0, 31000, 40000, 40000];
+    let y: [i32; 5] = [0, 31000, 0, 40000, 40000];
     mutable buf: [u8; 4096];
     let n: u64 = |kicad|::emit_fit_gauge(@b, @x[..], @y[..], @mutable buf[..]);
     check(n > 0u64 && n <= buf.length && !|kicad|::parse_kicad_pcb(@buf[..n], @mutable b).ok);
     check(n <= buf.length && !|kicad|::read_fit_drills(@buf[..n], 60000, 40001, @mutable b));
     check(n <= buf.length && |kicad|::read_fit_drills(@buf[..n], 60000, 40000, @mutable b));
     check(b.hole_count == 1u32 && b.holes[0].x_um == 9100 && b.holes[0].y_um == 7600 && b.outline.width_um == 0 && b.outline.height_um == 0);
+}
+
+machine routed(
+) -> |pcb|::Board {
+    mutable b: |pcb|::Board = mixed();
+    b.outline.notch_count = 0u32;
+    let x: [i32; 9] = [0, 22000, 22000, 36000, 36000, 60000, 60000, 51000, 0];
+    let y: [i32; 9] = [0, 0, 5000, 5000, 0, 0, 31000, 40000, 40000];
+    _ = |pcb|::set_perimeter(@mutable b, @x[..], @y[..], 500);
+    b
+}
+
+public machine routed_outline_round_trips_and_rejects_self_intersections()
+    satisfies ProfileTests::run
+    crashes? Trap
+{
+    mutable b: |pcb|::Board = routed();
+    mutable buf: [u8; 8192];
+    let g: u64 = |gerber|::emit_gerber_outline(@b, @mutable buf[..]);
+    check(has(@buf[..], g, "X60000Y31000D01*\nX51000Y40000D01*"));
+    b.perimeter.clearance_um = 730;
+    let n: u64 = |kicad|::emit_kicad_pcb(@b, @mutable buf[..]);
+    check(has(@buf[..], n, "(start 60.000 9.000) (end 51.000 0.000)"));
+    mutable rt: |pcb|::Board;
+    check(n <= buf.length && |kicad|::parse_kicad_pcb(@buf[..n], @mutable rt).ok);
+    check(rt.perimeter.count == 9u32 && rt.perimeter.y_um[6] == 31000 && rt.perimeter.x_um[7] == 51000);
+    check(rt.perimeter.clearance_um == 730);
+    // Cross the underside of the cutout while preserving winding and bounds.
+    b.perimeter.x_um[2] = 39000;
+    check(!|profile|::for_board(@b).valid && !|drc|::check_board(@b).passed);
+    check(|gerber|::emit_gerber_outline(@b, @mutable buf[..]) == 0u64);
+    check(|kicad|::emit_kicad_pcb(@b, @mutable buf[..]) == 0u64);
+    b.perimeter.x_um[2] = 22000;
+    b.perimeter.y_um[2] = 0;
+    check(!|profile|::for_board(@b).valid);
+    b.perimeter.y_um[2] = 5000;
+    b.perimeter.count = 129u32;
+    check(!|profile|::for_board(@b).valid);
+}
+
+public machine routed_clearance_includes_tracks_and_drill_envelopes()
+    satisfies ProfileTests::run
+    crashes? Trap
+{
+    mutable b: |pcb|::Board = routed();
+    _ = |pcb|::add_net(@mutable b, 1u32, "GND");
+    _ = |pcb|::add_trace(
+        @mutable b,
+        |pcb|::Trace {
+            x0_um: 15000,
+            y0_um: 5600,
+            x1_um: 47000,
+            y1_um: 5600,
+            width_um: 200,
+            net_id: 1u32,
+            layer: |pcb|::LAYER_TOP
+        }
+    );
+    check(|drc|::check_board(@b).passed);
+    b.traces[0].y0_um = 5599;
+    b.traces[0].y1_um = 5599;
+    check(|drc|::check_board(@b).first_code == |drc|::DRC_TRACE_OUT_OF_BOUNDS);
+    mutable buf: [u8; 4096];
+    check(|gerber|::emit_gerber_top(@b, @mutable buf[..]) == 0u64);
+    b.traces[0].y0_um = 3000;
+    b.traces[0].y1_um = 3000;
+    check(|perimeter|::inspect(@b).first_kind == |perimeter|::TRACE);
+    b.trace_count = 0u32;
+    _ = |pcb|::add_via(@mutable b, |pcb|::Via { x_um: 25000, y_um: 5850, drill_um: 300, annular_um: 200, net_id: 1u32 });
+    check(|perimeter|::inspect(@b).passed);
+    b.vias[0].annular_um = 201;
+    check(|perimeter|::inspect(@b).first_kind == |perimeter|::VIA);
+    b.via_count = 0u32;
+    _ = |pcb|::add_hole(@mutable b, |pcb|::Hole { x_um: 29000, y_um: 5999, diameter_um: 1000 });
+    check(|perimeter|::inspect(@b).first_kind == |perimeter|::HOLE);
+    check(|gerber|::emit_excellon(@b, @mutable buf[..]) == 0u64);
+    b.hole_count = 0u32;
+    // A pad may be entirely outside the polygon yet inside its bounds.
+    _ = |pcb|::add_pad(@mutable b, |pcb|::Pad { x_um: 58500, y_um: 37500, w_um: 800, h_um: 800, net_id: 1u32,.. });
+    check(|perimeter|::inspect(@b).first_kind == |perimeter|::PAD);
+    b.pads[0].x_um = 53500;
+    b.pads[0].y_um = 36500;
+    check(!|perimeter|::inspect(@b).passed);
+    b.pads[0].x_um = 52000;
+    check(|perimeter|::inspect(@b).passed);
+    _ = |pcb|::add_zone(@mutable b, |pcb|::CopperZone { x_um: 18000, y_um: 3000, w_um: 29000, h_um: 8000, net_id: 1u32, clearance_um: 200,.. });
+    check(|perimeter|::inspect(@b).first_kind == |perimeter|::ZONE);
+}
+
+public machine socket_drills_stay_with_their_parent_footprint()
+    satisfies ProfileTests::run
+    crashes? Trap
+{
+    mutable b: |pcb|::Board = routed();
+    _ = |pcb|::add_net(@mutable b, 1u32, "GND");
+    _ = |pcb|::add_footprint(
+        @mutable b,
+        |pcb|::Footprint {
+            id: 9u32,
+            ref_des: |pcb|::label("J1"),
+            x_um: 32000,
+            y_um: 27000,
+            w_um: 12000,
+            h_um: 6000,
+            layer: |pcb|::LAYER_TOP,
+            kind: |pcb|::CART_CONNECTOR,
+            ..
+        }
+    );
+    _ = |pcb|::add_pad(
+        @mutable b,
+        |pcb|::Pad {
+            footprint_id: 9u32,
+            pin: 1u32,
+            x_um: 32000,
+            y_um: 28000,
+            w_um: 1200,
+            h_um: 800,
+            layer: |pcb|::LAYER_TOP,
+            net_id: 1u32
+        }
+    );
+    _ = |pcb|::add_mounting_hole(@mutable b, |pcb|::Hole { x_um: 28000, y_um: 26500, diameter_um: 2200 }, 9u32);
+    mutable buf: [u8; 8192];
+    let n: u64 = |kicad|::emit_kicad_pcb(@b, @mutable buf[..]);
+    check(has(@buf[..], n, "np_thru_hole circle (at -4.000 0.500)"));
+    check(!has(@buf[..], n, "MountingHole:NPTH"));
+    mutable rt: |pcb|::Board;
+    check(n <= buf.length && |kicad|::parse_kicad_pcb(@buf[..n], @mutable rt).ok);
+    check(rt.footprint_count == 1u32 && rt.hole_count == 1u32 && rt.hole_owner[0] == rt.footprints[0].id);
+    check(rt.holes[0].x_um == 28000 && rt.holes[0].y_um == 26500 && rt.holes[0].diameter_um == 2200);
+    b.hole_owner[0] = 12u32;
+    check(|kicad|::emit_kicad_pcb(@b, @mutable buf[..]) == 0u64);
+    b.hole_owner[0] = 9u32;
+    b.footprints[1] = b.footprints[0];
+    b.footprint_count = 2u32;
+    check(|kicad|::emit_kicad_pcb(@b, @mutable buf[..]) == 0u64);
 }
