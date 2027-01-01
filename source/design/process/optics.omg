@@ -1,0 +1,179 @@
+// Trace a dielectric light guide on the finished, oriented triangle mesh.
+// Test one refracted ray with exactly one total internal reflection. No
+// flux estimate or empirical loss factors are inferred from the geometry.
+use {geometry}/solid_kernel/core/types.omg as g;
+use {omega}/language/core/math/math.omg;
+use process/sections.omg;
+
+public const INVALID: u32 = 0u32;
+public const MISS: u32 = 1u32;
+public const LEAK: u32 = 2u32;
+public const SECOND_TURN: u32 = 3u32;
+public const GUIDED: u32 = 4u32;
+
+public data Interface [copy] {
+    point: |g|::Vec3;
+    normal: |g|::Vec3;
+    triangle: u32;
+    found: bool8;
+    valid: bool8;
+}
+
+public data Path [copy] {
+    state: u32;
+    entry: Interface;
+    turn: Interface;
+    exit: Interface;
+    outgoing: |g|::Vec3;
+    // sin²(angle of incidence) minus sin²(critical angle).
+    tir_margin: f64;
+}
+
+// Coincident triangles can share a diagonal. A ray on a crease has no
+// unique normal. Reject vertex hits even if its first two faces agree.
+machine regular(
+    hdr: @|g|::SolidHeader,
+    points: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    face: @|sections|::Face,
+    point: |g|::Vec3,
+    triangle: u32
+) -> bool8
+    reaches none
+{
+    let p: |g|::Vec3 = |g|::v3_sub(point, face.origin);
+    let s: f64 = |g|::v3_dot(face.normal, |g|::v3_cross(p, face.ac)) / face.area2;
+    let t: f64 = |g|::v3_dot(face.normal, |g|::v3_cross(face.ab, p)) / face.area2;
+    let a: bool8 = t <= 1.0e-7;
+    let b: bool8 = 1.0 - s - t <= 1.0e-7;
+    let c: bool8 = s <= 1.0e-7;
+    let offset: u64 = match {
+        a -> 0u64,
+        b -> 1u64,
+        _ -> 2u64
+    };
+    let idx: u64 = (triangle as u64) * 3u64 + offset;
+    let ok: bool8 = match {
+        !a && !b && !c -> true,
+        (a && b) || (b && c) || (c && a) || idx >= edges.length -> false,
+        idx < edges.length -> {
+            let mate: u32 = edges[idx].pair;
+            let other: |sections|::Face = |sections|::face(hdr, points, edges, mate / 3u32);
+            (mate as u64) < edges.length && (edges[mate as u64].pair as u64) == idx && other.valid && |g|::v3_dot(face.normal, other.normal) > 0.99999999
+        },
+        _ -> false
+    };
+    ok
+}
+
+machine next_face(
+    hdr: @|g|::SolidHeader,
+    points: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    start: |g|::Vec3,
+    direction: |g|::Vec3,
+    inside: bool8
+) -> Interface
+    reaches none
+{
+    let hit: |sections|::Crossings = |sections|::cast(hdr, points, edges, start, direction);
+    let face: |sections|::Face = |sections|::face(hdr, points, edges, hit.near_face);
+    let point: |g|::Vec3 = |g|::v3_add(start, |g|::v3_scale(direction, hit.near_mm));
+    let oriented: bool8 = match inside {
+        true -> hit.near_dot > 0.0,
+        false -> hit.near_dot < 0.0
+    };
+    let ok: bool8 = hit.valid && (!hit.first || (face.valid && oriented && regular(hdr, points, edges, @face, point, hit.near_face)));
+    Interface {
+        point: point,
+        normal: face.normal,
+        triangle: hit.near_face,
+        found: hit.first,
+        valid: ok
+    }
+}
+
+// Use the vector form of Snell's law. The supplied normal points across
+// the interface toward the transmitted medium.
+machine transmit(
+    ray: |g|::Vec3,
+    into: |g|::Vec3,
+    ratio: f64
+) -> |g|::Vec3
+    reaches none
+{
+    let tangent: |g|::Vec3 = |g|::v3_scale(|g|::v3_sub(ray, |g|::v3_scale(into, |g|::v3_dot(ray, into))), ratio);
+    let squared: f64 = 1.0 - |g|::v3_len2(tangent);
+    let transmitted: |g|::Vec3 = match squared > 1.0e-12 {
+        true -> |g|::v3_norm(|g|::v3_add(tangent, |g|::v3_scale(into, |math|::sqrt_f64(squared)))),
+        false -> |g|::v3_zero()
+    };
+    transmitted
+}
+
+public machine one_turn(
+    hdr: @|g|::SolidHeader,
+    points: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    source: |g|::Vec3,
+    direction: |g|::Vec3,
+    ambient_index: f64,
+    solid_index: f64
+) -> Path
+    reaches none
+{
+    mutable result: Path = Path { .. };
+    let incident: |g|::Vec3 = |g|::v3_norm_fb(direction, |g|::v3_zero());
+    let ready: bool8 = ambient_index >= 1.0 && solid_index > ambient_index && solid_index < 1.0e6 && |sections|::finite_point(direction) && |g|::v3_len2(incident) > 0.99;
+    match ready {
+        true -> {
+            result.entry = next_face(hdr, points, edges, source, incident, false);
+            match result.entry.valid && !result.entry.found {
+                true -> {
+                    result.state = MISS;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    let ratio: f64 = match ready {
+        true -> ambient_index / solid_index,
+        false -> 1.0
+    };
+    let ray: |g|::Vec3 = transmit(incident, |g|::v3_scale(result.entry.normal, -1.0), ratio);
+    match result.entry.valid && result.entry.found {
+        true -> {
+            result.turn = next_face(hdr, points, edges, result.entry.point, ray, true);
+        },
+        false -> {}
+    };
+    mutable reflected: |g|::Vec3 = |g|::v3_zero();
+    match result.turn.valid && result.turn.found {
+        true -> {
+            let cosine: f64 = |g|::v3_dot(result.turn.normal, ray);
+            result.tir_margin = 1.0 - cosine * cosine - ratio * ratio;
+            match result.tir_margin > 1.0e-12 {
+                true -> {
+                    reflected = |g|::v3_sub(ray, |g|::v3_scale(result.turn.normal, 2.0 * cosine));
+                    result.exit = next_face(hdr, points, edges, result.turn.point, reflected, true);
+                },
+                false -> {
+                    result.state = LEAK;
+                }
+            };
+        },
+        false -> {}
+    };
+    match result.exit.valid && result.exit.found {
+        true -> {
+            result.outgoing = transmit(reflected, result.exit.normal, 1.0 / ratio);
+            result.state = match |g|::v3_len2(result.outgoing) > 0.99 {
+                true -> GUIDED,
+                false -> SECOND_TURN
+            };
+        },
+        false -> {}
+    };
+    result
+}

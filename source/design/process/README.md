@@ -8,11 +8,20 @@ Run the checks on final, paired [solid kernel](../../geometry/solid_kernel/core/
 | --- | --- | --- |
 | Choose a process and material | [profile.omg](profile.omg) | Finished size interval, tool scale, taper and rib ratios |
 | Measure a section | [sections.omg](sections.omg) | First two forward crossings, normal sign, triangle IDs |
+| Trace one internal reflection | [optics.omg](optics.omg) | Measured entry, turning face, exit, outgoing direction and critical-angle margin |
 | Evaluate a shell | [surface.omg](surface.omg) | Thinnest sampled section and point, low-draft area, obstructed pull witnesses |
 | Inspect a thin local feature | [sections.build_index](sections.omg), [surface.localized](surface.omg) | Every selected centroid, closest parallel wall, exit ID and excluded counts |
 | Check whether two threaded pilots can locate a board | [locator.omg](locator.omg) | Necessary diameter interval for registration and residual wall |
 | Check separate pin registration and rotation at distant contacts | [registration.omg](registration.omg) | Centered and floating seating, remote displacement with tolerance bands |
 | Check a screw joint | [fasteners.omg](fasteners.omg) | Measured grip, pilot and boss radii, floor, tip, net tension and thread shear |
+
+## Light guides
+
+Use `optics.one_turn` for a point outside one clear, homogeneous solid with a known surrounding medium. Supply the finished mesh, source, incident direction and the two indices of refraction at the same wavelength. The operation follows Snell refraction at entry, specular total internal reflection at the next boundary and refraction back into the surrounding medium. Each normal comes from the intersected triangle. Rays exactly on an edge need agreeing adjacent faces. Vertex hits are unresolved.
+
+A `GUIDED` ray also needs application-specific tests of the exit point and direction. `LEAK` means that total internal reflection was not established at the turning face. `SECOND_TURN` means transmission at the intended exit was not established. `MISS` means the incident ray missed. `INVALID` covers an unusable mesh, ambiguous crossing or invalid input. The signed turning margin is sin²(incidence) minus (ambient index / solid index)². Positive margin above numerical uncertainty is required.
+
+Run the [prism test](../tests/qualification/optics_test.omg) with both a dry face and an altered external index. Check mechanical occlusion and keep the reflector free of glue. A successful ray alone says nothing about source divergence, losses, useful brightness or surface polish.
 
 ## Process inputs
 
