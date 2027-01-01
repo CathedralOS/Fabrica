@@ -51,6 +51,8 @@ Both writers use the same ordered micrometre endpoints. KiCad carries the explic
 
 For a nonplated hole belonging to a connector, use `add_mounting_hole` with the connector's nonzero footprint ID. Keep coordinates absolute. The KiCad writer emits the local offset under that footprint, rejecting missing or duplicate owners. Excellon and copper-free gauges keep the same absolute drill locations. Use `add_hole` for independent holes.
 
+KiCad footprints carry three hidden properties when the source provides positive values. `Fabrica.FootprintId` binds the instance to its holes and pads, `Fabrica.PartId` selects the parts catalogue entry and `Fabrica.HeightUm` records the mounting height in micrometres. The reader gives an unnumbered instance an unused local ID. It reports unknown part and height as zero. Require a known height before using these placements in a clearance check. Explicit IDs must be unique across the board. Duplicate metadata, signed or out-of-range numbers and malformed fields fail the read. A copied footprint in an external editor requires a new instance ID.
+
 KiCad zone polygons define fill intent. Refill zones in KiCad and run its DRC before using its CAM exporter. The plotted Gerber readback applies to Fabrica's own output. It does not certify another tool's zone fill or settings.
 
 ## Measuring drill locations on an external gauge
