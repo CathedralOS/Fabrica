@@ -6,6 +6,7 @@ Start at `build.omg` or choose the operation below.
 | --- | --- | --- |
 | [`core/`](core/) | 3D math, kinematic transforms, abstract scene & backend driver | `math3d.omg`, `kinematics.omg`, `scene.omg`, `backend.omg`, `render.omg` |
 | [`mesh/`](mesh/) | Mesh scenes, GPU vertex/uniform packets, X-Ray partitioning, CPU PBR rasterizer | `mesh_scene.omg`, `mesh_packet.omg`, `mesh_partition.omg`, `mesh_render.omg`, `mesh_light.omg`, `mesh_shade_util.omg`, `primitives.omg` |
+| [`artwork/`](artwork/README.md) | Physical outer-layer copper and solder mask, multi-board UV mapping | [copper.omg](artwork/copper.omg), [atlas.omg](artwork/atlas.omg) |
 | [`parts/`](parts/) | Procedural 3D IC/passive/connector/PCBA meshes, baked PCB textures, C² cable tubes | `parts_3d.omg`, `parts_connectors_3d.omg`, `parts_hardware_3d.omg`, `pcba_mesh.omg`, [package_mount.omg](parts/package_mount.omg), [quad_flat_pack.omg](parts/quad_flat_pack.omg), [`profile_board.omg`](parts/profile_board.omg), `pcb_texture.omg`, `cable_emit.omg`, [tube_sweep.omg](parts/tube_sweep.omg) |
 | [`studio/`](studio/) | Independent ray-traced inspection, vector marks and a shared CRT prop | [study.omg](studio/study.omg), [scene_trace.omg](studio/scene_trace.omg), `decal_font.omg`, `decal_mesh.omg`, `studio_crt.omg` |
 | [`gpu/`](gpu/) | Native Metal & shared WGSL/GLSL shader generators | `metal_renderer.omg`, `mesh_shader.omg`, `web_shaders.omg`, ... |
@@ -48,6 +49,8 @@ Pass the board frame, board, footprint ID, [pattern and strip dimensions](../pcb
 The emitter assumes tin leads, ENIG lands and a rectangular epoxy envelope. Each lead uses two chords per bend with shared tangent normals. The cut flanks and ends stay sharp. Budget 24 vertices and 36 indices for the body, then 96 vertices and 216 indices per terminal including its land. Use [FormedLeadsTests](tests/pcba_test.omg) to check the winding, seating plane and index budget. The legacy package emitter keeps its original geometry.
 
 ## Bake the PCB preview
+
+For static, metric copper on both board faces, use the [outer-layer artwork](artwork/README.md). The following older preview includes live signal overlays.
 
 [pcb_texture.bake_pcb_texture](parts/pcb_texture.omg) and the [inspector](../distribution/desktop/views/pcb_view_layers.omg) use the same [DRC envelopes](../pcb/core/segments.omg) and [live net lookup](../pcb/core/signal_mask.omg). Specify each SMD pad, plated drill and slot in the board. The texture samples these shapes at texel centres. A missing land has no contact finish, even inside a named connector or button footprint. A nonplated hole has no annulus. Pin labels and reference outlines are annotations.
 

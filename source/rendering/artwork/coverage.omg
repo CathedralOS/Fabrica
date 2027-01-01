@@ -1,0 +1,244 @@
+// The output tile itself holds two 16-bit 4 × 4 subpixel masks until
+// resolve. Copper and solder mask openings use the same subpixel centres.
+// Clear polarity removes only covered samples. Intersections and retraces
+// are unions, never additive paint or per-segment opacity.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {fabrica_pcb}/cam/plot/planes.omg;
+use artwork/atlas.omg;
+
+public const COPPER: u32 = 0u32;
+public const RELIEF: u32 = 1u32;
+public const EXPOSE: u32 = 2u32;
+
+public data Grid [copy] {
+    tile: |atlas|::Tile;
+    width_um: i32;
+    height_um: i32;
+}
+
+data Stroke [copy] {
+    x: f64;
+    y: f64;
+    vx: f64;
+    vy: f64;
+    inverse: f64;
+    rx: f64;
+    ry: f64;
+    rectangle: bool8;
+    sx: f64;
+    sy: f64;
+    x0: u64;
+    x1: u64;
+    mode: u32;
+}
+
+machine as_mm(
+    v: i32
+) -> f64 {
+    |floats|::F64::from_i32(v) * 0.001
+}
+
+machine limit(
+    pos: i32,
+    span: i32,
+    count: u32,
+    end: bool8
+) -> u64 {
+    let n: u64 = count as u64;
+    let clamped: i32 = match {
+        pos < 0 -> 0,
+        pos > span -> span,
+        _ -> pos
+    };
+    let i: u64 = match clamped >= 0 && span > 0 {
+        true -> ((clamped as u64) *| (n -| 1u64)) / (span as u64),
+        false -> 0u64
+    };
+    transition {
+        !end -> i -| 1u64,
+        i +| 2u64 > n -> n,
+        _ -> i +| 2u64
+    }
+}
+
+machine samples(
+    shape: @Stroke,
+    ox: f64,
+    oy: f64,
+    bits: u32,
+    i: u32
+) -> u32
+    terminates by 16u32 -| i
+{
+    let x: f64 = ox + shape.sx * (|floats|::F64::from_u32(i & 3u32) * 0.25 - 0.375);
+    let y: f64 = oy + shape.sy * (|floats|::F64::from_u32(i >> 2u8) * 0.25 - 0.375);
+    let inside: bool8 = match shape.rectangle {
+        true -> x >= 0.0 - shape.rx && x <= shape.rx && y >= 0.0 - shape.ry && y <= shape.ry,
+        false -> {
+            let along: f64 = (x * shape.vx + y * shape.vy) * shape.inverse;
+            let t: f64 = match {
+                along < 0.0 -> 0.0,
+                along > 1.0 -> 1.0,
+                _ -> along
+            };
+            let dx: f64 = x - t * shape.vx;
+            let dy: f64 = y - t * shape.vy;
+            dx * dx + dy * dy <= shape.rx * shape.rx
+        }
+    };
+    let next: u32 = match inside && i < 16u32 {
+        true -> bits | (1u32 << (i as u8)),
+        false -> bits
+    };
+    transition i < 15u32 {
+        true -> samples(shape, ox, oy, next, i + 1u32),
+        false -> next
+    }
+}
+
+machine stamp(
+    img: @mutable [u8],
+    shape: @Stroke,
+    row: u64,
+    y: f64,
+    x: u64
+)
+    terminates by shape.x1 -| x
+{
+    let u: u64 = row +| x *| 4u64;
+    let j: u64 = u +| 1u64;
+    match x < shape.x1 && x < 8192u64 && u < img.length && j < img.length {
+        true -> {
+            let bits: u32 = samples(shape, |floats|::F64::from_u32(x as u32) * shape.sx - shape.x, y, 0u32, 0u32);
+            let before: u32 = (img[u] as u32) | ((img[j] as u32) << 8u8);
+            let after: u32 = match shape.mode == RELIEF {
+                true -> before & (65535u32 ^ bits),
+                false -> before | bits
+            };
+            img[u] = (after & 255u32) as u8;
+            img[j] = ((after >> 8u8) & 255u32) as u8;
+        },
+        false -> {}
+    };
+    transition x < shape.x1 {
+        true -> stamp(img, shape, row, y, x + 1u64),
+        false -> {}
+    }
+}
+
+machine rows(
+    img: @mutable [u8],
+    tile: |atlas|::Tile,
+    shape: @Stroke,
+    end: u64,
+    y: u64
+)
+    terminates by end -| y
+{
+    match y < end && y < 8192u64 {
+        true -> {
+            let r: u64 = (tile.top as u64) +| y;
+            let offset: u64 = match shape.mode == EXPOSE {
+                true -> 2u64,
+                false -> 0u64
+            };
+            let row: u64 = (r *| (tile.stride as u64) +| (tile.left as u64)) *| 4u64 +| offset;
+            stamp(img, shape, row, |floats|::F64::from_u32(y as u32) * shape.sy - shape.y, shape.x0);
+        },
+        false -> {}
+    };
+    transition y < end {
+        true -> rows(img, tile, shape, end, y + 1u64),
+        false -> {}
+    }
+}
+
+public machine pour(
+    img: @mutable [u8],
+    g: @Grid,
+    m: @|planes|::Mark
+) {
+    raster(img, g, m, COPPER, 0, true);
+}
+
+public machine flash(
+    img: @mutable [u8],
+    g: @Grid,
+    m: @|planes|::Mark,
+    mode: u32,
+    expansion: i32
+) {
+    raster(img, g, m, mode, expansion, false);
+}
+
+machine raster(
+    img: @mutable [u8],
+    g: @Grid,
+    m: @|planes|::Mark,
+    mode: u32,
+    expansion: i32,
+    zone: bool8
+) {
+    let end_x: i32 = match m.draw {
+        true -> m.end_x,
+        false -> m.x
+    };
+    let end_y: i32 = match m.draw {
+        true -> m.end_y,
+        false -> m.y
+    };
+    let rx: i32 = (m.width +| 1) / 2 +| expansion;
+    let ry: i32 = (m.height +| 1) / 2 +| expansion;
+    let x0: i32 = smaller(m.x, end_x) -| rx;
+    let x1: i32 = larger(m.x, end_x) +| rx;
+    let y0: i32 = g.height_um -| larger(m.y, end_y) -| ry;
+    let y1: i32 = g.height_um -| smaller(m.y, end_y) +| ry;
+    let vx: f64 = as_mm(end_x -| m.x);
+    let vy: f64 = as_mm(m.y -| end_y);
+    let sq: f64 = vx * vx + vy * vy;
+    let shape: Stroke = Stroke {
+        x: as_mm(m.x) + match zone {
+            true -> as_mm(m.width % 2) * 0.5,
+            false -> 0.0
+        },
+        y: as_mm(g.height_um -| m.y) - match zone {
+            true -> as_mm(m.height % 2) * 0.5,
+            false -> 0.0
+        },
+        vx: vx,
+        vy: vy,
+        inverse: match sq > 0.0 {
+            true -> 1.0 / sq,
+            false -> 0.0
+        },
+        rx: as_mm(m.width) * 0.5 + as_mm(expansion),
+        ry: as_mm(m.height) * 0.5 + as_mm(expansion),
+        rectangle: m.rectangle,
+        sx: as_mm(g.width_um) / |floats|::F64::from_u32(g.tile.width -| 1u32),
+        sy: as_mm(g.height_um) / |floats|::F64::from_u32(g.tile.height -| 1u32),
+        x0: limit(x0, g.width_um, g.tile.width, false),
+        x1: limit(x1, g.width_um, g.tile.width, true),
+        mode: mode
+    };
+    rows(img, g.tile, @shape, limit(y1, g.height_um, g.tile.height, true), limit(y0, g.height_um, g.tile.height, false));
+
+    machine smaller(
+        a: i32,
+        b: i32
+    ) -> i32 {
+        transition a < b {
+            true -> a,
+            false -> b
+        }
+    }
+
+    machine larger(
+        a: i32,
+        b: i32
+    ) -> i32 {
+        transition a > b {
+            true -> a,
+            false -> b
+        }
+    }
+}
