@@ -44,3 +44,9 @@ Use [fsel_feature](core/selectors.omg) for descendants and `inspect` for their a
 [solid_panel.form](ops/solid_panel.omg) closes a row-major grid of stations into a solid. At each XZ location supply finite lower and upper Y coordinates in millimetres. Start with columns along +X and rows along +Z, then shape the grid. Each projected triangle must keep positive area in this order. Both skins share one diagonal in each cell. The builder checks both triangles, perimeter intersections and local thickness before pairing edges. These checks do not measure the wall after a subsequent cut.
 
 For C columns and R rows provide exactly C × R stations, 2CR vertices, 4CR − 4 triangles and three halfedges per triangle. Include the edge pairing table required by [solid_core](core/solid_core.omg). Require a successful report and Euler characteristic 2 before using the result. The [parting mask](ops/solid_parting.omg) uses the same connectivity with planar metadata on its boundary.
+
+## Check a cavity before subtraction
+
+[solid_parting.inspect_offset](ops/solid_parting.omg) compares triangle normals in the original and freshly offset solids. Call it directly after `build_offset_cavity_solid`, before any operation that changes triangle order. Require both topology reports and the orientation report to pass. Empty or unequal buffers fail coverage. A face rotated through 90° or more fails even when the output still encloses positive volume. Use `first_failed` to locate the source triangle, then inspect its local radius, wall offset and station spacing.
+
+This linear check has no scratch allocation. It does not establish global nonintersection or wall thickness. Verify those independently against the finished shell.
