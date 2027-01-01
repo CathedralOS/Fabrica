@@ -1,0 +1,211 @@
+// Straight-pull diagnosis. One ray at every non-parallel triangle
+// centroid, grouped by source feature. Distances run through air to the
+// opposite skin. They do not measure tool travel or undercut depth.
+use {omega}/language/core/math/math.omg;
+use {geometry}/solid_kernel/core/types.omg as g;
+use {geometry}/solid_kernel/core/features.omg as feature;
+use {geometry}/solid_kernel/core/collider.omg as bvh;
+use process/sections.omg as ray;
+use process/profile.omg as route;
+
+public data Faces [copy] {
+    faces: u32;
+    low_draft: u32;
+    parallel: u32;
+    clear: u32;
+    blocked: u32;
+    uncertain: u32;
+    area_mm2: f64;
+    low_draft_mm2: f64;
+    blocked_mm2: f64;
+    projected_blocked_mm2: f64;
+    // Longest contact-free segment ending at a blocking face.
+    separation_mm: f64;
+    point: |g|::Vec3;
+    face: u32;
+    role: u32;
+    blocker: u32;
+    blocker_id: u32;
+    blocker_role: u32;
+}
+
+public data Report [copy] {
+    valid: bool8;
+    used: u32;
+    all: Faces;
+}
+
+// The caller supplies one bin per ID up to the largest ID present.
+// Unattributed triangles accumulate at zero. Missing bins, invalid
+// triangles and exhausted scratch storage fail the whole query.
+public machine survey(
+    hdr: @|g|::SolidHeader,
+    points: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    triangles: @[|g|::TriMeta],
+    pull: |g|::Vec3,
+    tool: @|route|::Route,
+    leaves: @mutable [|bvh|::BvhLeaf],
+    nodes: @mutable [|bvh|::BvhNode],
+    hits: @mutable [u32],
+    bins: @mutable [Faces]
+) -> Report
+    reaches none
+{
+    let len: f64 = |g|::v3_len(pull);
+    let ready: bool8 = |ray|::finite_point(pull) && len > 1.0e-10 && |route|::valid(tool) && tool.min_draft_deg > 0.0 && tool.min_draft_deg < 90.0
+        && bins.length > 0u64 && bins.length <= 2048u64;
+    mutable r: Report = Report { .. };
+    match ready {
+        true -> {
+            let tree: |bvh|::BvhTree = |ray|::build_index(hdr, points, edges, triangles, leaves, nodes, hits);
+            match !tree.overflow && nodes.length > 0u64 {
+                true -> {
+                    let span: f64 = |g|::v3_len(|g|::aabb_size(nodes[0u64].box)) + 0.001;
+                    let unit: |g|::Vec3 = |g|::v3_scale(pull, 1.0 / len);
+                    let limit: f64 = |math|::sin(tool.min_draft_deg * |g|::PI / 180.0);
+                    reset(bins, 0u64);
+                    r.valid = span <= 1.0e6 && scan(hdr, points, edges, triangles, @tree, @$leaves, @$nodes, hits, unit, limit, span, bins, @mutable r, 0u32);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    r
+
+    machine reset(
+        bins: @mutable [Faces],
+        i: u64
+    )
+        reaches none
+        terminates by bins.length -| i
+    {
+        match i < bins.length {
+            true -> {
+                bins[i] = Faces { .. };
+            },
+            false -> {}
+        };
+        transition i < bins.length {
+            true -> reset(bins, i + 1u64),
+            false -> {}
+        }
+    }
+
+    machine scan(
+        hdr: @|g|::SolidHeader,
+        points: @[|g|::Vec3],
+        edges: @[|g|::HalfEdge],
+        triangles: @[|g|::TriMeta],
+        tree: @|bvh|::BvhTree,
+        leaves: @[|bvh|::BvhLeaf],
+        nodes: @[|bvh|::BvhNode],
+        hits: @mutable [u32],
+        axis: |g|::Vec3,
+        limit: f64,
+        span: f64,
+        bins: @mutable [Faces],
+        r: @mutable Report,
+        index: u32
+    ) -> bool8
+        reaches none
+        terminates by hdr.tcount -| index
+    {
+        let i: u64 = index as u64;
+        let ok: bool8 = match index < hdr.tcount && i < triangles.length {
+            true -> {
+                let tag: u32 = triangles[i].face_tags;
+                let id: u64 = |feature|::id(tag) as u64;
+                let f: |ray|::Face = |ray|::face(hdr, points, edges, index);
+                match f.valid && id < bins.length {
+                    true -> {
+                        let dot: f64 = |g|::v3_dot(f.normal, axis);
+                        let cosine: f64 = |math|::abs_f64(dot);
+                        let direction: |g|::Vec3 = match dot > 0.0 {
+                            true -> axis,
+                            false -> |g|::v3_neg(axis)
+                        };
+                        let center: |g|::Vec3 = |g|::v3_add(f.origin, |g|::v3_scale(|g|::v3_add(f.ab, f.ac), 1.0 / 3.0));
+                        let path: |ray|::Crossings = match cosine > 1.0e-7 {
+                            true -> |ray|::indexed(hdr, points, edges, tree, leaves, nodes, hits, center, direction, span),
+                            false -> |ray|::Crossings { valid: true, .. }
+                        };
+                        let j: u64 = path.near_face as u64;
+                        let other: u32 = match j < triangles.length {
+                            true -> triangles[j].face_tags,
+                            false -> 0u32
+                        };
+                        match bins[id].faces == 0u32 {
+                            true -> {
+                                r.used = r.used +| 1u32;
+                            },
+                            false -> {}
+                        };
+                        count(@mutable bins[id], index, tag, center, 0.5 * f.area2, cosine, limit, @path, other);
+                        count(@mutable r.all, index, tag, center, 0.5 * f.area2, cosine, limit, @path, other);
+                        path.valid && (!path.first || j < triangles.length)
+                    },
+                    false -> false
+                }
+            },
+            false -> false
+        };
+        transition ok && index < hdr.tcount && index +| 1u32 < hdr.tcount {
+            true -> scan(hdr, points, edges, triangles, tree, leaves, nodes, hits, axis, limit, span, bins, r, index + 1u32),
+            false -> ok
+        }
+    }
+}
+
+machine count(
+    b: @mutable Faces,
+    index: u32,
+    tag: u32,
+    center: |g|::Vec3,
+    area: f64,
+    cosine: f64,
+    limit: f64,
+    path: @|ray|::Crossings,
+    other: u32
+)
+    reaches none
+{
+    b.faces = b.faces +| 1u32;
+    b.area_mm2 = b.area_mm2 + area;
+    match cosine < limit {
+        true -> {
+            b.low_draft = b.low_draft +| 1u32;
+            b.low_draft_mm2 = b.low_draft_mm2 + area;
+        },
+        false -> {}
+    };
+    match {
+        cosine <= 1.0e-7 -> {
+            b.parallel = b.parallel +| 1u32;
+        },
+        !path.first -> {
+            b.clear = b.clear +| 1u32;
+        },
+        path.near_dot >= -1.0e-7 -> {
+            b.uncertain = b.uncertain +| 1u32;
+        },
+        _ -> {
+            b.blocked = b.blocked +| 1u32;
+            b.blocked_mm2 = b.blocked_mm2 + area;
+            b.projected_blocked_mm2 = b.projected_blocked_mm2 + area * cosine;
+            match path.near_mm > b.separation_mm {
+                true -> {
+                    b.separation_mm = path.near_mm;
+                    b.point = center;
+                    b.face = index;
+                    b.role = |feature|::role(tag);
+                    b.blocker = path.near_face;
+                    b.blocker_id = |feature|::id(other);
+                    b.blocker_role = |feature|::role(other);
+                },
+                false -> {}
+            };
+        }
+    };
+}

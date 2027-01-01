@@ -1,0 +1,175 @@
+// Projected thickness of one wall at a time. The region selects triangle
+// centroids, never limits the intersection search. A second layer anywhere
+// along the line disqualifies the measurement.
+use {geometry}/solid_kernel/core/types.omg as g;
+use {geometry}/solid_kernel/core/collider.omg as bvh;
+use {omega}/language/core/math/math.omg;
+use process/sections.omg as ray;
+
+public data Survey [copy] {
+    valid: bool8;
+    single: bool8;
+    probes: u32;
+    parallel: u32;
+    measured: u32;
+    stacked: u32;
+    ambiguous: u32;
+    parallel_area_mm2: f64;
+    measured_area_mm2: f64;
+    rejected_area_mm2: f64;
+    projected_area_mm2: f64;
+    min_mm: f64;
+    max_mm: f64;
+    mean_mm: f64;
+    thin_point: |g|::Vec3;
+    thin_face: u32;
+    exit_face: u32;
+    rejected_point: |g|::Vec3;
+    rejected_face: u32;
+}
+
+// Use a fresh index from sections.build_index for this paired solid.
+// All nonparallel faces in the box are sampled, independent of area.
+// The mean uses projected face area. Both skins contribute when selected.
+public machine inspect(
+    hdr: @|g|::SolidHeader,
+    points: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    tree: @|bvh|::BvhTree,
+    leaves: @[|bvh|::BvhLeaf],
+    nodes: @[|bvh|::BvhNode],
+    hits: @mutable [u32],
+    region: |g|::Aabb3,
+    axis: |g|::Vec3
+) -> Survey
+    reaches none
+{
+    let len: f64 = |g|::v3_len(axis);
+    let n: u64 = hdr.tcount as u64;
+    let ready: bool8 = !tree.overflow && |ray|::usable(hdr, points, edges) && tree.leaf_count == hdr.tcount && tree.node_count == hdr.tcount -| 1u32
+        && tree.root == 0u32 && nodes.length >= n && leaves.length >= n && hits.length >= n && |ray|::finite_point(axis) && len > 1.0e-10 && |ray|::finite_point(region.min)
+        && |ray|::finite_point(region.max) && region.min.x <= region.max.x && region.min.y <= region.max.y && region.min.z <= region.max.z;
+    let span: f64 = match ready && nodes.length > 0u64 {
+        true -> |g|::v3_len(|g|::aabb_size(nodes[0u64].box)) + 1.0e-5,
+        false -> 0.0
+    };
+    mutable out: Survey = Survey { valid: ready && span > 1.0e-5 && span <= 1.0e6, .. };
+    match out.valid && len > 1.0e-10 {
+        true -> {
+            let unit: |g|::Vec3 = |g|::v3_scale(axis, 1.0 / len);
+            scan(hdr, points, edges, tree, leaves, nodes, hits, region, unit, span, @mutable out, 0u32);
+        },
+        false -> {}
+    };
+    out.valid = out.valid && out.probes > 0u32;
+    out.single = out.valid && out.probes == out.measured;
+    match out.projected_area_mm2 > 0.0 {
+        true -> {
+            out.mean_mm = out.mean_mm / out.projected_area_mm2;
+        },
+        false -> {}
+    };
+    out
+
+    machine scan(
+        hdr: @|g|::SolidHeader,
+        points: @[|g|::Vec3],
+        edges: @[|g|::HalfEdge],
+        tree: @|bvh|::BvhTree,
+        leaves: @[|bvh|::BvhLeaf],
+        nodes: @[|bvh|::BvhNode],
+        hits: @mutable [u32],
+        region: |g|::Aabb3,
+        unit: |g|::Vec3,
+        span: f64,
+        out: @mutable Survey,
+        i: u32
+    )
+        reaches none
+        terminates by hdr.tcount -| i
+    {
+        let more: bool8 = i < hdr.tcount && out.valid;
+        match more {
+            true -> {
+                let tri: |ray|::Face = |ray|::face(hdr, points, edges, i);
+                let p: |g|::Vec3 = |g|::v3_add(tri.origin, |g|::v3_scale(|g|::v3_add(tri.ab, tri.ac), 1.0 / 3.0));
+                out.valid = tri.valid;
+                let area: f64 = 0.5 * tri.area2;
+                let dot: f64 = |g|::v3_dot(unit, tri.normal);
+                match {
+                    !tri.valid || !|g|::aabb_overlaps(region, |g|::aabb_point(p)) -> {},
+                    |math|::abs_f64(dot) <= 1.0e-7 -> {
+                        out.parallel = out.parallel +| 1u32;
+                        out.parallel_area_mm2 = out.parallel_area_mm2 + area;
+                    },
+                    _ -> {
+                        let direction: |g|::Vec3 = match dot > 0.0 {
+                            true -> unit,
+                            false -> |g|::v3_neg(unit)
+                        };
+                        let outside: |ray|::Crossings = |ray|::indexed(hdr, points, edges, tree, leaves, nodes, hits, p, direction, span);
+                        let inside: |ray|::Crossings = |ray|::indexed(hdr, points, edges, tree, leaves, nodes, hits, p, |g|::v3_neg(direction), span);
+                        record(out, i, p, area, |math|::abs_f64(dot), @outside, @inside);
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition more {
+            true -> scan(hdr, points, edges, tree, leaves, nodes, hits, region, unit, span, out, i + 1u32),
+            false -> {}
+        }
+    }
+}
+
+machine record(
+    out: @mutable Survey,
+    i: u32,
+    p: |g|::Vec3,
+    area: f64,
+    slope: f64,
+    outside: @|ray|::Crossings,
+    inside: @|ray|::Crossings
+)
+    reaches none
+{
+    out.probes = out.probes +| 1u32;
+    let clear: bool8 = inside.valid && outside.valid && inside.first && inside.near_dot > 0.0;
+    match clear && !outside.first && !inside.second {
+        true -> {
+            let weight: f64 = area * slope;
+            match out.measured == 0u32 || inside.near_mm < out.min_mm {
+                true -> {
+                    out.thin_point = p;
+                    out.thin_face = i;
+                    out.exit_face = inside.near_face;
+                    out.min_mm = inside.near_mm;
+                },
+                false -> {}
+            };
+            out.max_mm = |math|::max_f64(out.max_mm, inside.near_mm);
+            out.mean_mm = out.mean_mm + inside.near_mm * weight;
+            out.projected_area_mm2 = out.projected_area_mm2 + weight;
+            out.measured_area_mm2 = out.measured_area_mm2 + area;
+            out.measured = out.measured +| 1u32;
+        },
+        false -> {
+            match out.rejected_area_mm2 == 0.0 {
+                true -> {
+                    out.rejected_face = i;
+                    out.rejected_point = p;
+                },
+                false -> {}
+            };
+            out.rejected_area_mm2 = out.rejected_area_mm2 + area;
+            match clear {
+                true -> {
+                    out.stacked = out.stacked +| 1u32;
+                },
+                false -> {
+                    out.ambiguous = out.ambiguous +| 1u32;
+                }
+            };
+        }
+    };
+}
