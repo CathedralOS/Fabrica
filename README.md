@@ -2,7 +2,7 @@
 
 Fabrica is a digital hardware workbench written in [Omega](https://github.com/CathedralOS/Omega). Describe a circuit, simulate it one edge at a time, and inspect the results on the desktop or in a portable preview. Change an input or swap a ROM to see which signals and pixels change.
 
-For headless design and qualification, start with the [hardware factory](source/factory/README.md). Apply [assembly and process checks](source/design/README.md) to finished solids, retain [manufacturing features](source/geometry/solid_kernel/README.md), and export a [manifest, measurements and physical trial sheet](source/factory/qualification/README.md). The core works in caller-owned storage. It requires no GUI or emulator.
+For headless design and qualification, start with the [hardware factory](source/factory/README.md) or [screen a binary STL](source/platform/headless/README.md#screen-a-finished-part). Apply [assembly and process checks](source/design/README.md) to finished solids, retain [manufacturing features](source/geometry/solid_kernel/README.md), and export a [manifest, measurements and physical trial sheet](source/factory/qualification/README.md). The core works in caller-owned storage. It requires no GUI or emulator.
 
 The [project architecture](wiki/architecture/projects.md) describes the planned physical workbench, from programmable devices and [Omega scripting](wiki/design/scripting.md) to [3D inspection](wiki/design/workbench.md#visibility-and-interaction) and [manufacturing](wiki/design/physical_design.md). The examples below run today on the digital simulator.
 
