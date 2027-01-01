@@ -22,6 +22,12 @@ Use `slot_export_seated` to evaluate an assembled state in addition to the isola
 
 These estimates cover the specified static arrangements. They omit transmission, bounced light and changes between sampled arrangements. Never use them as clearance or line-of-sight tests.
 
+## Duplicate vertices during a cut
+
+Use [`weld_exact`](finish.omg) only when a paired Boolean result has coincident endpoints of an edge under distinct vertex IDs. Each connected group must match coordinate by coordinate at full precision. The operation re-pairs the result, requires one shell and unchanged Euler characteristic, total area and signed volume, and checks that exactly two already degenerate faces disappeared for each vertex removed. A call without a contraction fails. There is no proximity search across unconnected parts. The final `finish_mm` check still rejects every degenerate face.
+
+[Stepped parting](parting.omg) attempts this repair only on a valid, tagged lip with zero-area splits after clipping. It then checks the measured lip area and the count of positive-area triangles for exact equality. The remaining tagged triangles must all have positive area. A collapsed lip, unrepaired collinear face or disconnected component still fails. See [count regressions](../tests/reduction_test.omg).
+
 ## Straight assembly paths
 
 Use `slot_straight_travel` in [solid_arena](solid_arena.omg) for two paired solids in the same frame. Supply a spare slot and the start and end translations of the moving part in millimetres. Establish a separate starting fit first. A part wholly inside a solid can have positive surface separation. The procedure advances by 85% of the lower bound remaining above the requested clearance. The displacement bounds the possible decrease anywhere on the moving surface. Each pose is made from the original geometry. The last report contains the distance along the path and the [separation result](../../../geometry/solid_kernel/relations/README.md), including limiting faces when available.
