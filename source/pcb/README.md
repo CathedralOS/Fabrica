@@ -8,11 +8,21 @@ Start with `build.omg` or select an operation.
 | --- | --- | --- |
 | [`core/`](core/) | Board data, package footprints, netlist binding, interconnects, live signal masks | `board.omg`, [board profile](core/profile.omg), [segment distances](core/segments.omg), `domains.omg`, [package geometry](core/packages.omg), [catalogue suggestions](core/catalog.omg), `layouts.omg`, `netlist_bind.omg`, `signal_mask.omg`, `interconnect.omg` |
 | [`footprints/`](footprints/) | Pin geometry, folded strip and land fit | [bare contact banks](footprints/contact_bank.omg), [rectangular QFP](footprints/qfp.omg), [gull-wing leads](footprints/gullwing.omg), [polarised SMD cans](footprints/electrolytic.omg), [drilled contact area](footprints/bearing.omg), [tests](footprints/qfp_test.omg) |
-| [`router/`](router/) | [Dense two-face routing](router/dense/README.md), Manhattan and wavefront routing | `router.omg`, `router_clearance.omg`, `router_grid.omg`, `router_strategies.omg` |
+| [`router/`](router/) | [Dense two-face routing](router/dense/README.md), [local via escape](#move-routing-vias-off-surface-lands), Manhattan and wavefront routing | `router.omg`, `router_clearance.omg`, `router_grid.omg`, `router_strategies.omg` |
 | [`kicad/`](kicad/) | KiCad `.kicad_pcb` lexer, parser, and emitter | `kicad.omg`, [PADS schematic terminals](kicad/pads.omg), [IPC-D-356A readback](kicad/ipc356.omg), [edge reconstruction](kicad/profile.omg), `kicad_emit.omg`, `kicad_lex.omg`, `kicad_parse.omg`, `kicad_parse_footprint.omg`, `kicad_parse_items.omg` |
 | [`cam/`](cam/) | Exact integer DRC, copper connectivity, RS-274X Gerbers, vector silkscreen and [reviewed assembly records](cam/plot/README.md#assembly-records) | `drc.omg`, [routed perimeter](cam/perimeter.omg), [through cuts](cam/rework.omg), `connectivity.omg`, [contact states](cam/contacts.omg), [membrane contacts](cam/membrane.omg), [artwork and drill checks](cam/plot/README.md), [post-pour readback](cam/readback/README.md), `gerber.omg`, `gerber_verify.omg`, `silk_font.omg` |
 | [`presets/`](presets/) | Reference multi-board presets | [handheld](presets/handheld.omg), [placement](presets/placement.omg), `concert_boards.omg` |
 | [`tests/`](tests/) | Pure-Omega Psi + native parity test suite | [profile agreement](tests/profile_test.omg), [contact tests](tests/contacts_test.omg), [plane artwork](tests/plane_artwork_test.omg), [electrical readback](tests/readback_test.omg), `board_test.omg`, `connectivity_kicad_test.omg`, `eda_advanced_test.omg`, `netlist_bind_test.omg`, `packages_test.omg`, `concert_boards_test.omg` |
+
+## Move routing vias off surface lands
+
+Use [land_clearance.inspect](footprints/land_clearance.omg) on the board’s plated drills and actual rectangular pads. The report counts pad/barrel pairs, including same-net copper on either face. It distinguishes drill hits, land contact with the annulus, and a requested edge-to-edge gap in µm. The gap is measured from copper. Budget any mask expansions separately. [bearing.inspect](footprints/bearing.omg) measures how much of a particular lead's contact remains over metal.
+
+On a copy of a connected layout call [escape.fanout](router/escape.omg) with the default feeder width and minimum pad-to-annulus gap in µm. It tries four axial exits per overlapping land in via order. The original routes stay fixed. Centreline attachments can extend to the new location on either face with their existing widths. New feeders without attached tracks use the supplied width. A blocked site stays in place. Discard the result if `passed` is false, as other sites may have moved.
+
+This pass handles ordinary round routing vias on two or four layers with rectangular outlines and rectangular notches. It preserves assigned plane membership. Slotted lands, routed perimeter loops and shared mask windows are outside its scope. It moves overlapping sites only, so rerun the requested gap survey even on success. Check DRC, model connectivity and plotted copper separately. Verify plane continuity after refill, return paths, timing, current and process tolerances before manufacture.
+
+Run `omega build --offline --compare-tests --group EscapeTests::run source/pcb/build.omg` for [cases covering blocked routes, opens, shorts and same-net holes](router/escape_test.omg).
 
 ## KiCad schematic and board readback
 

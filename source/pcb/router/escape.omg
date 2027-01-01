@@ -1,0 +1,372 @@
+// Local dogbone fan-out for round routing vias at rectangular surface lands.
+// All coordinates and track widths are integer micrometres. The source
+// routing stays in place. Every old terminal reaches a displaced barrel
+// through one or two short outer-layer extensions.
+use core/board.omg as pcb;
+use core/segments.omg as metric;
+use router/router_clearance.omg as rules;
+
+public data Report [copy] {
+    passed: bool8;
+    reviewed: u32;
+    moved: u32;
+    added: u32;
+    blocked: u32;
+    first_via: u32;
+}
+
+data Tap [copy] {
+    width: i32;
+    planar: bool8;
+    crowded: bool8;
+}
+
+// Do not create loops or duplicate a track. A land-side route already
+// spanning the proposed extension can be used directly. On the other
+// side, extending back along an arriving track leaves a dangling stub.
+machine tap(
+    b: @|pcb|::Board,
+    t: |pcb|::Trace,
+    a: Tap,
+    i: u64
+) -> Tap
+    terminates by b.traces.length -| i
+{
+    let live: bool8 = i < (b.trace_count as u64) && i < b.traces.length;
+    mutable k: Tap = a;
+    match live && i < b.traces.length {
+        true -> {
+            let q: |pcb|::Trace = b.traces[i];
+            match q.layer == t.layer && q.net_id == t.net_id && axially_on(q, t.x0_um, t.y0_um) {
+                true -> {
+                    k.width = |rules|::max_i32(k.width, q.width_um);
+                    k.planar = k.planar || axially_on(q, t.x1_um, t.y1_um);
+                    let dx: i32 = t.x1_um -| t.x0_um;
+                    let dy: i32 = t.y1_um -| t.y0_um;
+                    let x: i32 = t.x0_um +| |rules|::clamp_i32(dx, -1, 1);
+                    let y: i32 = t.y0_um +| |rules|::clamp_i32(dy, -1, 1);
+                    k.crowded = k.crowded || axially_on(q, x, y);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition live {
+        true -> tap(b, t, k, i + 1u64),
+        false -> k
+    }
+}
+
+machine axially_on(
+    line: |pcb|::Trace,
+    x: i32,
+    y: i32
+) -> bool8 {
+    x >= |rules|::min_i32(line.x0_um, line.x1_um) && x <= |rules|::max_i32(line.x0_um, line.x1_um) && y >= |rules|::min_i32(line.y0_um, line.y1_um)
+        && y <= |rules|::max_i32(line.y0_um, line.y1_um) && |metric|::orient(
+        line.x0_um as i64,
+        line.y0_um as i64,
+        line.x1_um as i64,
+        line.y1_um as i64,
+        x as i64,
+        y as i64
+    ) == 0
+}
+
+machine legal_span(
+    b: @|pcb|::Board,
+    t: |pcb|::Trace
+) -> bool8 {
+    |rules|::seg_clear_for_net(b, t.x0_um, t.y0_um, t.x1_um, t.y1_um, t.width_um, t.layer, t.net_id, b.outline.min_clearance_um)
+}
+
+// Same-net copper still needs a web to all solderable lands and to
+// neighbouring drills. The electrical DRC alone allows these overlaps.
+machine web(
+    b: @|pcb|::Board,
+    v: |metric|::Envelope,
+    gap: i32,
+    via: u64,
+    ignore_pad: u64,
+    i: u64
+) -> bool8
+    terminates by b.pads.length -| i
+{
+    let pad: bool8 = i < (b.pad_count as u64) && i < b.pads.length;
+    let hole: bool8 = i < (b.via_count as u64) && i < b.vias.length;
+    let conflict: bool8 = (pad && i != ignore_pad && i < b.pads.length && |metric|::within(v, |metric|::rectangle(b.pads[i]), gap, gap == 0))
+        || (hole && i != via && i < b.vias.length && i < b.slot.length && |metric|::within(v, |metric|::copper(b.vias[i], b.slot[i]), gap, gap == 0));
+    transition {
+        conflict -> false,
+        (pad || hole) && i < b.pads.length -> web(b, v, gap, via, ignore_pad, i + 1u64),
+        _ -> true
+    }
+}
+
+// A land may have one or more arriving traces. Only centreline
+// attachments on the two outer layers are represented by our taps.
+// Grazing joins and shared barrels need a different route.
+machine supported(
+    b: @|pcb|::Board,
+    v: |pcb|::Via,
+    i: u64
+) -> bool8
+    terminates by b.traces.length -| i
+{
+    let more: bool8 = i < (b.trace_count as u64) && i < b.traces.length;
+    let ok: bool8 = match more && i < b.traces.length {
+        true -> {
+            let t: |pcb|::Trace = b.traces[i];
+            let x: i64 = v.x_um as i64;
+            let y: i64 = v.y_um as i64;
+            let ax: i64 = t.x0_um as i64;
+            let ay: i64 = t.y0_um as i64;
+            let bx: i64 = t.x1_um as i64;
+            let by: i64 = t.y1_um as i64;
+            let d: i64 = (v.drill_um as i64) +| 2 *| (v.annular_um as i64) +| (t.width_um as i64);
+            t.net_id != v.net_id || !|metric|::point_to_segment_closer_than(x, y, ax, ay, bx, by, d +| 1) || (t.layer <= |pcb|::LAYER_BOTTOM && t.width_um > 0
+                && axially_on(t, v.x_um, v.y_um))
+        },
+        false -> true
+    };
+    transition ok && more {
+        true -> supported(b, v, i + 1u64),
+        false -> ok
+    }
+}
+
+// Keep the barrel on the same side of every assigned plane boundary.
+machine planes(
+    b: @|pcb|::Board,
+    v: |pcb|::Via,
+    c: |pcb|::Via,
+    i: u64
+) -> bool8
+    terminates by b.zones.length -| i
+{
+    let more: bool8 = i < (b.zone_count as u64) && i < b.zones.length;
+    let ok: bool8 = match more && i < b.zones.length {
+        true -> {
+            let z: |pcb|::CopperZone = b.zones[i];
+            let r: i32 = (c.drill_um +| 1) / 2 +| c.annular_um;
+            z.net_id != v.net_id || (covers(z, v, r) && covers(z, c, r)) || (!covers(z, v, 0 -| r) && !covers(z, c, 0 -| r))
+        },
+        false -> true
+    };
+    transition ok && more {
+        true -> planes(b, v, c, i + 1u64),
+        false -> ok
+    }
+
+    machine covers(
+        z: |pcb|::CopperZone,
+        p: |pcb|::Via,
+        margin: i32
+    ) -> bool8 {
+        p.x_um >= z.x_um +| margin && p.y_um >= z.y_um +| margin && p.x_um <= z.x_um +| z.w_um -| margin && p.y_um <= z.y_um +| z.h_um -| margin
+    }
+}
+
+machine attempt(
+    b: @mutable |pcb|::Board,
+    id: u64,
+    pad: |pcb|::Pad,
+    width: i32,
+    gap: i32,
+    side: u32
+) -> bool8
+    requires id < b.vias.length && side < 4u32
+    terminates by 4u32 - side
+{
+    let old: |pcb|::Via = b.vias[id];
+    let horizontal: bool8 = (side < 2u32) == (pad.w_um <= pad.h_um);
+    let axis: i32 = match horizontal {
+        true -> pad.w_um,
+        false -> pad.h_um
+    };
+    let reach: i32 = (axis +| old.drill_um +| 1) / 2 +| old.annular_um +| gap;
+    let step: i32 = match side % 2u32 == 0u32 {
+        true -> reach,
+        false -> 0 -| reach
+    };
+    mutable moved: |pcb|::Via = old;
+    match horizontal {
+        true -> {
+            moved.x_um = pad.x_um +| step;
+        },
+        false -> {
+            moved.y_um = pad.y_um +| step;
+        }
+    };
+    let fits: bool8 = planes(@$b, old, moved, 0u64) && web(@$b, |metric|::copper(moved, |pcb|::Slot { .. }), gap, id, b.pads.length, 0u64) && |rules|::via_clear_for_net(
+        @$b,
+        moved.x_um,
+        moved.y_um,
+        moved.drill_um,
+        moved.annular_um,
+        moved.net_id,
+        gap
+    );
+    let installed: bool8 = match fits {
+        false -> false,
+        true -> {
+            mutable face: |pcb|::Trace = |pcb|::Trace {
+                x0_um: old.x_um,
+                y0_um: old.y_um,
+                x1_um: moved.x_um,
+                y1_um: moved.y_um,
+                width_um: width,
+                layer: pad.layer,
+                net_id: old.net_id
+            };
+            mutable back: |pcb|::Trace = face;
+            back.layer = 1u32 -| face.layer;
+            let here: Tap = tap(@$b, face, Tap { .. }, 0u64);
+            let there: Tap = tap(@$b, back, Tap { .. }, 0u64);
+            let rear: bool8 = there.width > 0;
+            let routed: i32 = |rules|::max_i32(here.width, there.width);
+            face.width_um = match routed > 0 {
+                true -> routed,
+                false -> width
+            };
+            back.width_um = there.width;
+            let count: u64 = (b.trace_count as u64) +| match here.planar {
+                true -> 0u64,
+                false -> 1u64
+            } +| match rear {
+                true -> 1u64,
+                false -> 0u64
+            };
+            let safe: bool8 = face.width_um >= b.outline.min_trace_um && (!rear || there.width >= b.outline.min_trace_um) && (here.width > 0 || (old.x_um == pad.x_um
+                && old.y_um == pad.y_um)) && (here.planar || (!here.crowded && legal_span(@$b, face))) && (!rear || (!there.crowded && legal_span(@$b, back)))
+                && count <= b.traces.length;
+            match safe && id < b.vias.length {
+                true -> {
+                    b.vias[id] = moved;
+                    (here.planar || |pcb|::add_trace(b, face)) && (!rear || |pcb|::add_trace(b, back))
+                },
+                false -> false
+            }
+        }
+    };
+    transition !installed && side < 3u32 {
+        true -> attempt(b, id, pad, width, gap, side + 1u32),
+        false -> installed
+    }
+}
+
+machine site(
+    b: @|pcb|::Board,
+    v: |metric|::Envelope,
+    i: u64
+) -> u64
+    terminates by b.pads.length -| i
+{
+    let more: bool8 = i < (b.pad_count as u64) && i < b.pads.length;
+    let hit: bool8 = more && i < b.pads.length && |metric|::within(v, |metric|::rectangle(b.pads[i]), 0, true);
+    transition {
+        hit -> i,
+        more -> site(b, v, i + 1u64),
+        _ -> b.pads.length
+    }
+}
+
+// The local clearance predicates cover rectangular pads, round vias and
+// stock outlines with rectangular notches. Common contact windows and
+// slots require their own keepouts. Reject them before changing anything.
+machine standard(
+    b: @|pcb|::Board,
+    i: u64
+) -> bool8
+    terminates by b.footprints.length -| i
+{
+    transition {
+        i == (b.footprint_count as u64) -> true,
+        i < b.footprints.length && b.footprints[i].kind != |pcb|::CONTACT_BANK && b.footprints[i].kind != |pcb|::ELASTOMER_CONTACT -> standard(b, i + 1u64),
+        _ -> false
+    }
+}
+
+machine round_drills(
+    b: @|pcb|::Board,
+    i: u64
+) -> bool8
+    terminates by b.slot.length -| i
+{
+    transition {
+        i == (b.via_count as u64) -> true,
+        i < b.slot.length && b.slot[i].w_um == 0 -> round_drills(b, i + 1u64),
+        _ -> false
+    }
+}
+
+// Operates on a connected two- or four-layer layout. Validate routing,
+// zones and connectivity independently after fan-out. Moves are atomic
+// per site. A blocked site is left in place and makes passed false.
+public machine fanout(
+    b: @mutable |pcb|::Board,
+    width_um: i32,
+    gap_um: i32
+) -> Report {
+    mutable r: Report;
+    let ok: bool8 = !b.overflow && b.outline.min_trace_um > 0 && b.outline.min_clearance_um > 0 && width_um >= b.outline.min_trace_um && gap_um >= b.outline.min_clearance_um
+        && b.perimeter.count == 0u32 && (b.outline.notch_count as u64) <= b.outline.notches.length && (b.outline.layer_count == 2u32 || b.outline.layer_count == 4u32)
+        && (b.via_count as u64) <= b.vias.length && (b.pad_count as u64) <= b.pads.length && (b.trace_count as u64) <= b.traces.length && (b.zone_count as u64) <= b.zones.length
+        && |pcb|::drill_owners_valid(@$b) && round_drills(@$b, 0u64) && standard(@$b, 0u64);
+    let before: u32 = b.trace_count;
+    match ok {
+        true -> walk(b, width_um, gap_um, @mutable r, 0u64),
+        false -> {}
+    };
+    r.added = b.trace_count -| before;
+    r.passed = ok && r.blocked == 0u32 && !b.overflow;
+    r
+
+    machine walk(
+        b: @mutable |pcb|::Board,
+        width: i32,
+        gap: i32,
+        out: @mutable Report,
+        i: u64
+    )
+        terminates by b.vias.length -| i
+    {
+        let live: bool8 = i < (b.via_count as u64) && i < b.vias.length;
+        match live && i < b.vias.length && i < b.slot.length && i < b.via_pin.length {
+            true -> {
+                let v: |pcb|::Via = b.vias[i];
+                let k: u64 = site(@$b, |metric|::copper(v, b.slot[i]), 0u64);
+                out.reviewed = out.reviewed +| 1u32;
+                match k < b.pads.length {
+                    true -> {
+                        let p: |pcb|::Pad = b.pads[k];
+                        let success: bool8 = p.w_um > 0 && p.h_um > 0 && p.layer <= |pcb|::LAYER_BOTTOM && p.net_id == v.net_id && v.net_id != 0u32
+                            && b.via_pin[i].footprint_id == 0u32 && supported(@$b, v, 0u64) && web(@$b, |metric|::copper(v, b.slot[i]), 0, i, k, 0u64)
+                            && attempt(b, i, p, width, gap, 0u32);
+                        match success {
+                            true -> {
+                                out.moved = out.moved +| 1u32;
+                            },
+                            false -> {
+                                match out.blocked == 0u32 {
+                                    true -> {
+                                        out.first_via = i as u32;
+                                    },
+                                    false -> {}
+                                };
+                                out.blocked = out.blocked +| 1u32;
+                            }
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition live {
+            true -> walk(b, width, gap, out, i + 1u64),
+            false -> {}
+        }
+    }
+}
