@@ -1,3 +1,4 @@
+use {omega}/language/core/math/math.omg;
 // Insert caller-sampled points on selected edges of a paired triangular
 // master. Split both sides in the same operation, including red/green
 // transitions between the refined region and its coarse surround.
@@ -5,6 +6,8 @@ use solid_kernel/core/types.omg as g;
 use solid_kernel/core/solid_core.omg as core;
 use solid_kernel/core/features.omg;
 use solid_kernel/relations/mesh.omg;
+use solid_kernel/sections/profile.omg;
+use solid_kernel/sections/refine.omg;
 
 public data Station [copy] {
     edge: u32;
@@ -249,4 +252,450 @@ machine emit(
     };
     let ok: bool8 = (id as u64) < faces.length && |g|::v3_dot(faces[id as u64].normal, m.normal) > 0.0;
     ok
+}
+
+// Address a retained row-major grid inside a larger paired blank. Fine
+// addresses are in quarters of an interval of the original control net.
+public data Grid [copy] {
+    base: u32;
+    columns: u32;
+    rows: u32;
+    first_new: u32;
+}
+
+public data Address [copy] {
+    u: u32;
+    v: u32;
+}
+
+public data Window [copy] {
+    left: u32;
+    right: u32;
+    bottom: u32;
+    top: u32;
+}
+
+public data Batch [copy] {
+    ok: bool8;
+    count: u64;
+}
+
+machine address(
+    i: u32,
+    grid: Grid,
+    extra: @[Address]
+) -> Address
+    reaches none
+{
+    let j: u32 = i -| grid.base;
+    let k: u64 = (i -| grid.first_new) as u64;
+    transition {
+        i >= grid.first_new && k < extra.length -> extra[k],
+        i >= grid.base && grid.columns > 0u32 && j / grid.columns < grid.rows -> Address { u: (j % grid.columns) *| 4u32, v: (j / grid.columns) *| 4u32 },
+        _ -> Address { u: |g|::INVALID_U32, v: |g|::INVALID_U32 }
+    }
+}
+
+machine selected(
+    a: Address,
+    b: Address,
+    areas: @[Window],
+    i: u64
+) -> bool8
+    reaches none
+    terminates by areas.length -| i
+{
+    let both: bool8 = match i < areas.length {
+        true -> {
+            let w: Window = areas[i];
+            w.left <= a.u && a.u <= w.right && w.left <= b.u && b.u <= w.right && w.bottom <= a.v && a.v <= w.top && w.bottom <= b.v && b.v <= w.top
+        },
+        false -> false
+    };
+    transition i < areas.length && !both {
+        true -> selected(a, b, areas, i + 1u64),
+        false -> both
+    }
+}
+
+// One station per undirected edge, including diagonals. Keep extra and
+// grid.first_new unchanged across passes. Update the blank only with
+// insert between calls. Unsupported fractions fail instead of rounding.
+public machine grid_stations(
+    hdr: @|g|::SolidHeader,
+    vertices: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    grid: Grid,
+    areas: @[Window],
+    extra: @mutable [Address],
+    samples: @mutable [Station]
+) -> Batch
+    reaches none
+{
+    let end: u64 = (grid.base as u64) +| (grid.columns as u64) * (grid.rows as u64);
+    let ready: bool8 = hdr.paired && end <= (grid.first_new as u64) && grid.first_new <= hdr.vcount && (hdr.vcount as u64) <= vertices.length
+        && ((hdr.vcount -| grid.first_new) as u64) <= extra.length && hdr.tcount < 0x20000000u32 && (hdr.tcount as u64) * 3u64 <= edges.length
+        && grid.columns >= 4u32 && grid.rows >= 4u32 && grid.columns <= 0x10000000u32 && grid.rows <= 0x10000000u32 && areas.length > 0u64;
+    let start: u64 = grid.base as u64;
+    transition ready && start <= end && end <= vertices.length {
+        true -> collect(@vertices[start..end], edges, grid, areas, extra, samples, (hdr.vcount -| grid.first_new) as u64, hdr.tcount *| 3u32, 0u32, 0u64),
+        false -> Batch { .. }
+    }
+}
+
+machine cell(
+    q: u32,
+    n: u32
+) -> u32
+    reaches none
+{
+    let i: u32 = q / 4u32;
+    transition i == n -| 2u32 {
+        true -> i -| 1u32,
+        false -> i
+    }
+}
+
+machine collect(
+    points: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    grid: Grid,
+    areas: @[Window],
+    extra: @mutable [Address],
+    samples: @mutable [Station],
+    used: u64,
+    limit: u32,
+    h: u32,
+    count: u64
+) -> Batch
+    reaches none
+    terminates by limit -| h
+{
+    let i: u64 = h as u64;
+    let live: bool8 = h < limit && i < edges.length;
+    mutable ok: bool8 = true;
+    mutable n: u64 = count;
+    match live && i < edges.length && h < edges[i].pair {
+        true -> {
+            let a: Address = address(|core|::he_start_vert(edges, h), grid, @$extra);
+            let b: Address = address(|core|::he_start_vert(edges, |core|::he_next(h)), grid, @$extra);
+            match selected(a, b, areas, 0u64) {
+                true -> {
+                    let x: u32 = a.u +| b.u;
+                    let y: u32 = a.v +| b.v;
+                    let u: u32 = x / 2u32;
+                    let v: u32 = y / 2u32;
+                    // The final interior knot belongs to the preceding
+                    // cell. Going one cell farther loses the tangent.
+                    let column: u32 = cell(u, grid.columns);
+                    let row: u32 = cell(v, grid.rows);
+                    let p: |profile|::Sample = |refine|::grid_sample(
+                        points,
+                        grid.columns,
+                        column,
+                        row,
+                        0.25 * |g|::f64_u32(u -| column *| 4u32),
+                        0.25 * |g|::f64_u32(v -| row *| 4u32)
+                    );
+                    let j: u64 = used +| count;
+                    match p.ok && x % 2u32 == 0u32 && y % 2u32 == 0u32 && j < extra.length && count < samples.length {
+                        true -> {
+                            samples[count] = Station { edge: h, point: p.point };
+                            extra[j] = Address { u: u, v: v };
+                            n = count +| 1u64;
+                        },
+                        false -> {
+                            ok = false;
+                        }
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition live && ok && h < limit {
+        true -> collect(points, edges, grid, areas, extra, samples, used, limit, h + 1u32, n),
+        false -> Batch { ok: ok && h == limit, count: n }
+    }
+}
+
+// Improve a sampled height field without adding or moving any vertex.
+// Both incident faces must be selected and have identical ownership.
+// A permitted swap replaces two triangles over the same convex footprint.
+// This is a local per-swap departure limit. Check the resulting sampled
+// surface against its field and against neighbouring parts afterwards.
+public data Projection [copy] {
+    normal: |g|::Vec3;
+    min_fold_dot: f64;
+    max_move_mm: f64;
+    rounds: u32;
+}
+
+public data Retile [copy] {
+    ok: bool8;
+    changes: u64;
+    sweeps: u32;
+    max_move_mm: f64;
+}
+
+public machine improve(
+    hdr: @|g|::SolidHeader,
+    v: @[|g|::Vec3],
+    he: @mutable [|g|::HalfEdge],
+    faces: @mutable [|g|::TriMeta],
+    field: @Projection,
+    selected: @[u8],
+    seen: @mutable [u32]
+) -> Retile
+    reaches none
+{
+    let count: u32 = hdr.tcount *| 3u32;
+    let ready: bool8 = field.rounds > 0u32 && field.rounds <= 32u32 && field.min_fold_dot >= -1.0 && field.min_fold_dot <= 1.0 && field.max_move_mm >= 0.0
+        && field.max_move_mm < |g|::HUGE_F64 && |mesh|::finite(field.normal) && |g|::v3_len2(field.normal) > 1.0e-16 && (hdr.tcount as u64) <= selected.length
+        && (hdr.vcount as u64) <= seen.length && |mesh|::valid(hdr, v, @$he, @$faces);
+    mutable result: Retile = Retile { .. };
+    match ready {
+        true -> {
+            zero(seen, hdr.vcount as u64, 0u64);
+            let good: bool8 = |mesh|::single_fans(@$he, seen, count);
+            match good {
+                true -> {
+                    mutable frame: Projection = $field;
+                    frame.normal = |g|::v3_norm(frame.normal);
+                    passes(v, he, faces, @frame, selected, count, field.rounds, @mutable result);
+                    result.ok = |mesh|::valid(hdr, v, @$he, @$faces);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    result
+
+    machine zero(
+        buf: @mutable [u32],
+        n: u64,
+        i: u64
+    )
+        reaches none
+        terminates by n -| i
+    {
+        match i < n && i < buf.length {
+            true -> {
+                buf[i] = 0u32;
+            },
+            false -> {}
+        };
+        transition i < n {
+            true -> zero(buf, n, i + 1u64),
+            false -> {}
+        }
+    }
+
+    machine passes(
+        v: @[|g|::Vec3],
+        he: @mutable [|g|::HalfEdge],
+        faces: @mutable [|g|::TriMeta],
+        field: @Projection,
+        selected: @[u8],
+        count: u32,
+        left: u32,
+        report: @mutable Retile
+    )
+        reaches none
+        terminates by left
+    {
+        let before: u64 = report.changes;
+        scan(v, he, faces, field, selected, count, 0u32, report);
+        report.sweeps = report.sweeps +| 1u32;
+        transition before < report.changes && left > 1u32 {
+            true -> passes(v, he, faces, field, selected, count, left - 1u32, report),
+            false -> {}
+        }
+    }
+
+    machine scan(
+        v: @[|g|::Vec3],
+        he: @mutable [|g|::HalfEdge],
+        faces: @mutable [|g|::TriMeta],
+        field: @Projection,
+        selected: @[u8],
+        count: u32,
+        h: u32,
+        report: @mutable Retile
+    )
+        reaches none
+        terminates by count -| h
+    {
+        let p: u32 = |mesh|::pair(@$he, h);
+        let i: u64 = (h / 3u32) as u64;
+        let j: u64 = (p / 3u32) as u64;
+        match h < p && p < count && i < selected.length && j < selected.length && selected[i] != 0u8 && selected[j] != 0u8 && i < faces.length
+                && j < faces.length && same(faces[i], faces[j]) {
+            true -> {
+                let gap: f64 = proposal(v, @$he, field, h, p);
+                let c: u32 = |core|::he_prev(h);
+                let d: u32 = |core|::he_start_vert(@$he, |core|::he_prev(p));
+                match gap >= 0.0 && gap <= field.max_move_mm && vacant(@$he, c, c, d, count) {
+                    true -> {
+                        exchange(he, h, p);
+                        faces[i].normal = |mesh|::face(v, @$he, h).normal;
+                        faces[j].normal = |mesh|::face(v, @$he, p).normal;
+                        report.max_move_mm = |math|::max_f64(report.max_move_mm, gap);
+                        report.changes = report.changes +| 1u64;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition h < count && h +| 1u32 < count {
+            true -> scan(v, he, faces, field, selected, count, h + 1u32, report),
+            false -> {}
+        }
+    }
+}
+
+// Require a single material, operation and patch. Metadata boundaries
+// hold even if the incident faces are coplanar or both marked smooth.
+machine same(
+    a: |g|::TriMeta,
+    b: |g|::TriMeta
+) -> bool8
+    reaches none
+{
+    a.face_group == b.face_group && a.face_op_id == b.face_op_id && a.face_tags == b.face_tags && a.mat_id == b.mat_id && a.surf_id == 0u16 && b.surf_id == 0u16
+}
+
+machine vacant(
+    he: @[|g|::HalfEdge],
+    first: u32,
+    h: u32,
+    target: u32,
+    remaining: u32
+) -> bool8
+    reaches none
+    terminates by remaining
+{
+    let next: u32 = |core|::he_orbit_next(he, h);
+    let used: bool8 = |core|::he_end_vert(he, h) == target;
+    transition {
+        remaining == 0u32 || used -> false,
+        next == first -> true,
+        _ -> vacant(he, first, next, target, remaining - 1u32)
+    }
+}
+
+// Twice projected area divided by the squared longest edge equals
+// the shortest altitude divided by that longest edge.
+machine quality(
+    a: |g|::Vec3,
+    b: |g|::Vec3,
+    c: |g|::Vec3,
+    n: |g|::Vec3,
+    area: f64
+) -> f64
+    reaches none
+{
+    let u: |g|::Vec3 = |g|::v3_cross(n, |g|::v3_sub(b, a));
+    let w: |g|::Vec3 = |g|::v3_cross(n, |g|::v3_sub(c, a));
+    let l: f64 = |math|::max_f64(|g|::v3_len2(|g|::v3_sub(u, w)), |math|::max_f64(|g|::v3_len2(u), |g|::v3_len2(w)));
+    transition l > 0.0 {
+        true -> area / l,
+        false -> 0.0
+    }
+}
+
+machine twice_area(
+    a: |g|::Vec3,
+    b: |g|::Vec3,
+    c: |g|::Vec3,
+    n: |g|::Vec3
+) -> f64
+    reaches none
+{
+    |g|::v3_dot(n, |g|::v3_cross(|g|::v3_sub(b, a), |g|::v3_sub(c, a)))
+}
+
+machine proposal(
+    v: @[|g|::Vec3],
+    he: @[|g|::HalfEdge],
+    field: @Projection,
+    h: u32,
+    p: u32
+) -> f64
+    reaches none
+{
+    let left: |mesh|::Triangle = |mesh|::face(v, he, h);
+    let right: |mesh|::Triangle = |mesh|::face(v, he, p);
+    let a: |g|::Vec3 = left.a;
+    let b: |g|::Vec3 = left.b;
+    let c: |g|::Vec3 = left.c;
+    let d: |g|::Vec3 = right.c;
+    let n: |g|::Vec3 = field.normal;
+    let abc: f64 = twice_area(a, b, c, n);
+    let bad: f64 = twice_area(b, a, d, n);
+    let cad: f64 = twice_area(c, a, d, n);
+    let dbc: f64 = twice_area(d, b, c, n);
+    let old: f64 = |math|::min_f64(quality(a, b, c, n, abc), quality(b, a, d, n, bad));
+    let next: f64 = |math|::min_f64(quality(c, a, d, n, cad), quality(d, b, c, n, dbc));
+    let fold: f64 = |g|::v3_dot(left.normal, right.normal);
+    let delta: f64 = match old > 0.0 && next > old + 1.0e-6 && fold >= field.min_fold_dot && abc + bad > 0.0 && cad + dbc > 0.0 {
+        true -> {
+            // The difference is linear on each of the four subtriangles
+            // and zero at all corners. Its peak lies at the crossing.
+            let before: |g|::Vec3 = |g|::v3_lerp(a, b, cad / (cad + dbc));
+            let after: |g|::Vec3 = |g|::v3_lerp(c, d, abc / (abc + bad));
+            |math|::abs_f64(|g|::v3_dot(|g|::v3_sub(before, after), n))
+        },
+        false -> -1.0
+    };
+    delta
+}
+
+machine exchange(
+    he: @mutable [|g|::HalfEdge],
+    h: u32,
+    p: u32
+)
+    reaches none
+{
+    let hn: u32 = |core|::he_next(h);
+    let hp: u32 = |core|::he_prev(h);
+    let pn: u32 = |core|::he_next(p);
+    let pp: u32 = |core|::he_prev(p);
+    let a: u32 = |core|::he_start_vert(@$he, h);
+    let b: u32 = |core|::he_start_vert(@$he, p);
+    let c: u32 = |core|::he_start_vert(@$he, hp);
+    let d: u32 = |core|::he_start_vert(@$he, pp);
+    let bc: u32 = |mesh|::pair(@$he, hn);
+    let ca: u32 = |mesh|::pair(@$he, hp);
+    let ad: u32 = |mesh|::pair(@$he, pn);
+    let db: u32 = |mesh|::pair(@$he, pp);
+    connect(he, h, d, p);
+    connect(he, hn, c, ca);
+    connect(he, hp, a, ad);
+    connect(he, p, c, h);
+    connect(he, pn, d, db);
+    connect(he, pp, b, bc);
+
+    machine connect(
+        table: @mutable [|g|::HalfEdge],
+        id: u32,
+        vertex: u32,
+        pair: u32
+    )
+        reaches none
+    {
+        let i: u64 = id as u64;
+        let j: u64 = pair as u64;
+        match i < table.length && j < table.length {
+            true -> {
+                table[i] = |g|::HalfEdge { start_vert: vertex, pair: pair };
+                table[j].pair = id;
+            },
+            false -> {}
+        };
+    }
 }

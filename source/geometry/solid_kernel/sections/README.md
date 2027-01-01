@@ -22,6 +22,7 @@ Use these operations when a continuous cover must meet a wall at existing vertic
 | Measure a rim | [nesting.land](nesting.omg) | Compare concentric or offset rings at a common station. For each outer edge, test every inner vertex against the inward half-plane translated by the required positive width in mm. |
 | Register film or lettering on a formed face | [nesting.register](nesting.omg) | Pass the exact face section, orthonormal frame and finished vertices. The signed minimum margin uses the inward half-planes of all edges. Low and high offsets are measured from the face station along its normal. Require a valid result and compare all three measurements with the application tolerances. This bounds the whole triangle batch on a convex face. Check disconnected components separately for seat contact. |
 | Check exterior draw | [nesting.draft](nesting.omg) | Supply only the run of receding outer rings in increasing station order. Set a positive angle in degrees, strictly below 90°. Each span needs a signed setback of at least its axial run times the tangent of that angle. |
+| Improve a triangulated height field | [subdivide.improve](subdivide.omg) | Reconnect poor diagonals in selected smooth regions while preserving vertex locations and patch boundaries. |
 | Refine triangular blanks | [subdivide.insert](subdivide.omg) | Insert an explicit station on each sampled edge and split its paired neighbor in the same operation |
 | Refine a row of quad edges | [refine.build](refine.omg) | Insert one four-point interpolant on each selected edge and remesh both incident cells. Opposite splits continue a strip, single splits close it. |
 | Open a paired solid | [rim.open_prefix](rim.omg) | Work on a copy. The omitted faces must be the first N triangles. Supply one scratch link per original vertex and an exact-length index slice. The cut must produce a single boundary cycle from the given anchor. |
@@ -123,11 +124,49 @@ Check the returned topology, intersections and offset orientation. Interpolation
 
 ## Refine a triangular blank
 
+Use [subdivide.grid_stations](subdivide.omg) when the paired blank retains the original control grid as contiguous vertices. Give its base vertex, columns, rows, and the vertex count before the first insertion. Select inclusive windows in quarter intervals of the original grid. A window must contain both ends of an edge, including cell diagonals. Overlapping windows do not double count. Provide one address per added vertex across all passes. Keep this array and the grid unchanged between consecutive calls to `grid_stations` and `insert`. Require `Batch.ok` and pass its active count to `insert` when positive. Space for the addresses and edge stations, tangent support and exact representability of midpoints are checked. Run `StationMeshTests::run` in the geometry test build for boundary cases.
+
 Use [subdivide.insert](subdivide.omg) before offsetting a paired triangulated blank. Supply the active subset of edge samples. Each station holds a halfedge index from the original and the intended point on the new surface in the same frame. Either orientation identifies the edge. For example, take the midpoint in the draw plane and evaluate the surface there. Supply each undirected edge only once. Do not select a protected feature boundary or an edge of a face carrying an analytic surface ID.
 
 For V vertices, T faces and S inserted stations provide capacity for V+S vertices, T+2S faces, 3(T+2S) halfedges, a pairing table sized for the result, and 3T temporary indices. Children keep their original face tags, operation and material. One child uses the old face index. Each pair shares one inserted vertex. Cells with two new vertices use the shorter diagonal in the remaining quadrilateral.
 
 Require `ok` and recheck the expected topology. A reversed or degenerate child can invalidate the working mesh. Discard it on failure. This local orientation check leaves global self-collision, surface error, offset folds, clearance and minimum wall to separate measurements. Rebuild the edge selection after each pass.
+
+## Reconnect a sampled patch
+
+Sampling a curved surface at edge midpoints can leave a long triangle
+with the correct height at all three vertices and a very wrong slope
+between them. Use [subdivide.improve](subdivide.omg) between sampling
+passes on a patch that is single valued in the requested projection.
+Supply a paired solid, a byte per face selecting the patch (nonzero),
+and one scratch `u32` per vertex. The input must have one fan per
+vertex. The operation writes only the halfedges and face normals.
+Rebuild derived lookup tables before using them again.
+
+Set `Projection.normal` to the outward direction of the height field.
+Choose a minimum dot product for the two source face normals, a maximum
+per-swap displacement in millimetres and a sweep budget from 1 to 32.
+Keep intended creases in different face groups, or select only one side.
+The angle veto uses the current faces. Group, feature, operation and
+material boundaries stay fixed, and indexed analytic surfaces stay out
+of this tessellation operation.
+
+Both diagonals must yield positive projected area in each of the two
+faces. The alternative diagonal must be absent from the mesh. The
+smaller of the two projected altitude-to-longest-edge ratios must
+increase by more than 0.000001. At the crossing, compare the heights
+on both diagonals. Their absolute difference there is the peak for
+that one change because the piecewise-linear surfaces coincide on
+the perimeter. Every pass ends after visiting the directed edges
+once. A pass without changes ends the search early.
+
+Check `Retile.ok`, the sweep count, changes and maximum move. Each move
+has its own bound. Several moves can accumulate, so measure final
+height and normal errors against the defining surface and check
+clearance again after machining. The [parabola test](../../tests/solid_kernel/sections_test.omg)
+starts with 26.57° of centroid normal error and ends below one degree.
+It also checks blocking by a patch boundary, opposite silhouette,
+feature, crease threshold and displacement limit.
 
 ## Complete a replacement
 
