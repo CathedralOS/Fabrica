@@ -8,6 +8,7 @@ use {omega}/language/core/math/math.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
 use {geometry}/cad_ingest/step/earclip_2d.omg as ear;
 use {fabrica_pcb}/core/board.omg as pcb;
+use {fabrica_pcb}/core/profile.omg as edge;
 use core/math3d.omg as m3;
 use mesh/primitives.omg as prim;
 use mesh/mesh_packet.omg as mp;
@@ -378,6 +379,139 @@ public machine emit_substrate(
     emit_drilled(s, v, ix, bf, b, x, y, pid, textured, MECHANICAL)
 }
 
+// Concatenated coordinates from the validated CAM path. Loop zero is
+// the CCW exterior. Each following loop is an independent CW window.
+data Milling {
+    x: [f64; |pcb|::MAX_PERIMETER];
+    y: [f64; |pcb|::MAX_PERIMETER];
+    end: [u64; 9];
+    count: u64;
+}
+
+machine read_path(
+    dst: @mutable Milling,
+    path: @|edge|::Profile,
+    i: u64
+) -> bool8
+    terminates by path.edges.length -| i
+{
+    let active: bool8 = i < path.edges.length && i < path.count && i < dst.x.length;
+    let closed: bool8 = i +| 1u64 == path.count || (i +| 1u64 < path.edges.length && path.edges[i +| 1u64].start);
+    let index: u64 = dst.count;
+    match active {
+        true -> {
+            dst.x[i] = mm(path.edges[i].x0);
+            dst.y[i] = mm(path.edges[i].y0);
+            match closed && index < dst.end.length {
+                true -> {
+                    dst.end[index] = i + 1u64;
+                    dst.count = index + 1u64;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> read_path(dst, path, i + 1u64),
+        false -> i == path.count && dst.count == (path.loops as u64) && dst.count > 0u64
+    }
+}
+
+machine bridge_windows(
+    p: @mutable Profile,
+    w: @Milling,
+    i: u64
+) -> bool8
+    terminates by w.end.length -| i
+{
+    let active: bool8 = i > 0u64 && i < w.count && i < w.end.length;
+    mutable ok: bool8 = false;
+    match active {
+        true -> {
+            let a: u64 = w.end[i - 1u64];
+            let b: u64 = w.end[i];
+            let n: u64 = p.n;
+            let total: u64 = n +| (b -| a) +| 2u64;
+            match a +| 3u64 <= b && a < b && b <= w.x.length && total <= p.x.length {
+                true -> {
+                    let xs: @[f64] = @w.x[a..b];
+                    let ys: @[f64] = @w.y[a..b];
+                    match xs.length >= 3u64 && xs.length == ys.length {
+                        true -> {
+                            |ear|::bridge_hole_into_poly(@mutable p.x[..], @mutable p.y[..], @mutable p.n, xs, ys, xs.length);
+                            ok = p.n == total;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        i >= w.count -> true,
+        active && ok -> bridge_windows(p, w, i + 1u64),
+        _ -> false
+    }
+}
+
+machine window_walls(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    bf: |p3|::PartFrame,
+    w: @Milling,
+    th: f64,
+    pid: u32,
+    i: u64
+)
+    terminates by w.end.length -| i
+{
+    let active: bool8 = i > 0u64 && i < w.count && i < w.end.length;
+    match active {
+        true -> {
+            let a: u64 = w.end[i - 1u64];
+            let b: u64 = w.end[i];
+            match a < b && b <= w.x.length {
+                true -> walls(s, v, ix, bf, @w.x[a..b], @w.y[a..b], th, pid, 0u64),
+                false -> {
+                    s.overflow = true;
+                }
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> window_walls(s, v, ix, bf, w, th, pid, i + 1u64),
+        false -> {}
+    }
+}
+
+// Prefer this entry point for a dimensioned board. The outer loop,
+// corner cuts and interior windows come from the CAM path. An invalid
+// path never falls back to an enclosing box.
+public machine emit_board(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    bf: |p3|::PartFrame,
+    b: @|pcb|::Board,
+    pid: u32,
+    textured: bool8,
+    mode: u32
+) -> bool8 {
+    let path: |edge|::Profile = |edge|::for_board(b);
+    mutable w: Milling;
+    let ok: bool8 = path.valid && read_path(@mutable w, @path, 0u64);
+    let n: u64 = w.end[0u64];
+    transition ok && n >= 3u64 && n <= w.x.length {
+        true -> emit_with_windows(s, v, ix, bf, b, @w.x[..n], @w.y[..n], pid, textured, mode, @w),
+        false -> false
+    }
+}
+
 public machine emit_drilled(
     s: @mutable |ms|::MeshScene,
     v: @mutable [|mp|::MeshVertex],
@@ -390,6 +524,23 @@ public machine emit_drilled(
     textured: bool8,
     mode: u32
 ) -> bool8 {
+    mutable w: Milling;
+    emit_with_windows(s, v, ix, bf, b, x, y, pid, textured, mode, @w)
+}
+
+machine emit_with_windows(
+    s: @mutable |ms|::MeshScene,
+    v: @mutable [|mp|::MeshVertex],
+    ix: @mutable [u32],
+    bf: |p3|::PartFrame,
+    b: @|pcb|::Board,
+    x: @[f64],
+    y: @[f64],
+    pid: u32,
+    textured: bool8,
+    mode: u32,
+    windows: @Milling
+) -> bool8 {
     let room: bool8 = mode <= ALL_DRILLS && !b.overflow && |pcb|::drill_owners_valid(b);
     let dims: bool8 = b.outline.width_um > 0 && b.outline.height_um > 0 && b.outline.thickness_um > 0;
     mutable ok: bool8 = false;
@@ -400,7 +551,7 @@ public machine emit_drilled(
             copy_profile(@mutable p, x, y, 0u64);
             mutable d: Drills;
             collect(b, mode, @mutable d, 0u64);
-            let complete: bool8 = bridge(@mutable p, @d, 0u64);
+            let complete: bool8 = bridge_windows(@mutable p, windows, 1u64) && bridge(@mutable p, @d, 0u64);
             match complete && p.n <= |ear|::MAX_RING && p.n >= 3u64 {
                 true -> {
                     let count: u64 = |ear|::earclip_2d(@p.x[..], @p.y[..], p.n, @mutable p.a[..], @mutable p.b[..], @mutable p.c[..]);
@@ -418,6 +569,7 @@ public machine emit_drilled(
                             cap_vertices(s, v, bf, @p, b, |mp|::pack_rgb_hex(col, 255u8), |mp|::pack_meta(pid, mat, 0u32), 0u64);
                             cap_faces(s, ix, @p, start, 0u64, count);
                             walls(s, v, ix, bf, x, y, mm(b.outline.thickness_um), pid, 0u64);
+                            window_walls(s, v, ix, bf, windows, mm(b.outline.thickness_um), pid, 1u64);
                             drill_walls(s, v, ix, bf, @d, mm(b.outline.thickness_um), pid, 0u64);
                             match textured {
                                 true -> |ms|::set_has_pcb_texture(s, true),
