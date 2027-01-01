@@ -2,6 +2,7 @@
 // the tongue centre plane. Local Y points along insertion and measures
 // from the contact crown. Extrude along +Z to the specified strip width.
 use {omega}/language/core/math/math.omg;
+use mechanics/structural/strip_compliance.omg as strip;
 use solid_kernel/core/types.omg as g;
 use solid_kernel/core/sketch2d.omg as sk;
 use solid_kernel/ops/solid_prims.omg as primitives;
@@ -475,4 +476,155 @@ machine form(
         false -> |g|::SolidVerifyReport { .. }
     };
     report
+}
+
+// Independent, small-deflection calculation for a flat seated land.
+// Solve the load needed at the crown. Check the unloaded overhang and
+// the formed beam for a second contact under the same load.
+public data Bearing [copy] {
+    valid: bool8;
+    engaged: bool8;
+    developed_mm: f64;
+    force_n: f64;
+    peak_mpa: f64;
+    along_mm: f64;
+    next_clearance_mm: f64;
+}
+
+const CROWN: u64 = 4u64;
+const ROOT: u64 = 9u64;
+
+machine skin(
+    s: @|sk|::Sketch2D,
+    i: u64
+) -> |g|::Vec2
+    requires i <= ROOT
+    reaches none
+{
+    s.pts[2u64 * (COUNT as u64) - 1u64 - i]
+}
+
+// plane_mm is the actual distance to the plated surface including
+// displacement of the card. A positive along_mm points toward the clamp.
+// Check the returned contact station against the exposed wipe separately.
+public machine bearing(
+    l: @Leaf,
+    plane_mm: f64
+) -> Bearing
+    reaches none
+{
+    mutable s: |sk|::Sketch2D;
+    let free: Load = Load { valid: true, .. };
+    let ok: bool8 = plane_mm > 0.0 && plane_mm < l.entry_gap && plane_mm < l.root_gap && section(l, @free, @mutable s);
+    mutable r: Bearing = Bearing { .. };
+    match ok {
+        true -> {
+            let stock: |strip|::Stock = |strip|::Stock {
+                width: l.width,
+                thickness: l.thickness,
+                modulus_mpa: l.modulus_mpa
+            };
+            mutable axis: [|g|::Vec2; 7];
+            neutral(@s, @mutable axis, CROWN);
+            // Clamp begins on the constant-gap section. End the beam
+            // at its datum, just beyond the miter at the last bend.
+            axis[6u64] = |g|::v2(l.root_gap + 0.5 * l.thickness, l.length);
+            let p: |g|::Vec2 = skin(@s, CROWN);
+            let model: |strip|::Response = |strip|::compliance(stock, @axis[..], p);
+            let lift: f64 = plane_mm - l.free_gap;
+            r.valid = model.valid && model.dx_mm_per_n > 0.0 && lift <= 0.1 * l.length && p.x == l.free_gap && p.y == 0.0;
+            r.developed_mm = model.developed_mm;
+            r.next_clearance_mm = l.root_gap - plane_mm;
+            match r.valid && lift > 0.0 {
+                true -> {
+                    r.force_n = lift / model.dx_mm_per_n;
+                    r.peak_mpa = model.peak_mpa_per_n * r.force_n;
+                    r.along_mm = model.dy_mm_per_n * r.force_n;
+                    r.engaged = true;
+                },
+                false -> {}
+            };
+            clearance(@mutable r, @s, stock, @axis, p, plane_mm, 0u64);
+            r.valid = r.valid && r.next_clearance_mm > 0.0;
+        },
+        false -> {}
+    };
+    r
+
+    machine neutral(
+        s: @|sk|::Sketch2D,
+        axis: @mutable [|g|::Vec2; 7],
+        i: u64
+    )
+        requires i >= CROWN && i <= ROOT
+        terminates by ROOT - i
+        reaches none
+    {
+        let a: |g|::Vec2 = s.pts[i];
+        let b: |g|::Vec2 = skin(s, i);
+        axis[i - CROWN] = |g|::v2(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+        transition i < ROOT {
+            true -> neutral(s, axis, i + 1u64),
+            false -> {}
+        }
+    }
+
+    machine clearance(
+        r: @mutable Bearing,
+        s: @|sk|::Sketch2D,
+        stock: |strip|::Stock,
+        axis: @[|g|::Vec2; 7],
+        p: |g|::Vec2,
+        plane_mm: f64,
+        i: u64
+    )
+        requires i < ROOT
+        terminates by ROOT - i
+        reaches none
+    {
+        match i != CROWN {
+            true -> {
+                let begin: u64 = i -| CROWN;
+                let q: |g|::Vec2 = skin(s, i);
+                let m: |strip|::Response = |strip|::influence(stock, @axis[begin..], p, q);
+                r.valid = r.valid && m.valid;
+                r.next_clearance_mm = |math|::min_f64(r.next_clearance_mm, q.x + r.force_n * m.dx_mm_per_n - plane_mm);
+            },
+            false -> {}
+        };
+        transition i + 1u64 < ROOT {
+            true -> clearance(r, s, stock, axis, p, plane_mm, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+// Rectangular stock through a round finished bore. Express the surveyed
+// centre offset in the strip's width/thickness frame. A negative margin
+// locates interference at the far corner. Pass offsets and dimensions at
+// their tolerance limits or deduct a radial registration bound separately.
+public data TailFit [copy] {
+    valid: bool8;
+    margin_mm: f64;
+}
+
+public machine tail_fit(
+    width_mm: f64,
+    thickness_mm: f64,
+    bore_mm: f64,
+    width_offset_mm: f64,
+    thickness_offset_mm: f64
+) -> TailFit
+    reaches none
+{
+    let good: bool8 = width_mm > 0.0 && width_mm < 1.0e5 && thickness_mm > 0.0 && thickness_mm < 1.0e5 && bore_mm > 0.0 && bore_mm < 1.0e5 && |math|::abs_f64(width_offset_mm) < 1.0e5
+        && |math|::abs_f64(thickness_offset_mm) < 1.0e5;
+    let result: TailFit = match good {
+        true -> {
+            let far: |g|::Vec2 = |g|::v2(0.5 * width_mm + |math|::abs_f64(width_offset_mm), 0.5 * thickness_mm + |math|::abs_f64(thickness_offset_mm));
+            TailFit { valid: true, margin_mm: 0.5 * bore_mm - |g|::v2_len(far) }
+        },
+        false -> TailFit { .. }
+    };
+    result
 }
