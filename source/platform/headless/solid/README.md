@@ -18,7 +18,9 @@ The standard encoder writes FCAD v2. To account for the sky blocked by the part 
 
 FCAD v3 adds one byte per split vertex after the unchanged geometry payload. The direct [mesh emitter](../../../rendering/mesh/cad_emit.omg) packs it into the existing ambient visibility field on load. Adapters that pose the decoded vertices themselves can call `apply_visibility` on the exact original vertex span. Keep the same order. Compare against the v2 version and check the STL positions. [Tests](../tests/exposure_test.omg) cover sample distribution, mismatched spans and metadata.
 
-This is a local, static lighting estimate. Other bodies, contact shadows, moving elements, transmission and indirect bounces are outside the calculation. Never use it as a clearance or line-of-sight test.
+Use `slot_export_seated` to evaluate an assembled state in addition to the isolated body. Supply the opposing part in the same coordinate system. For several blockers, initialize a spare slot and call `slot_append_occluder` for each actual solid at its installed pose. The triangle index only needs positions and winding, so this temporary slot omits parametric surface definitions. Keep the editable originals for manufacturing. Combined geometry must fit one slot and pass edge pairing. The exporter writes only the source part and appends a second visibility plane in FCAD v4. See [pose selection](../../../rendering/README.md#assembled-lighting) and the [byte checks](../tests/exposure_test.omg).
+
+These estimates cover the specified static arrangements. They omit transmission, bounced light and changes between sampled arrangements. Never use them as clearance or line-of-sight tests.
 
 ## Straight assembly paths
 
