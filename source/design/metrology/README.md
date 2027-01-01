@@ -7,6 +7,7 @@
 | Compare signed local sections and projected profiles | [profile_gate.omg](profile_gate.omg) |
 | Trace an uninterrupted height change to a side wall | [step_reach.omg](step_reach.omg) |
 | Test a cutout or recess | [opening_gate.omg](opening_gate.omg), [groove_gate.omg](groove_gate.omg), [geom2d.omg](geom2d.omg) |
+| Check line of sight to an interior face | [cover.omg](cover.omg) |
 | Audit different regions of a mesh | [stratified_probe.omg](stratified_probe.omg) |
 | Verify exported geometry | [readback.omg](readback.omg) |
 | Combine measured and unverified evidence | [verdict.omg](verdict.omg) |
@@ -76,3 +77,13 @@ omega build --offline --build-dir build/reach --compare-tests --group StepReachT
 
 The [tests](../tests/qualification/profile_gate_test.omg) cover ray and silhouette sampling, a signed triangular witness in both directions, a removed corner, split masks and invalid input.
 The [step tests](../tests/qualification/step_reach_test.omg) cover inward fade, a moved rim, a 0.015625 mm interruption between stations, intersecting surfaces, absent support and malformed inputs. The return tests cover a tilted surface, a reversed side, a change in the limiting constraint and absent inboard support.
+
+## Sightlines to a protected face
+
+Use [cover.inspect](cover.omg) to complement the [whole-scene visibility scan](../README.md#read-an-assembled-scene-audit). This offline measurement takes a target parallelogram and a viewing displacement in world millimetres. Use dimensions and a placement from the protected part, independent of the proposed covering geometry. The three edges of the viewing volume must span three dimensions.
+
+1. Supply the target's `corner`, its two full edge vectors `across` and `up`, and `to_observer` from each target point to a position outside the enclosure. Each sample traces from the observer back toward a cell centre. The grid supports 1 to 65,536 samples per patch.
+2. Select permitted cover parts in `covers`. Use a disjoint protected mask in [SceneSpec](../lint/light_leak_geom.omg). Pass counts of triangles, millimetres per scene unit, transforms and the actual draw streams of the assembled mechanism. Keep transparent materials out of the cover set.
+3. Require a valid result and `sampled_pass`. An allowed part must be the first hit and strictly closer than the target. Inspect `first_target_mm` and `first_failure` when the sample fails. The report separates protected hits and misses from other failures, including hits beyond the target.
+
+A successful sample covers just those sightlines. It does not prove the presence of the protected part, full angular coverage, contact clearance or a moving seal. Check target presence in the scene scan and repeat the measurement across relevant views and mechanism poses. Each ray examines all eligible triangles. Keep this check off the frame path. Run the [coverage tests](../tests/qualification/cover_test.omg) with `omega build --offline --compare-tests --group CoverTests::run source/design/build.omg` from the repository root.
