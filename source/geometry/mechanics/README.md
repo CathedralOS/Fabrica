@@ -6,8 +6,14 @@ Select the subsystem for the measurement or part.
 | --- | --- | --- |
 | [`enclosure/`](enclosure/) | Port shrouds, stepped overlap lips, apertures, hinges, [swing keys](enclosure/swing_cap.omg), desk grounding, precision features | `port_shroud.omg`, `overlap_lip.omg`, `aperture.omg`, `hinge.omg`, `desk_ground.omg`, [pitch_support.omg](enclosure/pitch_support.omg), `precision_features.omg` |
 | [`fasteners/`](fasteners/) | Process-aware fits, ISO metric bosses/inserts, PCB-driven mates, counterbored screw wells | `fits.omg`, `fit.omg`, `fasteners_cad.omg`, `enclosure_mates.omg`, `screw_well.omg` |
-| [`structural/`](structural/) | 3D-print DFM checks, statics, and structural stands | `dfm_print.omg`, `statics.omg`, `structural.omg` |
+| [`structural/`](structural/) | 3D-print DFM checks, statics, and structural stands | `dfm_print.omg`, `statics.omg`, `structural.omg`, [card_contact.omg](structural/card_contact.omg) |
 | [`cables/`](cables/) | Socket-driven PBD wire harness, C² cubic B-splines, checked G¹ cable paths | `cable_harness.omg`, `cable_spline.omg`, [formed_lead.omg](cables/formed_lead.omg), [route.omg](cables/route.omg) |
+
+## Fit a spring contact to a beveled card
+
+[card_contact.solve](structural/card_contact.omg) accepts a formed strip, an edge card and its current insertion in millimetres. Supply +X away from the card centre, +Y along insertion and +Z across the strip width. Mirror the physical bank by rotating the frame 180° around Y. Run both sides with opposite signed card offsets. The result distinguishes first engagement on laminate, contact on the plated land, an open circuit and invalid inputs. At each insertion the solver considers the breakpoints of both profiles including the two plating steps. It uses one bending mode and rejects crown lift beyond 10% of the span.
+
+Use `section` for the loaded outline or `build` with a right-handed unit frame for a solid strip and verification report. The two faces span 72 vertices and 140 triangles. See [FormedLeadTests](../tests/mechanics/formed_lead_test.omg). The ideal straight cantilever estimate gives equivalent transverse tip force in newtons and root bending stress in MPa. The force along insertion, friction, bend stresses, residual set, yield, plating and wear require separate validation.
 
 ## Form a conductor onto a solder pad
 
