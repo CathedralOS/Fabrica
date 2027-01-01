@@ -8,6 +8,7 @@ Use these operations when a continuous cover must meet a wall at existing vertic
 | --- | --- | --- |
 | Interpolate a 3D guide | [profile.sample](profile.omg) | Finite knots at strictly increasing parameters. Each component uses monotone cubic Hermite interpolation with secant end slopes and weighted harmonic means in the interior. A component turning point has zero derivative. |
 | Interpolate a height survey | [profile.field](profile.omg) | Supply independent X and Z coordinates, Y in row-major order, and scratch knot slices of exactly the axis lengths. The operation interpolates each X row and then the Z column. Both interpolators reject extrapolation. |
+| Fit a row budget | [adaptive.select](adaptive.omg) | Select a common subset of stations with the smallest sampled peak interpolation error for the given row count and minimum pitch. |
 | Specify the join | [profile.join and trace](profile.omg) | A span has endpoints and local derivatives. For tangent continuity align the end derivative of one span with the start derivative of the next. Use distinct directions for a crease. The output slice sets the number of samples including both ends. |
 | Set a local wall offset | [profile.inset](profile.omg) | Supply the outward normals of the two planes and a positive thickness. Their common inward displacement is limited by the requested miter ratio. Opposing normals, zero normals and over-limit miters fail. |
 | Follow a curved deck | [panel.station and rim](panel.omg) | A rounded rectangular grid with dedicated corner stations in a +Y frame. Use an inset to create a constant-width edge treatment. Supply the part's heights. The rim uses [grid-capped dome indexing](../ops/solid_csg_builder.omg). |
@@ -21,6 +22,12 @@ Use these operations when a continuous cover must meet a wall at existing vertic
 ## Match a crown
 
 To fit measured intermediate depths, apply `formed.crowned(row, blend)`. The blend ranges from 0 (the default parabola) to 1 (quartic). At the positive-Y edge the nominal rise is `bow × (1 − u²) × (1 + blend × u²)`, with `u = 2x / width` before flare. Both profiles have the same peak rise and end displacement. Use interior samples to constrain the blend. The finite set of vertices need not include the peak itself. Check intermediate positions on the finished part.
+
+## Allocate mesh rows
+
+Provide 2 to 128 strictly ordered station positions and one to 32 scalar values at each position. Flatten the values station by station, in the same profile order at each station. Use one physical unit for all the values. The output slice fixes the budget of 2 to 32 rows including the first and last stations. A nonnegative minimum pitch prevents adjacent rows from crowding a tight bend. Check `valid` before reading the result.
+
+For each admissible span, `select` tests the linear interpolant at skipped samples on every profile. For a given row count and last station it retains the predecessor minimizing the worst error across that span and the optimal preceding spans. The maximum reported error covers only these samples. Check additional sections on the final triangles after offsets, trimming and finishing. Scratch occupies about 192 KiB per call. Use this in the compiler, outside per-frame rendering.
 
 ## Read section measurements
 
