@@ -1,0 +1,267 @@
+// Streaming least squares for local CAD parameter changes. Each observation
+// supplies a measured target minus the current reading, the sensitivities
+// of that reading, and a positive weight. Use dimensionless parameter steps
+// where one unit equals one allowed motion of the associated control.
+// Givens rotations avoid forming the squared-condition normal equations.
+use {omega}/language/core/math/math.omg;
+
+public const LIMIT: u64 = 32u64;
+
+public data System {
+    n: u64;
+    rows: u64;
+    failed: bool8;
+    r: [f64; 1056];
+    before: f64;
+    tail: f64;
+}
+
+public data Proposal [copy] {
+    valid: bool8;
+    step: [f64; 32];
+    scale: f64;
+    cost_before: f64;
+    predicted_cost: f64;
+    smallest_pivot_ratio: f64;
+}
+
+public machine begin(
+    s: @mutable System,
+    n: u64
+) -> bool8
+    reaches none
+{
+    $s = System { n: n, failed: n == 0u64 || n > LIMIT, .. };
+    !s.failed
+}
+
+// A bad row poisons the complete fit. Dropping an unobserved section
+// silently would turn missing material into a more favourable score.
+public machine observe(
+    s: @mutable System,
+    gradient: @[f64],
+    residual: f64,
+    weight: f64
+) -> bool8
+    reaches none
+{
+    let ready: bool8 = !s.failed && s.n == gradient.length && s.n > 0u64 && s.n <= LIMIT && weight > 0.0 && weight <= 1.0e12 && |math|::abs_f64(residual) <= 1.0e12
+        && s.rows < 1000000u64;
+    mutable row: [f64; 33];
+    let good: bool8 = match ready && s.n < row.length {
+        true -> {
+            let scale: f64 = |math|::sqrt_f64(weight);
+            row[s.n] = residual * scale;
+            s.before = s.before + row[s.n] * row[s.n];
+            load(@mutable row[..], gradient, scale, 0u64) && reduce(s, @mutable row[..], 0u64)
+        },
+        false -> false
+    };
+    s.failed = !good;
+    good
+
+    machine load(
+        row: @mutable [f64],
+        g: @[f64],
+        scale: f64,
+        i: u64
+    ) -> bool8
+        reaches none
+        terminates by g.length -| i
+    {
+        let ok: bool8 = match i < g.length && i < row.length {
+            true -> {
+                row[i] = scale * g[i];
+                |math|::abs_f64(g[i]) <= 1.0e12
+            },
+            false -> false
+        };
+        transition ok && i < g.length {
+            true -> load(row, g, scale, i + 1u64),
+            false -> i == g.length
+        }
+    }
+
+    machine reduce(
+        s: @mutable System,
+        row: @mutable [f64],
+        k: u64
+    ) -> bool8
+        reaches none
+        terminates by LIMIT -| k
+    {
+        let d: u64 = k *| 34u64;
+        let more: bool8 = match k < s.n && k < LIMIT && k < row.length && d < s.r.length {
+            true -> {
+                let a: f64 = s.r[d];
+                let b: f64 = row[k];
+                let h: f64 = |math|::sqrt_f64(a * a + b * b);
+                h == 0.0 || (h > 0.0 && rotate(@mutable s.r[..], row, k * 33u64, k, s.n, a / h, b / h))
+            },
+            false -> false
+        };
+        let final_row: bool8 = match k == s.n && k < row.length {
+            true -> {
+                s.tail = s.tail + row[k] * row[k];
+                s.rows = s.rows +| 1u64;
+                true
+            },
+            false -> false
+        };
+        transition more && k < LIMIT {
+            true -> reduce(s, row, k + 1u64),
+            false -> final_row
+        }
+    }
+
+    machine rotate(
+        r: @mutable [f64],
+        row: @mutable [f64],
+        base: u64,
+        j: u64,
+        n: u64,
+        c: f64,
+        t: f64
+    ) -> bool8
+        reaches none
+        terminates by n -| j
+    {
+        let i: u64 = base +| j;
+        let ok: bool8 = match j < row.length && i < r.length {
+            true -> {
+                let a: f64 = r[i];
+                let b: f64 = row[j];
+                r[i] = a * c + b * t;
+                row[j] = b * c - a * t;
+                true
+            },
+            false -> false
+        };
+        transition ok && j < n {
+            true -> rotate(r, row, base, j + 1u64, n, c, t),
+            false -> ok && j == n
+        }
+    }
+}
+
+// Scale the entire direction to the first active limit. The cost is the
+// weighted sum of squared linearised errors. Always rebuild the actual
+// part and remeasure it before accepting this trial.
+public machine propose(
+    s: @System
+) -> Proposal
+    reaches none
+{
+    mutable p: Proposal = Proposal { cost_before: s.before, scale: 1.0, .. };
+    mutable high: f64 = 0.0;
+    mutable low: f64 = 1.0e30;
+    let ok: bool8 = !s.failed && s.n > 0u64 && s.n <= LIMIT && s.rows >= s.n && pivots(s, @mutable low, @mutable high, 0u64);
+    match ok && high > 0.0 && low > high * 1.0e-9 {
+        true -> {
+            p.smallest_pivot_ratio = low / high;
+            let solved: bool8 = back(s, @mutable p, s.n);
+            let remain: f64 = 1.0 - p.scale;
+            p.predicted_cost = s.tail + remain * remain * |math|::max_f64(0.0, s.before - s.tail);
+            p.valid = solved && p.predicted_cost >= 0.0 && p.predicted_cost <= s.before * 1.00000001;
+        },
+        false -> {}
+    };
+    p
+
+    machine pivots(
+        s: @System,
+        low: @mutable f64,
+        high: @mutable f64,
+        k: u64
+    ) -> bool8
+        reaches none
+        terminates by LIMIT -| k
+    {
+        let i: u64 = k *| 34u64;
+        let valid: bool8 = match i < s.r.length && k < s.n {
+            true -> {
+                let a: f64 = |math|::abs_f64(s.r[i]);
+                $low = |math|::min_f64($low, a);
+                $high = |math|::max_f64($high, a);
+                a > 0.0
+            },
+            false -> false
+        };
+        transition valid && k < LIMIT {
+            true -> pivots(s, low, high, k + 1u64),
+            false -> k == s.n
+        }
+    }
+
+    machine back(
+        s: @System,
+        p: @mutable Proposal,
+        n: u64
+    ) -> bool8
+        reaches none
+        terminates by n
+    {
+        let k: u64 = n -| 1u64;
+        let base: u64 = k *| 33u64;
+        let d: u64 = base +| k;
+        let rhs: u64 = base +| s.n;
+        let ok: bool8 = match n > 0u64 && k < p.step.length && d < s.r.length && rhs < s.r.length {
+            true -> {
+                let dot: f64 = terms(s, @p.step[..], base, n, 0.0);
+                let step: f64 = (s.r[rhs] - dot) / s.r[d];
+                p.step[k] = step;
+                match |math|::abs_f64(step) > 1.0 {
+                    true -> {
+                        p.scale = |math|::min_f64(p.scale, 1.0 / |math|::abs_f64(step));
+                    },
+                    false -> {}
+                };
+                |math|::abs_f64(step) < 1.0e20
+            },
+            false -> false
+        };
+        transition {
+            ok && n > 1u64 -> back(s, p, n - 1u64),
+            ok && n == 1u64 -> scale_step(@mutable p.step[..], s.n, p.scale),
+            _ -> false
+        }
+    }
+
+    machine terms(
+        s: @System,
+        steps: @[f64],
+        base: u64,
+        i: u64,
+        total: f64
+    ) -> f64
+        reaches none
+        terminates by LIMIT -| i
+    {
+        let j: u64 = base +| i;
+        transition i < s.n && i < steps.length && j < s.r.length && i < LIMIT {
+            true -> terms(s, steps, base, i + 1u64, total + steps[i] * s.r[j]),
+            false -> total
+        }
+    }
+
+    machine scale_step(
+        x: @mutable [f64],
+        n: u64,
+        scale: f64
+    ) -> bool8
+        reaches none
+        terminates by n
+    {
+        let ok: bool8 = match n > 0u64 && n <= x.length {
+            true -> {
+                x[n - 1u64] = x[n - 1u64] * scale;
+                true
+            },
+            false -> false
+        };
+        transition n > 1u64 && ok {
+            true -> scale_step(x, n - 1u64, scale),
+            false -> n == 1u64 && ok
+        }
+    }
+}

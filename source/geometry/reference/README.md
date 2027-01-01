@@ -4,6 +4,7 @@
 
 | Task | Entry | Scope |
 | --- | --- | --- |
+| Suggest a bounded change from measured sections | [adjustment.omg](adjustment.omg) | Stream weighted observations for up to 32 CAD parameters |
 | Inspect STL or KiCad input | [ref_extract.omg](ref_extract.omg) | Bounds, slices, contours and PCB edge extraction |
 | Compare two STL files | [ref_diff.omg](ref_diff.omg) | Area sampling, surface distance and raster silhouettes |
 | Follow STL comparison internals | [mesh_source.omg](mesh_source.omg), [sampling.omg](sampling.omg), [distance.omg](distance.omg), [silhouette.omg](silhouette.omg), [numeric.omg](numeric.omg) | Import, sample, search, project and format numerical data |
@@ -34,3 +35,9 @@ A station contains a coordinate, the reference and candidate heights there, feat
 Positive displacement means the candidate extends farther outward. Both directed distances use that sign. Their magnitudes are shortest distances from a sampled vertex on one curve to the other curve's segments within the same run. A triangular bump sampled against a straight line can produce a larger part-to-reference distance than the reverse. The reported peaks use absolute magnitudes.
 
 The implementation uses caller-owned memory, at most 1,024 stations, one triangle scan per query and a quadratic search within each selected run. This is suitable for offline local checks. For large meshes use the existing whole-surface comparison for initial screening.
+
+## Fitting independent measurements
+
+Choose the controls that may move and scale each by a permitted trial step, for example 0.50 mm of guide movement or 0.01 rad of hinge rotation. Call `adjustment.begin` with the number of controls. Use `observe` for every station with target minus current reading and a gradient in that same order. To obtain a gradient by finite differences, independently move each control by one trial step, rebuild, and subtract the baseline reading at the same station. A weight multiplies the squared error. Missing or invalid sections must invalidate the fit. Never insert a zero reading for a missed ray.
+
+`propose` uses Givens rotations and triangular back substitution. It rejects missing or nearly dependent directions by the ratio of diagonal pivots. This ratio is a rank screen, not a condition number. Multiplying each returned step by the corresponding control scale yields the trial change. If any step would exceed its bound, all changes shrink by the same factor. The predicted cost includes the unsolved part of the residual. Test each rebuilt design against independent sections, thickness, separation and assembly travel. The local estimate cannot verify a physical part.
