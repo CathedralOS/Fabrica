@@ -1,0 +1,593 @@
+// Continuous section contrast along two registered polylines on the finished
+// mesh. See metrology/README.md for the measured quantity and assumptions.
+use {omega}/language/core/math/math.omg;
+use {geometry}/solid_kernel/core/types.omg as g;
+use {geometry}/reference/section_profile.omg as profile;
+use process/sections.omg;
+
+// Coordinates in mm along frame.x_dir and frame.y_dir. Compare outermost
+// frame.normal heights on the deck and foot. Interpolate all four quantities
+// linearly between knots. The frame normal is also the inspection direction.
+public data Station [copy] {
+    u_mm: f64;
+    deck_v_mm: f64;
+    foot_v_mm: f64;
+    min_drop_mm: f64;
+}
+
+public data Result [copy] {
+    valid: bool8;
+    covered: bool8;
+    passed: bool8;
+    intervals: u32;
+    worst_drop_mm: f64;
+    worst_required_mm: f64;
+    worst_margin_mm: f64;
+    worst_point: |g|::Vec3;
+    worst_face: u32;
+    foot_face: u32;
+    first_bad_u_mm: f64;
+    max_gap_mm: f64;
+    rim_u_mm: f64;
+    rim_gap_mm: f64;
+    rim_point: |g|::Vec3;
+    rim_face: u32;
+}
+
+data Span [copy] {
+    start: Station;
+    end: Station;
+}
+
+data Cut [copy] {
+    lo: f64;
+    hi: f64;
+    low_end: f64;
+    high_end: f64;
+    face: u32;
+    deck: bool8;
+}
+
+data Cuts {
+    lines: [Cut; 512];
+    count: u64;
+}
+
+data State {
+    result: Result;
+    last_good: f64;
+}
+
+machine usable(
+    at: Station
+) -> bool8
+    reaches none
+{
+    |sections|::finite_point(|g|::v3(at.u_mm, at.deck_v_mm, at.foot_v_mm)) && |math|::abs_f64(at.deck_v_mm - at.foot_v_mm) >= 1.0e-6 && at.min_drop_mm > 0.0
+        && at.min_drop_mm <= 1.0e6
+}
+
+machine interpolate(
+    low: f64,
+    high: f64,
+    fraction: f64
+) -> f64
+    reaches none
+{
+    low + fraction * (high - low)
+}
+
+machine height(
+    cut: Cut,
+    u: f64
+) -> f64
+    reaches none
+{
+    interpolate(cut.low_end, cut.high_end, (u - cut.lo) / (cut.hi - cut.lo))
+}
+
+// Keep the exact U coordinates of shared edge crossings. Visiting a mesh edge
+// from either adjacent triangle must generate bit-identical section coordinates.
+machine crossing(
+    a: |g|::Vec3,
+    b: |g|::Vec3
+) -> |g|::Vec3
+    reaches none
+{
+    let t: f64 = (0.0 - a.y) / (b.y - a.y);
+    |g|::v3(interpolate(a.x, b.x, t), 0.0, interpolate(a.z, b.z, t))
+}
+
+machine line(
+    cuts: @mutable Cuts,
+    span: Span,
+    face: u32,
+    deck: bool8,
+    a: |g|::Vec3,
+    b: |g|::Vec3
+) -> bool8
+    reaches none
+{
+    let i: u64 = cuts.count;
+    let lo: f64 = |math|::min_f64(a.x, b.x);
+    let hi: f64 = |math|::max_f64(a.x, b.x);
+    let written: bool8 = match {
+        hi <= span.start.u_mm || lo >= span.end.u_mm || lo == hi -> true,
+        i < cuts.lines.length -> {
+            cuts.lines[i] = Cut {
+                lo: lo,
+                hi: hi,
+                low_end: match a.x < b.x {
+                    true -> a.z,
+                    false -> b.z
+                },
+                high_end: match a.x < b.x {
+                    true -> b.z,
+                    false -> a.z
+                },
+                face: face,
+                deck: deck
+            };
+            cuts.count = i + 1u64;
+            true
+        },
+        _ -> false
+    };
+    written
+}
+
+// Sorted signed distances leave four possibilities: no crossing, an edge on
+// the plane, a coplanar face, or two crossings. A point tangency cannot sustain
+// a finite-width section. For a coplanar face the top is on one of its edges.
+machine clip(
+    cuts: @mutable Cuts,
+    span: Span,
+    face: u32,
+    deck: bool8,
+    a: |g|::Vec3,
+    b: |g|::Vec3,
+    c: |g|::Vec3
+) -> bool8
+    reaches none
+{
+    let first: |g|::Vec3 = match a.y < b.y {
+        true -> a,
+        false -> b
+    };
+    let second: |g|::Vec3 = match a.y < b.y {
+        true -> b,
+        false -> a
+    };
+    let low: |g|::Vec3 = match c.y < first.y {
+        true -> c,
+        false -> first
+    };
+    let high: |g|::Vec3 = match c.y > second.y {
+        true -> c,
+        false -> second
+    };
+    let mid: |g|::Vec3 = match {
+        c.y < first.y -> first,
+        c.y > second.y -> second,
+        _ -> c
+    };
+    let clipped: bool8 = match {
+        low.y > 0.0 || high.y < 0.0 -> true,
+        low.y == 0.0 && high.y == 0.0 ->
+            line(cuts, span, face, deck, low, mid) && line(cuts, span, face, deck, mid, high) && line(cuts, span, face, deck, low, high),
+        low.y == 0.0 -> mid.y != 0.0 || line(cuts, span, face, deck, low, mid),
+        high.y == 0.0 -> mid.y != 0.0 || line(cuts, span, face, deck, mid, high),
+        _ -> {
+            let edge: |g|::Vec3 = match {
+                mid.y < 0.0 -> crossing(mid, high),
+                mid.y > 0.0 -> crossing(low, mid),
+                _ -> mid
+            };
+            line(cuts, span, face, deck, crossing(low, high), edge)
+        }
+    };
+    clipped
+}
+
+machine local(
+    vertex: |g|::Vec3,
+    frame: @|g|::Frame3
+) -> |g|::Vec3
+    reaches none
+{
+    let delta: |g|::Vec3 = |g|::v3_sub(vertex, frame.origin);
+    |g|::v3(|g|::v3_dot(delta, frame.x_dir), |g|::v3_dot(delta, frame.y_dir), |g|::v3_dot(delta, frame.normal))
+}
+
+machine side(
+    p: |g|::Vec3,
+    span: Span,
+    deck: bool8
+) -> |g|::Vec3
+    reaches none
+{
+    let v0: f64 = match deck {
+        true -> span.start.deck_v_mm,
+        false -> span.start.foot_v_mm
+    };
+    let v1: f64 = match deck {
+        true -> span.end.deck_v_mm,
+        false -> span.end.foot_v_mm
+    };
+    let distance: f64 = (p.y - v0) * (span.end.u_mm - span.start.u_mm) - (p.x - span.start.u_mm) * (v1 - v0);
+    |g|::v3(p.x, distance, p.z)
+}
+
+machine scan(
+    vertices: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    count: u32,
+    frame: @|g|::Frame3,
+    span: Span,
+    cuts: @mutable Cuts,
+    index: u32
+) -> bool8
+    reaches none
+    terminates by count -| index
+{
+    // The rim projection validates all indices and triangle areas before this scan.
+    let offset: u64 = (index as u64) *| 3u64;
+    let next: u64 = offset +| 1u64;
+    let last: u64 = offset +| 2u64;
+    let ok: bool8 = match index < count && offset < edges.length && next < edges.length && last < edges.length {
+        true -> {
+            let first: u64 = edges[offset].start_vert as u64;
+            let second: u64 = edges[next].start_vert as u64;
+            let third: u64 = edges[last].start_vert as u64;
+            match first < vertices.length && second < vertices.length && third < vertices.length {
+                true -> {
+                    let a: |g|::Vec3 = local(vertices[first], frame);
+                    let b: |g|::Vec3 = local(vertices[second], frame);
+                    let c: |g|::Vec3 = local(vertices[third], frame);
+                    let outside: bool8 = (a.x <= span.start.u_mm && b.x <= span.start.u_mm && c.x <= span.start.u_mm) || (a.x >= span.end.u_mm
+                        && b.x >= span.end.u_mm && c.x >= span.end.u_mm);
+                    |sections|::finite_point(a) && |sections|::finite_point(b) && |sections|::finite_point(c) && (outside || (clip(
+                        cuts,
+                        span,
+                        index,
+                        true,
+                        side(a, span, true),
+                        side(b, span, true),
+                        side(c, span, true)
+                    ) && clip(cuts, span, index, false, side(a, span, false), side(b, span, false), side(c, span, false))))
+                },
+                false -> false
+            }
+        },
+        false -> false
+    };
+    transition ok && index < count {
+        true -> scan(vertices, edges, count, frame, span, cuts, index + 1u32),
+        false -> index == count
+    }
+}
+
+// A change in visible face can also occur inside two overlapping cuts. Find
+// these crossings even for triangle soups with no adjacency information.
+machine exchanges(
+    cuts: @Cuts,
+    active: Cut,
+    u: f64,
+    bound: f64,
+    index: u64
+) -> f64
+    reaches none
+    terminates by cuts.lines.length -| index
+{
+    let live: bool8 = index < cuts.count && index < cuts.lines.length;
+    mutable nearest: f64 = bound;
+    match live {
+        true -> {
+            let other: Cut = cuts.lines[index];
+            let lo: f64 = |math|::max_f64(active.lo, other.lo);
+            let hi: f64 = |math|::min_f64(active.hi, other.hi);
+            match active.deck == other.deck && lo <= u && u < hi {
+                true -> {
+                    let left: f64 = height(active, lo) - height(other, lo);
+                    let right: f64 = height(active, hi) - height(other, hi);
+                    match (left < 0.0 && right > 0.0) || (left > 0.0 && right < 0.0) {
+                        true -> {
+                            let root: f64 = interpolate(lo, hi, left / (left - right));
+                            match u < root && root < bound {
+                                true -> {
+                                    nearest = root;
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition live {
+        true -> exchanges(cuts, active, u, nearest, index + 1u64),
+        false -> nearest
+    }
+}
+
+machine event(
+    cuts: @Cuts,
+    u: f64,
+    bound: f64,
+    index: u64
+) -> f64
+    reaches none
+    terminates by cuts.lines.length -| index
+{
+    let live: bool8 = index < cuts.count && index < cuts.lines.length;
+    mutable nearest: f64 = bound;
+    match live {
+        true -> {
+            let candidate: Cut = cuts.lines[index];
+            nearest = match {
+                candidate.lo > u -> |math|::min_f64(bound, candidate.lo),
+                candidate.hi > u -> exchanges(cuts, candidate, u, |math|::min_f64(bound, candidate.hi), index + 1u64),
+                _ -> bound
+            };
+        },
+        false -> {}
+    };
+    transition live {
+        true -> event(cuts, u, nearest, index + 1u64),
+        false -> nearest
+    }
+}
+
+data Peak [copy] {
+    found: bool8;
+    value: f64;
+    face: u32;
+}
+data Heights [copy] {
+    deck: Peak;
+    foot: Peak;
+}
+
+machine top(
+    cuts: @Cuts,
+    u: f64,
+    other: f64,
+    result: @mutable Heights,
+    index: u64
+)
+    reaches none
+    terminates by cuts.lines.length -| index
+{
+    let live: bool8 = index < cuts.count && index < cuts.lines.length;
+    match live {
+        true -> {
+            let item: Cut = cuts.lines[index];
+            match item.lo <= u && item.lo <= other && item.hi >= u && item.hi >= other {
+                true -> {
+                    let value: f64 = height(item, u);
+                    let peak: Peak = Peak { found: true, value: value, face: item.face };
+                    match {
+                        item.deck && (!result.deck.found || value > result.deck.value) -> {
+                            result.deck = peak;
+                        },
+                        !item.deck && (!result.foot.found || value > result.foot.value) -> {
+                            result.foot = peak;
+                        },
+                        _ -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition live {
+        true -> top(cuts, u, other, result, index + 1u64),
+        false -> {}
+    }
+}
+
+machine margin(
+    frame: @|g|::Frame3,
+    span: Span,
+    u: f64,
+    hit: Heights,
+    result: @mutable Result
+) -> f64
+    reaches none
+{
+    let t: f64 = (u - span.start.u_mm) / (span.end.u_mm - span.start.u_mm);
+    let required: f64 = interpolate(span.start.min_drop_mm, span.end.min_drop_mm, t);
+    let drop: f64 = hit.deck.value - hit.foot.value;
+    let slack: f64 = drop - required;
+    match slack < result.worst_margin_mm {
+        true -> {
+            result.worst_margin_mm = slack;
+            result.worst_required_mm = required;
+            result.worst_drop_mm = drop;
+            result.worst_point = |g|::frame_point(frame, u, interpolate(span.start.deck_v_mm, span.end.deck_v_mm, t), hit.deck.value);
+            result.worst_face = hit.deck.face;
+            result.foot_face = hit.foot.face;
+        },
+        false -> {}
+    };
+    slack
+}
+
+// Between consecutive events each visible height and the required drop are
+// affine. Compare BOTH one-sided limits and solve for the start/end of any
+// deficient interval. Carry a gap across knots. Recovery cannot restore reach.
+machine interval(
+    frame: @|g|::Frame3,
+    span: Span,
+    cuts: @Cuts,
+    lo: f64,
+    hi: f64,
+    state: @mutable State
+)
+    reaches none
+{
+    mutable start: Heights = Heights { .. };
+    mutable end: Heights = Heights { .. };
+    top(cuts, lo, hi, @mutable start, 0u64);
+    top(cuts, hi, lo, @mutable end, 0u64);
+    mutable left: f64 = -1.0;
+    mutable right: f64 = -1.0;
+    match start.deck.found && start.foot.found && end.deck.found && end.foot.found {
+        true -> {
+            left = margin(frame, span, lo, start, @mutable state.result);
+            right = margin(frame, span, hi, end, @mutable state.result);
+        },
+        false -> {
+            state.result.covered = false;
+        }
+    };
+    state.result.intervals = state.result.intervals +| 1u32;
+    let root: f64 = match (left < 0.0) != (right < 0.0) {
+        true -> interpolate(lo, hi, left / (left - right)),
+        false -> hi
+    };
+    match left < 0.0 || right < 0.0 {
+        true -> {
+            let from: f64 = match left < 0.0 {
+                true -> lo,
+                false -> root
+            };
+            let to: f64 = match right < 0.0 {
+                true -> hi,
+                false -> root
+            };
+            match left > 0.0 {
+                true -> {
+                    state.last_good = from;
+                },
+                false -> {}
+            };
+            state.result.first_bad_u_mm = |math|::min_f64(state.result.first_bad_u_mm, from);
+            state.result.max_gap_mm = |math|::max_f64(state.result.max_gap_mm, to - state.last_good);
+        },
+        false -> {}
+    };
+    match right >= 0.0 {
+        true -> {
+            state.last_good = hi;
+        },
+        false -> {}
+    };
+}
+
+machine sweep(
+    frame: @|g|::Frame3,
+    span: Span,
+    cuts: @Cuts,
+    state: @mutable State,
+    u: f64,
+    left: u32
+) -> bool8
+    reaches none
+    terminates by left
+{
+    let next: f64 = event(cuts, u, span.end.u_mm, 0u64);
+    let valid: bool8 = next > u && next <= span.end.u_mm;
+    match valid {
+        true -> {
+            interval(frame, span, cuts, u, next, state);
+        },
+        false -> {}
+    };
+    transition valid && next < span.end.u_mm && left > 1u32 {
+        true -> sweep(frame, span, cuts, state, next, left - 1u32),
+        false -> valid && next == span.end.u_mm
+    }
+}
+
+machine walk(
+    vertices: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    count: u32,
+    frame: @|g|::Frame3,
+    path: @[Station],
+    cuts: @mutable Cuts,
+    state: @mutable State,
+    index: u64
+) -> bool8
+    reaches none
+    terminates by path.length -| index
+{
+    cuts.count = 0u64;
+    let ok: bool8 = match index > 0u64 && index < path.length {
+        true -> {
+            let a: Station = path[index - 1u64];
+            let b: Station = path[index];
+            let span: Span = Span { start: a, end: b };
+            usable(a) && usable(b) && b.u_mm - a.u_mm >= 1.0e-6 && (a.deck_v_mm < a.foot_v_mm) == (b.deck_v_mm < b.foot_v_mm) && scan(
+                vertices,
+                edges,
+                count,
+                frame,
+                span,
+                cuts,
+                0u32
+            ) && sweep(frame, span, @$cuts, state, a.u_mm, 4096u32)
+        },
+        false -> false
+    };
+    transition ok && index < path.length {
+        true -> walk(vertices, edges, count, frame, path, cuts, state, index + 1u64),
+        false -> index == path.length
+    }
+}
+
+// In the terminal transverse plane take the support along frame.x_dir,
+// including edge-on facets. The allowance includes the design's corner roll.
+// Remain invalid if the projected rim is absent or either work limit is hit.
+public machine evaluate(
+    vertices: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    vertex_count: u32,
+    triangle_count: u32,
+    frame: @|g|::Frame3,
+    path: @[Station],
+    rim_allowance_mm: f64
+) -> Result
+    reaches none
+{
+    let measured: Result = match path.length >= 2u64 && path.length <= 4096u64 && rim_allowance_mm >= 0.0 && rim_allowance_mm <= 1.0e6 && |sections|::finite_point(frame.origin) {
+        true -> {
+            let last: Station = path[path.length - 1u64];
+            let terminal_v: f64 = (last.deck_v_mm + last.foot_v_mm) * 0.5;
+            let side_frame: |g|::Frame3 = |g|::Frame3 {
+                origin: frame.origin,
+                x_dir: frame.y_dir,
+                y_dir: frame.normal,
+                normal: frame.x_dir
+            };
+            let rim: |profile|::Hit = |profile|::outermost(vertices, edges, vertex_count, triangle_count, @side_frame, terminal_v, true);
+            mutable cuts: Cuts;
+            mutable state: State = State { .. };
+            state.last_good = path[0u64].u_mm;
+            state.result.first_bad_u_mm = last.u_mm;
+            state.result.worst_margin_mm = |g|::HUGE_F64;
+            state.result.covered = true;
+            let complete: bool8 = rim.valid && rim.found && walk(vertices, edges, triangle_count, frame, path, @mutable cuts, @mutable state, 1u64);
+            match complete {
+                true -> {
+                    state.result.valid = true;
+                    state.result.rim_u_mm = rim.height;
+                    state.result.rim_gap_mm = rim.height - state.result.first_bad_u_mm;
+                    state.result.rim_point = |g|::frame_point(@side_frame, terminal_v, rim.transverse, rim.height);
+                    state.result.rim_face = rim.triangle;
+                    state.result.passed = state.result.covered && state.result.worst_margin_mm >= 0.0 && state.result.rim_gap_mm >= 0.0 && state.result.rim_gap_mm <= rim_allowance_mm;
+                    state.result
+                },
+                false -> Result { .. }
+            }
+        },
+        false -> Result { .. }
+    };
+    measured
+}
