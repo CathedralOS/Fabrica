@@ -129,20 +129,72 @@ machine clears(
     }
 }
 
+// A circular substrate keepout on one external layer. The caller
+// supplies registration, mask expansion and process allowances.
+// Via and slot lands, plated drills and holes apply to both faces.
+// Entire footprint envelopes and pour rectangles are conservative.
+public data Patch [copy] {
+    x_um: i32;
+    y_um: i32;
+    radius_um: i32;
+    clearance_um: i32;
+    layer: u32;
+}
+
+public const EDGE: u32 = 7u32;
+
+public machine inspect_patch(
+    board: @|pcb|::Board,
+    area: Patch
+) -> Report {
+    let valid: bool8 = (board.outline.layer_count == 0u32 || board.outline.layer_count == 2u32 || board.outline.layer_count == 4u32) && area.radius_um > 0
+        && area.radius_um <= 50000 && area.clearance_um > 0 && area.clearance_um <= 50000 && area.layer <= |pcb|::LAYER_BOTTOM && area.x_um >= 0
+        && area.y_um >= 0 && area.x_um <= board.outline.width_um && area.y_um <= board.outline.height_um && |pcb|::drill_owners_valid(board);
+    transition valid {
+        true -> inspect_area(board, @area),
+        false -> Report { invalid: true, .. }
+    }
+}
+
+machine avoids(
+    area: @Patch,
+    feature: @Feature
+) -> bool8 {
+    let x: i64 = 2 *| (area.x_um as i64);
+    let y: i64 = 2 *| (area.y_um as i64);
+    let distance: i64 = 2 *| ((area.radius_um as i64) +| (area.clearance_um as i64)) +| feature.diameter;
+    let dx: i64 = |metric|::max_i64(0, |metric|::max_i64(feature.x -| x, x -| feature.x1));
+    let dy: i64 = |metric|::max_i64(0, |metric|::max_i64(feature.y -| y, y -| feature.y1));
+    let separated: bool8 = match feature.box {
+        true -> dx *| dx +| dy *| dy >= distance *| distance,
+        false -> !|metric|::point_to_segment_closer_than(x, y, feature.x, feature.y, feature.x1, feature.y1, 2 *| distance)
+    };
+    separated
+}
+
 machine check(
     r: @mutable Report,
     p: @|profile|::Profile,
     f: Feature,
     gap: i32,
     kind: u32,
-    index: u64
+    index: u64,
+    area: @Patch,
+    layer: u32
 )
     requires index <= 4294967295u64
 {
     let valid: bool8 = f.x >= 0 && f.y >= 0 && f.x1 >= 0 && f.y1 >= 0 && f.x <= 2000000 && f.y <= 2000000 && f.x1 <= 2000000 && f.y1 <= 2000000
         && ((f.box && f.x1 > f.x && f.y1 > f.y) || (!f.box && f.diameter > 0 && f.diameter <= 100000));
     r.checked = r.checked +| 1u32;
-    match !valid || !clears(p, @f, gap, 0u64, false) {
+    let clear: bool8 = match {
+        !valid -> false,
+        area.radius_um <= 0 -> clears(p, @f, gap, 0u64, false),
+        layer > |pcb|::LAYER_IN2 -> false,
+        layer != area.layer && kind != VIA && kind != HOLE -> true,
+        _ -> avoids(area, @f)
+    };
+    match !clear {
         true -> {
             match r.violations == 0u32 {
                 true -> {
@@ -160,14 +212,39 @@ machine check(
 public machine inspect(
     board: @|pcb|::Board
 ) -> Report {
+    let edges: Patch = Patch { .. };
+    inspect_area(board, @edges)
+}
+
+machine inspect_area(
+    board: @|pcb|::Board,
+    area: @Patch
+) -> Report {
     let p: |profile|::Profile = |profile|::for_board(board);
     let gap: i32 = board.perimeter.clearance_um;
     mutable r: Report;
-    r.invalid = !p.valid || board.overflow || board.perimeter.count == 0u32 || gap <= 0 || gap > 50000 || (board.trace_count as u64) > board.traces.length
+    let patch: bool8 = area.radius_um > 0;
+    r.invalid = !p.valid || board.overflow || (!patch && (board.perimeter.count == 0u32 || gap <= 0 || gap > 50000)) || (board.trace_count as u64) > board.traces.length
         || (board.pad_count as u64) > board.pads.length || (board.hole_count as u64) > board.holes.length || (board.via_count as u64) > board.vias.length
         || (board.zone_count as u64) > board.zones.length || (board.footprint_count as u64) > board.footprints.length;
     match !r.invalid {
-        true -> scan(board, @p, gap, @mutable r, 0u64),
+        true -> {
+            match patch {
+                true -> {
+                    let f: Feature = capsule(area.x_um, area.y_um, area.x_um, area.y_um, 2 *| area.radius_um);
+                    r.checked = 1u32;
+                    match !clears(@p, @f, area.clearance_um, 0u64, false) {
+                        true -> {
+                            r.first_kind = EDGE;
+                            r.violations = 1u32;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            scan(board, @p, gap, @mutable r, area, 0u64);
+        },
         false -> {}
     };
     r.passed = !r.invalid && r.violations == 0u32;
@@ -178,29 +255,34 @@ public machine inspect(
         p: @|profile|::Profile,
         gap: i32,
         r: @mutable Report,
+        area: @Patch,
         i: u64
     )
         terminates by b.traces.length -| i
     {
         let before: u32 = r.checked;
+        let planes: u32 = |pcb|::effective_layer_count(b.outline);
+        let patch: bool8 = area.radius_um > 0;
         match i < (b.pad_count as u64) && i < b.pads.length {
             true -> {
                 let a: |pcb|::Pad = b.pads[i];
-                check(r, p, rect(a.x_um, a.y_um, a.w_um, a.h_um, true), gap, PAD, i);
+                r.invalid = r.invalid || (patch && a.layer >= planes);
+                check(r, p, rect(a.x_um, a.y_um, a.w_um, a.h_um, true), gap, PAD, i, area, a.layer);
             },
             false -> {}
         };
         match i < (b.trace_count as u64) && i < b.traces.length {
             true -> {
                 let t: |pcb|::Trace = b.traces[i];
-                check(r, p, capsule(t.x0_um, t.y0_um, t.x1_um, t.y1_um, t.width_um), gap, TRACE, i);
+                r.invalid = r.invalid || (patch && t.layer >= planes);
+                check(r, p, capsule(t.x0_um, t.y0_um, t.x1_um, t.y1_um, t.width_um), gap, TRACE, i, area, t.layer);
             },
             false -> {}
         };
         match i < (b.hole_count as u64) && i < b.holes.length {
             true -> {
                 let h: |pcb|::Hole = b.holes[i];
-                check(r, p, capsule(h.x_um, h.y_um, h.x_um, h.y_um, h.diameter_um), gap, HOLE, i);
+                check(r, p, capsule(h.x_um, h.y_um, h.x_um, h.y_um, h.diameter_um), gap, HOLE, i, area, area.layer);
             },
             false -> {}
         };
@@ -208,9 +290,10 @@ public machine inspect(
             true -> {
                 let v: |pcb|::Via = b.vias[i];
                 let land: |pcb|::Pad = |pcb|::land(v, b.slot[i]);
+                r.invalid = r.invalid || (patch && (v.drill_um <= 0 || v.annular_um < 0));
                 match b.slot[i].w_um > 0 {
-                    true -> check(r, p, rect(land.x_um, land.y_um, land.w_um, land.h_um, true), gap, VIA, i),
-                    false -> check(r, p, capsule(v.x_um, v.y_um, v.x_um, v.y_um, land.w_um), gap, VIA, i)
+                    true -> check(r, p, rect(land.x_um, land.y_um, land.w_um, land.h_um, true), gap, VIA, i, area, area.layer),
+                    false -> check(r, p, capsule(v.x_um, v.y_um, v.x_um, v.y_um, land.w_um), gap, VIA, i, area, area.layer)
                 };
             },
             false -> {}
@@ -218,19 +301,21 @@ public machine inspect(
         match i < (b.zone_count as u64) && i < b.zones.length {
             true -> {
                 let z: |pcb|::CopperZone = b.zones[i];
-                check(r, p, rect(z.x_um, z.y_um, z.w_um, z.h_um, false), gap, ZONE, i);
+                r.invalid = r.invalid || (patch && z.layer >= planes);
+                check(r, p, rect(z.x_um, z.y_um, z.w_um, z.h_um, false), gap, ZONE, i, area, z.layer);
             },
             false -> {}
         };
         match i < (b.footprint_count as u64) && i < b.footprints.length {
             true -> {
                 let a: |pcb|::Footprint = b.footprints[i];
-                check(r, p, rect(a.x_um, a.y_um, a.w_um, a.h_um, true), b.outline.min_clearance_um, FOOTPRINT, i);
+                r.invalid = r.invalid || (patch && a.layer >= planes);
+                check(r, p, rect(a.x_um, a.y_um, a.w_um, a.h_um, true), b.outline.min_clearance_um, FOOTPRINT, i, area, a.layer);
             },
             false -> {}
         };
         transition before != r.checked && i < b.traces.length {
-            true -> scan(b, p, gap, r, i + 1u64),
+            true -> scan(b, p, gap, r, area, i + 1u64),
             false -> {}
         }
     }
