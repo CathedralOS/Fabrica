@@ -9,6 +9,12 @@ Select the subsystem for the measurement or part.
 | [`structural/`](structural/) | 3D-print DFM checks, statics, and structural stands | `dfm_print.omg`, `statics.omg`, `structural.omg` |
 | [`cables/`](cables/) | Socket-driven PBD wire harness & C² cubic B-spline routing | `cable_harness.omg`, `cable_spline.omg` |
 
+## Size a captive paddle
+
+Use [captive_cap](enclosure/captive_cap.omg) to drive a rolled rectangular key, through-opening and retaining land from a single dimension set. The frame points inward from the exposed face. Use `opening` as the negative cutter and `bearing` for the stock raised on the inside wall. Loft stations 0–7 with `profile` at the corresponding `depth`. The two stations at the same depth form the retaining shoulder. The corner centres are common and all sections use the same arc count. Reject empty, overflowed or mismatched outlines.
+
+The nominal offsets are radii. Corner chords reduce the gap between matching facets. Check the as-built fit, wall, assembly direction, retention and motion against the finished shell. [CaptiveCapTests](../tests/mechanics/captive_cap_test.omg) exercise the dimension and section contract.
+
 ## Set a symmetric assembly on a plane
 
 Use [pitch_support.seat](enclosure/pitch_support.omg) for a rigid assembly that can rotate about X but must retain zero roll. Supply the active prefix of the loft vertices in centimetres, any additional contact vertices in millimetres, and the centre of mass in millimetres. Include every exposed support. Do not infer the mass centre from vertex density.
