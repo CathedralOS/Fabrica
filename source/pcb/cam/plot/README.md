@@ -1,0 +1,34 @@
+# Plotting and drill output
+
+[PCB design](../../README.md) · [Public entry points](../gerber.omg) · [Checks](../drc.omg) · [Artwork regressions](../../tests/plane_artwork_test.omg)
+
+All inputs use integer micrometres. Supply writable byte storage. A zero return means the entire file is unusable, including any prefix already written.
+
+| Need | Implementation |
+| --- | --- |
+| Copper regions, pads, via annuli and traces | [copper.omg](copper.omg) |
+| Plane clearances and split-net rules | [planes.omg](planes.omg) |
+| Shared coordinate and aperture serialization | [format.omg](format.omg) |
+| Profile and Excellon drills | [machining.omg](machining.omg) |
+| Mask, paste, legend, BOM and placement | [assembly.omg](assembly.omg) |
+| Read emitted flash and stroke counts | [gerber_verify.omg](../gerber_verify.omg) |
+
+## Copper polarity
+
+1. Image all rectangular zones on this layer with dark polarity.
+2. Switch to clear polarity. Expand each foreign via by the local gap on every side of its **outer annulus**. Do the same for foreign pads and strokes on the chosen layer. Round-ended traces keep their endpoints and gain twice the gap in diameter. Clear mechanical holes and outline notches regardless of net. For an odd notch dimension, round out by one micrometre to support integer flash centres.
+3. Restore dark polarity and image pads, via annuli and traces at their original sizes. A clearance cannot be left to the drill operation. Drilling the centre of a solid copper flash leaves the surrounding copper connected.
+
+Use at least the board's minimum clearance. Raise it to each affected zone's requirement where larger. Different-net zones require separation and all planes need a positive net ID and board edge margin. The overlap screen uses rectangular bounds, including the swept bounds of diagonal traces. At a split, a single clear mark may cut a same-net plane as well as clearing another. This unsupported case returns zero until the layout or the artwork is clipped. No unbounded region subdivision is attempted.
+
+## Verification boundaries
+
+Check the [DRC](../drc.omg) and [connectivity](../connectivity.omg) reports before writing. The drill check measures from round via pads and unconnected mechanical drill walls to traces, rectangular pads and other via pads on every layer. Code 14 flags unseparated zones. Codes 15–17 identify the hole index and the pad, trace or via index. Codes 18–19 identify the via and the pad or trace index. A positive gap is required. A copper export rejects drill collisions before imaging, including a dark route that would be drawn back across a cleared hole.
+
+The [syntax reader](../gerber_verify.omg) includes clear flashes and strokes in the totals. Inspect the separate clear counts and read the polarity and aperture dimensions. Reopen all copper and drill files together in an independent CAM viewer and compare connectivity against the intended netlist. The model checker treats a zone as a continuous rectangle. Plane islands, narrow connecting webs, thermals, drill plating, impedance and post-pour electrical connectivity still need manufacturing review.
+
+Run the focused comparisons from the repository root.
+
+```sh
+omega build --offline --compare-tests --group PlaneArtworkTests::run --group EdaAdvancedTests::run --psi-work-budget 300000000 source/pcb/build.omg
+```

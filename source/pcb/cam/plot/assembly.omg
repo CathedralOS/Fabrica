@@ -1,0 +1,754 @@
+// Component layers, labels, placement records and bills of material.
+use core/board.omg as pcb;
+use cam/plot/format.omg as fmt;
+use core/packages.omg as pkg;
+use cam/silk_font.omg as font;
+
+// Emit Bill of Materials CSV (bom.csv) listing every placed footprint.
+public machine emit_bom_csv(
+    board: @|pcb|::Board,
+    out: @mutable [u8]
+) -> u64 {
+    mutable out_stream: |fmt|::Writer = |fmt|::Writer { bytes: out, used: 0, valid: true };
+    |fmt|::put(@mutable out_stream, "ref_des,kind,part_id,layer,x_mm,y_mm,w_mm,h_mm,z_height_mm\n");
+    rows(@mutable out_stream, board, 0);
+    transition out_stream.valid {
+        true -> out_stream.used,
+        false -> 0
+    }
+
+    machine rows(
+        out_stream: @mutable |fmt|::Writer,
+        board: @|pcb|::Board,
+        item_idx: u64
+    )
+        terminates by board.footprints.length -| item_idx
+    {
+        let count: u64 = board.footprint_count as u64;
+        let active: bool8 = out_stream.valid && item_idx < count && item_idx < board.footprints.length;
+        match active {
+            true -> {
+                let fp: |pcb|::Footprint = board.footprints[item_idx];
+                |fmt|::put_label(out_stream, @fp.ref_des);
+                |fmt|::put(out_stream, ",");
+                |fmt|::put(out_stream, |pcb|::kind_name(fp.kind));
+                |fmt|::put(out_stream, ",");
+                |fmt|::put_u64(out_stream, fp.part_id as u64);
+                |fmt|::put(out_stream, ",");
+                |fmt|::put(
+                    out_stream,
+                    match fp.layer == |pcb|::LAYER_TOP {
+                        true -> "top",
+                        false -> "bottom"
+                    }
+                );
+                |fmt|::put(out_stream, ",");
+                |fmt|::put_mm(out_stream, fp.x_um);
+                |fmt|::put(out_stream, ",");
+                |fmt|::put_mm(out_stream, fp.y_um);
+                |fmt|::put(out_stream, ",");
+                |fmt|::put_mm(out_stream, fp.w_um);
+                |fmt|::put(out_stream, ",");
+                |fmt|::put_mm(out_stream, fp.h_um);
+                |fmt|::put(out_stream, ",");
+                |fmt|::put_mm(out_stream, fp.z_height_um);
+                |fmt|::put(out_stream, "\n");
+            },
+            false -> {}
+        };
+        transition active {
+            true -> rows(out_stream, board, item_idx + 1),
+            false -> {}
+        }
+    }
+}
+
+// === JLCPCB / PCBWay Fab-House Gerber Layers, CPL, and BOM ===
+
+const MASK_EXPANSION_UM: i32 = 75;
+const SILK_COURTYARD_MARGIN_UM: i32 = 250;
+const SILK_BOARD_INSET_UM: i32 = 150;
+
+machine clamp_i32(
+    val_num: i32,
+    lo: i32,
+    hi: i32
+) -> i32 {
+    transition {
+        val_num < lo -> lo,
+        val_num > hi -> hi,
+        _ -> val_num
+    }
+}
+
+// Find whether a pad's owning footprint receives SMD solder paste.
+machine pad_uses_paste(
+    board: @|pcb|::Board,
+    fp_id: u32
+) -> bool8 {
+    transition fp_id == 0u32 {
+        true -> true,
+        false -> scan(board, fp_id, 0)
+    }
+
+    machine scan(
+        board: @|pcb|::Board,
+        fp_id: u32,
+        item_idx: u64
+    ) -> bool8
+        terminates by board.footprints.length -| item_idx
+    {
+        let count: u64 = board.footprint_count as u64;
+        let at_end: bool8 = item_idx >= count || item_idx >= board.footprints.length;
+        let found: bool8 = !at_end && board.footprints[item_idx].id == fp_id;
+        transition {
+            found -> |pkg|::is_solder_pasted(@board.footprints[item_idx]),
+            at_end -> true,
+            _ -> scan(board, fp_id, item_idx + 1)
+        }
+    }
+}
+
+machine collect_mask_pad_apertures(
+    board: @|pcb|::Board,
+    layer: u32,
+    table: @mutable |fmt|::ApertureTable,
+    item_idx: u64
+)
+    terminates by board.pads.length -| item_idx
+{
+    let count: u64 = board.pad_count as u64;
+    let active: bool8 = item_idx < count && item_idx < board.pads.length;
+    match active {
+        true -> {
+            let pos_val: |pcb|::Pad = board.pads[item_idx];
+            match pos_val.layer == layer {
+                true -> {
+                    let mw: i32 = pos_val.w_um +| (MASK_EXPANSION_UM *| 2);
+                    let mh: i32 = pos_val.h_um +| (MASK_EXPANSION_UM *| 2);
+                    _ = |fmt|::find_or_add_aperture(table, |fmt|::AP_RECT, mw, mh);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> collect_mask_pad_apertures(board, layer, table, item_idx + 1),
+        false -> {}
+    }
+}
+
+machine collect_mask_enig_apertures(
+    board: @|pcb|::Board,
+    layer: u32,
+    table: @mutable |fmt|::ApertureTable,
+    item_idx: u64
+)
+    terminates by board.footprints.length -| item_idx
+{
+    let count: u64 = board.footprint_count as u64;
+    let active: bool8 = item_idx < count && item_idx < board.footprints.length;
+    match active {
+        true -> {
+            let fp: |pcb|::Footprint = board.footprints[item_idx];
+            let src_text: |pkg|::PackageSpec = |pkg|::package_for_footprint(@fp);
+            match fp.layer == layer && src_text.code == |pkg|::PKG_ELASTOMER_PAD {
+                true -> {
+                    let mw: i32 = fp.w_um +| (MASK_EXPANSION_UM *| 2);
+                    let mh: i32 = fp.h_um +| (MASK_EXPANSION_UM *| 2);
+                    _ = |fmt|::find_or_add_aperture(table, |fmt|::AP_RECT, mw, mh);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> collect_mask_enig_apertures(board, layer, table, item_idx + 1),
+        false -> {}
+    }
+}
+
+machine emit_mask_pads(
+    out_stream: @mutable |fmt|::Writer,
+    board: @|pcb|::Board,
+    layer: u32,
+    table: @mutable |fmt|::ApertureTable,
+    item_idx: u64
+)
+    terminates by board.pads.length -| item_idx
+{
+    let count: u64 = board.pad_count as u64;
+    let active: bool8 = out_stream.valid && item_idx < count && item_idx < board.pads.length;
+    match active {
+        true -> {
+            let pos_val: |pcb|::Pad = board.pads[item_idx];
+            match pos_val.layer == layer {
+                true -> {
+                    let mw: i32 = pos_val.w_um +| (MASK_EXPANSION_UM *| 2);
+                    let mh: i32 = pos_val.h_um +| (MASK_EXPANSION_UM *| 2);
+                    let dcode: u32 = |fmt|::find_or_add_aperture(table, |fmt|::AP_RECT, mw, mh);
+                    match dcode == 0u32 {
+                        true -> {
+                            out_stream.valid = false;
+                        },
+                        false -> {
+                            |fmt|::put(out_stream, "D");
+                            |fmt|::put_u64(out_stream, dcode as u64);
+                            |fmt|::put(out_stream, "*\nX");
+                            |fmt|::put_i32(out_stream, pos_val.x_um);
+                            |fmt|::put(out_stream, "Y");
+                            |fmt|::put_i32(out_stream, pos_val.y_um);
+                            |fmt|::put(out_stream, "D03*\n");
+                        }
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> emit_mask_pads(out_stream, board, layer, table, item_idx + 1),
+        false -> {}
+    }
+}
+
+machine emit_mask_enig_combs(
+    out_stream: @mutable |fmt|::Writer,
+    board: @|pcb|::Board,
+    layer: u32,
+    table: @mutable |fmt|::ApertureTable,
+    item_idx: u64
+)
+    terminates by board.footprints.length -| item_idx
+{
+    let count: u64 = board.footprint_count as u64;
+    let active: bool8 = out_stream.valid && item_idx < count && item_idx < board.footprints.length;
+    match active {
+        true -> {
+            let fp: |pcb|::Footprint = board.footprints[item_idx];
+            let src_text: |pkg|::PackageSpec = |pkg|::package_for_footprint(@fp);
+            match fp.layer == layer && src_text.code == |pkg|::PKG_ELASTOMER_PAD {
+                true -> {
+                    let mw: i32 = fp.w_um +| (MASK_EXPANSION_UM *| 2);
+                    let mh: i32 = fp.h_um +| (MASK_EXPANSION_UM *| 2);
+                    let dcode: u32 = |fmt|::find_or_add_aperture(table, |fmt|::AP_RECT, mw, mh);
+                    match dcode == 0u32 {
+                        true -> {
+                            out_stream.valid = false;
+                        },
+                        false -> {
+                            |fmt|::put(out_stream, "D");
+                            |fmt|::put_u64(out_stream, dcode as u64);
+                            |fmt|::put(out_stream, "*\nX");
+                            |fmt|::put_i32(out_stream, fp.x_um);
+                            |fmt|::put(out_stream, "Y");
+                            |fmt|::put_i32(out_stream, fp.y_um);
+                            |fmt|::put(out_stream, "D03*\n");
+                        }
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> emit_mask_enig_combs(out_stream, board, layer, table, item_idx + 1),
+        false -> {}
+    }
+}
+
+// Emit RS-274X Solder Mask Gerber (F.Mask / B.Mask).
+// Exposes every pad on `layer` with +75 um per-side mask expansion (+150 um total W/H)
+// plus exposed ENIG gold elastomer button comb windows.
+public machine write_solder_mask(
+    board: @|pcb|::Board,
+    layer: u32,
+    out: @mutable [u8]
+) -> u64 {
+    mutable out_stream: |fmt|::Writer = |fmt|::Writer { bytes: out, used: 0, valid: layer <= |pcb|::LAYER_BOTTOM };
+    let header: @[u8] = match layer == |pcb|::LAYER_TOP {
+        true -> "G04 Fabrica RS-274X F.Mask*\n%TF.FileFunction,Soldermask,Top*%\n%FSLAX43Y43*%\n%MOMM*%\n%LPD*%\n",
+        false -> "G04 Fabrica RS-274X B.Mask*\n%TF.FileFunction,Soldermask,Bot*%\n%FSLAX43Y43*%\n%MOMM*%\n%LPD*%\n"
+    };
+    |fmt|::put(@mutable out_stream, header);
+    mutable table: |fmt|::ApertureTable;
+    collect_mask_pad_apertures(board, layer, @mutable table, 0);
+    collect_mask_enig_apertures(board, layer, @mutable table, 0);
+    |fmt|::emit_apertures(@mutable out_stream, @table, 0);
+    |fmt|::put(@mutable out_stream, "G01*\n");
+    emit_mask_pads(@mutable out_stream, board, layer, @mutable table, 0);
+    emit_mask_enig_combs(@mutable out_stream, board, layer, @mutable table, 0);
+    |fmt|::put(@mutable out_stream, "M02*\n");
+    transition out_stream.valid {
+        true -> out_stream.used,
+        false -> 0
+    }
+}
+
+const SILK_CHAR_STEP_X_UM: i32 = 150;
+const SILK_CHAR_STEP_Y_UM: i32 = 140;
+const SILK_CHAR_PITCH_UM: i32 = 750;
+const SILK_CHAR_HEIGHT_UM: i32 = 840;
+
+machine put_silk_move_or_draw(
+    out_stream: @mutable |fmt|::Writer,
+    x: i32,
+    y: i32,
+    has_pen: bool8,
+    pen_x: i32,
+    pen_y: i32,
+    is_draw: bool8
+) {
+    let emit_x: bool8 = !has_pen || x != pen_x || y == pen_y;
+    let emit_y: bool8 = !has_pen || y != pen_y;
+    match emit_x {
+        true -> {
+            |fmt|::put(out_stream, "X");
+            |fmt|::put_i32(out_stream, x);
+        },
+        false -> {}
+    };
+    match emit_y {
+        true -> {
+            |fmt|::put(out_stream, "Y");
+            |fmt|::put_i32(out_stream, y);
+        },
+        false -> {}
+    };
+    match is_draw {
+        true -> |fmt|::put(out_stream, "D01*\n"),
+        false -> |fmt|::put(out_stream, "D02*\n")
+    };
+}
+
+data SilkPen [copy] {
+    valid: bool8;
+    x: i32;
+    y: i32;
+}
+
+machine emit_silk_glyph(
+    out_stream: @mutable |fmt|::Writer,
+    pen: @mutable SilkPen,
+    ch: u8,
+    ox: i32,
+    oy: i32,
+    max_x: i32,
+    max_y: i32
+) {
+    let g: |font|::GlyphStrokes = |font|::glyph_strokes(ch);
+    draw_segs(out_stream, pen, @g, ox, oy, max_x, max_y, 0);
+
+    machine draw_segs(
+        out_stream: @mutable |fmt|::Writer,
+        pen: @mutable SilkPen,
+        g: @|font|::GlyphStrokes,
+        ox: i32,
+        oy: i32,
+        max_x: i32,
+        max_y: i32,
+        item_idx: u64
+    )
+        terminates by g.segs.length -| item_idx
+    {
+        let count: u64 = g.count as u64;
+        let active: bool8 = out_stream.valid && item_idx < count && item_idx < g.segs.length;
+        match active {
+            true -> {
+                let sx: i32 = clamp_i32(ox +| ((g.segs[item_idx].x0 as i32) *| SILK_CHAR_STEP_X_UM), SILK_BOARD_INSET_UM, max_x);
+                let sy: i32 = clamp_i32(oy +| ((g.segs[item_idx].y0 as i32) *| SILK_CHAR_STEP_Y_UM), SILK_BOARD_INSET_UM, max_y);
+                let ex: i32 = clamp_i32(ox +| ((g.segs[item_idx].x1 as i32) *| SILK_CHAR_STEP_X_UM), SILK_BOARD_INSET_UM, max_x);
+                let ey: i32 = clamp_i32(oy +| ((g.segs[item_idx].y1 as i32) *| SILK_CHAR_STEP_Y_UM), SILK_BOARD_INSET_UM, max_y);
+                match !pen.valid || sx != pen.x || sy != pen.y {
+                    true -> {
+                        put_silk_move_or_draw(out_stream, sx, sy, pen.valid, pen.x, pen.y, false);
+                        pen.valid = true;
+                        pen.x = sx;
+                        pen.y = sy;
+                    },
+                    false -> {}
+                };
+                put_silk_move_or_draw(out_stream, ex, ey, pen.valid, pen.x, pen.y, true);
+                pen.valid = true;
+                pen.x = ex;
+                pen.y = ey;
+            },
+            false -> {}
+        };
+        transition active {
+            true -> draw_segs(out_stream, pen, g, ox, oy, max_x, max_y, item_idx + 1),
+            false -> {}
+        }
+    }
+}
+
+machine emit_silk_label(
+    out_stream: @mutable |fmt|::Writer,
+    pen: @mutable SilkPen,
+    lbl: @|pcb|::Label,
+    ox: i32,
+    oy: i32,
+    max_x: i32,
+    max_y: i32
+) {
+    step(out_stream, pen, lbl, ox, oy, max_x, max_y, 0);
+
+    machine step(
+        out_stream: @mutable |fmt|::Writer,
+        pen: @mutable SilkPen,
+        lbl: @|pcb|::Label,
+        ox: i32,
+        oy: i32,
+        max_x: i32,
+        max_y: i32,
+        item_idx: u64
+    )
+        terminates by lbl.bytes.length -| item_idx
+    {
+        let count: u64 = lbl.used as u64;
+        let active: bool8 = out_stream.valid && item_idx < count && item_idx < lbl.bytes.length;
+        match active {
+            true -> {
+                let cx: i32 = ox +| ((item_idx as i32) *| SILK_CHAR_PITCH_UM);
+                emit_silk_glyph(out_stream, pen, lbl.bytes[item_idx], cx, oy, max_x, max_y);
+            },
+            false -> {}
+        };
+        transition active {
+            true -> step(out_stream, pen, lbl, ox, oy, max_x, max_y, item_idx + 1),
+            false -> {}
+        }
+    }
+}
+
+machine emit_silk_strokes(
+    out_stream: @mutable |fmt|::Writer,
+    pen: @mutable SilkPen,
+    board: @|pcb|::Board,
+    layer: u32,
+    item_idx: u64
+)
+    terminates by board.footprints.length -| item_idx
+{
+    let count: u64 = board.footprint_count as u64;
+    let active: bool8 = out_stream.valid && item_idx < count && item_idx < board.footprints.length;
+    match active {
+        true -> {
+            let fp: |pcb|::Footprint = board.footprints[item_idx];
+            match fp.layer == layer {
+                true -> {
+                    let max_x: i32 = match board.outline.width_um > SILK_BOARD_INSET_UM *| 2 {
+                        true -> board.outline.width_um -| SILK_BOARD_INSET_UM,
+                        false -> board.outline.width_um
+                    };
+                    let max_y: i32 = match board.outline.height_um > SILK_BOARD_INSET_UM *| 2 {
+                        true -> board.outline.height_um -| SILK_BOARD_INSET_UM,
+                        false -> board.outline.height_um
+                    };
+                    let hw: i32 = (fp.w_um / 2) +| SILK_COURTYARD_MARGIN_UM;
+                    let hh: i32 = (fp.h_um / 2) +| SILK_COURTYARD_MARGIN_UM;
+                    let x0: i32 = clamp_i32(fp.x_um -| hw, SILK_BOARD_INSET_UM, max_x);
+                    let x1: i32 = clamp_i32(fp.x_um +| hw, SILK_BOARD_INSET_UM, max_x);
+                    let y0: i32 = clamp_i32(fp.y_um -| hh, SILK_BOARD_INSET_UM, max_y);
+                    let y1: i32 = clamp_i32(fp.y_um +| hh, SILK_BOARD_INSET_UM, max_y);
+                    // Courtyard rectangle with 150 um silkscreen stroke (D10) using modal coords.
+                    put_silk_move_or_draw(out_stream, x0, y0, pen.valid, pen.x, pen.y, false);
+                    put_silk_move_or_draw(out_stream, x1, y0, true, x0, y0, true);
+                    put_silk_move_or_draw(out_stream, x1, y1, true, x1, y0, true);
+                    put_silk_move_or_draw(out_stream, x0, y1, true, x1, y1, true);
+                    put_silk_move_or_draw(out_stream, x0, y0, true, x0, y1, true);
+                    pen.valid = true;
+                    pen.x = x0;
+                    pen.y = y0;
+                    // Vector refdes text beside courtyard using D10 (150 um stroke).
+                    let text_y: i32 = match (y1 +| 200 +| SILK_CHAR_HEIGHT_UM) <= max_y {
+                        true -> y1 +| 200,
+                        false -> clamp_i32(y0 -| 200 -| SILK_CHAR_HEIGHT_UM, SILK_BOARD_INSET_UM, max_y)
+                    };
+                    let text_chars: i32 = match fp.ref_des.used <= 16u32 {
+                        true -> fp.ref_des.used as i32,
+                        false -> 16
+                    };
+                    let text_w: i32 = text_chars *| SILK_CHAR_PITCH_UM;
+                    let text_x: i32 = clamp_i32(x0, SILK_BOARD_INSET_UM, max_x -| text_w);
+                    emit_silk_label(out_stream, pen, @fp.ref_des, text_x, text_y, max_x, max_y);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> emit_silk_strokes(out_stream, pen, board, layer, item_idx + 1),
+        false -> {}
+    }
+}
+
+machine emit_silk_pin1_dots(
+    out_stream: @mutable |fmt|::Writer,
+    board: @|pcb|::Board,
+    layer: u32,
+    item_idx: u64
+)
+    terminates by board.footprints.length -| item_idx
+{
+    let count: u64 = board.footprint_count as u64;
+    let active: bool8 = out_stream.valid && item_idx < count && item_idx < board.footprints.length;
+    match active {
+        true -> {
+            let fp: |pcb|::Footprint = board.footprints[item_idx];
+            match fp.layer == layer {
+                true -> {
+                    let max_x: i32 = match board.outline.width_um > SILK_BOARD_INSET_UM *| 2 {
+                        true -> board.outline.width_um -| SILK_BOARD_INSET_UM,
+                        false -> board.outline.width_um
+                    };
+                    let max_y: i32 = match board.outline.height_um > SILK_BOARD_INSET_UM *| 2 {
+                        true -> board.outline.height_um -| SILK_BOARD_INSET_UM,
+                        false -> board.outline.height_um
+                    };
+                    let hw: i32 = (fp.w_um / 2) +| SILK_COURTYARD_MARGIN_UM;
+                    let hh: i32 = (fp.h_um / 2) +| SILK_COURTYARD_MARGIN_UM;
+                    let x0: i32 = clamp_i32(fp.x_um -| hw, SILK_BOARD_INSET_UM, max_x);
+                    let x1: i32 = clamp_i32(fp.x_um +| hw, SILK_BOARD_INSET_UM, max_x);
+                    let y0: i32 = clamp_i32(fp.y_um -| hh, SILK_BOARD_INSET_UM, max_y);
+                    let y1: i32 = clamp_i32(fp.y_um +| hh, SILK_BOARD_INSET_UM, max_y);
+                    let dot_x: i32 = clamp_i32(x0 +| 350, x0, x1);
+                    let dot_y: i32 = clamp_i32(y1 -| 350, y0, y1);
+                    |fmt|::put(out_stream, "X");
+                    |fmt|::put_i32(out_stream, dot_x);
+                    |fmt|::put(out_stream, "Y");
+                    |fmt|::put_i32(out_stream, dot_y);
+                    |fmt|::put(out_stream, "D03*\n");
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> emit_silk_pin1_dots(out_stream, board, layer, item_idx + 1),
+        false -> {}
+    }
+}
+
+// Emit RS-274X Silkscreen Gerber (F.SilkS / B.SilkS).
+// Draws 150 um courtyard rectangles, readable Hershey-style 5x7 vector refdes text,
+// and 400 um pin-1 corner dots for every footprint on `layer`.
+public machine write_silkscreen(
+    board: @|pcb|::Board,
+    layer: u32,
+    out: @mutable [u8]
+) -> u64 {
+    mutable out_stream: |fmt|::Writer = |fmt|::Writer { bytes: out, used: 0, valid: layer <= |pcb|::LAYER_BOTTOM };
+    let header: @[u8] = match layer == |pcb|::LAYER_TOP {
+        true -> "G04 Fabrica RS-274X F.SilkS*\n%TF.FileFunction,Legend,Top*%\n%FSLAX43Y43*%\n%MOMM*%\n%LPD*%\n",
+        false -> "G04 Fabrica RS-274X B.SilkS*\n%TF.FileFunction,Legend,Bot*%\n%FSLAX43Y43*%\n%MOMM*%\n%LPD*%\n"
+    };
+    |fmt|::put(@mutable out_stream, header);
+    |fmt|::put(@mutable out_stream, "%ADD10C,0.150*%\n%ADD11C,0.400*%\nG01*\nD10*\n");
+    mutable pen: SilkPen;
+    emit_silk_strokes(@mutable out_stream, @mutable pen, board, layer, 0);
+    |fmt|::put(@mutable out_stream, "D11*\n");
+    emit_silk_pin1_dots(@mutable out_stream, board, layer, 0);
+    |fmt|::put(@mutable out_stream, "M02*\n");
+    transition out_stream.valid {
+        true -> out_stream.used,
+        false -> 0
+    }
+}
+
+machine collect_paste_apertures(
+    board: @|pcb|::Board,
+    layer: u32,
+    table: @mutable |fmt|::ApertureTable,
+    item_idx: u64
+)
+    terminates by board.pads.length -| item_idx
+{
+    let count: u64 = board.pad_count as u64;
+    let active: bool8 = item_idx < count && item_idx < board.pads.length;
+    match active {
+        true -> {
+            let pos_val: |pcb|::Pad = board.pads[item_idx];
+            match pos_val.layer == layer && pad_uses_paste(board, pos_val.footprint_id) {
+                true -> {
+                    _ = |fmt|::find_or_add_aperture(table, |fmt|::AP_RECT, pos_val.w_um, pos_val.h_um);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> collect_paste_apertures(board, layer, table, item_idx + 1),
+        false -> {}
+    }
+}
+
+machine emit_paste_pads(
+    out_stream: @mutable |fmt|::Writer,
+    board: @|pcb|::Board,
+    layer: u32,
+    table: @mutable |fmt|::ApertureTable,
+    item_idx: u64
+)
+    terminates by board.pads.length -| item_idx
+{
+    let count: u64 = board.pad_count as u64;
+    let active: bool8 = out_stream.valid && item_idx < count && item_idx < board.pads.length;
+    match active {
+        true -> {
+            let pos_val: |pcb|::Pad = board.pads[item_idx];
+            match pos_val.layer == layer && pad_uses_paste(board, pos_val.footprint_id) {
+                true -> {
+                    let dcode: u32 = |fmt|::find_or_add_aperture(table, |fmt|::AP_RECT, pos_val.w_um, pos_val.h_um);
+                    match dcode == 0u32 {
+                        true -> {
+                            out_stream.valid = false;
+                        },
+                        false -> {
+                            |fmt|::put(out_stream, "D");
+                            |fmt|::put_u64(out_stream, dcode as u64);
+                            |fmt|::put(out_stream, "*\nX");
+                            |fmt|::put_i32(out_stream, pos_val.x_um);
+                            |fmt|::put(out_stream, "Y");
+                            |fmt|::put_i32(out_stream, pos_val.y_um);
+                            |fmt|::put(out_stream, "D03*\n");
+                        }
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> emit_paste_pads(out_stream, board, layer, table, item_idx + 1),
+        false -> {}
+    }
+}
+
+// Emit RS-274X Solder Paste Stencil Gerber (F.Paste / B.Paste).
+// Emits SMD paste flashes for soldered IC/SMD/switch/LED/connector pads on `layer`,
+// skipping bare ENIG button contacts and bare ENIG card-edge gold fingers.
+public machine write_paste(
+    board: @|pcb|::Board,
+    layer: u32,
+    out: @mutable [u8]
+) -> u64 {
+    mutable out_stream: |fmt|::Writer = |fmt|::Writer { bytes: out, used: 0, valid: layer <= |pcb|::LAYER_BOTTOM };
+    let header: @[u8] = match layer == |pcb|::LAYER_TOP {
+        true -> "G04 Fabrica RS-274X F.Paste*\n%TF.FileFunction,Paste,Top*%\n%FSLAX43Y43*%\n%MOMM*%\n%LPD*%\n",
+        false -> "G04 Fabrica RS-274X B.Paste*\n%TF.FileFunction,Paste,Bot*%\n%FSLAX43Y43*%\n%MOMM*%\n%LPD*%\n"
+    };
+    |fmt|::put(@mutable out_stream, header);
+    mutable table: |fmt|::ApertureTable;
+    collect_paste_apertures(board, layer, @mutable table, 0);
+    |fmt|::emit_apertures(@mutable out_stream, @table, 0);
+    |fmt|::put(@mutable out_stream, "G01*\n");
+    emit_paste_pads(@mutable out_stream, board, layer, @mutable table, 0);
+    |fmt|::put(@mutable out_stream, "M02*\n");
+    transition out_stream.valid {
+        true -> out_stream.used,
+        false -> 0
+    }
+}
+
+// Emit JLCPCB Pick-and-Place CSV (cpl.csv):
+// Header: Designator,Mid X,Mid Y,Layer,Rotation
+public machine write_cpl(
+    board: @|pcb|::Board,
+    out: @mutable [u8]
+) -> u64 {
+    mutable out_stream: |fmt|::Writer = |fmt|::Writer { bytes: out, used: 0, valid: true };
+    |fmt|::put(@mutable out_stream, "Designator,Mid X,Mid Y,Layer,Rotation\n");
+    rows(@mutable out_stream, board, 0);
+    transition out_stream.valid {
+        true -> out_stream.used,
+        false -> 0
+    }
+
+    machine rows(
+        out_stream: @mutable |fmt|::Writer,
+        board: @|pcb|::Board,
+        item_idx: u64
+    )
+        terminates by board.footprints.length -| item_idx
+    {
+        let count: u64 = board.footprint_count as u64;
+        let active: bool8 = out_stream.valid && item_idx < count && item_idx < board.footprints.length;
+        match active {
+            true -> {
+                let fp: |pcb|::Footprint = board.footprints[item_idx];
+                |fmt|::put_label(out_stream, @fp.ref_des);
+                |fmt|::put(out_stream, ",");
+                |fmt|::put_mm(out_stream, fp.x_um);
+                |fmt|::put(out_stream, "mm,");
+                |fmt|::put_mm(out_stream, fp.y_um);
+                |fmt|::put(out_stream, "mm,");
+                |fmt|::put(
+                    out_stream,
+                    match fp.layer == |pcb|::LAYER_TOP {
+                        true -> "Top",
+                        false -> "Bottom"
+                    }
+                );
+                |fmt|::put(out_stream, ",0\n");
+            },
+            false -> {}
+        };
+        transition active {
+            true -> rows(out_stream, board, item_idx + 1),
+            false -> {}
+        }
+    }
+}
+
+// Emit JLCPCB SMT Assembly Bill of Materials CSV:
+// Header: Comment,Designator,Footprint,LCSC Part #
+public machine write_jlcpcb_bom(
+    board: @|pcb|::Board,
+    out: @mutable [u8]
+) -> u64 {
+    mutable out_stream: |fmt|::Writer = |fmt|::Writer { bytes: out, used: 0, valid: true };
+    |fmt|::put(@mutable out_stream, "Comment,Designator,Footprint,LCSC Part #\n");
+    rows(@mutable out_stream, board, 0);
+    transition out_stream.valid {
+        true -> out_stream.used,
+        false -> 0
+    }
+
+    machine rows(
+        out_stream: @mutable |fmt|::Writer,
+        board: @|pcb|::Board,
+        item_idx: u64
+    )
+        terminates by board.footprints.length -| item_idx
+    {
+        let count: u64 = board.footprint_count as u64;
+        let active: bool8 = out_stream.valid && item_idx < count && item_idx < board.footprints.length;
+        match active {
+            true -> {
+                let fp: |pcb|::Footprint = board.footprints[item_idx];
+                |fmt|::put(out_stream, |pkg|::mpn_for_footprint(@fp));
+                |fmt|::put(out_stream, ",");
+                |fmt|::put_label(out_stream, @fp.ref_des);
+                |fmt|::put(out_stream, ",");
+                |fmt|::put(out_stream, |pkg|::footprint_name_for_footprint(@fp));
+                |fmt|::put(out_stream, ",");
+                |fmt|::put(out_stream, |pkg|::lcsc_for_footprint(@fp));
+                |fmt|::put(out_stream, "\n");
+            },
+            false -> {}
+        };
+        transition active {
+            true -> rows(out_stream, board, item_idx + 1),
+            false -> {}
+        }
+    }
+}
