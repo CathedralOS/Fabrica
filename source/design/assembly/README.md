@@ -9,6 +9,7 @@
 | Does a screw engage without bottoming? | [Axial stack](fastener.omg) |
 | Does a shaft or swept plate edge clear the finished surface? | [Triangle clipping](bore.omg) |
 | What happens between the travel stops? | [Continuous motion checks](sweeps.omg) |
+| At what height does a lid first hit a fixed rectangular part? | [Closure clearance](#closure-clearance) · [regressions](../tests/qualification/rocking_test.omg) |
 | Will a rectangular part slide into an angled pocket? | [Insertion probe](#rectangular-insertion) · [regressions](../tests/qualification/rocking_test.omg) |
 | How close can a rocking or hinged part come to a housing? | [Continuous surface bound](rocking.omg) · [tests](../tests/qualification/rocking_test.omg) |
 | Can a spindle tilt in any direction inside its bearing? | [Conical motion](sweeps.omg) · [tests](../tests/qualification/rocking_test.omg) |
@@ -86,6 +87,14 @@ tolerances. The individual values identify the limiting envelope.
 An unused head has a large positive sentinel. A nonpositive bound is
 inconclusive. The proof covers surface separation. Independently establish
 initial seating, insertion order, retention, material and wear allowances.
+
+## Closure clearance
+
+Use [closure.measure](closure.omg) for a rectangular leading face approaching a fixed, verified shell along its own normal. Give the frame at the seated center of that face, pointing in the direction of approach. Enter positive half sizes along the local X and Y axes in millimetres. Expand both for lateral placement error and move the seat along the normal for axial error. The test starts outside all shell material, so the gauge still catches an obstruction when the final pose lies past it.
+
+Each triangle is projected to the local frame and [clipped](../../geometry/solid_kernel/relations/clip.omg) to the full column. The smallest local Z gives the first contact relative to the seat. The model expands both half sizes and decreases the returned gap by 0.0000001 mm as numerical guards. Require `valid` before interpreting the result. With `found` set, `face` and `point` identify the limiting triangle and world-space contact. Positive `gap_mm` means more travel is possible. A negative result can indicate a transit obstruction even for separated final solids. With no hit, the entire column misses this shell and the gap has no finite reported value.
+
+This checks closure along one axis. Use the insertion probe below for motion oblique to the box and check other bodies, tool access, deformation and insertion order independently.
 
 ## Rectangular insertion
 

@@ -11,11 +11,15 @@ Check the **finished paired solid** after Boolean operations, welding and cleanu
 | Does one connected surface reach both locations? | [reach.patch](reach.omg) follows triangles sharing a nonzero edge. |
 | Do two surfaces share an uninterrupted boundary? | [reach.seam](reach.omg) follows paired edges through their vertices. |
 | Does the path reach the measured silhouette? | [reach.rim](reach.omg) places a planar anchor at the outermost section of all faces at a given station. |
-| What counts as a hit? | [clip.omg](clip.omg) intersects triangles and segments with the anchor boxes and optional corridor. |
+| What counts as a hit? | [clip.omg](clip.omg) intersects triangles and segments with the anchor boxes and optional corridor. Use `triangle_span` to recover the extreme clipped points along one axis. |
 | Can two islands impersonate one surface? | [forest.omg](forest.omg) joins by rank and stores independent endpoint marks per component. |
 | Can a duplicated shading normal hide a sharp edge? | [mesh.omg](mesh.omg) reconstructs geometric normals from the positions and checks reciprocal pairs. |
 
 Use `against_base` for unmarked base stock only. Use `against_flags` if the opposing surface has both unmarked and feature-labelled regions. Supply a nonzero low-word mask such as `TAG_INNER | TAG_CAVITY` and ensure every part of the selected family has those flags. Reusing an ID on opposite sides of a housing makes an ID-only test ambiguous. A face in both selections invalidates the result. Shared edges between distinct selected faces give zero clearance.
+
+## Measure a clipped triangle
+
+Call `clip.triangle_span` with three vertices, a closed box and axis 0, 1 or 2 for X, Y or Z. If `found` is true, `point` minimizes that coordinate and `last` maximizes it over the intersection. Ties keep the first vertex in clipping order. Test `substantial` separately when area matters. A plane can cut a line through the triangle or contain it. An isolated vertex, a tangent edge and a positive-area patch can all obstruct insertion. [Closure clearance](../../../design/assembly/closure.omg) uses the minimum after transforming the moving face to its seated frame.
 
 ## Locate detached faces
 
