@@ -7,7 +7,7 @@
 | [EvidenceTests](evidence_test.omg) | Missing evidence, duplicates and unsupported release |
 | [MechanicalMatesTests](mechanical_mates_test.omg) | Tipped axes, contact permissions, intermediate collisions and bore clipping |
 | [RockingTests](rocking_test.omg) | Coupled plunge, tilt and unresolved contact |
-| [LocatorTests](locator_test.omg) | Pin fit, thread wall and pitch error |
+| [LocatorTests](locator_test.omg) | Threaded pin wall, two-pin registration, pitch error and remote rotation |
 | [ProcessTests](process_test.omg) | Walls, blocked pull, unverified material properties and overload |
 | [ProfileGateTests](profile_gate_test.omg) | Signed sections, profile coverage and comparison failures |
 

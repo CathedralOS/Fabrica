@@ -10,6 +10,7 @@ Run the checks on final, paired [solid kernel](../../geometry/solid_kernel/core/
 | Measure a section | [sections.omg](sections.omg) | First two forward crossings, normal sign, triangle IDs |
 | Evaluate a shell | [surface.omg](surface.omg) | Thinnest sampled section and point, low-draft area, obstructed pull witnesses |
 | Check whether two threaded pilots can locate a board | [locator.omg](locator.omg) | Necessary diameter interval for registration and residual wall |
+| Check separate pin registration and rotation at distant contacts | [registration.omg](registration.omg) | Centered and floating seating, remote displacement with tolerance bands |
 | Check a screw joint | [fasteners.omg](fasteners.omg) | Measured grip, pilot and boss radii, floor, tip, net tension and thread shear |
 
 ## Process inputs
@@ -50,3 +51,13 @@ From the Fabrica root run
 ```sh
 omega build --offline --build-dir build/process-check --compare-tests --group ProcessTests::run source/design/build.omg
 ```
+
+## Two independent locating pins
+
+Use [registration.fit](registration.omg) for parallel round pins and round holes on two rigid parts. Each locator has its own finished pin and hole diameter band. For regular polygons use the pin flats and hole flats for their minimum diameters, and corners for maxima. Include pin form, bore straightness and metrology tolerances in these bands. Supply finished pitch bands for the two parts. Check `valid` first. Overlapping locator footprints and malformed bands are invalid.
+
+`first_centered` requires the second hole to accommodate all pitch mismatch with the first pin on center. `floating` allows the two pins to share pitch error. Both are worst-case insertion tests. If either pin may exceed its hole, neither test passes.
+
+Use [registration.drift](registration.omg) at every contact or aperture in the assembled plane. Use coordinates from the first pin, positive along the line to the second. The bound includes loose translation and rotation about either end, even when assembly starts with the first pin centered. Add all residual station, fixture and frame errors at that point in millimetres. Check `valid` before reading `maximum_mm`. A failed floating fit has no drift bound.
+
+For actual pitches p and h, the squared difference between their vectors is (p − h)² + ph × (2 sin(θ/2))². The vector difference is bounded by the sum of the two maximum radial plays. Dividing that sum by the square root of the minimum pitch product bounds the rotation chord per unit distance. The second-origin estimate also includes pitch mismatch. A bound above a target leaves alignment unresolved. The estimate makes no allowance for elastic deformation, tilted pins, frictional locking or external stops.
