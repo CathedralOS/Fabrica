@@ -6,6 +6,7 @@ A product compiler owns its dimensions, mating frames, operations and physical p
 | --- | --- | --- |
 | Author | [solid_arena.omg](solid_arena.omg) | Construct a `SolidSlot` in millimetres. Keep inputs, scratch and result slots distinct. Check each Boolean and the intended geometric change. |
 | Prepare | [finish.omg](finish.omg) | Run `finish_mm` once on each completed part with an explicit tolerance. The N64 uses 0.001 mm. Check the report before any export. |
+| Locate a detached piece | [shells.diagnose](../../../geometry/solid_kernel/relations/README.md#locate-detached-faces) | If finishing fails, inspect the smallest component before resetting the slot. A sealed internal void can have zero open edges. |
 | Check | [kernel](../../../geometry/solid_kernel/README.md) | Inspect the finished geometry at all datums. Require expected feature count, wall sections, positive volume and fit. |
 | Pack | [packed_solid.omg](../../../geometry/solid_kernel/export/packed_solid.omg) | `slot_export_fcad_and_stl` compares every packed triangle corner with the STL position. Split normals can duplicate render vertices. |
 | Exchange | [faceted_step.omg](faceted_step.omg) | `encode` exposes the byte buffer for verification. `export_faceted_step` writes the same paired solid as planar STEP faces. A STEP reader can import it as a solid. The feature history remains in source. |
