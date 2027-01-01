@@ -30,6 +30,34 @@ function readPrepartitionedRanges(uView, rawOp, rawXr, rawTr) {
   };
 }
 
+// One-generation RGBA8 updates are optional. Validate the entire packet
+// before issuing any writes. First draw, resize, skipped generations and
+// older producers all take the complete-texture path.
+function s3dPcbPatch(app, state, mem, width, height, previous, generation) {
+  if (typeof app.mesh_pcb_patch !== 'function' || typeof app.mesh_pcb_tex_gen !== 'function' ||
+      ((previous + 1) >>> 0) !== (generation >>> 0)) return null;
+  const ptr = Number(app.mesh_pcb_patch(state, previous)) >>> 0;
+  if (!ptr || ptr + 4 > mem.byteLength) return null;
+  const view = new DataView(mem, ptr);
+  const end = view.getUint32(0, true);
+  const maxRects = 64;
+  if (end <= 4 || end > view.byteLength || end > width * height * 4 + 4 + maxRects * 16) return null;
+  const rects = [];
+  let bottom = 0;
+  for (let at = 4; at < end;) {
+    if (at + 16 > end || rects.length === maxRects) return null;
+    const x = view.getUint32(at, true), y = view.getUint32(at + 4, true);
+    const w = view.getUint32(at + 8, true), h = view.getUint32(at + 12, true);
+    at += 16;
+    const bytes = w * h * 4;
+    if (!w || !h || x + w > width || y < bottom || y + h > height || at + bytes > end) return null;
+    rects.push({ x, y, w, h, pixels: new Uint8Array(mem, ptr + at, bytes) });
+    at += bytes;
+    bottom = y + h;
+  }
+  return rects;
+}
+
 function createScene3DWebGPU(device, format) {
   const module = device.createShaderModule({ code: s3dShader('sh-s3d-wgsl') });
   const shadowBgl = device.createBindGroupLayout({
@@ -216,13 +244,23 @@ function createScene3DWebGPU(device, format) {
       if (typeof app.mesh_pcb_tex_ptr === 'function' && typeof app.mesh_pcb_tex_w === 'function' && typeof app.mesh_pcb_tex_h === 'function') {
         const pw = Number(app.mesh_pcb_tex_w(state)), ph = Number(app.mesh_pcb_tex_h(state));
         const pGen = typeof app.mesh_pcb_tex_gen === 'function' ? Number(app.mesh_pcb_tex_gen(state)) : lastGen;
-        if (pw > 0 && ph > 0 && (!pcbUploadedOnce || pGen !== lastPcbGen)) {
-          if (pw !== pcbW || ph !== pcbH) {
+        const resize = pw !== pcbW || ph !== pcbH;
+        if (pw > 0 && ph > 0 && (resize || !pcbUploadedOnce || pGen !== lastPcbGen)) {
+          const rects = !resize && pcbUploadedOnce && s3dPcbPatch(app, state, mem, pw, ph, lastPcbGen, pGen);
+          if (resize) {
             pcbTex.destroy(); pcbW = pw; pcbH = ph;
             pcbTex = device.createTexture({ size: [pcbW, pcbH], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
             bgDirty = true;
           }
-          device.queue.writeTexture({ texture: pcbTex }, new Uint8Array(mem, Number(app.mesh_pcb_tex_ptr(state)), pcbW * pcbH * 4), { bytesPerRow: pcbW * 4, rowsPerImage: pcbH }, { width: pcbW, height: pcbH });
+          if (rects) {
+            for (const r of rects) {
+              device.queue.writeTexture({ texture: pcbTex, origin: [r.x, r.y] }, r.pixels,
+                { bytesPerRow: r.w * 4 }, { width: r.w, height: r.h });
+            }
+          } else {
+            device.queue.writeTexture({ texture: pcbTex }, new Uint8Array(mem, Number(app.mesh_pcb_tex_ptr(state)), pcbW * pcbH * 4),
+              { bytesPerRow: pcbW * 4 }, { width: pcbW, height: pcbH });
+          }
           lastPcbGen = pGen; pcbUploadedOnce = true;
         }
       }
@@ -485,11 +523,23 @@ function createScene3DWebGL2(gl) {
       if (typeof app.mesh_pcb_tex_ptr === 'function' && typeof app.mesh_pcb_tex_w === 'function' && typeof app.mesh_pcb_tex_h === 'function') {
         const pw = Number(app.mesh_pcb_tex_w(state)), ph = Number(app.mesh_pcb_tex_h(state));
         const pGen = typeof app.mesh_pcb_tex_gen === 'function' ? Number(app.mesh_pcb_tex_gen(state)) : lastGen;
-        if (pw > 0 && ph > 0 && (!pcbUploadedOnce || pGen !== lastPcbGen)) {
+        const resize = pw !== pcbW || ph !== pcbH;
+        if (pw > 0 && ph > 0 && (resize || !pcbUploadedOnce || pGen !== lastPcbGen)) {
+          const rects = !resize && pcbUploadedOnce && s3dPcbPatch(app, state, mem, pw, ph, lastPcbGen, pGen);
           gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, pcbTex);
-          const pcbBytes = new Uint8Array(mem, Number(app.mesh_pcb_tex_ptr(state)), pw * ph * 4);
-          if (pw !== pcbW || ph !== pcbH) { pcbW = pw; pcbH = ph; gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, pcbW, pcbH, 0, gl.RGBA, gl.UNSIGNED_BYTE, pcbBytes); }
-          else { gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, pcbW, pcbH, gl.RGBA, gl.UNSIGNED_BYTE, pcbBytes); }
+          if (rects) {
+            for (const r of rects) {
+              gl.texSubImage2D(gl.TEXTURE_2D, 0, r.x, r.y, r.w, r.h, gl.RGBA, gl.UNSIGNED_BYTE, r.pixels);
+            }
+          } else {
+            const pcbBytes = new Uint8Array(mem, Number(app.mesh_pcb_tex_ptr(state)), pw * ph * 4);
+            if (resize) {
+              pcbW = pw; pcbH = ph;
+              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, pcbW, pcbH, 0, gl.RGBA, gl.UNSIGNED_BYTE, pcbBytes);
+            } else {
+              gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, pcbW, pcbH, gl.RGBA, gl.UNSIGNED_BYTE, pcbBytes);
+            }
+          }
           lastPcbGen = pGen; pcbUploadedOnce = true;
         }
       }
