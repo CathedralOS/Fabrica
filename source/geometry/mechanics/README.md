@@ -6,8 +6,14 @@ Select the subsystem for the measurement or part.
 | --- | --- | --- |
 | [`enclosure/`](enclosure/) | Port shrouds, stepped overlap lips, apertures, hinges, [swing keys](enclosure/swing_cap.omg), desk grounding, precision features | `port_shroud.omg`, `overlap_lip.omg`, `aperture.omg`, `hinge.omg`, `desk_ground.omg`, [pitch_support.omg](enclosure/pitch_support.omg), `precision_features.omg` |
 | [`fasteners/`](fasteners/) | Process-aware fits, ISO metric bosses/inserts, PCB-driven mates, counterbored screw wells | `fits.omg`, `fit.omg`, `fasteners_cad.omg`, `enclosure_mates.omg`, `screw_well.omg` |
-| [`structural/`](structural/) | 3D-print DFM checks, statics, and structural stands | `dfm_print.omg`, `statics.omg`, `structural.omg`, [card_contact.omg](structural/card_contact.omg) |
+| [`structural/`](structural/) | 3D-print DFM checks, statics, and structural stands | `dfm_print.omg`, `statics.omg`, `structural.omg`, [card_contact.omg](structural/card_contact.omg), [key_dome.omg](structural/key_dome.omg) |
 | [`cables/`](cables/) | Socket-driven PBD wire harness, C² cubic B-splines, checked G¹ cable paths | `cable_harness.omg`, `cable_spline.omg`, [formed_lead.omg](cables/formed_lead.omg), [route.omg](cables/route.omg) |
+
+## Check a bonded switch membrane
+
+[key_dome](structural/key_dome.omg) defines an open annular web, a tapered head and a separate conductive insert. Use millimetres and a rigid frame with +Z pointing away from the board. Supply the plating height at the bottom of the initial gap. Call `build` once per material, selecting the insert for the second call. The solids share only the bond face. At 16 sides they cost 160 and 64 triangles. Require both pairing reports to pass.
+
+Use `travel` to check a translating or rocking presser. Supply a nonnegative angle up to π/4, the signed lever towards the selected side and the farthest required contact point from the nominal centre. The limits include sliding along a rigid plane and rotation with the presser. Require a positive open reserve for every inactive contact and a positive closing reserve for every selected one. Check the reported crush against measured force, allowable compression and fatigue life. A positive remaining thickness only excludes bottoming out. Validate the web stability, bonding, electrical resistance and stack tolerances separately. See [FormedLeadTests](../tests/mechanics/formed_lead_test.omg).
 
 ## Fit a spring contact to a beveled card
 
