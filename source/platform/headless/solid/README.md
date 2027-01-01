@@ -17,6 +17,12 @@ Use [plunger.measure](plunger.omg) on a paired housing with an open bore. Place 
 
 Pass the same spec, contact and successful fit to `build`. Check the finished solid again after cutting markings. The radial bound covers the rigid axial stroke on that axis. Retention compares the inscribed flange to the nearest material. Check distributed seating, adjacent keys, side loads, rotation, tolerances and membrane response separately. A relief around the stem allows the switch to extend into the skirt during compression.
 
+## Drafted markings
+
+Use [engrave](engrave.omg) with a closed sketch at the nominal surface, a right-handed frame, depth, positive overrun and draft slope in millimetres per millimetre. Build the outer cutter with `outline`. For each preserved island use `counter` with a positive extension past both ends. Each hole must remove material and reduce the tool Euler characteristic by two. Require `cut` to remove a positive minimum volume while preserving the part Euler characteristic. Discard the scratch result on failure. Finish and inspect intersections, residual walls, dimensions, tool access and draft after cutting.
+
+[Lettering](lettering.omg) provides centred solid tooling for a small set of uppercase symbols (A, B, C, L, R, S, T). The nominal height controls the pitch. Unknown glyphs fail. Other marks can supply their own outlines. [MarkingTests](../tests/marking_test.omg) check draft direction for the die and both counters, invalid tooling and missing contours.
+
 ## Bounds and failure modes
 
 Allocate scratch storage once outside the runtime hot path. A slot holds up to 32,768 vertices and 65,536 triangles. The packed format has a 16-bit vertex index. The STEP buffer holds 32 MiB. Check counts, overflow state and return values. Publish a manifest only after all requested outputs succeed. A failed run may have written a subset.
