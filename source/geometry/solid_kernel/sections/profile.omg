@@ -1,0 +1,308 @@
+// Sparse stations in the caller's coordinate frame. Components are fit
+// independently with shape-preserving cubic Hermite interpolation. A station
+// parameter can be millimetres, cumulative length or a section index.
+use {omega}/language/core/float/float_operations.omg as floats;
+use solid_kernel/core/types.omg as g;
+
+public data Span [copy] {
+    start: |g|::Vec3;
+    finish: |g|::Vec3;
+    // Derivatives with respect to the local span parameter, 0..1.
+    first: |g|::Vec3;
+    last: |g|::Vec3;
+}
+
+public data Knot [copy] {
+    at: f64;
+    point: |g|::Vec3;
+}
+
+public data Sample [copy] {
+    ok: bool8;
+    point: |g|::Vec3;
+}
+
+public machine knot(
+    at: f64,
+    x: f64,
+    y: f64,
+    z: f64
+) -> Knot
+    reaches none
+{
+    Knot { at: at, point: |g|::v3(x, y, z) }
+}
+
+public machine finite(
+    p: |g|::Vec3
+) -> bool8
+    reaches none
+{
+    |floats|::F64::is_finite(p.x) && |floats|::F64::is_finite(p.y) && |floats|::F64::is_finite(p.z)
+}
+
+machine hermite(
+    a: f64,
+    b: f64,
+    da: f64,
+    db: f64,
+    t: f64
+) -> f64
+    reaches none
+{
+    let s: f64 = 1.0 - t;
+    (a * (1.0 + 2.0 * t) + da * t) * s * s + (b * (1.0 + 2.0 * s) - db * s) * t * t
+}
+
+// Constrain a join with a shared derivative for tangent continuity, or
+// supply two distinct derivatives at a crease. Reject extrapolation.
+public machine join(
+    span: @Span,
+    t: f64
+) -> Sample
+    reaches none
+{
+    let p: |g|::Vec3 = |g|::v3(
+        hermite(span.start.x, span.finish.x, span.first.x, span.last.x, t),
+        hermite(span.start.y, span.finish.y, span.first.y, span.last.y, t),
+        hermite(span.start.z, span.finish.z, span.first.z, span.last.z, t)
+    );
+    Sample { ok: t >= 0.0 && t <= 1.0 && finite(p), point: p }
+}
+
+// Weighted harmonic mean of adjacent slopes. A plateau or turning point
+// has zero tangent. The weight uses the actual distance between stations.
+machine rate(
+    a: f64,
+    b: f64,
+    c: f64,
+    left: f64,
+    right: f64
+) -> f64
+    reaches none
+{
+    let u: f64 = (b - a) / left;
+    let v: f64 = (c - b) / right;
+    let w: f64 = 2.0 * right + left;
+    let q: f64 = 2.0 * left + right;
+    transition (u > 0.0 && v > 0.0) || (u < 0.0 && v < 0.0) {
+        true -> (w + q) / (w / u + q / v),
+        false -> 0.0
+    }
+}
+
+machine slope(
+    a: Knot,
+    b: Knot,
+    c: Knot
+) -> |g|::Vec3
+    reaches none
+{
+    let l: f64 = b.at - a.at;
+    let r: f64 = c.at - b.at;
+    |g|::v3(rate(a.point.x, b.point.x, c.point.x, l, r), rate(a.point.y, b.point.y, c.point.y, l, r), rate(a.point.z, b.point.z, c.point.z, l, r))
+}
+
+machine segment(
+    keys: @[Knot],
+    i: u64,
+    t: f64
+) -> Sample
+    reaches none
+{
+    let j: u64 = i +| 1u64;
+    let h: u64 = j +| 1u64;
+    let result: Sample = match i < keys.length && j < keys.length {
+        true -> {
+            let a: Knot = keys[i];
+            let b: Knot = keys[j];
+            let dt: f64 = b.at - a.at;
+            let chord: |g|::Vec3 = |g|::v3_sub(b.point, a.point);
+            let da: |g|::Vec3 = match i > 0u64 {
+                true -> |g|::v3_scale(slope(keys[i - 1u64], a, b), dt),
+                false -> chord
+            };
+            let db: |g|::Vec3 = match h < keys.length {
+                true -> |g|::v3_scale(slope(a, b, keys[h]), dt),
+                false -> chord
+            };
+            let edge: Span = Span { start: a.point, finish: b.point, first: da, last: db };
+            join(@edge, (t - a.at) / dt)
+        },
+        false -> Sample { .. }
+    };
+    result
+}
+
+public machine sample(
+    keys: @[Knot],
+    t: f64
+) -> Sample
+    reaches none
+{
+    find(keys, t, 0u64, 0u64)
+
+    machine find(
+        a: @[Knot],
+        x: f64,
+        i: u64,
+        interval: u64
+    ) -> Sample
+        reaches none
+        terminates by a.length -| i
+    {
+        let previous: u64 = i -| 1u64;
+        let valid: bool8 = i < a.length && finite(a[i].point) && |floats|::F64::is_finite(a[i].at) && (i == 0u64 || (previous < a.length && a[i].at > a[previous].at
+            && |floats|::F64::is_finite(a[i].at - a[previous].at)));
+        let j: u64 = match valid && i < a.length && a[i].at < x {
+            true -> i,
+            false -> interval
+        };
+        transition {
+            valid && i < a.length -> find(a, x, i + 1u64, j),
+            i == a.length && a.length >= 2u64 -> segment(a, interval, x),
+            _ -> Sample { .. }
+        }
+    }
+}
+
+// Tensor product interpolation over a rectangular height survey. X indexes
+// columns and Z indexes rows, both strictly increasing. Evaluate every row
+// first, then interpolate those ordinates in Z. The same scratch can serve
+// successive queries. No implicit clipping to the boundary.
+public machine field(
+    xs: @[f64],
+    zs: @[f64],
+    ys: @[f64],
+    x: f64,
+    z: f64,
+    row: @mutable [Knot],
+    column: @mutable [Knot]
+) -> Sample
+    reaches none
+{
+    let fits: bool8 = xs.length >= 2u64 && zs.length >= 2u64 && row.length == xs.length && column.length == zs.length && ys.length == xs.length *| zs.length;
+    let filled: bool8 = fits && fill(xs, zs, ys, x, row, column, 0u64);
+    transition filled {
+        true -> sample(@column[..], z),
+        false -> Sample { .. }
+    }
+
+    machine fill(
+        u: @[f64],
+        v: @[f64],
+        h: @[f64],
+        a: f64,
+        r: @mutable [Knot],
+        c: @mutable [Knot],
+        j: u64
+    ) -> bool8
+        reaches none
+        terminates by v.length -| j
+    {
+        let valid: bool8 = match j < v.length && j < c.length && copy_row(u, h, j *| u.length, r, 0u64) {
+            true -> {
+                let value: Sample = sample(@r[..], a);
+                c[j] = knot(v[j], a, value.point.y, v[j]);
+                value.ok
+            },
+            false -> false
+        };
+        transition valid && j < v.length {
+            true -> fill(u, v, h, a, r, c, j + 1u64),
+            false -> j == v.length
+        }
+    }
+
+    machine copy_row(
+        xs: @[f64],
+        ys: @[f64],
+        base: u64,
+        row: @mutable [Knot],
+        i: u64
+    ) -> bool8
+        reaches none
+        terminates by xs.length -| i
+    {
+        let k: u64 = base +| i;
+        let ok: bool8 = i < xs.length && i < row.length && k < ys.length;
+        match ok && i < xs.length && i < row.length && k < ys.length {
+            true -> {
+                row[i] = knot(xs[i], xs[i], ys[k], 0.0);
+            },
+            false -> {}
+        };
+        transition ok && i < xs.length {
+            true -> copy_row(xs, ys, base, row, i + 1u64),
+            false -> i == xs.length
+        }
+    }
+}
+
+// Inward miter of two skins represented by unit normals. Preserve both
+// incident plane offsets at the shared point. Reflex corners still need an
+// explicit profile and adjacent stations must not reverse their order.
+public machine inset(
+    p: |g|::Vec3,
+    first: |g|::Vec3,
+    second: |g|::Vec3,
+    depth: f64,
+    max_miter: f64
+) -> Sample
+    reaches none
+{
+    let a: |g|::Vec3 = |g|::v3_norm(first);
+    let b: |g|::Vec3 = |g|::v3_norm(second);
+    let n: |g|::Vec3 = |g|::v3_add(a, b);
+    let d: f64 = 0.5 * |g|::v3_len2(n);
+    let valid: bool8 = depth > 0.0 && max_miter >= 1.0 && |floats|::F64::is_finite(max_miter) && |g|::v3_len2(first) > 1.0e-20 && |g|::v3_len2(second) > 1.0e-20
+        && |floats|::F64::is_finite(|g|::v3_len2(first)) && |floats|::F64::is_finite(|g|::v3_len2(second)) && finite(a) && finite(b) && d > 1.0e-10
+        && d * max_miter * max_miter >= 2.0;
+    let result: Sample = match valid {
+        true -> {
+            let q: |g|::Vec3 = |g|::v3_sub(p, |g|::v3_scale(n, depth / d));
+            Sample { ok: finite(q), point: q }
+        },
+        false -> Sample { .. }
+    };
+    result
+}
+
+// Tessellate a span at a chosen density. Counts include both endpoints so
+// chained spans can share the last point of one slice with the next slice.
+public machine trace(
+    span: @Span,
+    points: @mutable [|g|::Vec3]
+) -> bool8
+    reaches none
+{
+    transition points.length >= 2u64 && points.length <= 0xffffffffu64 {
+        true -> generate(span, points, (points.length - 1u64) as u32, 0u32),
+        false -> false
+    }
+
+    machine generate(
+        edge: @Span,
+        dst: @mutable [|g|::Vec3],
+        last: u32,
+        i: u32
+    ) -> bool8
+        reaches none
+        terminates by last -| i
+    {
+        let k: u64 = i as u64;
+        let ok: bool8 = match k < dst.length && last > 0u32 {
+            true -> {
+                let t: f64 = |g|::f64_u32(i) / |g|::f64_u32(last);
+                let s: Sample = join(edge, t);
+                dst[k] = s.point;
+                s.ok
+            },
+            false -> false
+        };
+        transition ok && i < last {
+            true -> generate(edge, dst, last, i + 1u32),
+            false -> ok
+        }
+    }
+}
