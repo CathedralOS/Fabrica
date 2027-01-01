@@ -6,6 +6,7 @@ Use these operations when a continuous cover must meet a wall at existing vertic
 
 | Task | Operation | Contract |
 | --- | --- | --- |
+| Fit a printed field to a convex die | [print_field.partition](print_field.omg) | Two straight rails span the field. The returned end caps and the field cover its CCW face once. Check the physical mounting bed separately. |
 | Close a through-section | [solid_sweep.loft_loop](../ops/solid_sweep.omg) | Supply at least three equally sampled, consistently wound sections with aligned vertex indices. For a washer, supply outer base, outer top, inner top and inner base. The last ring joins the first with no caps. Reject unequal counts, overflowed sketches and short slices. Pair the half-edges and inspect folds separately. |
 | Interpolate a 3D guide | [profile.sample](profile.omg) | Finite knots at strictly increasing parameters. Each component uses monotone cubic Hermite interpolation with secant end slopes and weighted harmonic means in the interior. A component turning point has zero derivative. |
 | Interpolate a height survey | [profile.field](profile.omg) | Supply independent X and Z coordinates, Y in row-major order, and scratch knot slices of exactly the axis lengths. The operation interpolates each X row and then the Z column. Both interpolators reject extrapolation. |
