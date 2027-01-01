@@ -5,6 +5,7 @@ Entry facade [`kernel.omg`](kernel.omg) + 6 focused doors.
 | Door | Purpose | Modules |
 | --- | --- | --- |
 | [`core/`](core/) | Half-edge `Solid` types, manifold topology ops, 2D sketches, face/edge selectors, BVH collider, transforms | `types.omg`, `solid_core.omg`, `sketch2d.omg`, `selectors.omg`, `collider.omg`, `solid_xform.omg` |
+| Formed sheet profile | [bent_channel_profile](ops/solid_mech.omg) takes finished outside dimensions, stock thickness and inside bend radius. Extrude its sketch along the channel axis. | [Area and gauge tests](../tests/solid_kernel/solid_mech_test.omg) |
 | Round-ended slot or circular punch | [sketch_stadium_sag](core/sketch2d.omg) for an obround with true semicircular ends and configurable chord error, [extrude_sketch](ops/solid_prims.omg) to turn it into a cutter | [Profile tests](../tests/solid_kernel/solid_mech_test.omg) |
 | [`boolean/`](boolean/) | Exact 2-manifold 3D CSG booleans & 2D triangulation | `boolean3.omg`, `boolean_edges.omg`, `boolean_geom.omg`, `boolean_kernels.omg`, `boolean_result.omg`, `exact_tri2d.omg` |
 | [`ops/`](ops/) | Primitives, extrude/revolve/sweep, bevel/fillet, hollow shelling, 3D parting split, master solids, mechanical & CSG builders | `solid_prims.omg`, `solid_sweep.omg`, `solid_bevel.omg`, `solid_bevel_math.omg`, `solid_shell.omg`, `solid_parting.omg`, [solid_panel.omg](ops/solid_panel.omg), `solid_master.omg`, `solid_mech.omg`, `solid_csg_builder.omg` |
