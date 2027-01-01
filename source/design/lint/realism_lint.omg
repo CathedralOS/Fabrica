@@ -19,6 +19,9 @@ use {geometry}/solid_kernel/core/types.omg as ty;
 use {geometry}/solid_kernel/core/sketch2d.omg as sk;
 use {fabrica_rendering}/mesh/mesh_packet.omg as mp;
 use lint/light_leak_geom.omg as llg;
+use lint/scene_lint.omg as scene;
+use assembly/seating.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
 
 const HUGE_D: f64 = 1.0e30;
 const PI_D: f64 = 3.14159265358979324;
@@ -533,19 +536,27 @@ public machine check_decal_surface_contact(
 // ============================================================================
 // Gate 18B: Flush Board-Mounted PCBA Seating Proof (Zero Floating SMDs/Leads)
 // ============================================================================
-public data FlushPcbaReport [copy] {
-    passed: bool8;
-    side_tris_checked: u32;
-    floating_tris: u32;
-    worst_gap_mm: f32;
-    worst_x_mm: f32;
-    worst_y_mm: f32;
-    worst_z_mm: f32;
+public data FlushPcbaReport = |seating|::Report;
+
+// Reuse Gate 14's 1 µm world-coordinate weld, rejecting nonfinite or
+// out-of-range coordinates instead of joining points clamped to one key.
+machine seating_point(
+    x: f64,
+    y: f64,
+    z: f64
+) -> |seating|::Point
+    reaches none
+{
+    let valid: bool8 = x >= -1048.576 && x <= 1048.575 && y >= -1048.576 && y <= 1048.575 && z >= -1048.576 && z <= 1048.575;
+    let key: u64 = match valid {
+        true -> |scene|::pack_mm_key(x, y, z),
+        false -> 9223372036854775808u64
+    };
+    |seating|::Point { key: key, x: x, y: y, z: z }
 }
 
-// Scans every vertical side-wall triangle (`|ny| < 0.35`, height >= `0.35 mm`) on `board_part_id`
-// whose base sits strictly above `pcb_top_y_mm + max_air_gap_mm` and within `max_check_h_mm`
-// (catching floating SMD caps/resistors/IC packages and hovering QFP lead skirts!).
+// Measure support per edge-connected component. Any near-board wall
+// spanning at least 0.35 mm in Y triggers inspection of its entire shell.
 public machine check_pcba_flush_seating(
     verts: @[|mp|::MeshVertex],
     vcount: u32,
@@ -561,18 +572,12 @@ public machine check_pcba_flush_seating(
     reaches none
 {
     let n_op: u32 = op_icount / 3u32;
-    mutable rep: FlushPcbaReport = FlushPcbaReport {
-        passed: true,
-        side_tris_checked: 0u32,
-        floating_tris: 0u32,
-        worst_gap_mm: |llg|::f32_of(0.0),
-        worst_x_mm: |llg|::f32_of(0.0),
-        worst_y_mm: |llg|::f32_of(0.0),
-        worst_z_mm: |llg|::f32_of(0.0)
-    };
-    scan_pcba(verts, vcount as u64, op_idx, n_op, part_mats, unit_to_mm, board_part_id, pcb_top_y_mm, max_air_gap_mm, max_check_h_mm, @mutable rep, 0u32);
-    rep.passed = rep.side_tris_checked > 0u32 && rep.floating_tris == 0u32;
-    rep
+    mutable g: |seating|::Graph;
+    g.invalid = (vcount as u64) > verts.length || (op_icount as u64) > op_idx.length || op_icount % 3u32 != 0u32 || !|floats|::F64::is_finite(unit_to_mm)
+        || unit_to_mm <= 0.0 || !|floats|::F64::is_finite(pcb_top_y_mm) || !|floats|::F64::is_finite(max_air_gap_mm) || !|floats|::F64::is_finite(max_check_h_mm)
+        || max_air_gap_mm < 0.0 || max_check_h_mm < max_air_gap_mm;
+    scan_pcba(verts, vcount as u64, op_idx, n_op, part_mats, unit_to_mm, board_part_id, pcb_top_y_mm, max_check_h_mm, @mutable g, 0u32);
+    |seating|::report(@g, pcb_top_y_mm, max_air_gap_mm)
 
     machine scan_pcba(
         verts: @[|mp|::MeshVertex],
@@ -583,46 +588,34 @@ public machine check_pcba_flush_seating(
         scale: f64,
         bpid: u32,
         top_y: f64,
-        max_gap: f64,
         max_h: f64,
-        rep: @mutable FlushPcbaReport,
+        g: @mutable |seating|::Graph,
         t: u32
     )
         reaches none
         terminates by n_op -| t
     {
-        let act: bool8 = t < n_op;
+        let act: bool8 = t < n_op && !g.invalid && !g.capacity;
         match act {
             true -> {
                 let tri: TriFull = load_tri_full(t, verts, vc, op_idx, n_op, op_idx, 0u32, op_idx, part_mats, scale);
+                // Hidden parts are omitted legitimately. Invalid indices must not
+                // silently erase a detached wall from the inspected assembly.
+                let i: u64 = (t as u64) *| 3u64;
+                let j: u64 = i +| 1u64;
+                let k: u64 = i +| 2u64;
+                match !tri.valid && i < op_idx.length && j < op_idx.length && k < op_idx.length {
+                    true -> {
+                        g.invalid = (op_idx[i] as u64) >= vc || (op_idx[j] as u64) >= vc || (op_idx[k] as u64) >= vc;
+                    },
+                    false -> {}
+                };
                 match tri.valid && tri.part_id == bpid && !tri.is_decal {
                     true -> {
-                        let y_min: f64 = |math|::min_f64(tri.p0y, |math|::min_f64(tri.p1y, tri.p2y));
-                        let y_max: f64 = |math|::max_f64(tri.p0y, |math|::max_f64(tri.p1y, tri.p2y));
-                        let dy: f64 = y_max - y_min;
-                        // Only check vertical component wall triangles starting at or above the PCB top plane (`y_min >= top_y - 0.20`).
-                        match dy >= 0.35 && y_min >= top_y - 0.20 && y_min <= top_y + max_h {
-                            true -> {
-                                rep.side_tris_checked = rep.side_tris_checked +| 1u32;
-                                let gap: f64 = |math|::max_f64(0.0, y_min - top_y);
-                                match gap > |llg|::f64_of(rep.worst_gap_mm) {
-                                    true -> {
-                                        rep.worst_gap_mm = |llg|::f32_of(gap);
-                                        rep.worst_x_mm = |llg|::f32_of((tri.p0x + tri.p1x + tri.p2x) / 3.0);
-                                        rep.worst_y_mm = |llg|::f32_of(y_min);
-                                        rep.worst_z_mm = |llg|::f32_of((tri.p0z + tri.p1z + tri.p2z) / 3.0);
-                                    },
-                                    false -> {}
-                                };
-                                match gap > max_gap {
-                                    true -> {
-                                        rep.floating_tris = rep.floating_tris +| 1u32;
-                                    },
-                                    false -> {}
-                                };
-                            },
-                            false -> {}
-                        };
+                        let a: |seating|::Point = seating_point(tri.p0x, tri.p0y, tri.p0z);
+                        let b: |seating|::Point = seating_point(tri.p1x, tri.p1y, tri.p1z);
+                        let c: |seating|::Point = seating_point(tri.p2x, tri.p2y, tri.p2z);
+                        |seating|::append(g, a, b, c, top_y, max_h);
                     },
                     false -> {}
                 };
@@ -630,7 +623,7 @@ public machine check_pcba_flush_seating(
             false -> {}
         };
         transition act {
-            true -> scan_pcba(verts, vc, op_idx, n_op, part_mats, scale, bpid, top_y, max_gap, max_h, rep, t + 1u32),
+            true -> scan_pcba(verts, vc, op_idx, n_op, part_mats, scale, bpid, top_y, max_h, g, t + 1u32),
             false -> {}
         }
     }
