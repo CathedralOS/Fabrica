@@ -1,0 +1,378 @@
+// Continuous surface separation for a rocker and a fixed housing in assembly mm.
+// Establish the initial seating separately. Surface separation by itself cannot
+// distinguish two exterior solids from a smaller solid enclosed in material.
+use {geometry}/solid_kernel/core/types.omg as g;
+use {omega}/language/core/math/math.omg;
+use process/sections.omg;
+
+// Apply Rx then Rz about pivot, ax²+az² <= angle_rad², then translate -Y.
+// At fractional tilt t the plunge range is [t*coupled_mm, plunge_mm].
+// coupled_mm = 0 admits full tilt at zero plunge.
+public data Motion [copy] {
+    pivot: |g|::Vec3;
+    angle_rad: f64;
+    plunge_mm: f64;
+    coupled_mm: f64;
+}
+
+public data Triangle [copy] {
+    a: |g|::Vec3;
+    b: |g|::Vec3;
+    c: |g|::Vec3;
+}
+
+public data MovingFace [copy] {
+    triangle: Triangle;
+    bounds: |g|::Aabb3;
+}
+
+public data Separation [copy] {
+    valid: bool8;
+    lower_mm: f64;
+    moving_face: u32;
+    fixed_face: u32;
+    // Centroid of the limiting moving subtriangle at rest, not a contact.
+    point: |g|::Vec3;
+    pairs: u32;
+    subdivisions: u32;
+}
+
+// Keep a small outward numerical guard on millimetre inputs <= 1e6.
+// This is independent of the manufacturing tolerance model.
+const GUARD_MM: f64 = 1.0e-7;
+const MAX_DEPTH: u32 = 19u32;
+
+machine valid(
+    motion: @Motion
+) -> bool8
+    reaches none
+{
+    |sections|::finite_point(motion.pivot) && motion.angle_rad >= 0.0 && motion.angle_rad <= 1.5707963267948966 && motion.plunge_mm >= 0.0 && motion.plunge_mm <= 1.0e6
+        && motion.coupled_mm >= 0.0 && motion.coupled_mm <= motion.plunge_mm && (motion.angle_rad > 0.0 || motion.coupled_mm == 0.0)
+}
+
+// |sin u|<=|u|, 1-cos u<=u²/2, |ax az|<=(ax²+az²)/2. Y's linear
+// terms are bounded by Cauchy-Schwarz. The quadratic terms are convex
+// in fractional tilt, so their upper envelopes peak at t=0 or t=1.
+machine swept_point(
+    point: |g|::Vec3,
+    motion: @Motion
+) -> |g|::Aabb3
+    reaches none
+{
+    let angle: f64 = motion.angle_rad;
+    let half_square: f64 = angle * angle * 0.5;
+    let x: f64 = |math|::abs_f64(point.x - motion.pivot.x);
+    let z: f64 = |math|::abs_f64(point.z - motion.pivot.z);
+    let height: f64 = |math|::abs_f64(point.y - motion.pivot.y);
+    let dx: f64 = angle * height + half_square * (x + z);
+    let dz: f64 = angle * height + half_square * z;
+    let dy: f64 = angle * |math|::sqrt_f64(x * x + z * z) + half_square * height;
+    let rise: f64 = |math|::max_f64(0.0, dy - motion.coupled_mm);
+    |g|::Aabb3 {
+        min: |g|::v3(point.x - dx, point.y - dy - motion.plunge_mm, point.z - dz),
+        max: |g|::v3(point.x + dx, point.y + rise, point.z + dz)
+    }
+}
+
+// Every rotated face is the convex hull of its three transformed corners.
+machine swept(
+    tri: Triangle,
+    motion: @Motion
+) -> |g|::Aabb3
+    reaches none
+{
+    |g|::aabb_union(swept_point(tri.a, motion), |g|::aabb_union(swept_point(tri.b, motion), swept_point(tri.c, motion)))
+}
+
+machine bounds(
+    tri: Triangle
+) -> |g|::Aabb3
+    reaches none
+{
+    |g|::aabb_include(|g|::aabb_include(|g|::aabb_point(tri.a), tri.b), tri.c)
+}
+
+machine gap(
+    moving: |g|::Aabb3,
+    fixed: |g|::Aabb3
+) -> f64
+    reaches none
+{
+    let low: |g|::Vec3 = |g|::v3_sub(moving.min, fixed.max);
+    let high: |g|::Vec3 = |g|::v3_sub(fixed.min, moving.max);
+    |math|::max_f64(|math|::max_f64(low.x, high.x), |math|::max_f64(|math|::max_f64(low.y, high.y), |math|::max_f64(low.z, high.z))) - GUARD_MM
+}
+
+machine triangle(
+    face: |sections|::Face
+) -> Triangle
+    reaches none
+{
+    Triangle {
+        a: face.origin,
+        b: |g|::v3_add(face.origin, face.ab),
+        c: |g|::v3_add(face.origin, face.ac)
+    }
+}
+
+data Edge [copy] {
+    tri: Triangle;
+    length2: f64;
+}
+
+machine longest(
+    tri: Triangle
+) -> Edge
+    reaches none
+{
+    let ab: f64 = |g|::v3_len2(|g|::v3_sub(tri.b, tri.a));
+    let ac: f64 = |g|::v3_len2(|g|::v3_sub(tri.c, tri.a));
+    let bc: f64 = |g|::v3_len2(|g|::v3_sub(tri.c, tri.b));
+    transition {
+        ab >= ac && ab >= bc -> Edge { tri: tri, length2: ab },
+        ac >= bc -> Edge { tri: Triangle { a: tri.a, b: tri.c, c: tri.b }, length2: ac },
+        _ -> Edge { tri: Triangle { a: tri.b, b: tri.c, c: tri.a }, length2: bc }
+    }
+}
+
+data Pair [copy] {
+    moving: Triangle;
+    fixed: Triangle;
+    depth: u32;
+}
+data Limit [copy] {
+    lower: f64;
+    point: |g|::Vec3;
+    splits: u32;
+}
+
+// Depth-first longest-edge bisection tightens overlapping boxes without
+// sampling the trajectory. An unresolved overlap contributes a zero lower
+// bound. That is inconclusive, never a claim that the parts intersect.
+machine refine(
+    stack: @mutable [Pair; 20],
+    count: u32,
+    motion: @Motion,
+    target: f64,
+    result: @mutable Limit,
+    visits: u32
+)
+    terminates by 1048575u32 -| visits
+    reaches none
+{
+    mutable base: u32 = count -| 1u32;
+    match base < 20u32 && count > 0u32 {
+        true -> {
+            let pair: Pair = stack[base as u64];
+            let lower: f64 = gap(swept(pair.moving, motion), bounds(pair.fixed));
+            match lower < target && lower < result.lower && pair.depth < MAX_DEPTH && base < 19u32 {
+                true -> {
+                    let moving: Edge = longest(pair.moving);
+                    let fixed: Edge = longest(pair.fixed);
+                    let split_moving: bool8 = moving.length2 > fixed.length2;
+                    let cut: Triangle = match split_moving {
+                        true -> moving.tri,
+                        false -> fixed.tri
+                    };
+                    let mid: |g|::Vec3 = |g|::v3_scale(|g|::v3_add(cut.a, cut.b), 0.5);
+                    let left: Triangle = Triangle { a: cut.a, b: mid, c: cut.c };
+                    let right: Triangle = Triangle { a: mid, b: cut.b, c: cut.c };
+                    let depth: u32 = pair.depth +| 1u32;
+                    stack[base as u64] = match split_moving {
+                        true -> Pair { moving: left, fixed: pair.fixed, depth: depth },
+                        false -> Pair { moving: pair.moving, fixed: left, depth: depth }
+                    };
+                    stack[(base + 1u32) as u64] = match split_moving {
+                        true -> Pair { moving: right, fixed: pair.fixed, depth: depth },
+                        false -> Pair { moving: pair.moving, fixed: right, depth: depth }
+                    };
+                    base = base + 2u32;
+                    result.splits = result.splits +| 1u32;
+                },
+                false -> {
+                    match lower < result.lower {
+                        true -> {
+                            result.lower = |math|::max_f64(0.0, lower);
+                            result.point = |g|::v3_scale(|g|::v3_add(pair.moving.a, |g|::v3_add(pair.moving.b, pair.moving.c)), 1.0 / 3.0);
+                        },
+                        false -> {}
+                    };
+                }
+            };
+        },
+        false -> {
+            result.lower = 0.0;
+        }
+    };
+    transition {
+        base == 0u32 || result.lower == 0.0 -> {},
+        visits < 1048575u32 -> refine(stack, base, motion, target, result, visits + 1u32),
+        _ -> {}
+    }
+}
+
+machine prepare(
+    header: @|g|::SolidHeader,
+    vertices: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    motion: @Motion,
+    work: @mutable [MovingFace],
+    whole: @mutable |g|::Aabb3,
+    index: u32
+) -> bool8
+    terminates by header.tcount -| index
+    reaches none
+{
+    let active: bool8 = index < header.tcount && (index as u64) < work.length;
+    mutable ok: bool8 = false;
+    match active {
+        true -> {
+            let face: |sections|::Face = |sections|::face(header, vertices, edges, index);
+            let tri: Triangle = triangle(face);
+            let box: |g|::Aabb3 = swept(tri, motion);
+            work[index as u64] = MovingFace { triangle: tri, bounds: box };
+            $whole = match index == 0u32 {
+                true -> box,
+                false -> |g|::aabb_union($whole, box)
+            };
+            ok = face.valid;
+        },
+        false -> {}
+    };
+    transition active && ok {
+        true -> prepare(header, vertices, edges, motion, work, whole, index + 1u32),
+        false -> index == header.tcount
+    }
+}
+
+machine compare(
+    work: @[MovingFace],
+    count: u32,
+    fixed: Triangle,
+    box: |g|::Aabb3,
+    motion: @Motion,
+    target: f64,
+    result: @mutable Separation,
+    neighbor: u32,
+    index: u32
+)
+    terminates by work.length -| (index as u64)
+    reaches none
+{
+    let active: bool8 = (index as u64) < work.length && index < count && result.lower_mm > 0.0;
+    match active {
+        true -> {
+            let item: MovingFace = work[index as u64];
+            let coarse: f64 = gap(item.bounds, box);
+            result.pairs = result.pairs +| 1u32;
+            match coarse < result.lower_mm {
+                true -> {
+                    mutable limit: Limit = Limit { lower: result.lower_mm, .. };
+                    match coarse < target {
+                        true -> {
+                            mutable stack: [Pair; 20];
+                            stack[0] = Pair { moving: item.triangle, fixed: fixed, depth: 0u32 };
+                            refine(@mutable stack, 1u32, motion, target, @mutable limit, 0u32);
+                        },
+                        false -> {
+                            limit.lower = coarse;
+                            limit.point = |g|::v3_scale(|g|::v3_add(item.triangle.a, |g|::v3_add(item.triangle.b, item.triangle.c)), 1.0 / 3.0);
+                        }
+                    };
+                    result.subdivisions = result.subdivisions +| limit.splits;
+                    match limit.lower < result.lower_mm {
+                        true -> {
+                            result.lower_mm = limit.lower;
+                            result.point = limit.point;
+                            result.moving_face = index;
+                            result.fixed_face = neighbor;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> compare(work, count, fixed, box, motion, target, result, neighbor, index + 1u32),
+        false -> {}
+    }
+}
+
+machine scan(
+    header: @|g|::SolidHeader,
+    vertices: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    motion: @Motion,
+    target: f64,
+    work: @[MovingFace],
+    count: u32,
+    whole: |g|::Aabb3,
+    result: @mutable Separation,
+    index: u32
+)
+    terminates by header.tcount -| index
+    reaches none
+{
+    let active: bool8 = index < header.tcount && result.valid;
+    match active {
+        true -> {
+            let face: |sections|::Face = |sections|::face(header, vertices, edges, index);
+            result.valid = face.valid;
+            let tri: Triangle = triangle(face);
+            let box: |g|::Aabb3 = bounds(tri);
+            match face.valid && gap(whole, box) < result.lower_mm {
+                true -> compare(work, count, tri, box, motion, target, result, index, 0u32),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> scan(header, vertices, edges, motion, target, work, count, whole, result, index + 1u32),
+        false -> {}
+    }
+}
+
+// Provide at least one scratch slot per moving face. target_mm controls
+// refinement effort only. Compare the returned bound to the design limit.
+// Inputs must be paired, finite solids in a common, Y-up coordinate frame.
+public machine inspect(
+    moving: @|g|::SolidHeader,
+    moving_points: @[|g|::Vec3],
+    moving_edges: @[|g|::HalfEdge],
+    fixed: @|g|::SolidHeader,
+    fixed_points: @[|g|::Vec3],
+    fixed_edges: @[|g|::HalfEdge],
+    motion: @Motion,
+    target_mm: f64,
+    work: @mutable [MovingFace]
+) -> Separation
+    reaches none
+{
+    let count: u64 = moving.tcount as u64;
+    let ready: bool8 = valid(motion) && target_mm > 0.0 && target_mm <= 1.0e6 && |sections|::usable(moving, moving_points, moving_edges) && |sections|::usable(
+        fixed,
+        fixed_points,
+        fixed_edges
+    );
+    mutable result: Separation = Separation { lower_mm: 1.0e10, .. };
+    mutable whole: |g|::Aabb3;
+    match ready && count <= work.length {
+        true -> {
+            result.valid = prepare(moving, moving_points, moving_edges, motion, work, @mutable whole, 0u32);
+            scan(fixed, fixed_points, fixed_edges, motion, target_mm, @$work, moving.tcount, whole, @mutable result, 0u32);
+        },
+        false -> {}
+    };
+    match !result.valid || result.pairs == 0u32 {
+        true -> {
+            result = Separation { .. };
+        },
+        false -> {}
+    };
+    result
+}
