@@ -10,6 +10,7 @@ Check the **finished paired solid** after Boolean operations, welding and cleanu
 | Can non-neighboring triangles or two selected regions be separated? | [separation.omg](separation.omg) bounds projected gaps using a checked [BVH](../core/collider.omg). |
 | Does one connected surface reach both locations? | [reach.patch](reach.omg) follows triangles sharing a nonzero edge. |
 | Do two surfaces share an uninterrupted boundary? | [reach.seam](reach.omg) follows paired edges through their vertices. |
+| Does the path reach the measured silhouette? | [reach.rim](reach.omg) places a planar anchor at the outermost section of all faces at a given station. |
 | What counts as a hit? | [clip.omg](clip.omg) intersects triangles and segments with the anchor boxes and optional corridor. |
 | Can two islands impersonate one surface? | [forest.omg](forest.omg) joins by rank and stores independent endpoint marks per component. |
 | Can a duplicated shading normal hide a sharp edge? | [mesh.omg](mesh.omg) reconstructs geometric normals from the positions and checks reciprocal pairs. |
@@ -93,3 +94,9 @@ Run the [separation tests](../../tests/solid_kernel/separation_test.omg) from th
 ```sh
 omega build --offline --compare-tests --group SeparationTests::run --psi-work-budget 150000000 source/geometry/build.omg
 ```
+
+## Reach a moving edge
+
+Supply a window whose minimum and maximum agree along the station axis, then choose another axis and an outward sign. For a wing at a fixed Z, measure toward positive or negative X. The outermost projected X comes from all triangles intersecting that Z plane, including any widening of the unmarked base. The remaining Y bounds constrain the path endpoint. They do not limit the silhouette search.
+
+Require `valid` and pass `region` to `between`. It excludes positions farther inboard than the supplied allowance in millimetres. The original window still constrains the endpoint, and a support outside its outward interval fails. Inspect `face` and `support` separately from the path witnesses. For a part with several unrelated bodies on the same plane, supply only the relevant paired body. Use independent surveyed sections to catch a wrongly positioned edge. A connected patch can follow a distorted contour.
