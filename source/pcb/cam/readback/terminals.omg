@@ -1,0 +1,257 @@
+// Overlay the board netlist only after independent copper imaging.
+// Preserve floating islands. Do not assign a name to an entire pour.
+use core/board.omg as pcb;
+use cam/readback/gerber.omg;
+use cam/readback/components.omg as cc;
+use cam/readback/raster.omg as r;
+
+data Probe [copy] {
+    x: i32;
+    y: i32;
+    net: u32;
+    barrel: u64;
+}
+
+public data Plan {
+    probes: [Probe; 1024];
+    probe_count: u64;
+    holes: [|gerber|::Shape; 40];
+    hole_count: u64;
+}
+
+machine add(
+    plan: @mutable Plan,
+    x: i32,
+    y: i32,
+    pitch: i32,
+    net: u32,
+    barrel: u64
+)
+    requires pitch > 0
+{
+    let i: u64 = plan.probe_count;
+    match i < plan.probes.length {
+        true -> {
+            let near_x: i32 = (x +| pitch / 2) / pitch;
+            let near_y: i32 = (y +| pitch / 2) / pitch;
+            plan.probes[i] = Probe { x: near_x, y: near_y *| pitch, net: net, barrel: barrel };
+            plan.probe_count = i + 1u64;
+        },
+        false -> {}
+    };
+}
+
+// A fully flashed annulus and its plated barrel form one electrical
+// component. Verify the outer diameter in actual artwork after every
+// clear, then collapse that conductive ring to its centre for labeling.
+machine annulus(
+    image: @|gerber|::Artwork,
+    v: @|pcb|::Via,
+    i: u64
+) -> bool8
+    terminates by image.shapes.length -| i
+{
+    let active: bool8 = i < image.count && i < image.shapes.length;
+    let found: bool8 = match active {
+        true -> {
+            let s: |gerber|::Shape = image.shapes[i];
+            !s.clear && !s.box && s.x0 == v.x_um && s.y0 == v.y_um && s.x1 == s.x0 && s.y1 == s.y0 && s.diameter == v.drill_um +| 2 *| v.annular_um
+        },
+        false -> false
+    };
+    transition active && !found {
+        true -> annulus(image, v, i + 1u64),
+        false -> found
+    }
+}
+
+public machine prepare(
+    b: @|pcb|::Board,
+    image: @|gerber|::Artwork,
+    plan: @mutable Plan,
+    g: @mutable |cc|::Graph,
+    layer: u32,
+    pitch: i32
+)
+    requires pitch > 0
+{
+    plan.probe_count = 0u64;
+    plan.hole_count = (b.hole_count as u64) +| (b.outline.notch_count as u64);
+    pads(b, plan, g, layer, pitch, 0u64);
+    vias(b, image, plan, g, pitch, 0u64);
+    mechanical(b, plan, 0u64);
+
+    machine pads(
+        b: @|pcb|::Board,
+        plan: @mutable Plan,
+        g: @mutable |cc|::Graph,
+        layer: u32,
+        pitch: i32,
+        i: u64
+    )
+        requires pitch > 0
+        terminates by b.pads.length -| i
+    {
+        let active: bool8 = i < (b.pad_count as u64) && i < b.pads.length;
+        match active {
+            true -> {
+                let p: |pcb|::Pad = b.pads[i];
+                match {
+                    p.layer >= |pcb|::effective_layer_count(b.outline) || p.net_id == 0u32 || p.w_um < pitch *| 4 || p.h_um < pitch *| 4 -> {
+                        g.report.unsupported = true;
+                    },
+                    p.layer == layer -> add(plan, p.x_um, p.y_um, pitch, p.net_id, 256u64),
+                    _ -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> pads(b, plan, g, layer, pitch, i + 1u64),
+            false -> {}
+        }
+    }
+
+    machine vias(
+        b: @|pcb|::Board,
+        image: @|gerber|::Artwork,
+        plan: @mutable Plan,
+        g: @mutable |cc|::Graph,
+        pitch: i32,
+        i: u64
+    )
+        requires pitch > 0
+        terminates by b.vias.length -| i
+    {
+        let active: bool8 = i < (b.via_count as u64) && i < b.vias.length;
+        match active {
+            true -> {
+                let v: |pcb|::Via = b.vias[i];
+                match {
+                    v.net_id == 0u32 || v.drill_um <= 0 || v.annular_um < pitch *| 4 -> {
+                        g.report.unsupported = true;
+                    },
+                    !annulus(image, @v, image.last_clear) -> {
+                        g.report.missing_annuli = g.report.missing_annuli +| 1u32;
+                    },
+                    _ -> add(plan, v.x_um, v.y_um, pitch, v.net_id, i)
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> vias(b, image, plan, g, pitch, i + 1u64),
+            false -> {}
+        }
+    }
+
+    machine mechanical(
+        b: @|pcb|::Board,
+        plan: @mutable Plan,
+        i: u64
+    )
+        terminates by plan.holes.length -| i
+    {
+        let active: bool8 = i < plan.hole_count && i < plan.holes.length;
+        let j: u64 = i -| (b.hole_count as u64);
+        let gap: i32 = b.outline.min_clearance_um;
+        match {
+            active && i < (b.hole_count as u64) && i < b.holes.length -> {
+                let h: |pcb|::Hole = b.holes[i];
+                plan.holes[i] = |gerber|::Shape {
+                    x0: h.x_um,
+                    y0: h.y_um,
+                    x1: h.x_um,
+                    y1: h.y_um,
+                    diameter: h.diameter_um +| 2 *| gap,
+                    ..
+                };
+            },
+            active && j < b.outline.notches.length -> {
+                let n: |pcb|::BoardNotch = b.outline.notches[j];
+                plan.holes[i] = |gerber|::Shape {
+                    box: true,
+                    x0: 2 *| (n.x_um -| gap) +| 1,
+                    y0: 2 *| (n.y_um -| gap) +| 1,
+                    x1: 2 *| (n.x_um +| n.w_um +| gap),
+                    y1: 2 *| (n.y_um +| n.h_um +| gap),
+                    ..
+                };
+            },
+            _ -> {}
+        };
+        transition active {
+            true -> mechanical(b, plan, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+public machine read(
+    plan: @Plan,
+    row: @|r|::Row,
+    g: @mutable |cc|::Graph,
+    y: i32,
+    pitch: i32,
+    last: i32
+)
+    requires pitch > 0
+{
+    contacts(plan, row, g, y, 0u64);
+    keepouts(plan, row, g, y, pitch, last, 0u64);
+
+    machine contacts(
+        plan: @Plan,
+        row: @|r|::Row,
+        g: @mutable |cc|::Graph,
+        y: i32,
+        i: u64
+    )
+        terminates by plan.probes.length -| i
+    {
+        let active: bool8 = i < plan.probe_count && i < plan.probes.length;
+        match active && plan.probes[i].y == y {
+            true -> {
+                let probe: Probe = plan.probes[i];
+                |cc|::terminal(g, row, probe.x, probe.net, probe.barrel);
+            },
+            false -> {}
+        };
+        transition active {
+            true -> contacts(plan, row, g, y, i + 1u64),
+            false -> {}
+        }
+    }
+
+    machine keepouts(
+        plan: @Plan,
+        row: @|r|::Row,
+        g: @mutable |cc|::Graph,
+        y: i32,
+        pitch: i32,
+        last: i32,
+        i: u64
+    )
+        requires pitch > 0
+        terminates by plan.holes.length -| i
+    {
+        let active: bool8 = i < plan.hole_count && i < plan.holes.length && row.count > 0u64 && g.report.mechanical_clearance;
+        match active {
+            true -> {
+                let hole: |r|::Run = |r|::extent(@plan.holes[i], y, pitch, last);
+                let k: u64 = |r|::first(row, hole.lo, 0u64);
+                match hole.lo <= hole.hi && k < row.count && k < row.spans.length && row.spans[k].lo <= hole.hi {
+                    true -> {
+                        g.report.mechanical_clearance = false;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> keepouts(plan, row, g, y, pitch, last, i + 1u64),
+            false -> {}
+        }
+    }
+}

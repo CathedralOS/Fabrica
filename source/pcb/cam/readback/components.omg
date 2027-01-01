@@ -1,0 +1,281 @@
+// Component labels span two adjacent rows at a time. Vias connect rows
+// across layers only at registered terminals, never by net name.
+use cam/readback/raster.omg as r;
+
+public data Report [copy] {
+    passed: bool8;
+    pitch_um: i32;
+    unsupported: bool8;
+    drill_mismatch: bool8;
+    malformed: bool8;
+    capacity: bool8;
+    layers: u32;
+    components: u32;
+    contacts: u32;
+    missing_contacts: u32;
+    missing_annuli: u32;
+    first_short_a: u32;
+    first_short_b: u32;
+    first_open: u32;
+    split_components: u32;
+    floating_components: u32;
+    mechanical_clearance: bool8;
+    first_island_layer: u32;
+    first_island_x_um: i32;
+    first_island_y_um: i32;
+}
+
+data Node [copy] {
+    parent: u32;
+    net: u32;
+    layer: u32;
+    x: i32;
+    y: i32;
+}
+
+public data Graph {
+    // Label 0 denotes the absence of copper.
+    nodes: [Node; 8193];
+    used: u32;
+    barrels: [u32; 256];
+    report: Report;
+}
+
+machine root(
+    g: @Graph,
+    key: u32
+) -> u32
+    terminates by key
+{
+    let i: u64 = key as u64;
+    let parent: u32 = match i < g.nodes.length {
+        true -> g.nodes[i].parent,
+        false -> 0u32
+    };
+    transition parent > 0u32 && parent < key {
+        true -> root(g, parent),
+        false -> key
+    }
+}
+
+machine assign(
+    g: @mutable Graph,
+    label: u32,
+    net: u32
+) {
+    let i: u64 = label as u64;
+    match label != 0u32 && i < g.nodes.length && net != 0u32 {
+        true -> {
+            let owner: u32 = g.nodes[i].net;
+            match {
+                owner == 0u32 -> {
+                    g.nodes[i].net = net;
+                },
+                owner != net && g.report.first_short_a == 0u32 -> {
+                    g.report.first_short_a = owner;
+                    g.report.first_short_b = net;
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine join(
+    g: @mutable Graph,
+    a: u32,
+    b: u32
+) -> u32 {
+    let x: u32 = root(g, a);
+    let y: u32 = root(g, b);
+    let lo: u32 = match x < y {
+        true -> x,
+        false -> y
+    };
+    let hi: u32 = match x > y {
+        true -> x,
+        false -> y
+    };
+    let i: u64 = hi as u64;
+    match lo > 0u32 && lo < hi && i < g.nodes.length {
+        true -> {
+            let other: u32 = g.nodes[i].net;
+            g.nodes[i].parent = lo;
+            assign(g, lo, other);
+        },
+        false -> {}
+    };
+    transition lo == 0u32 {
+        true -> hi,
+        false -> lo
+    }
+}
+
+machine existing(
+    g: @mutable Graph,
+    prev: @|r|::Row,
+    run: |r|::Run,
+    label: u32,
+    i: u64
+) -> u32
+    terminates by prev.spans.length -| i
+{
+    let active: bool8 = i < prev.count && i < prev.spans.length && prev.spans[i].lo <= run.hi;
+    let key: u32 = match active {
+        true -> join(g, label, prev.spans[i].label),
+        false -> label
+    };
+    transition active {
+        true -> existing(g, prev, run, key, i + 1u64),
+        false -> key
+    }
+}
+
+public machine label(
+    g: @mutable Graph,
+    prev: @|r|::Row,
+    row: @mutable |r|::Row,
+    layer: u32,
+    y: i32
+) {
+    walk(g, prev, row, layer, y, 0u64, 0u64);
+
+    machine walk(
+        g: @mutable Graph,
+        prev: @|r|::Row,
+        row: @mutable |r|::Row,
+        layer: u32,
+        y: i32,
+        i: u64,
+        j: u64
+    )
+        terminates by row.spans.length -| i
+    {
+        let active: bool8 = i < row.count && i < row.spans.length;
+        let start: u64 = match active {
+            true -> {
+                let run: |r|::Run = row.spans[i];
+                let a: u64 = |r|::first(prev, run.lo, j);
+                let old: u32 = existing(g, prev, run, 0u32, a);
+                let fresh: u32 = g.used +| 1u32;
+                match {
+                    old > 0u32 -> {
+                        row.spans[i].label = old;
+                    },
+                    (fresh as u64) < g.nodes.length -> {
+                        g.used = fresh;
+                        row.spans[i].label = fresh;
+                        g.nodes[fresh as u64] = Node { layer: layer, x: run.lo *| g.report.pitch_um, y: y, .. };
+                    },
+                    _ -> {
+                        g.report.capacity = true;
+                    }
+                };
+                a
+            },
+            false -> j
+        };
+        transition active {
+            true -> walk(g, prev, row, layer, y, i + 1u64, start),
+            false -> {}
+        }
+    }
+}
+
+public machine terminal(
+    g: @mutable Graph,
+    row: @|r|::Row,
+    x: i32,
+    net: u32,
+    barrel: u64
+) {
+    let j: u64 = |r|::first(row, x, 0u64);
+    match j < row.count && j < row.spans.length && row.spans[j].lo <= x {
+        true -> {
+            let key: u32 = root(g, row.spans[j].label);
+            assign(g, key, net);
+            match barrel < g.barrels.length {
+                true -> {
+                    let previous: u32 = g.barrels[barrel];
+                    let connected: u32 = join(g, key, previous);
+                    g.barrels[barrel] = connected;
+                },
+                false -> {}
+            };
+            g.report.contacts = g.report.contacts +| 1u32;
+        },
+        false -> {
+            g.report.missing_contacts = g.report.missing_contacts +| 1u32;
+        }
+    };
+}
+
+public machine finish(
+    g: @mutable Graph
+) -> Report {
+    count(g, 1u64);
+    mutable r: Report = g.report;
+    r.passed = !r.unsupported && !r.malformed && !r.capacity && !r.drill_mismatch && r.mechanical_clearance && r.contacts > 0u32 && r.missing_contacts == 0u32
+        && r.missing_annuli == 0u32 && r.first_short_a == 0u32 && r.split_components == 0u32 && r.floating_components == 0u32;
+    r
+
+    machine count(
+        g: @mutable Graph,
+        i: u64
+    )
+        terminates by g.nodes.length -| i
+    {
+        let active: bool8 = i < g.nodes.length && i <= (g.used as u64);
+        match active && g.nodes[i].parent == 0u32 {
+            true -> {
+                let node: Node = g.nodes[i];
+                g.report.components = g.report.components +| 1u32;
+                match {
+                    node.net == 0u32 -> {
+                        match g.report.floating_components == 0u32 {
+                            true -> {
+                                g.report.first_island_layer = node.layer;
+                                g.report.first_island_x_um = node.x;
+                                g.report.first_island_y_um = node.y;
+                            },
+                            false -> {}
+                        };
+                        g.report.floating_components = g.report.floating_components +| 1u32;
+                    },
+                    already_counted(g, node.net, i, 1u64) -> {
+                        match g.report.first_open == 0u32 {
+                            true -> {
+                                g.report.first_open = node.net;
+                            },
+                            false -> {}
+                        };
+                        g.report.split_components = g.report.split_components +| 1u32;
+                    },
+                    _ -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> count(g, i + 1u64),
+            false -> {}
+        }
+    }
+
+    machine already_counted(
+        g: @Graph,
+        net: u32,
+        end: u64,
+        i: u64
+    ) -> bool8
+        terminates by g.nodes.length -| i
+    {
+        let active: bool8 = i < end && i < g.nodes.length;
+        let seen: bool8 = active && g.nodes[i].parent == 0u32 && g.nodes[i].net == net;
+        transition active && !seen {
+            true -> already_counted(g, net, end, i + 1u64),
+            false -> seen
+        }
+    }
+}
