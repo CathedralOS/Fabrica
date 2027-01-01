@@ -13,6 +13,7 @@ Run the checks on final, paired [solid kernel](../../geometry/solid_kernel/core/
 | Evaluate a shell | [surface.omg](surface.omg) | Thinnest sampled section and point, low-draft area, obstructed pull witnesses |
 | Locate straight-pull obstructions by manufacturing feature | [release.survey](release.omg) | Blocked area, projected area, opposed face labels and air gap |
 | Inspect a thin local feature | [sections.build_index](sections.omg), [surface.localized](surface.omg) | Every selected centroid, closest parallel wall, exit ID and excluded counts |
+| Audit opposed walls by feature pair | [surface.census](surface.omg), [screen.wall_pair](screen.omg) | All face centroids, named section minima and all other measured material |
 | Measure raised lettering or a drafted rib | [surface.raised](surface.omg), [screen.relief](screen.omg) | Opposing flank widths and the backing beneath every tagged centroid |
 | Measure one sheet along an axis | [sheet.inspect](sheet.omg) | Thickness range, projected mean, overlapping layers and first failed station |
 | Check whether two threaded pilots can locate a board | [locator.omg](locator.omg) | Necessary diameter interval for registration and residual wall |
@@ -28,6 +29,17 @@ Every face contributes area and draft. Parallel faces within 1e−7 of zero cosi
 Use [screen.draw](screen.omg) to retain the all-centroid obstruction count as 5106 in qualification evidence even when the stratified 5104 misses an obstruction. A blocked pair records both triangle indices. Code 5107 stays unknown when the orientation of any first hit is uncertain. Both codes stay unknown when there are no usable nonparallel samples.
 
 Use the sum of projected areas to compare revisions under the same pull direction. Both sides of a trapped gap contribute and regions can overlap in projection. The area estimates classify whole triangles by their centres. A small obstruction can still lie between probes. Inspect sections and specify the tooling split separately.
+
+## Opposed wall census
+
+Build the index once on the final mesh. Give [surface.census](surface.omg) a search distance in mm and caller-owned pairs from `surface.between`. A pair requires two exact feature IDs and roles, in either order. Each centroid casts once along its inward normal. Only the first exit counts. The opposed face must point within 30° of the ray. Choose the distance to exceed the critical process dimensions including tolerance.
+
+- Check `valid` before reading any results. Missing and duplicate pairs, invalid index coverage, ambiguous hits or zero measurements fail the census.
+- `all` reports the smallest measured section, source and exit triangles, and counts of missed, grazing and ambiguous probes. A miss within the specified range supplies no thickness.
+- The sum of `pairs[i].sections.measured` and `residual.measured` equals `all.measured`. Every measurement enters exactly one group. Untagged faces and other combinations stay in the residual group.
+- Use [screen.wall_pair](screen.omg) on each relevant group. Checks 5205 and 5206 apply the PA12 and ABS tolerance floors and record the closest pair. A separately declared raised feature also needs its own positive detail and backing checks. Keep the global survey.
+
+This is a centroid census. Verify critical details between centroids and through fillets or strongly tapered walls separately.
 
 ## Raised details
 
