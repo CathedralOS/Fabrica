@@ -51,6 +51,10 @@ For a board with independent evidence, use [placement.quad](footprints/placement
 
 `valid` means the comparison ran. Require `covers(fit, margin_um)` separately. A negative reserve is the least unavoidable edge overhang along that axis. The two pin numbers identify the limiting bounds. Coordinates are in the unscaled IPC frame and the centre may lie between micrometres. For arbitrary rectangular footprints accumulate `contact` into a zeroed fit after establishing unique pin correspondence. Neither operation resolves rounded corners, drills, mask expansion, joint strength or part sourcing.
 
+[quad_survey.measure](footprints/quad_survey.omg) adds an independent least-squares pitch per bank of at least two pins. It reports the maximum residual along each row and its physical pin number. The local tangent follows the pin sequence and the normal points outward. Half the sum of opposite normal means gives their average row radius. The nominal pattern stays fixed for the returned `placement`. Read its sign even when the survey is valid. A fitted pitch describes the input and cannot establish lead tolerances.
+
+[quad_gauge.project](footprints/quad_gauge.omg) takes the plan of a centred case and a measured lead underside. Enter integer micrometres from the wall, rounding the heel inward and toe outward. For an odd projected length the envelope grows another micrometre at the toe to keep the centre on the grid. Keep the heel rise as a separate datum. Only the plan projection is tested. The `coupon` operation encloses two projections with a requested allowance on each edge. It refuses a collapsed case clearance, an incompatible pitch, row gap or diagonal corner gap. Require a positive pad count and verify the whole board independently before ordering a gauge.
+
 Run `omega build --offline --compare-tests --group QfpTests::run source/pcb/build.omg` from the repository root.
 
 ## Plated connector pins
