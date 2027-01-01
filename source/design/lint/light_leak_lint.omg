@@ -10,6 +10,7 @@
 // Uses a deterministic 16x16x16 3D uniform spatial grid with Amanatides-Woo 3D DDA
 // traversal and exact double-sided Moller-Trumbore ray-triangle first-hit intersection.
 use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
 use {fabrica_rendering}/mesh/mesh_packet.omg as mp;
 use lint/light_leak_geom.omg as llg;
 
@@ -149,6 +150,99 @@ machine ray_hits_pub_aperture(
     }
 }
 
+// Validate triangle counts, stream capacity and scene scale before probing.
+// Individual triangles still pass through the same fetch and visibility checks.
+public machine valid_scene_buffers(
+    spec: @|llg|::SceneSpec,
+    verts: @[|mp|::MeshVertex],
+    opaque_idx: @[u32],
+    xray_idx: @[u32],
+    trans_idx: @[u32]
+) -> bool8
+    reaches none
+{
+    let op: u64 = spec.n_op as u64;
+    let xr: u64 = spec.n_xr as u64;
+    let total: u64 = spec.total as u64;
+    spec.vc > 0u64 && total > 0u64 && spec.vc <= verts.length && op + xr <= total && op * 3u64 <= opaque_idx.length && xr * 3u64 <= xray_idx.length
+        && (total -| (op + xr)) * 3u64 <= trans_idx.length && spec.scale > 0.0 && |floats|::F64::is_finite(spec.scale)
+}
+
+// Exact first visible surface for a caller-specified ray. The origin is
+// in world millimetres, the direction need not be a unit vector and the
+// result distance is in millimetres. An empty part mask is valid here.
+// Misses and invalid inputs return NONE_U32. A caller requiring a physical
+// stop must check for a specific part, not just absence of a board hit.
+public machine first_surface_mm(
+    ray: @|llg|::Ray3,
+    spec: @|llg|::SceneSpec,
+    verts: @[|mp|::MeshVertex],
+    opaque_idx: @[u32],
+    xray_idx: @[u32],
+    trans_idx: @[u32],
+    part_mats: @[|mp|::PartMatrix]
+) -> |llg|::RayHit
+    reaches none
+{
+    let miss: |llg|::RayHit = |llg|::RayHit { part_id: |llg|::NONE_U32, t: |llg|::HUGE_T };
+    let valid: bool8 = valid_scene_buffers(spec, verts, opaque_idx, xray_idx, trans_idx) && |floats|::F64::is_finite(ray.ox) && |floats|::F64::is_finite(ray.oy)
+        && |floats|::F64::is_finite(ray.oz);
+    let length2: f64 = ray.dx * ray.dx + ray.dy * ray.dy + ray.dz * ray.dz;
+    let hit: |llg|::RayHit = match valid && length2 > 0.0 && |floats|::F64::is_finite(length2) {
+        true -> {
+            let length: f64 = |math|::sqrt_f64(length2);
+            let unit: |llg|::Ray3 = |llg|::Ray3 {
+                ox: ray.ox,
+                oy: ray.oy,
+                oz: ray.oz,
+                dx: ray.dx / length,
+                dy: ray.dy / length,
+                dz: ray.dz / length
+            };
+            scan_linear(0u32, @unit, spec, verts, opaque_idx, xray_idx, trans_idx, part_mats, miss)
+        },
+        false -> miss
+    };
+    hit
+}
+
+machine scan_linear(
+    t: u32,
+    r: @|llg|::Ray3,
+    ss: @|llg|::SceneSpec,
+    verts: @[|mp|::MeshVertex],
+    op_idx: @[u32],
+    xr_idx: @[u32],
+    tr_idx: @[u32],
+    part_mats: @[|mp|::PartMatrix],
+    best: |llg|::RayHit
+) -> |llg|::RayHit
+    requires t <= ss.total
+    terminates by ss.total - t
+    reaches none
+{
+    let nb: |llg|::RayHit = match t < ss.total {
+        false -> best,
+        true -> {
+            let tw: |llg|::TriW = |llg|::fetch_tri(t, ss, verts, op_idx, xr_idx, tr_idx, part_mats);
+            match tw.valid {
+                false -> best,
+                true -> {
+                    let ht: f64 = |llg|::ray_tri_t(r, @tw, best.t);
+                    match ht < best.t {
+                        true -> |llg|::RayHit { t: ht, part_id: tw.part_id },
+                        false -> best
+                    }
+                }
+            }
+        }
+    };
+    transition t == ss.total {
+        true -> best,
+        false -> scan_linear(t + 1u32, r, ss, verts, op_idx, xr_idx, tr_idx, part_mats, nb)
+    }
+}
+
 // Full caller-workspace Gate 15 entry point scaling cleanly to 80,000+ triangles.
 // Requires `cell_head.length >= 4096`.
 public machine check_exterior_pcb_light_leaks_buffers(
@@ -182,12 +276,12 @@ public machine check_exterior_pcb_light_leaks_buffers(
         n_op: n_op,
         n_xr: n_xr,
         total: total,
-        scale: |math|::max_f64(1.0e-4, |llg|::f64_of(prof.unit_to_mm)),
+        scale: |llg|::f64_of(prof.unit_to_mm),
         prot: prot,
         prof: to_geom_prof(prof)
     };
-    let ok_in: bool8 = vc <= verts.length && pcb_part_ids.length > 0u64 && valid_ids(pcb_part_ids, 0u64) && opaque_icount % 3u32 == 0u32 && (opaque_icount as u64) <= opaque_idx.length
-        && xray_icount % 3u32 == 0u32 && (xray_icount as u64) <= xray_idx.length && trans_icount % 3u32 == 0u32 && (trans_icount as u64) <= trans_idx.length;
+    let ok_in: bool8 = pcb_part_ids.length > 0u64 && valid_ids(pcb_part_ids, 0u64) && opaque_icount % 3u32 == 0u32 && xray_icount % 3u32 == 0u32
+        && trans_icount % 3u32 == 0u32 && valid_scene_buffers(@ss, verts, opaque_idx, xray_idx, trans_idx);
     transition !ok_in {
         true -> LightLeakReport { passed: false, .. },
         false -> run_verify(@ss, verts, opaque_idx, xray_idx, trans_idx, part_mats, apertures, cell_head, entry_tri, entry_next, big_tris)
@@ -541,43 +635,6 @@ public machine check_exterior_pcb_light_leaks_buffers(
         transition i == n {
             true -> best,
             false -> test_big(i + 1u32, n, r, ss, verts, op_idx, xr_idx, tr_idx, part_mats, big_tris, nb)
-        }
-    }
-
-    machine scan_linear(
-        t: u32,
-        r: @|llg|::Ray3,
-        ss: @|llg|::SceneSpec,
-        verts: @[|mp|::MeshVertex],
-        op_idx: @[u32],
-        xr_idx: @[u32],
-        tr_idx: @[u32],
-        part_mats: @[|mp|::PartMatrix],
-        best: |llg|::RayHit
-    ) -> |llg|::RayHit
-        requires t <= ss.total
-        terminates by ss.total - t
-        reaches none
-    {
-        let nb: |llg|::RayHit = match t < ss.total {
-            false -> best,
-            true -> {
-                let tw: |llg|::TriW = |llg|::fetch_tri(t, ss, verts, op_idx, xr_idx, tr_idx, part_mats);
-                match tw.valid {
-                    false -> best,
-                    true -> {
-                        let ht: f64 = |llg|::ray_tri_t(r, @tw, best.t);
-                        match ht < best.t {
-                            true -> |llg|::RayHit { t: ht, part_id: tw.part_id },
-                            false -> best
-                        }
-                    }
-                }
-            }
-        };
-        transition t == ss.total {
-            true -> best,
-            false -> scan_linear(t + 1u32, r, ss, verts, op_idx, xr_idx, tr_idx, part_mats, nb)
         }
     }
 
