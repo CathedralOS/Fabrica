@@ -1,0 +1,170 @@
+// Independent readback of the narrow Gerber + Excellon grammar emitted
+// by Fabrica. Always report pitch. A sampled image is not a DFM release.
+use core/board.omg as pcb;
+use cam/gerber.omg as plot;
+use cam/readback/gerber.omg as reader;
+use cam/readback/drills.omg;
+use cam/readback/components.omg as cc;
+use cam/readback/raster.omg;
+use cam/readback/terminals.omg;
+
+machine accepted(
+    b: @|pcb|::Board,
+    pitch: i32
+) -> bool8 {
+    let o: |pcb|::BoardOutline = b.outline;
+    pitch > 0 && pitch <= 1000 && o.min_trace_um >= 4 *| pitch && o.min_clearance_um >= 4 *| pitch && o.width_um > 0 && o.height_um > 0 && o.width_um <= 9999999
+        && o.height_um <= 9999999 && (o.layer_count == 2u32 || o.layer_count == 4u32 || o.layer_count == 0u32) && (b.pad_count as u64) <= b.pads.length
+        && (b.via_count as u64) <= b.vias.length && (b.hole_count as u64) <= b.holes.length && (o.notch_count as u64) <= o.notches.length && !b.overflow
+}
+
+machine layer(
+    b: @|pcb|::Board,
+    g: @mutable |cc|::Graph,
+    buf: @[u8],
+    index: u32,
+    pitch: i32
+)
+    requires pitch > 0
+{
+    mutable image: |reader|::Artwork;
+    mutable plan: |terminals|::Plan;
+    mutable previous: |raster|::Row;
+    mutable current: |raster|::Row;
+    let n: u32 = |pcb|::effective_layer_count(b.outline);
+    let valid: bool8 = |reader|::decode(buf, index, n, @mutable image);
+    let max_row: i32 = b.outline.height_um / pitch;
+    match valid && max_row >= 0 && max_row <= 9999999 {
+        true -> {
+            |terminals|::prepare(b, @image, @mutable plan, g, index, pitch);
+            rows(@image, @plan, g, @mutable previous, @mutable current, index, pitch, b.outline.width_um / pitch, max_row, 0);
+            g.report.layers = g.report.layers +| 1u32;
+        },
+        false -> {
+            g.report.malformed = true;
+        }
+    };
+}
+
+machine rows(
+    image: @|reader|::Artwork,
+    plan: @|terminals|::Plan,
+    g: @mutable |cc|::Graph,
+    prev: @mutable |raster|::Row,
+    row: @mutable |raster|::Row,
+    index: u32,
+    pitch: i32,
+    last: i32,
+    top: i32,
+    j: i32
+)
+    requires pitch > 0 && j >= 0 && j <= top && top <= 9999999
+    terminates by top - j
+{
+    let y: i32 = j *| pitch;
+    |raster|::paint(image, row, y, pitch, last);
+    g.report.capacity = g.report.capacity || row.full;
+    |cc|::label(g, prev, row, index, y);
+    |terminals|::read(plan, row, g, y, pitch, last);
+    transition j < top && !g.report.capacity {
+        true -> rows(image, plan, g, row, prev, index, pitch, last, top, j + 1),
+        false -> {}
+    }
+}
+
+// Verify a complete set of returned slices. Empty inner layers are
+// required on a two-layer board. Pass only the bytes actually written.
+public machine verify(
+    b: @|pcb|::Board,
+    pitch_um: i32,
+    drill: @[u8],
+    top: @[u8],
+    bottom: @[u8],
+    in1: @[u8],
+    in2: @[u8]
+) -> |cc|::Report {
+    mutable g: |cc|::Graph;
+    g.report.pitch_um = pitch_um;
+    g.report.mechanical_clearance = true;
+    let four: bool8 = |pcb|::effective_layer_count(b.outline) == 4u32;
+    g.report.unsupported = !accepted(b, pitch_um) || (!four && (in1.length > 0u64 || in2.length > 0u64));
+    match !g.report.unsupported && pitch_um > 0 {
+        true -> {
+            g.report.drill_mismatch = !|drills|::verify(b, drill);
+            layer(b, @mutable g, top, 0u32, pitch_um);
+            layer(b, @mutable g, bottom, 1u32, pitch_um);
+            match four {
+                true -> {
+                    layer(b, @mutable g, in1, 2u32, pitch_um);
+                    layer(b, @mutable g, in2, 3u32, pitch_um);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    complete(b, @mutable g)
+}
+
+machine complete(
+    b: @|pcb|::Board,
+    g: @mutable |cc|::Graph
+) -> |cc|::Report {
+    let count: u32 = |pcb|::effective_layer_count(b.outline);
+    let expected: u32 = b.pad_count +| b.via_count *| count;
+    let seen: u32 = g.report.contacts +| g.report.missing_contacts +| g.report.missing_annuli;
+    g.report.missing_contacts = g.report.missing_contacts +| (expected -| seen);
+    |cc|::finish(g)
+}
+
+// For a live design, generate and read each file before reusing the
+// caller's buffer. This path also refuses truncated or unsupported plots.
+public machine check_generated(
+    b: @|pcb|::Board,
+    pitch_um: i32,
+    buf: @mutable [u8]
+) -> |cc|::Report {
+    mutable g: |cc|::Graph;
+    g.report.pitch_um = pitch_um;
+    g.report.mechanical_clearance = true;
+    g.report.unsupported = !accepted(b, pitch_um);
+    match !g.report.unsupported && pitch_um > 0 {
+        true -> {
+            let n: u64 = |plot|::emit_excellon(b, buf);
+            g.report.drill_mismatch = n == 0u64 || n > buf.length || !|drills|::verify(b, @buf[..n]);
+            each(b, @mutable g, pitch_um, buf, |pcb|::effective_layer_count(b.outline), 0u32);
+        },
+        false -> {}
+    };
+    complete(b, @mutable g)
+
+    machine each(
+        b: @|pcb|::Board,
+        g: @mutable |cc|::Graph,
+        pitch: i32,
+        buf: @mutable [u8],
+        count: u32,
+        i: u32
+    )
+        requires pitch > 0
+        terminates by count -| i
+    {
+        let go: bool8 = i < count && !g.report.capacity;
+        match go {
+            true -> {
+                let n: u64 = |plot|::emit_gerber_copper(b, i, buf);
+                match n > 0u64 && n <= buf.length {
+                    true -> layer(b, g, @buf[..n], i, pitch),
+                    false -> {
+                        g.report.malformed = true;
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition go {
+            true -> each(b, g, pitch, buf, count, i + 1u32),
+            false -> {}
+        }
+    }
+}

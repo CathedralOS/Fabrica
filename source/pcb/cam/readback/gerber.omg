@@ -1,0 +1,232 @@
+// Decode copper independently of the plotter. Preserve painting order.
+// Rectangles are doubled to retain odd-micrometre widths and heights.
+use core/board.omg as pcb;
+use cam/readback/decode.omg as d;
+
+public data Shape [copy] {
+    box: bool8;
+    clear: bool8;
+    x0: i32;
+    y0: i32;
+    x1: i32;
+    y1: i32;
+    diameter: i32;
+}
+
+public data Artwork {
+    shapes: [Shape; 3680];
+    count: u64;
+    last_clear: u64;
+}
+
+data Aperture [copy] {
+    w: i32;
+    h: i32;
+}
+
+data Tools {
+    values: [Aperture; 138];
+}
+
+data XY [copy] {
+    x: i32;
+    y: i32;
+}
+
+public machine decode(
+    buf: @[u8],
+    layer: u32,
+    layers: u32,
+    image: @mutable Artwork
+) -> bool8 {
+    image.count = 0u64;
+    image.last_clear = 0u64;
+    mutable c: |d|::Cursor;
+    mutable tools: Tools;
+    let header: @[u8] = match {
+        layer == |pcb|::LAYER_TOP -> "F.Cu*\n%TF.FileFunction,Copper,L1,Top*%\n",
+        layer == |pcb|::LAYER_IN1 -> "In1.Cu*\n%TF.FileFunction,Copper,L2,Inr*%\n",
+        layer == |pcb|::LAYER_IN2 -> "In2.Cu*\n%TF.FileFunction,Copper,L3,Inr*%\n",
+        layers == 4u32 -> "B.Cu*\n%TF.FileFunction,Copper,L4,Bot*%\n",
+        _ -> "B.Cu*\n%TF.FileFunction,Copper,L2,Bot*%\n"
+    };
+    |d|::expect(buf, @mutable c, "G04 Fabrica RS-274X ");
+    |d|::expect(buf, @mutable c, header);
+    |d|::expect(buf, @mutable c, "%FSLAX43Y43*%\n%MOMM*%\n%LPD*%\n");
+    apertures(buf, @mutable c, @mutable tools, 128u32);
+    |d|::expect(buf, @mutable c, "G01*\n");
+    commands(buf, @mutable c, @tools, image, false, 3690u32);
+    |d|::expect(buf, @mutable c, "M02*\n");
+    !c.bad && c.pos == buf.length
+}
+
+machine apertures(
+    buf: @[u8],
+    c: @mutable |d|::Cursor,
+    tools: @mutable Tools,
+    fuel: u32
+)
+    terminates by fuel
+{
+    let go: bool8 = fuel > 0u32 && |d|::take(buf, c, "%ADD");
+    match go {
+        true -> {
+            let code: i32 = |d|::number(buf, c);
+            let box: bool8 = |d|::take(buf, c, "R,");
+            match !box {
+                true -> |d|::expect(buf, c, "C,"),
+                false -> {}
+            };
+            let w: i32 = |d|::mm(buf, c);
+            let h: i32 = match box {
+                true -> {
+                    |d|::expect(buf, c, "X");
+                    |d|::mm(buf, c)
+                },
+                false -> 0
+            };
+            |d|::expect(buf, c, "*%\n");
+            match code >= 10 && code < 138 && w > 0 && (!box || h > 0) {
+                true -> {
+                    let i: u64 = code as u64;
+                    c.bad = c.bad || tools.values[i].w != 0;
+                    tools.values[i] = Aperture { w: w, h: h };
+                },
+                false -> {
+                    c.bad = true;
+                }
+            };
+        },
+        false -> {}
+    };
+    transition go {
+        true -> apertures(buf, c, tools, fuel - 1u32),
+        false -> {}
+    }
+}
+
+machine xy(
+    buf: @[u8],
+    c: @mutable |d|::Cursor
+) -> XY {
+    |d|::expect(buf, c, "X");
+    let x: i32 = |d|::number(buf, c);
+    |d|::expect(buf, c, "Y");
+    let y: i32 = |d|::number(buf, c);
+    XY { x: x, y: y }
+}
+
+machine draw(
+    buf: @[u8],
+    c: @mutable |d|::Cursor
+) -> XY {
+    let p: XY = xy(buf, c);
+    |d|::expect(buf, c, "D01*\n");
+    p
+}
+
+machine region(
+    buf: @[u8],
+    c: @mutable |d|::Cursor
+) -> Shape {
+    let a: XY = xy(buf, c);
+    |d|::expect(buf, c, "D02*\n");
+    let b: XY = draw(buf, c);
+    let q: XY = draw(buf, c);
+    let e: XY = draw(buf, c);
+    let f: XY = draw(buf, c);
+    |d|::expect(buf, c, "G37*\n");
+    c.bad = c.bad || a.x >= b.x || a.y >= q.y || a.y != b.y || b.x != q.x || q.y != e.y || e.x != a.x || a.x != f.x || a.y != f.y;
+    Shape {
+        box: true,
+        x0: a.x *| 2,
+        y0: a.y *| 2,
+        x1: q.x *| 2,
+        y1: q.y *| 2,
+        ..
+    }
+}
+
+machine mark(
+    buf: @[u8],
+    c: @mutable |d|::Cursor,
+    tools: @Tools
+) -> Shape {
+    |d|::expect(buf, c, "D");
+    let code: i32 = |d|::number(buf, c);
+    |d|::expect(buf, c, "*\n");
+    let ap: Aperture = match code >= 10 && code < 138 {
+        true -> tools.values[code as u64],
+        false -> Aperture { .. }
+    };
+    let a: XY = xy(buf, c);
+    let line: bool8 = |d|::take(buf, c, "D02*\n");
+    let b: XY = match line {
+        true -> draw(buf, c),
+        false -> {
+            |d|::expect(buf, c, "D03*\n");
+            a
+        }
+    };
+    // Stay within the integer distance kernel's safe product bounds
+    // even at a 4.3 coordinate limit on long diagonal strokes.
+    c.bad = c.bad || ap.w == 0 || (line && (ap.h > 0 || ap.w > 100000));
+    transition ap.h > 0 {
+        true -> Shape {
+                box: true,
+                x0: a.x *| 2 -| ap.w,
+                y0: a.y *| 2 -| ap.h,
+                x1: a.x *| 2 +| ap.w,
+                y1: a.y *| 2 +| ap.h,
+                ..
+            },
+        false -> Shape { x0: a.x, y0: a.y, x1: b.x, y1: b.y, diameter: ap.w, .. }
+    }
+}
+
+machine commands(
+    buf: @[u8],
+    c: @mutable |d|::Cursor,
+    tools: @Tools,
+    image: @mutable Artwork,
+    clear: bool8,
+    fuel: u32
+)
+    terminates by fuel
+{
+    let pos: u64 = c.pos;
+    let done: bool8 = c.bad || pos >= buf.length || buf[pos] == 77u8 || fuel == 0u32;
+    let next: bool8 = match {
+        done -> false,
+        |d|::take(buf, c, "%LPC*%\n") -> true,
+        |d|::take(buf, c, "%LPD*%\n") -> false,
+        _ -> {
+            mutable v: Shape = match |d|::take(buf, c, "G36*\n") {
+                true -> region(buf, c),
+                false -> mark(buf, c, tools)
+            };
+            v.clear = clear;
+            let i: u64 = image.count;
+            match i < image.shapes.length {
+                true -> {
+                    image.shapes[i] = v;
+                    image.count = i + 1u64;
+                    match clear {
+                        true -> {
+                            image.last_clear = i + 1u64;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {
+                    c.bad = true;
+                }
+            };
+            clear
+        }
+    };
+    transition !done && fuel > 0u32 {
+        true -> commands(buf, c, tools, image, next, fuel - 1u32),
+        false -> {}
+    }
+}
