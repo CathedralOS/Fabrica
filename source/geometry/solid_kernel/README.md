@@ -20,6 +20,11 @@ and last points on the axis to close both ends. Height follows the frame
 normal. A polygon takes its **circumradius** and starts with a corner on
 the local X axis. Its across-flats dimension for even N is 2R cos(π/N).
 
+Declare sampled stations on a curved meridian with `sample`. Two adjacent
+samples describe a chord of the same freeform surface. Use `round` for an
+analytic shoulder or taper. This distinction affects normal continuity and
+vertex sharing. STL and faceted STEP retain the same physical triangles.
+
 Choose 16 to 128 angular samples divisible by every facet count. Each flat
 then has both endpoints and shares vertices with the adjacent rings. The
 builder labels curved transitions to polygons as freeform so a cylinder
