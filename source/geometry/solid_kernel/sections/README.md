@@ -11,6 +11,7 @@ Use these operations when a continuous cover must meet a wall at existing vertic
 | Interpolate a height survey | [profile.field](profile.omg) | Supply independent X and Z coordinates, Y in row-major order, and scratch knot slices of exactly the axis lengths. The operation interpolates each X row and then the Z column. Both interpolators reject extrapolation. |
 | Fit a row budget | [adaptive.select](adaptive.omg) | Select a common subset of stations with the smallest sampled peak interpolation error for the given row count and minimum pitch. |
 | Specify the join | [profile.join and trace](profile.omg) | A span has endpoints and local derivatives. For tangent continuity align the end derivative of one span with the start derivative of the next. Use distinct directions for a crease. The output slice sets the number of samples including both ends. |
+| Distribute stations on a return | [profile.trace_by_turn](profile.omg) | Keep a fixed vertex count and spend more stations where the tangent changes quickly. |
 | Sweep a recess | [profile.recess](profile.omg) | Supply nonnegative distance from a point or path, run to the rim, depth at centre and convex lip radius. Returns positive drop and its signed derivative. Check `ok`. Both arcs are tangent at the join and horizontal at the ends. |
 | Round a return | [profile.tangent_return](profile.omg) | Cut two meeting Hermite spans at local parameters strictly between 0 and 1. The result keeps the lead and tail at their original positions and connects them with a tangent cubic. Check `ok`, then sample the three spans with [trace](profile.omg), sharing endpoints. |
 | Set a local wall offset | [profile.inset](profile.omg) | Supply the outward normals of the two planes and a positive thickness. Their common inward displacement is limited by the requested miter ratio. Opposing normals, zero normals and over-limit miters fail. |
@@ -43,6 +44,28 @@ Measure section heights, slopes and clearances on the complete loft.
 [The tests](../../tests/solid_kernel/sections_test.omg) include a warped
 strip, a flat tie, an outward direction that vetoes a lower angle, a
 fold and a mirror.
+
+## Sample a tight return
+
+Use `trace_by_turn(span, points, turn_radius)` to sample one smooth
+Hermite span into a fixed number of stations. Supply at least two
+points and a finite nonnegative radius in the units of the span.
+The result includes both endpoints and follows the original cubic.
+
+The sampler divides the parameter interval into 32 steps.
+Each step contributes its chord length plus the radius times the
+distance between its endpoint unit tangents. Divide the accumulated
+measure evenly, interpolate parameters and evaluate the original
+span. A radius of zero approximates equal arc length. With a positive
+radius, a bend of one radian spread over small steps carries about
+the same additional weight as a straight segment one radius long.
+
+The input must have nonzero endpoint velocities and ordered cubic
+control points when projected onto the chord. Check the return value
+before using the output. Uniform parameter sampling remains available
+through `trace`. Check chord error, turns between adjacent cells and
+folds separately, especially where two spans have different rates of
+curvature. The quadrature gives no hard bound on the resulting mesh.
 
 ## Trim a corner
 
