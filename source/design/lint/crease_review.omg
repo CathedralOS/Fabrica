@@ -5,6 +5,7 @@ use {omega}/language/core/float/float_operations.omg as floats;
 use {omega}/language/core/math/math.omg;
 use {geometry}/solid_kernel/core/types.omg as ty;
 use lint/scene_lint.omg as scene;
+use {fabrica_rendering}/mesh/mesh_packet.omg as packet;
 
 public data Corner [copy] {
     part_id: u32;
@@ -243,6 +244,24 @@ public data Region [copy] {
     common_above: u32;
     common_mm: f64;
     largest_common: Corner;
+    common_source: Pair;
+    primary: u32;
+    secondary: u32;
+    remainder: u32;
+    mixed: u32;
+    primary_above: u32;
+    primary_mm: f64;
+    largest_primary: Corner;
+    primary_source: Pair;
+    periodic: u32;
+    period: u32;
+    repetitions: u32;
+    periods: [u32; 361];
+}
+
+public data Pair [copy] {
+    first: u32;
+    second: u32;
 }
 
 public machine by_part(
@@ -253,10 +272,26 @@ public machine by_part(
 ) -> bool8
     reaches none
 {
-    let ready: bool8 = !report.edge_table_overflow && report.smooth_limit_mdeg >= 0 && report.crease_limit_mdeg > report.smooth_limit_mdeg && table.length > 0u64
-        && cutoff_mm >= 0.0 && cutoff_mm < 1.0e6;
+    by_ranges(report, table, cutoff_mm, report.input_tris, report.input_tris, bins)
+}
+
+// Two exclusive triangle limits split the actual packet into three
+// contiguous ranges. A welded edge on a boundary counts as mixed.
+// This is descriptive only. It cannot excuse an edge in compare().
+public machine by_ranges(
+    report: @|scene|::SceneLintReport,
+    table: @[|scene|::SceneEdgeSlot],
+    cutoff_mm: f64,
+    first_end: u32,
+    second_end: u32,
+    bins: @mutable [Region]
+) -> bool8
+    reaches none
+{
+    let ready: bool8 = first_end <= second_end && second_end <= report.input_tris && !report.edge_table_overflow && report.smooth_limit_mdeg >= 0
+        && report.crease_limit_mdeg > report.smooth_limit_mdeg && table.length > 0u64 && cutoff_mm >= 0.0 && cutoff_mm < 1.0e6;
     reset(bins, 0u64);
-    ready && scan_parts(report, table, cutoff_mm, bins, 0u64, 0u32)
+    ready && scan_parts(report, table, cutoff_mm, first_end, second_end, bins, 0u64, 0u32)
 
     machine reset(
         bins: @mutable [Region],
@@ -281,6 +316,8 @@ public machine by_part(
         report: @|scene|::SceneLintReport,
         table: @[|scene|::SceneEdgeSlot],
         cutoff: f64,
+        first_end: u32,
+        second_end: u32,
         bins: @mutable [Region],
         i: u64,
         n: u32
@@ -298,13 +335,16 @@ public machine by_part(
                 let common: f64 = |floats|::F64::from_f32(slot.common_mm);
                 match {
                     angle == 0u32 -> true,
-                    id < bins.length && common >= 0.0 && common <= rise && rise >= 0.0 && rise < 1.0e6 -> {
+                    id < bins.length && slot.first_triangle < slot.second_triangle && slot.second_triangle < report.input_tris && common >= 0.0 && common <= rise && rise >= 0.0 && rise < 1.0e6 -> {
                         let edge: Corner = corner(@slot, angle);
+                        let pair: Pair = Pair { first: slot.first_triangle, second: slot.second_triangle };
+                        classify(@mutable bins[id], edge, pair, angle, first_end, second_end, common, cutoff);
                         let peak: bool8 = bins[id].observed == 0u32 || rise > bins[id].rise_mm;
                         match bins[id].observed == 0u32 || common > bins[id].common_mm {
                             true -> {
                                 bins[id].common_mm = common;
                                 bins[id].largest_common = edge;
+                                bins[id].common_source = pair;
                             },
                             false -> {}
                         };
@@ -338,8 +378,208 @@ public machine by_part(
             false -> true
         };
         transition ok && i < table.length {
-            true -> scan_parts(report, table, cutoff, bins, i + 1u64, seen),
+            true -> scan_parts(report, table, cutoff, first_end, second_end, bins, i + 1u64, seen),
             false -> ok && seen == report.faceted_edges
+        }
+    }
+}
+
+// Flag repeated turns close to 360/N as leads for inspecting the
+// circumferential segmentation of sweeps. A planar bend can give the
+// same angle. No radius or design intent is inferred from this count.
+machine classify(
+    bin: @mutable Region,
+    edge: Corner,
+    pair: Pair,
+    angle: u32,
+    first_end: u32,
+    second_end: u32,
+    common: f64,
+    cutoff: f64
+)
+    reaches none
+{
+    match {
+        pair.second < first_end -> {
+            match bin.primary == 0u32 || common > bin.primary_mm {
+                true -> {
+                    bin.largest_primary = edge;
+                    bin.primary_source = pair;
+                    bin.primary_mm = common;
+                },
+                false -> {}
+            };
+            match common > cutoff {
+                true -> {
+                    bin.primary_above = bin.primary_above +| 1u32;
+                },
+                false -> {}
+            };
+            bin.primary = bin.primary +| 1u32;
+        },
+        pair.first >= second_end -> {
+            bin.remainder = bin.remainder +| 1u32;
+        },
+        pair.first >= first_end && pair.second < second_end -> {
+            bin.secondary = bin.secondary +| 1u32;
+        },
+        _ -> {
+            bin.mixed = bin.mixed +| 1u32;
+        }
+    };
+    let period: u32 = match angle > 0u32 {
+        true -> (360000u32 +| angle / 2u32) / angle,
+        false -> 0u32
+    };
+    let i: u64 = period as u64;
+    let turn: u64 = (angle as u64) * i;
+    let limit: u64 = i * 50u64;
+    match i >= 3u64 && i < bin.periods.length && turn <= 360000u64 +| limit && turn +| limit >= 360000u64 {
+        true -> {
+            bin.periodic = bin.periodic +| 1u32;
+            bin.periods[i] = bin.periods[i] +| 1u32;
+            match bin.periods[i] > bin.repetitions || (bin.periods[i] == bin.repetitions && period < bin.period) {
+                true -> {
+                    bin.period = period;
+                    bin.repetitions = bin.periods[i];
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+// Sparse rows for each part and unordered pair of source materials.
+// Read the leading vertex of each triangle just as the scene dispatch does.
+// The index stream must concatenate the same draw buffers passed to the lint.
+public data Material [copy] {
+    part: u32;
+    low_flags: u32;
+    high_flags: u32;
+    count: u32;
+    common_mm: f64;
+    source: Pair;
+}
+
+public machine by_material(
+    report: @|scene|::SceneLintReport,
+    table: @[|scene|::SceneEdgeSlot],
+    verts: @[|packet|::MeshVertex],
+    vc: u32,
+    indices: @[u32],
+    rows: @mutable [Material]
+) -> bool8
+    reaches none
+{
+    clear(rows, 0u64);
+    !report.edge_table_overflow && report.smooth_limit_mdeg >= 0 && report.crease_limit_mdeg > report.smooth_limit_mdeg && table.length > 0u64
+        && (vc as u64) <= verts.length && (report.input_tris as u64) * 3u64 <= indices.length && scan(report, table, verts, vc, indices, rows, 0u64, 0u32)
+
+    machine clear(
+        rows: @mutable [Material],
+        i: u64
+    )
+        reaches none
+        terminates by rows.length -| i
+    {
+        match i < rows.length {
+            true -> {
+                rows[i] = Material { .. };
+            },
+            false -> {}
+        };
+        transition i < rows.length {
+            true -> clear(rows, i + 1u64),
+            false -> {}
+        }
+    }
+
+    machine scan(
+        report: @|scene|::SceneLintReport,
+        table: @[|scene|::SceneEdgeSlot],
+        verts: @[|packet|::MeshVertex],
+        vc: u32,
+        indices: @[u32],
+        rows: @mutable [Material],
+        i: u64,
+        n: u32
+    ) -> bool8
+        reaches none
+        terminates by table.length -| i
+    {
+        mutable count: u32 = n;
+        let ok: bool8 = match i < table.length && flagged_angle(@table[i], report) > 0u32 {
+            true -> {
+                let s: |scene|::SceneEdgeSlot = table[i];
+                let a: u64 = (s.first_triangle as u64) * 3u64;
+                let b: u64 = (s.second_triangle as u64) * 3u64;
+                count = count +| 1u32;
+                match s.first_triangle < s.second_triangle && s.second_triangle < report.input_tris && a < indices.length && b < indices.length {
+                    true -> {
+                        let j: u64 = indices[a] as u64;
+                        let k: u64 = indices[b] as u64;
+                        match j < verts.length && j < (vc as u64) && k < verts.length && k < (vc as u64) {
+                            true -> {
+                                let p: u32 = verts[j].meta;
+                                let q: u32 = verts[k].meta;
+                                let x: u32 = |packet|::meta_mat_flags(p);
+                                let y: u32 = |packet|::meta_mat_flags(q);
+                                let low: u32 = match x <= y {
+                                    true -> x,
+                                    false -> y
+                                };
+                                let high: u32 = match x <= y {
+                                    true -> y,
+                                    false -> x
+                                };
+                                |packet|::meta_part_id(p) == s.part_id && |packet|::meta_part_id(q) == s.part_id && add(rows, @s, low, high, 0u64)
+                            },
+                            false -> false
+                        }
+                    },
+                    false -> false
+                }
+            },
+            false -> true
+        };
+        transition ok && i < table.length {
+            true -> scan(report, table, verts, vc, indices, rows, i + 1u64, count),
+            false -> ok && count == report.faceted_edges
+        }
+    }
+
+    machine add(
+        rows: @mutable [Material],
+        slot: @|scene|::SceneEdgeSlot,
+        low: u32,
+        high: u32,
+        i: u64
+    ) -> bool8
+        reaches none
+        terminates by rows.length -| i
+    {
+        let found: bool8 = i < rows.length && (rows[i].count == 0u32 || (rows[i].part == slot.part_id && rows[i].low_flags == low && rows[i].high_flags == high));
+        match found && i < rows.length {
+            true -> {
+                let rise: f64 = |floats|::F64::from_f32(slot.common_mm);
+                match rows[i].count == 0u32 || rise > rows[i].common_mm {
+                    true -> {
+                        rows[i].source = Pair { first: slot.first_triangle, second: slot.second_triangle };
+                        rows[i].common_mm = rise;
+                    },
+                    false -> {}
+                };
+                rows[i].part = slot.part_id;
+                rows[i].low_flags = low;
+                rows[i].high_flags = high;
+                rows[i].count = rows[i].count +| 1u32;
+            },
+            false -> {}
+        };
+        transition !found && i < rows.length {
+            true -> add(rows, slot, low, high, i + 1u64),
+            false -> found
         }
     }
 }
