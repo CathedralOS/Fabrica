@@ -7,7 +7,13 @@ Select the subsystem for the measurement or part.
 | [`enclosure/`](enclosure/) | Port shrouds, stepped overlap lips, apertures, hinges, [swing keys](enclosure/swing_cap.omg), desk grounding, precision features | `port_shroud.omg`, `overlap_lip.omg`, `aperture.omg`, `hinge.omg`, `desk_ground.omg`, [pitch_support.omg](enclosure/pitch_support.omg), `precision_features.omg` |
 | [`fasteners/`](fasteners/) | Process-aware fits, ISO metric bosses/inserts, PCB-driven mates, counterbored screw wells | `fits.omg`, `fit.omg`, `fasteners_cad.omg`, `enclosure_mates.omg`, `screw_well.omg` |
 | [`structural/`](structural/) | 3D-print DFM checks, statics, and structural stands | `dfm_print.omg`, `statics.omg`, `structural.omg` |
-| [`cables/`](cables/) | Socket-driven PBD wire harness & C² cubic B-spline routing | `cable_harness.omg`, `cable_spline.omg` |
+| [`cables/`](cables/) | Socket-driven PBD wire harness & C² cubic B-spline routing | `cable_harness.omg`, `cable_spline.omg`, [formed_lead.omg](cables/formed_lead.omg) |
+
+## Form a conductor onto a solder pad
+
+[formed_lead.omg](cables/formed_lead.omg) builds a constant rectangular section from a pin to a flat, centred foot. The land frame uses millimetres, with +X across the pad, +Y in the direction of the toe and +normal up from the copper. Supply the centre of the pin-side end and the initial lateral slope dX/dY in this frame. The horizontal fanout ends tangent to a pair of opposite quarter bends. Both specified radii apply at the centre line.
+
+Call `fits` with actual land dimensions and required margin. It rejects short spans, undercut bends and excessive curvature of the planar offset. Supply a right-handed orthonormal land frame and empty solid storage to `build`. The resulting 27 stations require at least 108 vertices and 212 triangles. Pair the solid and check neighboring conductors, component clearance, process limits and bend allowance separately. The model assumes constant section and ideal bend geometry. See [tests](../tests/mechanics/formed_lead_test.omg).
 
 ## Size a captive paddle
 
