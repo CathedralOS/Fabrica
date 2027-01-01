@@ -116,4 +116,6 @@ Turn the part and camera together with [turntable.invert](diagnostics/turntable.
 
 ## Render a checked route
 
+Choose the radial tessellation with [tube_sweep.sides_for](parts/tube_sweep.omg). Supply the jacket radius and allowable chord deviation in the same units and a maximum turn in degrees. The least multiple of four satisfying both limits preserves the cardinal sections. Zero means invalid inputs or more than 512 sides. This controls the round section only. Check curvature along the route separately.
+
 [tube_sweep.emit_frames](parts/tube_sweep.omg) accepts the exact section frames returned by [the cable route screen](../geometry/mechanics/README.md#check-a-routed-cable). Supply a positive radius in millimetres and at least two right-handed frames. The mesh uses centimetres. Ring phase follows each frame’s X direction. The tube includes both end faces and writes to the opaque index stream. For n rings and m sides, reserve n × m vertices and 6 × (n × m − 2) indices. Check the return value and scene overflow. Run the [rendering checks](tests/shading_depth_test.omg) with `omega build --offline --compare-tests --group ShadingDepthTests::run --psi-work-budget 400000000 source/rendering/build.omg`.
