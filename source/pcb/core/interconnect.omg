@@ -9,7 +9,7 @@ public const LINK_CARD_EDGE: u32 = 1u32;
 public const LINK_FPC_RIBBON: u32 = 2u32;
 public const LINK_WIRE_HARNESS: u32 = 3u32;
 
-public const MAX_LINK_PINS: u32 = 40u32;
+public const MAX_LINK_PINS: u32 = 128u32;
 public const VOLTAGE_TOLERANCE_MV: i32 = 200;
 
 public data PinMate [copy] {
@@ -27,7 +27,7 @@ public data BoardLink [copy] {
     board_b: u32;
     fp_b_id: u32;
     kind: u32;
-    pins: [PinMate; 40];
+    pins: [PinMate; 128];
     pin_count: u32;
 }
 
@@ -63,30 +63,6 @@ public machine add_pin_mate(
         false -> {}
     };
     ok
-}
-
-machine has_footprint_id(
-    board: @|pcb|::Board,
-    fp_id: u32
-) -> bool8 {
-    scan(board, fp_id, 0)
-
-    machine scan(
-        b: @|pcb|::Board,
-        fp_id: u32,
-        i: u64
-    ) -> bool8
-        terminates by b.footprints.length -| i
-    {
-        let count: u64 = b.footprint_count as u64;
-        let active: bool8 = i < count && i < b.footprints.length;
-        let hit: bool8 = active && b.footprints[i].id == fp_id;
-        transition {
-            hit -> true,
-            !active -> false,
-            _ -> scan(b, fp_id, i + 1)
-        }
-    }
 }
 
 machine check_link_pins(
@@ -180,8 +156,8 @@ public machine verify_board_link(
     report.unconnected_nets = conn_a.open_net_count +| conn_b.open_net_count;
 
     let kind_ok: bool8 = link.kind == LINK_CARD_EDGE || link.kind == LINK_FPC_RIBBON || link.kind == LINK_WIRE_HARNESS;
-    let fp_a_ok: bool8 = has_footprint_id(board_a, link.fp_a_id);
-    let fp_b_ok: bool8 = has_footprint_id(board_b, link.fp_b_id);
+    let fp_a_ok: bool8 = |pcb|::unique_footprint(board_a, link.fp_a_id);
+    let fp_b_ok: bool8 = |pcb|::unique_footprint(board_b, link.fp_b_id);
     let count_ok: bool8 = link.pin_count > 0u32 && (link.pin_count as u64) <= link.pins.length;
 
     check_link_pins(board_a, board_b, link, @mutable report, 0);
@@ -212,4 +188,169 @@ public machine agb_cartridge_link(
     // J2.4 (GND, net 4, 0V) <-> EDGE1.32 (GND, net 11, 0V)
     _ = add_pin_mate(@mutable link, PinMate { pin_a: 4u32, net_a: 4u32, mv_a: 0, pin_b: 32u32, net_b: 11u32, mv_b: 0 });
     link
+}
+
+// Number both sides independently. A pair may be present mechanically
+// before an electrical assignment exists. Never infer net zero as ground.
+public data Position [copy] {
+    pin_a: u32;
+    pin_b: u32;
+}
+
+public data Inventory [copy] {
+    positions: u32;
+    terminals_a: u32;
+    terminals_b: u32;
+    missing_a: u32;
+    missing_b: u32;
+    repeated: u32;
+    mapped: u32;
+    unmapped: u32;
+    conflicts: u32;
+    physical: bool8;
+    complete: bool8;
+}
+
+// Compare the declared one-to-one positions with every copper terminal
+// of both connectors and the independent electrical map. A complete
+// inventory still requires verify_board_link for nets, voltages and DRC.
+public machine inventory(
+    board_a: @|pcb|::Board,
+    board_b: @|pcb|::Board,
+    link: @BoardLink,
+    positions: @[Position]
+) -> Inventory
+    reaches none
+{
+    mutable result: Inventory;
+    let valid: bool8 = positions.length > 0u64 && positions.length <= link.pins.length && (link.pin_count as u64) <= link.pins.length && |pcb|::unique_footprint(
+        board_a,
+        link.fp_a_id
+    ) && |pcb|::unique_footprint(board_b, link.fp_b_id);
+    match valid {
+        true -> {
+            result.positions = positions.length as u32;
+            result.terminals_a = count(board_a, link.fp_a_id, 0u64, 0u32);
+            result.terminals_b = count(board_b, link.fp_b_id, 0u64, 0u32);
+            inspect(board_a, board_b, link, positions, @mutable result, 0u64);
+            result.physical = result.positions == result.terminals_a && result.positions == result.terminals_b && result.repeated == 0u32 && result.missing_a == 0u32
+                && result.missing_b == 0u32;
+            result.complete = result.physical && result.mapped == result.positions && result.mapped == link.pin_count && result.conflicts == 0u32;
+        },
+        false -> {}
+    };
+    result
+
+    machine count(
+        b: @|pcb|::Board,
+        id: u32,
+        i: u64,
+        sum: u32
+    ) -> u32
+        reaches none
+        terminates by b.pads.length -| i
+    {
+        let pad: bool8 = i < b.pads.length && i < (b.pad_count as u64);
+        let via: bool8 = i < b.vias.length && i < (b.via_count as u64);
+        let land: u32 = match pad && b.pads[i].footprint_id == id {
+            true -> 1u32,
+            false -> 0u32
+        };
+        let barrel: u32 = match via && b.via_pin[i].footprint_id == id {
+            true -> 1u32,
+            false -> 0u32
+        };
+        transition (pad || via) && i < b.pads.length {
+            true -> count(b, id, i + 1u64, sum +| land +| barrel),
+            false -> sum
+        }
+    }
+
+    machine inspect(
+        a: @|pcb|::Board,
+        b: @|pcb|::Board,
+        link: @BoardLink,
+        positions: @[Position],
+        r: @mutable Inventory,
+        i: u64
+    )
+        reaches none
+        terminates by positions.length -| i
+    {
+        match i < positions.length {
+            true -> {
+                let p: Position = positions[i];
+                match !|pcb|::pin_location(a, link.fp_a_id, p.pin_a).found {
+                    true -> {
+                        r.missing_a = r.missing_a +| 1u32;
+                    },
+                    false -> {}
+                };
+                match !|pcb|::pin_location(b, link.fp_b_id, p.pin_b).found {
+                    true -> {
+                        r.missing_b = r.missing_b +| 1u32;
+                    },
+                    false -> {}
+                };
+                match repeated(positions, p, i, 0u64) {
+                    true -> {
+                        r.repeated = r.repeated +| 1u32;
+                    },
+                    false -> {}
+                };
+                match assignments(link, p, 0u64, false) {
+                    0u32 -> {
+                        r.unmapped = r.unmapped +| 1u32;
+                    },
+                    1u32 -> {
+                        r.mapped = r.mapped +| 1u32;
+                    },
+                    _ -> {
+                        r.conflicts = r.conflicts +| 1u32;
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition i < positions.length {
+            true -> inspect(a, b, link, positions, r, i + 1u64),
+            false -> {}
+        }
+    }
+
+    machine repeated(
+        positions: @[Position],
+        p: Position,
+        stop: u64,
+        i: u64
+    ) -> bool8
+        reaches none
+        terminates by positions.length -| i
+    {
+        transition {
+            i >= positions.length || i >= stop -> false,
+            p.pin_a == positions[i].pin_a || p.pin_b == positions[i].pin_b -> true,
+            _ -> repeated(positions, p, stop, i + 1u64)
+        }
+    }
+
+    machine assignments(
+        link: @BoardLink,
+        p: Position,
+        i: u64,
+        seen: bool8
+    ) -> u32
+        reaches none
+        terminates by link.pins.length -| i
+    {
+        let live: bool8 = i < link.pins.length && i < (link.pin_count as u64);
+        let a: bool8 = live && link.pins[i].pin_a == p.pin_a;
+        let b: bool8 = live && link.pins[i].pin_b == p.pin_b;
+        transition {
+            a != b || (a && seen) -> 2u32,
+            live -> assignments(link, p, i + 1u64, seen || a),
+            seen -> 1u32,
+            _ -> 0u32
+        }
+    }
 }
