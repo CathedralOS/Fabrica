@@ -6,7 +6,7 @@ Start at `build.omg` or choose the operation below.
 | --- | --- | --- |
 | [`core/`](core/) | 3D math, kinematic transforms, abstract scene & backend driver | `math3d.omg`, `kinematics.omg`, `scene.omg`, `backend.omg`, `render.omg` |
 | [`mesh/`](mesh/) | Mesh scenes, GPU vertex/uniform packets, X-Ray partitioning, CPU PBR rasterizer | `mesh_scene.omg`, `mesh_packet.omg`, `mesh_partition.omg`, `mesh_render.omg`, `mesh_light.omg`, `mesh_shade_util.omg`, `primitives.omg` |
-| [`parts/`](parts/) | Procedural 3D IC/passive/connector/PCBA meshes, baked PCB textures, C² cable tubes | `parts_3d.omg`, `parts_connectors_3d.omg`, `parts_hardware_3d.omg`, `pcba_mesh.omg`, [package_mount.omg](parts/package_mount.omg), [`profile_board.omg`](parts/profile_board.omg), `pcb_texture.omg`, `cable_emit.omg`, [tube_sweep.omg](parts/tube_sweep.omg) |
+| [`parts/`](parts/) | Procedural 3D IC/passive/connector/PCBA meshes, baked PCB textures, C² cable tubes | `parts_3d.omg`, `parts_connectors_3d.omg`, `parts_hardware_3d.omg`, `pcba_mesh.omg`, [package_mount.omg](parts/package_mount.omg), [quad_flat_pack.omg](parts/quad_flat_pack.omg), [`profile_board.omg`](parts/profile_board.omg), `pcb_texture.omg`, `cable_emit.omg`, [tube_sweep.omg](parts/tube_sweep.omg) |
 | [`studio/`](studio/) | Independent ray-traced inspection, vector marks and a shared CRT prop | [study.omg](studio/study.omg), [scene_trace.omg](studio/scene_trace.omg), `decal_font.omg`, `decal_mesh.omg`, `studio_crt.omg` |
 | [`gpu/`](gpu/) | Native Metal & shared WGSL/GLSL shader generators | `metal_renderer.omg`, `mesh_shader.omg`, `web_shaders.omg`, ... |
 | [`diagnostics/`](diagnostics/) | Camera registration, silhouettes, depth and curvature inspection | [`registration.omg`](diagnostics/registration.omg), `rimcheck.omg`, `zebra_diag.omg`, `diag_mesh.omg` |
@@ -38,6 +38,12 @@ The [emitter](mesh/cad_emit.omg) stores both channels in the unused UV fields of
 4. Place the measured package at the returned frame. Both faces retain the board's X and Y axes. Multiply an outward distance by `outward` for local Z. A through-hole body can seat underneath artwork drawn on the top layer. Supply rotations, pin offsets and the mating shape from the design. Check the individual pin positions, drill fits and assembly stroke independently.
 
 The legacy [pcba_mesh.emit_pcba_from_board](parts/pcba_mesh.omg) entry point delegates to `emit_legacy_pcba_from_board` for existing consoles. It places preset package previews by reference or component kind on a rectangular substrate. Its face and pin estimates are unsuitable as evidence for fit, aperture or PCB fabrication. Use the explicit procedure above for new products. The [mount tests](tests/board_texture_test.omg) cover both installation faces and rejection of an unowned via, a duplicate terminal and a duplicate footprint.
+
+### Fit a rectangular QFP
+
+Pass the board frame, board, footprint ID, [pattern and strip dimensions](../pcb/README.md#rectangular-quad-flat-packs) and part ID to [quad_flat_pack.emit](parts/quad_flat_pack.omg). Put the package on the upper face with pin one on the left of the bottom row. The resolver requires unique surface pin numbers and rejects plated substitutes, wrong layers, missing terminals and copper that cannot support every foot. The copper rectangles come from the placed board. The epoxy envelope and lead roots come from the package. No artwork needs to be drawn beneath the emitted pads.
+
+The emitter assumes tin leads, ENIG lands and a rectangular epoxy envelope. Each lead uses two chords per bend with shared tangent normals. The cut flanks and ends stay sharp. Budget 24 vertices and 36 indices for the body, then 96 vertices and 216 indices per terminal including its land. Use [FormedLeadsTests](tests/pcba_test.omg) to check the winding, seating plane and index budget. The legacy package emitter keeps its original geometry.
 
 ## Bake the PCB preview
 
