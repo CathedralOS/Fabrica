@@ -14,6 +14,12 @@ Start with `build.omg` or select an operation.
 | [`presets/`](presets/) | Reference multi-board presets | [handheld](presets/handheld.omg), [placement](presets/placement.omg), `concert_boards.omg` |
 | [`tests/`](tests/) | Pure-Omega Psi + native parity test suite | [profile agreement](tests/profile_test.omg), [contact tests](tests/contacts_test.omg), [plane artwork](tests/plane_artwork_test.omg), [electrical readback](tests/readback_test.omg), `board_test.omg`, `connectivity_kicad_test.omg`, `eda_advanced_test.omg`, `netlist_bind_test.omg`, `packages_test.omg`, `concert_boards_test.omg` |
 
+## How pair clearance is checked
+
+[check_board and check_drills](cam/drc.omg) share a [candidate index](cam/neighbors.omg). Each scan builds it from the actual board in 22,280 bytes of local storage with the current limits. Pad, trace, via and hole IDs remain in that order. The two 32-bin projections use closed intervals in doubled micrometres, enlarged by half of the requested clearance on both objects. A plated feature includes the extents of both its land and its tool, including the odd micrometre of an offset diagonal slot. If either projection is disjoint, the two features cannot violate clearance. On overlap the normal exact copper, cut and same-net drill predicates still decide the result. Invalid counts and out-of-domain bounds disable pruning for the affected scan or feature.
+
+Run `omega build --offline --compare-tests --group NeighborTests::run --group BoardTests::run --group ToolPathTests::run --psi-work-budget 500000000 source/pcb/build.omg`. The [pair tests](cam/neighbors_test.omg) force the same layout into a single bin so every pair visits the original geometric predicate. They compare counts and first witnesses against ordinary binning and exercise exact bin tangencies, 64-bit word boundaries and overflow fallback.
+
 ## Move routing vias off surface lands
 
 Use [land_clearance.inspect](footprints/land_clearance.omg) on the board’s plated drills and actual rectangular pads. The report counts pad/barrel pairs, including same-net copper on either face. It distinguishes drill hits, land contact with the annulus, and a requested edge-to-edge gap in µm. The gap is measured from copper. Budget any mask expansions separately. [bearing.inspect](footprints/bearing.omg) measures how much of a particular lead's contact remains over metal.

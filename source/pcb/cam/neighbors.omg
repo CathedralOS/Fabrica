@@ -1,0 +1,254 @@
+// Broad phase for the existing ordered clearance scans. Intersect two
+// independent projections. A shared bit is only permission to run the
+// exact pair test. Closed intervals include tangencies on bin boundaries.
+use core/board.omg as pcb;
+use core/segments.omg as metric;
+use {omega}/language/core/numeric/integer.omg as bits;
+
+const OBJECTS: u64 = (|pcb|::MAX_PADS as u64) + (|pcb|::MAX_TRACES as u64) + |pcb|::MAX_DRILLS;
+const WORDS: u64 = (OBJECTS + 63u64) / 64u64;
+const ROWS: u64 = WORDS * 32u64;
+const LIMIT: i32 = 10000000;
+
+public data Box [copy] {
+    x0: u8;
+    x1: u8;
+    y0: u8;
+    y1: u8;
+}
+
+public data Grid {
+    along_x: [u64; ROWS];
+    along_y: [u64; ROWS];
+    boxes: [Box; OBJECTS];
+    count: u64;
+}
+
+machine cell(
+    v: i64,
+    span: i32
+) -> u8 {
+    let i: i64 = match span > 0 {
+        true -> (v *| 16) / (span as i64),
+        false -> 0
+    };
+    transition {
+        i <= 0 -> 0u8,
+        i >= 31 -> 31u8,
+        _ -> (i & 31) as u8
+    }
+}
+
+machine full(
+) -> Box {
+    Box { x0: 0u8, x1: 31u8, y0: 0u8, y1: 31u8 }
+}
+
+// Doubled micrometres, including odd diameters. Inflate both objects
+// by half the required clearance. Out-of-domain objects compare
+// against every other object.
+machine envelope(
+    b: @|pcb|::Board,
+    x: i32,
+    y: i32,
+    u: i32,
+    v: i32,
+    width: i32,
+    height: i32
+) -> Box {
+    let gap: i64 = b.outline.min_clearance_um as i64;
+    let w: i64 = (width as i64) +| gap;
+    let h: i64 = (height as i64) +| gap;
+    let ok: bool8 = x >= 0 && y >= 0 && u >= 0 && v >= 0 && width > 0 && height > 0 && x <= LIMIT && y <= LIMIT && u <= LIMIT && v <= LIMIT && width <= LIMIT
+        && height <= LIMIT;
+    let result: Box = match ok {
+        true ->
+            Box {
+                x0: cell(2 *| |metric|::min_i64(x as i64, u as i64) -| w, b.outline.width_um),
+                x1: cell(2 *| |metric|::max_i64(x as i64, u as i64) +| w, b.outline.width_um),
+                y0: cell(2 *| |metric|::min_i64(y as i64, v as i64) -| h, b.outline.height_um),
+                y1: cell(2 *| |metric|::max_i64(y as i64, v as i64) +| h, b.outline.height_um)
+            },
+        false -> full()
+    };
+    result
+}
+
+machine shape(
+    b: @|pcb|::Board,
+    i: u64
+) -> Box {
+    let j: u64 = i -| (b.pad_count as u64);
+    let k: u64 = j -| (b.trace_count as u64);
+    let l: u64 = k -| (b.via_count as u64);
+    let result: Box = match {
+        i < (b.pad_count as u64) && i < b.pads.length -> {
+            let p: |pcb|::Pad = b.pads[i];
+            envelope(b, p.x_um, p.y_um, p.x_um, p.y_um, p.w_um, p.h_um)
+        },
+        j < (b.trace_count as u64) && j < b.traces.length -> {
+            let t: |pcb|::Trace = b.traces[j];
+            envelope(b, t.x0_um, t.y0_um, t.x1_um, t.y1_um, t.width_um, t.width_um)
+        },
+        k < (b.via_count as u64) && k < b.vias.length && k < b.slot.length -> {
+            let t: |pcb|::Via = b.vias[k];
+            let s: |pcb|::Slot = b.slot[k];
+            let p: |pcb|::Pad = |pcb|::land(t, s);
+            let land: Box = envelope(b, p.x_um, p.y_um, p.x_um, p.y_um, p.w_um, p.h_um);
+            // Drill/drill checks include same-net pairs. Offset lands
+            // and odd, diagonal strokes need not share an exact centre.
+            let d: |metric|::Envelope = |metric|::drill(t, s);
+            let tool: Box = envelope(b, d.x, d.y, d.x, d.y, d.w +| d.diameter, d.h +| d.diameter);
+            match t.annular_um >= 0 && t.drill_um > 0 {
+                true ->
+                    Box {
+                        x0: match land.x0 < tool.x0 {
+                            true -> land.x0,
+                            false -> tool.x0
+                        },
+                        y0: match land.y0 < tool.y0 {
+                            true -> land.y0,
+                            false -> tool.y0
+                        },
+                        x1: match land.x1 > tool.x1 {
+                            true -> land.x1,
+                            false -> tool.x1
+                        },
+                        y1: match land.y1 > tool.y1 {
+                            true -> land.y1,
+                            false -> tool.y1
+                        }
+                    },
+                false -> full()
+            }
+        },
+        l < b.holes.length -> {
+            let h: |pcb|::Hole = b.holes[l];
+            envelope(b, h.x_um, h.y_um, h.x_um, h.y_um, h.diameter_um, h.diameter_um)
+        },
+        _ -> full()
+    };
+    result
+}
+
+machine set(
+    rows: @mutable [u64],
+    word: u64,
+    bit: u64,
+    i: u64,
+    last: u64
+)
+    terminates by last -| i
+{
+    let k: u64 = i *| WORDS +| word;
+    match k < rows.length {
+        true -> {
+            rows[k] = rows[k] | bit;
+        },
+        false -> {}
+    };
+    transition i < last {
+        true -> set(rows, word, bit, i + 1u64, last),
+        false -> {}
+    }
+}
+
+// Supply a fresh zeroed Grid for each board image. Leftover row bits
+// can admit extra candidates but cannot hide a true intersection.
+public machine build(
+    b: @|pcb|::Board,
+    g: @mutable Grid
+) {
+    let n: u64 = (b.pad_count as u64) +| (b.trace_count as u64) +| (b.via_count as u64) +| (b.hole_count as u64);
+    g.count = match !b.overflow && n <= g.boxes.length && n <= WORDS *| 64u64 && (b.pad_count as u64) <= b.pads.length && (b.trace_count as u64) <= b.traces.length
+            && (b.via_count as u64) <= b.vias.length && (b.hole_count as u64) <= b.holes.length && b.outline.min_clearance_um > 0 && b.outline.min_clearance_um <= LIMIT
+            && b.outline.width_um > 0 && b.outline.height_um > 0 {
+        true -> n,
+        false -> 0u64
+    };
+    populate(b, g, 0u64)
+
+    machine populate(
+        b: @|pcb|::Board,
+        g: @mutable Grid,
+        i: u64
+    )
+        terminates by g.boxes.length -| i
+    {
+        let active: bool8 = i < g.count && i < g.boxes.length;
+        match active && i < g.boxes.length {
+            true -> {
+                let a: Box = shape(b, i);
+                let bit: u64 = 1u64 << ((i & 63u64) as u8);
+                let word: u64 = i >> 6u8;
+                g.boxes[i] = a;
+                set(@mutable g.along_x[..], word, bit, a.x0 as u64, a.x1 as u64);
+                set(@mutable g.along_y[..], word, bit, a.y0 as u64, a.y1 as u64);
+            },
+            false -> {}
+        };
+        transition active {
+            true -> populate(b, g, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine union_rows(
+    rows: @[u64],
+    word: u64,
+    i: u64,
+    last: u64,
+    value: u64
+) -> u64
+    terminates by last -| i
+{
+    let k: u64 = i *| WORDS +| word;
+    let acc: u64 = match k < rows.length {
+        true -> value | rows[k],
+        false -> 18446744073709551615u64
+    };
+    transition i < last {
+        true -> union_rows(rows, word, i + 1u64, last, acc),
+        false -> acc
+    }
+}
+
+// Source is absolute. Return the first candidate in [start,end),
+// relative to base, or end when no candidate remains. With pruning
+// disabled the caller visits every pair in insertion order.
+public machine next(
+    g: @Grid,
+    source: u64,
+    base: u64,
+    start: u64,
+    end: u64
+) -> u64 {
+    let stop: u64 = base +| end;
+    let result: u64 = match source < g.count && source < g.boxes.length && start < end && stop <= g.count {
+        true -> seek(g, g.boxes[source], base +| start, stop) -| base,
+        false -> start
+    };
+    result
+
+    machine seek(
+        g: @Grid,
+        a: Box,
+        i: u64,
+        end: u64
+    ) -> u64
+        terminates by end -| i
+    {
+        let word: u64 = i >> 6u8;
+        let x: u64 = union_rows(@g.along_x[..], word, a.x0 as u64, a.x1 as u64, 0u64);
+        let y: u64 = union_rows(@g.along_y[..], word, a.y0 as u64, a.y1 as u64, 0u64);
+        let hits: u64 = (x & y) >>((i & 63u64) as u8);
+        let index: u64 = i +| |bits|::trailing_zeros_u64(hits);
+        let following: u64 = (word +| 1u64) *| 64u64;
+        transition {
+            hits != 0u64 && index < end -> index,
+            hits == 0u64 && following > i && following < end -> seek(g, a, following, end),
+            _ -> end
+        }
+    }
+}
