@@ -64,6 +64,14 @@ At each station the centre of a moving section stays within `2(d + s) sin(|throw
 
 [SwingCapTests](../tests/mechanics/swing_cap_test.omg) check straight, reflected and offset levers, impose a gap against the polygon edges at three positions and reject an undersized stationary opening.
 
+## Follow a translating cam with a flat hinged leaf
+
+Use [leaf_follower.solve](enclosure/leaf_follower.omg) to find the smallest rotation from the closed stop that clears a translating cam under a restoring torque. Distances are in millimetres. In the hinge section +X points towards the free end at rest. +Y follows the cam's insertion axis. Positive rotation moves +X towards +Y. Supply the distance from pivot to free edge, half the leaf thickness and the hub radius.
+
+Trace the contacting side from above the pivot towards the leading edge, with both coordinates nondecreasing. Pass 2 to 64 distinct consecutive points and a signed translation along Y. The first point must stay at or above pivot height and beyond the hub but within the closed span. Cover all surfaces capable of driving the leaf. A finite blank that can escape past the pivot or a profile that can hook the follower needs a different contact model.
+
+Require `valid`. A driven result includes the angle in radians, translated contact point, zero-based segment and distance along the leaf face. A closed, undriven leaf returns zero angle. Each straight segment is clipped to the circle swept by the leading tip corner before solving for face contact. This finds a sidewall supporting the tip even if both segment endpoints are out of reach. See [SwingCapTests](../tests/mechanics/swing_cap_test.omg). Check the actual cam profile, stops, hub, lateral play, torsion, friction and adjacent solids separately.
+
 ## Check a routed cable
 
 Use [route.omg](cables/route.omg) when a cable follows specified guides, a coil or a laid-out service loop. Supply cubic spans in millimetres. `join` takes unit tangent directions along the route and handle lengths. Each pair of adjoining spans must meet at the same point with the same directed tangent. Use `point` and `direction` to sample the same curve for a section sweep.
