@@ -36,4 +36,6 @@ For sampled coverage over a whole region, see [sightlines to a protected face](m
 
 ## Locate a large turn
 
+Call `crease_review.by_part` to rank raw angular findings separately within each part. Provide a bin for every part ID and a section rise of interest in millimetres. An incomplete table, missing bin or mismatched total fails the query. Each active bin gives total flagged length, the count above that rise, and the endpoints and angle of its worst edge. This is independent of corner matching. Keep the raw findings for small features too.
+
 [Scene lint](lint/scene_lint.omg) and [loft lint](lint/visual_lint.omg) share the same angle calculation. After [crease review](lint/crease_review.omg), inspect `largest_rise` and `rise_mm` when `unexpected` is positive. Project both incident triangles into a plane normal to the edge. The distance from the projected edge to the chord joining the two opposite vertices measures local relief. For two 30° steps on a radius of 10 mm this is 1.340 mm. The measurement helps prioritize broad changes over tiny facets with the same angle. It depends on triangulation and does not measure deviation from design intent. The raw gate and the first unexpected witness remain available.
