@@ -1,0 +1,170 @@
+// Drilled rectangular stock. Use STEP AP214 circles and cylindrical faces
+// from step_ap214.omg. Keep the specified web between bore walls and
+// between each bore and the stock edges. Dimensions in integer micrometers.
+use cad/step_ap214.omg as step;
+
+public const BAD_STOCK: u8 = 1u8;
+public const BAD_NAME: u8 = 2u8;
+public const BAD_HOLE: u8 = 3u8;
+public const EDGE: u8 = 4u8;
+public const WEB: u8 = 5u8;
+public const CAPACITY: u8 = 6u8;
+public const READBACK: u8 = 7u8;
+const MAX_UM: i32 = 100000000;
+
+public data Inspection [copy] {
+    issue: u8;
+    hole: u32;
+    neighbor: u32;
+    bytes: u64;
+}
+
+machine reject(
+    issue: u8,
+    hole: u32,
+    neighbor: u32
+) -> Inspection
+    reaches none
+{
+    Inspection { issue: issue, hole: hole, neighbor: neighbor, bytes: 0u64 }
+}
+
+machine valid_name(
+    part: @|step|::StepPart,
+    index: u64
+) -> bool8
+    reaches none
+    terminates by 48u64 -| index
+{
+    let active: bool8 = index < (part.name_len as u64) && index < 48u64;
+    let valid: bool8 = match active {
+        true -> {
+            let ch: u8 = part.name[index];
+            (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8) || (ch >= 48u8 && ch <= 57u8) || ch == 95u8 || ch == 45u8
+        },
+        false -> false
+    };
+    transition valid {
+        true -> valid_name(part, index + 1u64),
+        false -> index > 0u64 && index == (part.name_len as u64)
+    }
+}
+
+// All lengths are bounded by MAX_UM before squaring. Compare doubled distances
+// so a required web is inclusive with no rounded square roots.
+machine neighbor_conflict(
+    part: @|step|::StepPart,
+    hole: |step|::StepFeature,
+    web: i64,
+    index: u64,
+    previous: u64
+) -> u32
+    requires previous <= index && index < 16u64
+    reaches none
+    terminates by index - previous
+{
+    let clear: bool8 = match previous < index {
+        true -> {
+            let other: |step|::StepFeature = part.features[previous];
+            let dx: i64 = (hole.cx_um as i64) -| (other.cx_um as i64);
+            let dy: i64 = (hole.cy_um as i64) -| (other.cy_um as i64);
+            let needed: i64 = (hole.dia_um as i64) +| (other.dia_um as i64) +| (2i64 *| web);
+            (dx *| dx +| dy *| dy) *| 4i64 >= needed *| needed
+        },
+        false -> true
+    };
+    transition {
+        !clear -> (previous as u32) + 1u32,
+        previous == index -> 0u32,
+        _ -> neighbor_conflict(part, hole, web, index, previous + 1u64)
+    }
+}
+
+machine inspect(
+    part: @|step|::StepPart,
+    web: i32,
+    index: u64
+) -> Inspection
+    requires index <= 16u64
+    terminates by 16u64 - index
+    reaches none
+{
+    let active: bool8 = index < 16u64 && index < (part.feature_count as u64);
+    let result: Inspection = match active {
+        true -> {
+            let hole: |step|::StepFeature = part.features[index];
+            let number: u32 = (index as u32) + 1u32;
+            // The analytic emitter accepts integer-micrometer radii. Reject
+            // odd diameters explicitly rather than silently shifting the fit.
+            let supported: bool8 = hole.kind == |step|::STEP_FEAT_BORE && hole.dia_um > 0 && hole.dia_um <= MAX_UM && hole.dia_um % 2 == 0 && hole.inner_dia_um == 0
+                && hole.height_um == 0;
+            let edge: i64 = (hole.dia_um as i64) / 2i64 +| (web as i64);
+            let x: i64 = hole.cx_um as i64;
+            let y: i64 = hole.cy_um as i64;
+            let bounded: bool8 = x >= edge && y >= edge && x +| edge <= (part.width_um as i64) && y +| edge <= (part.depth_um as i64);
+            let neighbor: u32 = match supported && bounded {
+                true -> neighbor_conflict(part, hole, web as i64, index, 0u64),
+                false -> 0u32
+            };
+            match {
+                !supported -> reject(BAD_HOLE, number, 0u32),
+                !bounded -> reject(EDGE, number, 0u32),
+                neighbor != 0u32 -> reject(WEB, number, neighbor),
+                _ -> reject(0u8, 0u32, 0u32)
+            }
+        },
+        false -> reject(0u8, 0u32, 0u32)
+    };
+    transition active && result.issue == 0u8 && index < 16u64 {
+        true -> inspect(part, web, index + 1u64),
+        false -> result
+    }
+}
+
+public machine validate(
+    part: @|step|::StepPart,
+    minimum_web_um: i32
+) -> Inspection
+    reaches none
+{
+    let stock: bool8 = part.width_um > 0 && part.width_um <= MAX_UM && part.depth_um > 0 && part.depth_um <= MAX_UM && part.thickness_um > 0 && part.thickness_um <= MAX_UM
+        && minimum_web_um > 0 && minimum_web_um <= MAX_UM && part.corner_fillet_um == 0 && part.feature_count > 0u32 && part.feature_count <= |step|::MAX_STEP_FEATURES;
+    let named: bool8 = valid_name(part, 0u64);
+    transition {
+        !stock -> reject(BAD_STOCK, 0u32, 0u32),
+        !named -> reject(BAD_NAME, 0u32, 0u32),
+        _ -> inspect(part, minimum_web_um, 0u64)
+    }
+}
+
+// A nonzero issue means discard the destination, including any partial prefix.
+// Hole indices in diagnostics start at one. A successful file has one closed
+// solid, six planes and exactly one cylindrical wall per through-hole.
+public machine write(
+    part: @|step|::StepPart,
+    minimum_web_um: i32,
+    dst: @mutable [u8]
+) -> Inspection
+    reaches none
+{
+    mutable result: Inspection = validate(part, minimum_web_um);
+    match result.issue == 0u8 {
+        true -> {
+            let used: u64 = |step|::write_analytic_plate_step(part, dst);
+            result = match used > 0u64 && used <= dst.length {
+                true -> {
+                    let audit: |step|::StepAuditReport = |step|::verify_step_ap214(@dst[..used]);
+                    let valid: bool8 = audit.valid && audit.manifold_solid_count == 1u32 && audit.closed_shell_count == 1u32 && audit.plane_count == 6u32
+                        && audit.cylindrical_surface_count == part.feature_count && audit.advanced_face_count == 6u32 +| part.feature_count;
+                    match valid {
+                        true -> Inspection { bytes: used, .. },
+                        false -> reject(READBACK, 0u32, 0u32)
+                    }
+                },
+                false -> reject(CAPACITY, 0u32, 0u32)
+            };
+        },
+        false -> {}
+    };
+    result
+}
