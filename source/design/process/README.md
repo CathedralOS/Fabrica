@@ -8,6 +8,7 @@ Run the checks on final, paired [solid kernel](../../geometry/solid_kernel/core/
 | --- | --- | --- |
 | Choose a process and material | [profile.omg](profile.omg) | Finished size interval, tool scale, taper and rib ratios |
 | Probe a decoded loft at several stations | [sections.loft_vertical](sections.omg) | Upward or downward crossings from known positions in millimetres |
+| Compare a circular return and its backing | [sections.radial](sections.omg) | Signed radial errors, RMS, peak station and first material spans |
 | Measure a section | [sections.omg](sections.omg) | First two forward crossings, normal sign, triangle IDs |
 | Trace one internal reflection | [optics.omg](optics.omg) | Measured entry, turning face, exit, outgoing direction and critical-angle margin |
 | Evaluate a shell | [surface.omg](surface.omg) | Thinnest sampled section and point, low-draft area, obstructed pull witnesses |
@@ -127,3 +128,9 @@ For actual pitches p and h, the squared difference between their vectors is (p â
 ## Delivered mesh sections
 
 Pass only the active vertex and index slices to `loft_vertical`. Loft positions are in centimetres. Origins and returned distances are in millimetres. Provide one result per origin and choose the sign of the vertical axis. The scanner reuses the section crossing rules, including coincident diagonals and opposed tangent hits. It does not reconstruct topology. Verify solidity separately. For a joint with an overlapping wall, place opposing rays on the actual load-bearing seats and measure each clearance individually. The two global bounds cannot locate the bearing plane.
+
+## Measure a circular return
+
+Build the [section index](sections.omg) on the finished solid. Specify an `Arc` from an independent centre, radius, start direction and perpendicular unit tangent. Use a positive sweep up to a full turn in radians and 1 to 65,536 intervals. The end station is included, so a full turn samples the start twice. Supply millimetres of empty approach outside the reference radius and enough inward distance to reach the first exit. All origins must be outside the workpiece and clear of other stock.
+
+Check `complete` before using the result. Missing or reversed crossings stop the survey at the first incomplete station. A positive delta means the skin lies outside the reference arc. `min_span_mm` and `max_span_mm` measure the first uninterrupted material along the ray. On sloped walls these are radial spans. Use [surface measurements](surface.omg) for normal thickness. Coverage is sampled and depends on the angular pitch and the separate heights inspected.
