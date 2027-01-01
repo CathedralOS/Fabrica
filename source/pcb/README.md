@@ -2,6 +2,8 @@
 
 Start with `build.omg` or select an operation.
 
+`Board` has room for 192 distinct nets. Use `MAX_NETS` from [core/board.omg](core/board.omg) when sizing per-net scratch. Each record is 24 bytes. The live [signal mask](core/signal_mask.omg) still reports IDs 1 through 63 only. Higher IDs are inactive in that view and retain their full identity in CAM and connectivity tests.
+
 | Door | Purpose | Modules |
 | --- | --- | --- |
 | [`core/`](core/) | Board data, package footprints, netlist binding, interconnects, live signal masks | `board.omg`, [board profile](core/profile.omg), [segment distances](core/segments.omg), `domains.omg`, [package geometry](core/packages.omg), [catalogue suggestions](core/catalog.omg), `layouts.omg`, `netlist_bind.omg`, `signal_mask.omg`, `interconnect.omg` |
@@ -13,6 +15,8 @@ Start with `build.omg` or select an operation.
 | [`tests/`](tests/) | Pure-Omega Psi + native parity test suite | [profile agreement](tests/profile_test.omg), [contact tests](tests/contacts_test.omg), [plane artwork](tests/plane_artwork_test.omg), [electrical readback](tests/readback_test.omg), `board_test.omg`, `connectivity_kicad_test.omg`, `eda_advanced_test.omg`, `netlist_bind_test.omg`, `packages_test.omg`, `concert_boards_test.omg` |
 
 ## KiCad schematic and board readback
+
+The ordinary [KiCad API](kicad/kicad.omg) assumes 200 µm minimum trace width and 200 µm copper clearance on import. For a reviewed process use `emit_kicad_pcb_with_limits` and `parse_kicad_pcb_with_limits`. These carry both positive integer minima as `Fabrica.MinTraceUm` and `Fabrica.MinClearanceUm` properties. Reject a missing, duplicated or malformed field. Compare both returned limits with the approved inputs before running DRC. A KiCad project has separate rules. These properties cannot configure its net classes or establish a shop's capability.
 
 Export the schematic with `kicad-cli sch export netlist --format pads -o design.pads design.kicad_sch`. Use `pads.extract` to read the selected reference’s connected decimal terminals in file order. `pads.matches` compares each terminal to its signal name, including case and polarity notation. Pass the original bytes while inspecting the output. Require `ok` and check the terminal inventory before comparing to the board. The KiCad subset requires whitespace-free signal names and a numeric pin of one to nine digits on the selected reference. Signals can wrap across lines. The part descriptions and unselected terminal names are ignored.
 
@@ -56,6 +60,12 @@ For a board with independent evidence, use [placement.quad](footprints/placement
 [quad_gauge.project](footprints/quad_gauge.omg) takes the plan of a centred case and a measured lead underside. Enter integer micrometres from the wall, rounding the heel inward and toe outward. For an odd projected length the envelope grows another micrometre at the toe to keep the centre on the grid. Keep the heel rise as a separate datum. Only the plan projection is tested. The `coupon` operation encloses two projections with a requested allowance on each edge. It refuses a collapsed case clearance, an incompatible pitch, row gap or diagonal corner gap. Require a positive pad count and verify the whole board independently before ordering a gauge.
 
 Run `omega build --offline --compare-tests --group QfpTests::run source/pcb/build.omg` from the repository root.
+
+### Unpowered quad probe card
+
+[probe_card.make](footprints/probe_card.omg) takes an empty board, a two-layer rectangular outline, one orientation bore, two QFP patterns and an even covered tail length. Give the outer probe row a larger radius and the same count and pitch. Use even pad dimensions. The card puts pin 1 at the lower end of the right bank and counts counterclockwise on the copper face. Every inner land has a separate outward trace at the specified minimum track width. A continuous mask window per bank exposes the specified contact length. Copper extends under the mask so the trace ends stay covered.
+
+Require `make` success. For an imported card run `isolated` against the expected channel count, then `supported` against every intended test pattern. The latter intersects each inner pad with its actual mask window at the board centre, checking the remaining edge allowance for each pin. It needs contacts in pin order followed by probes in pin order. Recheck final artwork, drill location, pitch, coating and process limits before testing hardware. Run [ProbeCardTests](footprints/probe_card_test.omg) for the off-face, incorrect net and reduced opening controls.
 
 ## Plated connector pins
 
