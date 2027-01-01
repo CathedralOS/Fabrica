@@ -11,6 +11,7 @@ Use these operations when a continuous cover must meet a wall at existing vertic
 | Interpolate a height survey | [profile.field](profile.omg) | Supply independent X and Z coordinates, Y in row-major order, and scratch knot slices of exactly the axis lengths. The operation interpolates each X row and then the Z column. Both interpolators reject extrapolation. |
 | Fit a row budget | [adaptive.select](adaptive.omg) | Select a common subset of stations with the smallest sampled peak interpolation error for the given row count and minimum pitch. |
 | Specify the join | [profile.join and trace](profile.omg) | A span has endpoints and local derivatives. For tangent continuity align the end derivative of one span with the start derivative of the next. Use distinct directions for a crease. The output slice sets the number of samples including both ends. |
+| Sweep a recess | [profile.recess](profile.omg) | Supply nonnegative distance from a point or path, run to the rim, depth at centre and convex lip radius. Returns positive drop and its signed derivative. Check `ok`. Both arcs are tangent at the join and horizontal at the ends. |
 | Round a return | [profile.tangent_return](profile.omg) | Cut two meeting Hermite spans at local parameters strictly between 0 and 1. The result keeps the lead and tail at their original positions and connects them with a tangent cubic. Check `ok`, then sample the three spans with [trace](profile.omg), sharing endpoints. |
 | Set a local wall offset | [profile.inset](profile.omg) | Supply the outward normals of the two planes and a positive thickness. Their common inward displacement is limited by the requested miter ratio. Opposing normals, zero normals and over-limit miters fail. |
 | Follow a curved deck | [panel.station and rim](panel.omg) | A rounded rectangular grid with dedicated corner stations in a +Y frame. Use an inset to create a constant-width edge treatment. Supply the part's heights. The rim uses [grid-capped dome indexing](../ops/solid_csg_builder.omg). |
@@ -112,3 +113,9 @@ Require `ok` and recheck the expected topology. A reversed or degenerate child c
 5. Measure the completed geometry. The miter is a local plane constraint. It cannot establish a wall bound on curved surfaces. Use [separation](../relations/separation.omg) for opposing surfaces and non-neighbor pairs, and [section profiles](../../reference/section_profile.omg) for holdout locations.
 
 The componentwise interpolator preserves the range of each coordinate between knots. It does not certify arc-length spacing, global surface injectivity or dimensional agreement with a donor. Explicit derivatives can overshoot. Choose sampling density using section error and verify the resulting triangles.
+
+### Circular recesses
+
+Use a single unit for distance, run, sag and lip. With `0 < sag < run`, the sum of the concave tool radius and the convex lip radius is `R = (run² + sag²) / (2 × sag)`. The join lies at `run × (1 − lip / R)`. A positive lip smaller than R keeps both arcs. Outside the run the drop and slope are zero. A straight path with a round end produces a cylindrical channel ending in a spherical pocket.
+
+A return smaller than the wall thickness can fold a constant normal offset. In that case design an independent inner section, preserve station correspondence, inspect both sets of face normals and measure separation between the two finished surfaces. Tangency alone cannot guarantee wall thickness.
