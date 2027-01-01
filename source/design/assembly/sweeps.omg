@@ -1,0 +1,208 @@
+// Continuous translational separation between two world-aligned solid boxes.
+// The signed gap is the largest of six separating distances (L-infinity).
+// Along a straight insertion it is a convex piecewise-linear function.
+// Its minimum is at an endpoint or a pair of intersecting lines.
+use {geometry}/solid_kernel/core/types.omg as geo;
+use assembly/mates.omg;
+
+public data Box [copy] {
+    name: |mates|::Feature;
+    bounds: |geo|::Aabb3;
+}
+
+data Path [copy] {
+    offset: [f64; 6];
+    slope: [f64; 6];
+}
+
+data Witness [copy] {
+    fraction: f64;
+    gap: f64;
+}
+
+machine valid_box(
+    body: @Box
+) -> bool8
+    reaches none
+{
+    let low: |geo|::Vec3 = body.bounds.min;
+    let high: |geo|::Vec3 = body.bounds.max;
+    |mates|::finite_point(low) && |mates|::finite_point(high) && low.x < high.x && low.y < high.y && low.z < high.z
+}
+
+machine max_gap(
+    path: @Path,
+    fraction: f64,
+    edge: u64,
+    value: f64
+) -> f64
+    requires edge <= 6u64
+    terminates by 6u64 - edge
+    reaches none
+{
+    let next: f64 = match edge < 6u64 {
+        true -> {
+            let gap: f64 = path.offset[edge] + path.slope[edge] * fraction;
+            match gap > value {
+                true -> gap,
+                false -> value
+            }
+        },
+        false -> value
+    };
+    transition edge == 6u64 {
+        true -> next,
+        false -> max_gap(path, fraction, edge + 1u64, next)
+    }
+}
+
+machine candidate(
+    path: @Path,
+    fraction: f64,
+    best: Witness
+) -> Witness
+    reaches none
+{
+    let gap: f64 = max_gap(path, fraction, 0u64, -1.0e9);
+    transition gap < best.gap {
+        true -> Witness { fraction: fraction, gap: gap },
+        false -> best
+    }
+}
+
+machine knots(
+    path: @Path,
+    pair: u64,
+    best: Witness
+) -> Witness
+    requires pair <= 36u64
+    terminates by 36u64 - pair
+    reaches none
+{
+    let left: u64 = pair / 6u64;
+    let right: u64 = pair % 6u64;
+    mutable next: Witness = best;
+    match left < right && right < 6u64 {
+        true -> {
+            let denominator: f64 = path.slope[left] - path.slope[right];
+            let numerator: f64 = path.offset[right] - path.offset[left];
+            match (denominator > 0.0 && numerator > 0.0 && numerator < denominator) || (denominator < 0.0 && numerator < 0.0 && numerator > denominator) {
+                true -> {
+                    next = candidate(path, numerator / denominator, best);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition pair == 36u64 {
+        true -> next,
+        false -> knots(path, pair + 1u64, next)
+    }
+}
+
+public machine translate(
+    fixed: @Box,
+    moving: @Box,
+    delta: |geo|::Vec3,
+    target: @|mates|::Rule
+) -> |mates|::Residual
+    reaches none
+{
+    let valid: bool8 = valid_box(fixed) && valid_box(moving) && |mates|::finite_point(delta) && (target.mode == |mates|::SEPARATE || target.mode == |mates|::TOUCH);
+    let wall: |geo|::Aabb3 = fixed.bounds;
+    let body: |geo|::Aabb3 = moving.bounds;
+    let path: Path = Path {
+        offset: [
+            body.min.x - wall.max.x,
+            wall.min.x - body.max.x,
+            body.min.y - wall.max.y,
+            wall.min.y - body.max.y,
+            body.min.z - wall.max.z,
+            wall.min.z - body.max.z
+        ],
+        slope: [
+            delta.x,
+            0.0 - delta.x,
+            delta.y,
+            0.0 - delta.y,
+            delta.z,
+            0.0 - delta.z
+        ]
+    };
+    let start: Witness = Witness { fraction: 0.0, gap: max_gap(@path, 0.0, 0u64, -1.0e9) };
+    let best: Witness = knots(@path, 0u64, candidate(@path, 1.0, start));
+    transition valid {
+        true -> |mates|::residual(fixed.name, moving.name, target, |mates|::SWEEP_GAP, best.gap, best.gap, best.fraction),
+        false -> |mates|::invalid(fixed.name, moving.name)
+    }
+}
+
+// A conservative support bound for a polyhedral part rocking above a plane.
+// For any tilt <= angle, sin(tilt) <= angle and 1-cos(tilt) <= angle²/2.
+// Every point in a triangular face inherits the worst bound of its vertices.
+// A negative bound alone cannot establish actual contact.
+public data Swing [copy] {
+    valid: bool8;
+    lower_bound: f64;
+    vertex: u64;
+}
+
+public machine rock_above_plane(
+    vertices: @[|geo|::Vec3],
+    plane: @|mates|::Datum,
+    pivot: @|mates|::Datum,
+    angle: f64,
+    plunge: f64
+) -> Swing
+    reaches none
+{
+    mutable result: Swing = Swing { valid: false, lower_bound: 1.0e10, vertex: 0u64 };
+    result.valid = vertices.length > 0u64 && angle >= 0.0 && angle <= 1.5707963267948966 && plunge >= 0.0 && |mates|::valid_mm(plunge) && |mates|::valid_frame(@plane.frame)
+        && |mates|::valid_frame(@pivot.frame) && |mates|::valid_name(plane.name) && |mates|::valid_name(pivot.name) && plane.name.part != pivot.name.part;
+    let axis: |geo|::Vec3 = plane.frame.normal;
+    let height: f64 = |geo|::v3_dot(axis, |geo|::v3_sub(pivot.frame.origin, plane.frame.origin));
+    scan(vertices, axis, pivot.frame.origin, angle, height - plunge, @mutable result, 0u64);
+    result
+
+    machine scan(
+        vertices: @[|geo|::Vec3],
+        axis: |geo|::Vec3,
+        center: |geo|::Vec3,
+        tilt: f64,
+        height: f64,
+        result: @mutable Swing,
+        index: u64
+    )
+        reaches none
+        terminates by vertices.length -| index
+    {
+        let active: bool8 = result.valid && index < vertices.length;
+        match active {
+            true -> {
+                let point: |geo|::Vec3 = vertices[index];
+                result.valid = |mates|::finite_point(point);
+                let rel: |geo|::Vec3 = |geo|::v3_sub(point, center);
+                let lateral: f64 = |geo|::v3_len(|geo|::v3_cross(axis, rel));
+                let vertical: f64 = |geo|::v3_dot(axis, rel);
+                let loss: f64 = match vertical > 0.0 {
+                    true -> vertical * 0.5 * tilt * tilt,
+                    false -> 0.0
+                };
+                let bound: f64 = height + vertical - lateral * tilt - loss;
+                match bound < result.lower_bound {
+                    true -> {
+                        result.lower_bound = bound;
+                        result.vertex = index;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> scan(vertices, axis, center, tilt, height, result, index + 1u64),
+            false -> {}
+        }
+    }
+}

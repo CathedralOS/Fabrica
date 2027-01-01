@@ -1,0 +1,275 @@
+// Two directed, sampled distances on registered, single-valued section curves.
+// Compare both polylines on one shared station lattice. A zero mask explicitly
+// cuts the curve: no closest-segment search or turning stencil crosses that gap.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/math/math.omg;
+use solid_kernel/core/types.omg as g;
+
+public const MAX_STATIONS: u64 = 1024u64;
+
+public data Station [copy] {
+    u: f64;
+    reference: f64;
+    actual: f64;
+    mask: u32;
+    observed: bool8;
+}
+
+public data Error [copy] {
+    active: bool8;
+    delta_mm: f64;
+    ref_to_part_mm: f64;
+    part_to_ref_mm: f64;
+    has_turn: bool8;
+    delta_turn_deg: f64;
+}
+
+public data Statistics [copy] {
+    valid: bool8;
+    count: u32;
+    turns: u32;
+    max_pitch_mm: f64;
+    min_delta_mm: f64;
+    max_delta_mm: f64;
+    rms_mm: f64;
+    peak_ref_to_part_mm: f64;
+    peak_part_to_ref_mm: f64;
+    peak_turn_deg: f64;
+}
+
+machine plausible(
+    value: f64
+) -> bool8
+    reaches none
+{
+    value >= -1.0e9 && value <= 1.0e9
+}
+
+// Validate the entire selected support before producing any usable samples.
+// The lower pitch guard prevents numerically coincident stations.
+machine validate(
+    rows: @[Station],
+    mask: u32,
+    limit: f64,
+    i: u64,
+    run: u32,
+    stats: @mutable Statistics
+) -> bool8
+    reaches none
+    terminates by rows.length -| i
+{
+    mutable next: u32 = 0u32;
+    mutable ok: bool8 = true;
+    match i < rows.length {
+        true -> {
+            let p: Station = rows[i];
+            let selected: bool8 = (p.mask & mask) != 0u32;
+            let pitch: f64 = match i > 0u64 && (i -| 1u64) < rows.length {
+                true -> p.u - rows[i -| 1u64].u,
+                false -> 0.0
+            };
+            ok = plausible(p.u) && (i == 0u64 || pitch >= 1.0e-6);
+            match selected {
+                true -> {
+                    ok = ok && p.observed && plausible(p.reference) && plausible(p.actual) && (run == 0u32 || pitch <= limit);
+                    next = run +| 1u32;
+                    stats.count = stats.count +| 1u32;
+                    match run > 0u32 {
+                        true -> {
+                            stats.max_pitch_mm = |math|::max_f64(stats.max_pitch_mm, pitch);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {
+                    ok = ok && (run == 0u32 || run >= 3u32);
+                }
+            };
+        },
+        false -> {
+            ok = run == 0u32 || run >= 3u32;
+        }
+    };
+    transition ok && i < rows.length {
+        true -> validate(rows, mask, limit, i + 1u64, next, stats),
+        false -> ok
+    }
+}
+
+machine height(
+    p: Station,
+    part: bool8
+) -> f64
+    reaches none
+{
+    transition part {
+        true -> p.actual,
+        false -> p.reference
+    }
+}
+
+machine segment_squared(
+    p: Station,
+    a: Station,
+    b: Station,
+    to_part: bool8
+) -> f64
+    reaches none
+{
+    let dx: f64 = b.u - a.u;
+    let dy: f64 = height(b, to_part) - height(a, to_part);
+    let x: f64 = p.u - a.u;
+    let y: f64 = height(p, !to_part) - height(a, to_part);
+    let t: f64 = |math|::clamp_f64((x * dx + y * dy) / (dx * dx + dy * dy), 0.0, 1.0);
+    let rx: f64 = x - t * dx;
+    let ry: f64 = y - t * dy;
+    rx * rx + ry * ry
+}
+
+machine nearest(
+    rows: @[Station],
+    point: Station,
+    part: bool8,
+    i: u64,
+    end: u64,
+    best: f64
+) -> f64
+    reaches none
+    terminates by end -| i
+{
+    let j: u64 = i +| 1u64;
+    let active: bool8 = i < end && j < end && i < rows.length && j < rows.length;
+    let next: f64 = match active {
+        true -> |math|::min_f64(best, segment_squared(point, rows[i], rows[j], part)),
+        false -> best
+    };
+    transition active {
+        true -> nearest(rows, point, part, i + 1u64, end, next),
+        false -> |math|::sqrt_f64(next)
+    }
+}
+
+// Signed discrete integrated curvature, i.e. change in tangent angle in
+// degrees, at the shared station. No averaging across geometric corners.
+machine turning(
+    a: Station,
+    b: Station,
+    c: Station,
+    part: bool8
+) -> f64
+    reaches none
+{
+    let left: f64 = |g|::atan2_f64(height(b, part) - height(a, part), b.u - a.u);
+    let right: f64 = |g|::atan2_f64(height(c, part) - height(b, part), c.u - b.u);
+    (right - left) * 180.0 / |g|::PI
+}
+
+machine stop(
+    rows: @[Station],
+    mask: u32,
+    i: u64
+) -> u64
+    reaches none
+    terminates by rows.length -| i
+{
+    let selected: bool8 = i < rows.length && (rows[i].mask & mask) != 0u32;
+    transition selected {
+        true -> stop(rows, mask, i + 1u64),
+        false -> i
+    }
+}
+
+machine compare_rows(
+    rows: @[Station],
+    mask: u32,
+    out: @mutable [Error],
+    stats: @mutable Statistics,
+    i: u64,
+    start: u64,
+    end: u64
+)
+    reaches none
+    terminates by rows.length -| i
+{
+    let active: bool8 = i < rows.length && i < out.length;
+    mutable lo: u64 = start;
+    mutable hi: u64 = end;
+    match active {
+        true -> {
+            let p: Station = rows[i];
+            mutable e: Error = Error { .. };
+            match (p.mask & mask) != 0u32 {
+                true -> {
+                    match i >= end {
+                        true -> {
+                            lo = i;
+                            hi = stop(rows, mask, i);
+                        },
+                        false -> {}
+                    };
+                    // Positive is excess material. Use the signed displacement at
+                    // the common station for both directions, including endpoints.
+                    let d: f64 = p.actual - p.reference;
+                    let sign: f64 = match d < 0.0 {
+                        true -> -1.0,
+                        false -> 1.0
+                    };
+                    e.active = true;
+                    e.delta_mm = d;
+                    e.ref_to_part_mm = sign * nearest(rows, p, true, lo, hi, d * d);
+                    e.part_to_ref_mm = sign * nearest(rows, p, false, lo, hi, d * d);
+                    stats.min_delta_mm = |math|::min_f64(stats.min_delta_mm, d);
+                    stats.max_delta_mm = |math|::max_f64(stats.max_delta_mm, d);
+                    stats.rms_mm = stats.rms_mm + d * d;
+                    stats.peak_ref_to_part_mm = |math|::max_f64(stats.peak_ref_to_part_mm, |math|::abs_f64(e.ref_to_part_mm));
+                    stats.peak_part_to_ref_mm = |math|::max_f64(stats.peak_part_to_ref_mm, |math|::abs_f64(e.part_to_ref_mm));
+                    let left: u64 = i -| 1u64;
+                    let right: u64 = i +| 1u64;
+                    match i > lo && right < hi && left < rows.length && right < rows.length {
+                        true -> {
+                            e.has_turn = true;
+                            e.delta_turn_deg = turning(rows[left], p, rows[right], true) - turning(rows[left], p, rows[right], false);
+                            stats.peak_turn_deg = |math|::max_f64(stats.peak_turn_deg, |math|::abs_f64(e.delta_turn_deg));
+                            stats.turns = stats.turns +| 1u32;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            out[i] = e;
+        },
+        false -> {}
+    };
+    transition active {
+        true -> compare_rows(rows, mask, out, stats, i + 1u64, lo, hi),
+        false -> {}
+    }
+}
+
+// Caller must ignore scratch when valid=false. Permit overlapping feature
+// memberships in input but require exactly one selection bit per comparison.
+public machine compare(
+    rows: @[Station],
+    mask: u32,
+    minimum: u32,
+    max_pitch_mm: f64,
+    scratch: @mutable [Error]
+) -> Statistics
+    reaches none
+{
+    mutable stats: Statistics = Statistics { min_delta_mm: 1.0e30, max_delta_mm: -1.0e30, .. };
+    let valid: bool8 = rows.length <= MAX_STATIONS && rows.length <= scratch.length && minimum >= 3u32 && mask != 0u32 && (mask & (mask -| 1u32)) == 0u32
+        && max_pitch_mm > 0.0 && plausible(max_pitch_mm) && validate(rows, mask, max_pitch_mm, 0u64, 0u32, @mutable stats) && stats.count >= minimum;
+    match valid {
+        true -> {
+            compare_rows(rows, mask, scratch, @mutable stats, 0u64, 0u64, 0u64);
+            stats.rms_mm = |math|::sqrt_f64(stats.rms_mm / |floats|::F64::from_u32(stats.count));
+            stats.valid = true;
+        },
+        false -> {
+            stats = Statistics { .. };
+        }
+    };
+    stats
+}

@@ -1,0 +1,47 @@
+# Manufacturing process screens
+
+[Design map](../README.md) · [Tests](../tests/qualification/process_test.omg) · [Evidence](../qualification/README.md)
+
+Run the checks on final, paired [solid kernel](../../geometry/solid_kernel/core/types.omg) triangles in millimetres. All operations use caller storage or bounded local values. No printer, graphics device or CAD host is needed.
+
+| Task | Entry point | Inspect |
+| --- | --- | --- |
+| Choose a process and material | [profile.omg](profile.omg) | Finished size interval, tool scale, taper and rib ratios |
+| Measure a section | [sections.omg](sections.omg) | First two forward crossings, normal sign, triangle IDs |
+| Evaluate a shell | [surface.omg](surface.omg) | Thinnest sampled section and point, low-draft area, obstructed pull witnesses |
+| Check a screw joint | [fasteners.omg](fasteners.omg) | Measured grip, pilot and boss radii, floor, tip, net tension and thread shear |
+
+## Process inputs
+
+The two starting routes below use the dimensional assumptions in [fits.omg](../../geometry/mechanics/fasteners/fits.omg). They are examples for testing a proposed design. Obtain material data, a calibrated sample and the manufacturer's limits before making a release decision.
+
+| Proposed route | Size model | Other assumptions |
+| --- | --- | --- |
+| MJF PA12 | Supplier compensates mean shrinkage. Residual tolerance ±(0.150 mm + 0.001 × length). Vertical hole diameter bias −0.100 mm. | Minimum finished wall 1.0 mm. Use the actual build orientation for allowables. |
+| Injection molded ABS | Uniform linear shrinkage 0.4–0.7%. Scale cavity by 1/0.9945. Add ±(0.040 mm + 0.0005 × length) and applicable feature bias. | Minimum wall 1.0 mm and smooth-wall draft 1°. No side actions. Rib root 40–60% of parent thickness and height ≤3 times parent thickness. |
+
+Use `dimension` with the nominal finished length and a signed process bias in micrometres. Both ends of the shrink range are applied to the tool length. The returned interval bounds the result under those assumptions. Do not apply the tooling transform again to the product. A negative lower bound on a tiny feature signals a process risk. Replace assumed ranges with calibration results. Keep hole bias separate from isotropic shrinkage.
+
+Use `rib` with the actual root section excluding its fillet, tip thickness, height and adjoining wall. For a straight symmetric rib the root minus tip thickness must allow at least twice height times tangent of the draft. This rules out tall, thick or under-drafted ribs for this policy. The verdict covers those equations only. The API does not infer which faces constitute ribs or simulate sink, packing, warp, ejection or cooling. Leave unidentified ribs unverified.
+
+## Sampling and failure semantics
+
+* `sections.cast` normalizes the supplied direction, so distance stays in millimetres. It discards hits within 0.000001 mm of the start, merges coincident hits at triangulation diagonals and invalidates ambiguous opposite-facing hits. A valid ray may miss. Check both presence and orientation before using either distance.
+* `surface.inspect` examines every triangle for unsigned two-sided draft. A triangle is below the threshold if the absolute dot of its unit normal and pull axis is below the sine of the required draft. This strict screen includes lands, shutoffs and straight bores. Investigate each area before selecting a split or adding slides. Angle alone cannot establish release.
+* The second pass samples triangle centroids at equal cumulative area intervals. The budget is 1–4096. Repeated selections on one face count once. A ray along the inward normal stops at the first exit. The reported thickness requires the exit normal within 30° of the ray direction. Check `measured_walls` against `probes`. Grazing exits, edges and unvisited faces can hide thinner regions. The minimum describes the accepted samples.
+* An outward ray follows the possible pull direction for each sampled inclined face. Re-entry into material is a blocking witness for a straight two-half tool. The survey identifies both triangles and a point. Parallel faces are evaluated by draft. A clear finite sample leaves unsampled obstructions unknown. The work bound is linear in triangle count at fixed sample budget.
+* `fasteners.measure` expects a point on the axis just outside the head and a direction toward the blind receiver. The bearing radius must traverse the head seat and receiver shoulder. It measures the seat, grip and blind floor, then radial sections at 10% and 90% of the pilot depth in each of 4–128 sectors. Use separate checks for tool access, shank passage and alignment.
+* `axial_margin` combines independent size extremes for the grip, pilot, outside diameter and screw length. The remaining radial section accounts for thread major diameter. Supply allowable stresses in MPa for the intended build and combined axial preload plus service demand in N. Thread capacity uses effective measured shear stress times π × minimum pilot diameter × minimum engagement. Net tension uses allowable stress times the annular area outside the major diameter. Subtract factored demand from the smaller capacity. A coupon must capture the thread form and engagement efficiency. This approximation excludes torsion, fatigue, bearing, creep, bending, crack initiation and local stress concentration.
+* Invalid input, an unresolved section or missing load data cannot yield a positive qualification. A failed sample disproves a bound. Favorable samples remain unknown under [three-valued metrology](../metrology/verdict.omg). A process choice and material ID do not establish material properties.
+
+## Example controller policy
+
+The NUS-005 adapter in Nostalgia tests 96 area strata per part and a two-sided Y pull. It measures seven screw axes at eight azimuths, allowing ±0.10 mm screw length error, 1.5 diameters minimum engagement and a 0.30 mm tip gap. Post-thread walls and blind floors use the process wall limit. The exploratory load case is 10 N per joint at factor 2, effective thread shear 4 MPa and net tensile stress 12 MPa. Physical pull-out coupons, preload and torque remain unverified. The locator screen holds H1 centered, then compares H6 pitch error with the radial allowance for a nominal 4.8 mm board hole and a 4.1 mm locating pin. Board drill tolerances and warpage remain additional inputs.
+
+MJF and injection rows represent different manufacturing routes. A tool draft failure is specific to molding. Do not treat a combined report as proof that either process is qualified.
+
+From the Fabrica root run
+
+```sh
+omega build --offline --build-dir build/process-check --compare-tests --group ProcessTests::run source/design/build.omg
+```

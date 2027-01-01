@@ -12,3 +12,9 @@ Call `init` on a report for each candidate. Write one record per (part, feature,
 | Assumed input | A design hypothesis. Even an exact successful calculation leaves the overall report unknown. |
 
 Use `can_review` on a metrology summary to check for failures or missing inputs before prototype review. `can_ship` is stricter and now rejects empty, degraded and sample-only evidence. Both evaluate only the supplied clauses. For mixed sources, inspect the report status and check coverage of the required plan. Never infer physical fit, electrical safety or process qualification from model checks alone.
+
+Use `sample_axis` to retain the original XYZ position and signed deviation in millimetres. Axis 1 measures X, 2 measures Y and 3 measures Z. `sample` uses Y. Report the location, direction and budget alongside any summary statistic.
+
+- [Assembly](../assembly/README.md) defines contacts and checks motion between endpoints.
+- [Process](../process/README.md) separates modeled dimensions from manufacturing assumptions.
+- [Metrology](../metrology/README.md) compares registered sections with their masks and tolerances.

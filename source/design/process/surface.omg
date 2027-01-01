@@ -1,0 +1,203 @@
+// Draft and section screening on finished solids. Pull directions are the
+// two senses of a supplied straight tool axis. This assumes no side actions.
+use {omega}/language/core/math/math.omg;
+use {geometry}/solid_kernel/core/types.omg as g;
+use process/sections.omg as ray;
+use process/profile.omg as process_profile;
+
+public data Survey [copy] {
+    valid: bool8;
+    faces: u32;
+    total_area_mm2: f64;
+    low_draft_area_mm2: f64;
+    low_draft_faces: u32;
+    worst_draft_deg: f64;
+    worst_draft_face: u32;
+    probes: u32;
+    measured_walls: u32;
+    min_wall_mm: f64;
+    thin_point: |g|::Vec3;
+    thin_face: u32;
+    pull_probes: u32;
+    blocked: u32;
+    trapped_face: u32;
+    blocking_face: u32;
+    trapped_point: |g|::Vec3;
+}
+
+machine probe(
+    hdr: @|g|::SolidHeader,
+    points: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    center: |g|::Vec3,
+    normal: |g|::Vec3,
+    axis: |g|::Vec3,
+    index: u32,
+    report: @mutable Survey
+)
+    reaches none
+{
+    report.probes = report.probes +| 1u32;
+    let wall: |ray|::Crossings = |ray|::cast(hdr, points, edges, center, |g|::v3_neg(normal));
+    // A grazing exit into a neighboring bore or fillet is not evidence of
+    // parallel wall thickness. Never continue through air to a farther surface.
+    match wall.valid && wall.first && wall.near_dot >= 0.8660254037844386 {
+        true -> {
+            match report.measured_walls == 0u32 || wall.near_mm < report.min_wall_mm {
+                true -> {
+                    report.min_wall_mm = wall.near_mm;
+                    report.thin_point = center;
+                    report.thin_face = index;
+                },
+                false -> {}
+            };
+            report.measured_walls = report.measured_walls +| 1u32;
+        },
+        false -> {}
+    };
+    // An outward ray re-entering material blocks the only locally feasible
+    // mold half. Parallel walls are handled separately by the draft audit.
+    let dot: f64 = |g|::v3_dot(normal, axis);
+    let test: bool8 = |math|::abs_f64(dot) > 1.0e-7;
+    match test {
+        true -> {
+            let outward: |g|::Vec3 = match dot > 0.0 {
+                true -> axis,
+                false -> |g|::v3_neg(axis)
+            };
+            let path: |ray|::Crossings = |ray|::cast(hdr, points, edges, center, outward);
+            match path.valid && (!path.first || path.near_dot < 0.0) {
+                true -> {
+                    report.pull_probes = report.pull_probes +| 1u32;
+                    match path.first {
+                        true -> {
+                            report.blocked = report.blocked +| 1u32;
+                            report.trapped_face = index;
+                            report.blocking_face = path.near_face;
+                            report.trapped_point = center;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+// The all-face pass measures unsigned draft and captures the total surface
+// area. A second pass selects triangles at equal cumulative-area intervals.
+// Multiple strata on a large face share one probe, counted once.
+public machine inspect(
+    hdr: @|g|::SolidHeader,
+    points: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    pull: |g|::Vec3,
+    tool: @|process_profile|::Route,
+    budget: u32
+) -> Survey
+    reaches none
+{
+    let length: f64 = |g|::v3_len(pull);
+    let ready: bool8 = |ray|::usable(hdr, points, edges) && |ray|::finite_point(pull) && length > 1.0e-10 && |process_profile|::valid(tool) && tool.min_draft_deg > 0.0
+        && tool.min_draft_deg < 90.0 && budget > 0u32 && budget <= 4096u32;
+    mutable report: Survey = Survey { valid: ready, worst_draft_deg: 90.0, .. };
+    match ready {
+        true -> {
+            let unit: |g|::Vec3 = |g|::v3_scale(pull, 1.0 / length);
+            let limit: f64 = |math|::sin(tool.min_draft_deg * |g|::PI / 180.0);
+            mutable smallest: f64 = 1.0;
+            areas(hdr, points, edges, unit, limit, @mutable report, @mutable smallest, 0u32);
+            report.worst_draft_deg = 90.0 - |g|::acos_f64(|math|::min_f64(smallest, 1.0)) * 180.0 / |g|::PI;
+            let step: f64 = report.total_area_mm2 / |g|::f64_u32(budget);
+            match report.valid && step > 0.0 {
+                true -> sample(hdr, points, edges, unit, step, @mutable report, 0.0, 0u32),
+                false -> {
+                    report.valid = false;
+                }
+            };
+        },
+        false -> {}
+    };
+    report
+
+    machine areas(
+        hdr: @|g|::SolidHeader,
+        points: @[|g|::Vec3],
+        edges: @[|g|::HalfEdge],
+        unit: |g|::Vec3,
+        limit: f64,
+        report: @mutable Survey,
+        smallest: @mutable f64,
+        index: u32
+    )
+        reaches none
+        terminates by hdr.tcount -| index
+    {
+        let active: bool8 = index < hdr.tcount && report.valid;
+        match active {
+            true -> {
+                let tri: |ray|::Face = |ray|::face(hdr, points, edges, index);
+                report.valid = tri.valid;
+                report.faces = report.faces +| 1u32;
+                report.total_area_mm2 = report.total_area_mm2 + tri.area2 * 0.5;
+                let slope: f64 = |math|::abs_f64(|g|::v3_dot(unit, tri.normal));
+                match slope < $smallest {
+                    true -> {
+                        $smallest = slope;
+                        report.worst_draft_face = index;
+                    },
+                    false -> {}
+                };
+                match slope < limit {
+                    true -> {
+                        report.low_draft_faces = report.low_draft_faces +| 1u32;
+                        report.low_draft_area_mm2 = report.low_draft_area_mm2 + tri.area2 * 0.5;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> areas(hdr, points, edges, unit, limit, report, smallest, index + 1u32),
+            false -> {}
+        }
+    }
+
+    machine sample(
+        hdr: @|g|::SolidHeader,
+        points: @[|g|::Vec3],
+        edges: @[|g|::HalfEdge],
+        unit: |g|::Vec3,
+        step: f64,
+        report: @mutable Survey,
+        area: f64,
+        index: u32
+    )
+        reaches none
+        terminates by hdr.tcount -| index
+    {
+        mutable next: f64 = area;
+        match index < hdr.tcount {
+            true -> {
+                let tri: |ray|::Face = |ray|::face(hdr, points, edges, index);
+                next = area + tri.area2 * 0.5;
+                let selected: bool8 = |g|::floor_i64(next / step + 0.5) > |g|::floor_i64(area / step + 0.5);
+                match selected {
+                    true -> {
+                        let center: |g|::Vec3 = |g|::v3_add(tri.origin, |g|::v3_scale(|g|::v3_add(tri.ab, tri.ac), 1.0 / 3.0));
+                        probe(hdr, points, edges, center, tri.normal, unit, index, report);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition index < hdr.tcount {
+            true -> sample(hdr, points, edges, unit, step, report, next, index + 1u32),
+            false -> {}
+        }
+    }
+}

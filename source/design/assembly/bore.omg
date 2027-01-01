@@ -1,0 +1,269 @@
+// Clearance from the axis of an inserted cylinder to a finished triangulation.
+// Transform every triangle to the datum frame, clip to the finite axial span
+// and minimize radius over each projected polygon. This catches a blind cap
+// and the middle of a flat bore facet even when every vertex clears the shaft.
+use {geometry}/solid_kernel/core/types.omg as geo;
+use {omega}/language/core/math/math.omg;
+use assembly/mates.omg;
+
+public data Scan [copy] {
+    valid: bool8;
+    found: bool8;
+    radius: f64;
+    axial_mm: f64;
+    triangle: u32;
+    far_radius: f64;
+    clipped_faces: u32;
+}
+
+data Poly [copy] {
+    vertices: [|geo|::Vec3; 6];
+    count: u64;
+    overflow: bool8;
+}
+
+machine add(
+    poly: @mutable Poly,
+    point: |geo|::Vec3
+)
+    reaches none
+{
+    let index: u64 = poly.count;
+    match index < 6u64 {
+        true -> {
+            poly.vertices[index] = point;
+        },
+        false -> {
+            poly.overflow = true;
+        }
+    };
+    poly.count = index +| 1u64;
+}
+
+// Clip by one half-space, retaining boundary vertices exactly once.
+machine clip(
+    src: @Poly,
+    dst: @mutable Poly,
+    height: f64,
+    above: bool8,
+    index: u64
+)
+    reaches none
+    terminates by 6u64 -| index
+{
+    let next: u64 = match index +| 1u64 == src.count {
+        true -> 0u64,
+        false -> index +| 1u64
+    };
+    let active: bool8 = index < src.count && index < 6u64 && next < 6u64;
+    match active {
+        true -> {
+            let start: |geo|::Vec3 = src.vertices[index];
+            let end: |geo|::Vec3 = src.vertices[next];
+            match (above && start.z >= height) || (!above && start.z <= height) {
+                true -> add(dst, start),
+                false -> {}
+            };
+            match (start.z < height && end.z > height) || (start.z > height && end.z < height) {
+                true -> add(dst, |geo|::v3_lerp(start, end, (height - start.z) / (end.z - start.z))),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> clip(src, dst, height, above, index + 1u64),
+        false -> {}
+    }
+}
+
+data Limits [copy] {
+    min2: f64;
+    max2: f64;
+    height: f64;
+    positive: bool8;
+    negative: bool8;
+}
+
+machine edges(
+    poly: @Poly,
+    limits: @mutable Limits,
+    index: u64
+)
+    reaches none
+    terminates by 6u64 -| index
+{
+    let next: u64 = match index +| 1u64 == poly.count {
+        true -> 0u64,
+        false -> index +| 1u64
+    };
+    let active: bool8 = index < poly.count && index < 6u64 && next < 6u64;
+    match active {
+        true -> {
+            let start: |geo|::Vec3 = poly.vertices[index];
+            let end: |geo|::Vec3 = poly.vertices[next];
+            let sign: f64 = start.x * end.y - start.y * end.x;
+            limits.positive = limits.positive || sign > 0.0;
+            limits.negative = limits.negative || sign < 0.0;
+            limits.max2 = |math|::max_f64(limits.max2, start.x * start.x + start.y * start.y);
+            let delta: |geo|::Vec3 = |geo|::v3_sub(end, start);
+            let len2: f64 = delta.x * delta.x + delta.y * delta.y;
+            let fraction: f64 = match len2 > 0.0 {
+                true -> |geo|::clamp_f64((0.0 - start.x * delta.x - start.y * delta.y) / len2, 0.0, 1.0),
+                false -> 0.0
+            };
+            let point: |geo|::Vec3 = |geo|::v3_lerp(start, end, fraction);
+            let dist2: f64 = point.x * point.x + point.y * point.y;
+            match dist2 < limits.min2 {
+                true -> {
+                    limits.min2 = dist2;
+                    limits.height = point.z;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition active {
+        true -> edges(poly, limits, index + 1u64),
+        false -> {}
+    }
+}
+
+machine local(
+    frame: @|geo|::Frame3,
+    point: |geo|::Vec3
+) -> |geo|::Vec3
+    reaches none
+{
+    let delta: |geo|::Vec3 = |geo|::v3_sub(point, frame.origin);
+    |geo|::v3(|geo|::v3_dot(delta, frame.x_dir), |geo|::v3_dot(delta, frame.y_dir), |geo|::v3_dot(delta, frame.normal))
+}
+
+machine evaluate(
+    scan: @mutable Scan,
+    face: u32,
+    a: |geo|::Vec3,
+    b: |geo|::Vec3,
+    c: |geo|::Vec3,
+    minimum: f64,
+    maximum: f64,
+    radius: f64
+)
+    reaches none
+{
+    mutable triangle: Poly = Poly { .. };
+    add(@mutable triangle, a);
+    add(@mutable triangle, b);
+    add(@mutable triangle, c);
+    mutable sliced: Poly = Poly { .. };
+    mutable poly: Poly = Poly { .. };
+    clip(@triangle, @mutable sliced, minimum, true, 0u64);
+    clip(@sliced, @mutable poly, maximum, false, 0u64);
+    scan.valid = scan.valid && !sliced.overflow && !poly.overflow;
+    mutable limits: Limits = Limits {
+        min2: 1.0e30,
+        max2: 0.0,
+        height: 0.0,
+        positive: false,
+        negative: false
+    };
+    edges(@poly, @mutable limits, 0u64);
+    // A nondegenerate convex projection containing the axis has no edge
+    // separating the origin. A collinear projection uses the edge result.
+    let inside: bool8 = poly.count >= 3u64 && limits.positive != limits.negative;
+    let distance: f64 = match inside {
+        true -> 0.0,
+        false -> |math|::sqrt_f64(limits.min2)
+    };
+    match poly.count > 0u64 && distance <= radius {
+        true -> {
+            scan.clipped_faces = scan.clipped_faces +| 1u32;
+            scan.far_radius = |math|::max_f64(scan.far_radius, |math|::sqrt_f64(limits.max2));
+            match !scan.found || distance < scan.radius {
+                true -> {
+                    let normal: |geo|::Vec3 = |geo|::v3_cross(|geo|::v3_sub(b, a), |geo|::v3_sub(c, a));
+                    scan.triangle = face;
+                    scan.radius = distance;
+                    scan.axial_mm = match inside && normal.z != 0.0 {
+                        true -> |geo|::v3_dot(normal, a) / normal.z,
+                        false -> limits.height
+                    };
+                    scan.found = true;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    scan.valid = scan.valid && poly.count <= 6u64;
+}
+
+// The input is a boundary, not a solid classifier. Establish that the axis
+// begins in free space before treating a clear span as an insertion path.
+// far_radius is over the full clipped faces reaching the search radius.
+public machine inspect(
+    vertices: @[|geo|::Vec3],
+    halfedges: @[|geo|::HalfEdge],
+    face_count: u32,
+    axis: @|mates|::Datum,
+    minimum: f64,
+    maximum: f64,
+    search_r: f64
+) -> Scan
+    reaches none
+{
+    mutable scan: Scan = Scan { .. };
+    scan.valid = |mates|::valid_frame(@axis.frame) && |mates|::valid_name(axis.name) && |mates|::valid_mm(minimum) && |mates|::valid_mm(maximum)
+        && minimum < maximum && |mates|::valid_mm(search_r) && search_r > 0.0 && face_count > 0u32 && (face_count as u64) * 3u64 <= halfedges.length;
+    visit(vertices, halfedges, face_count, @axis.frame, minimum, maximum, search_r, @mutable scan, 0u32);
+    scan
+
+    machine visit(
+        vertices: @[|geo|::Vec3],
+        halfedges: @[|geo|::HalfEdge],
+        count: u32,
+        frame: @|geo|::Frame3,
+        lo: f64,
+        hi: f64,
+        radius: f64,
+        scan: @mutable Scan,
+        face: u32
+    )
+        reaches none
+        terminates by count -| face
+    {
+        let off: u64 = (face as u64) * 3u64;
+        let active: bool8 = scan.valid && face < count && off + 2u64 < halfedges.length;
+        match active {
+            true -> {
+                let va: u64 = halfedges[off].start_vert as u64;
+                let vb: u64 = halfedges[off + 1u64].start_vert as u64;
+                let vc: u64 = halfedges[off + 2u64].start_vert as u64;
+                match va < vertices.length && vb < vertices.length && vc < vertices.length {
+                    true -> {
+                        let a: |geo|::Vec3 = local(frame, vertices[va]);
+                        let b: |geo|::Vec3 = local(frame, vertices[vb]);
+                        let c: |geo|::Vec3 = local(frame, vertices[vc]);
+                        scan.valid = |mates|::finite_point(a) && |mates|::finite_point(b) && |mates|::finite_point(c);
+                        let outside: bool8 = (a.z < lo && b.z < lo && c.z < lo) || (a.z > hi && b.z > hi && c.z > hi) || (a.x > radius && b.x > radius
+                            && c.x > radius) || (a.x < -radius && b.x < -radius && c.x < -radius) || (a.y > radius && b.y > radius && c.y > radius)
+                            || (a.y < -radius && b.y < -radius && c.y < -radius);
+                        match scan.valid && !outside {
+                            true -> evaluate(scan, face, a, b, c, lo, hi, radius),
+                            false -> {}
+                        };
+                    },
+                    false -> {
+                        scan.valid = false;
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition active {
+            true -> visit(vertices, halfedges, count, frame, lo, hi, radius, scan, face + 1u32),
+            false -> {}
+        }
+    }
+}
