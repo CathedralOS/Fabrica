@@ -26,6 +26,8 @@ Collect `outermost` hits in equally spaced order from the high side to the low s
 - `total_mm` is the first height minus the last. `peak_mm` is the largest nonnegative drop over any span, zero if no span drops. For a positive peak, the earliest maximizing pair is `samples[first]` and `samples[first + span]`.
 - `has_fraction` requires a positive total. The ratio `fraction = peak_mm / total_mm` may exceed one when a section rises partway along its path. The result describes the sampled profile. It cannot bound steeper slopes between observations or establish a fillet radius.
 
+Use `section_profile.reentry` for an ordered sequence that should only recede. It returns the largest positive recovery from any earlier minimum, with the low and high sample indices. A smooth wall and a groove may have identical endpoints. This measure distinguishes them when the samples capture the groove. Require both `valid` and `found` before using `rise_mm`. Supply at least two consecutive observations and choose the sampling interval and allowable rise for the application.
+
 Run the [section tests](../tests/mechanics/section_profile_test.omg) with `omega build --offline --compare-tests --group SectionProfileTests::run source/geometry/build.omg`.
 
 ## Signed error
