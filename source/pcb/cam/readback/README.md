@@ -4,13 +4,13 @@
 
 Run this after the design rule and model connectivity checks. A filled rectangle in the layout model can hide a break where another net's trace clears a passage through the pour. The [split-plane test](../../tests/readback_test.omg) reproduces that failure and verifies a physical bridge on the opposite face. Another fixture reproduces a short in the older dark-only output.
 
-## Two entry points
+## Inspection entry points
 
 Use `inspect.check_generated(board, pitch_um, scratch)` to emit and inspect one file at a time in memory. Supply a mutable byte slice large enough for the longest file. Short output buffers or rejected plots fail the inspection.
 
-Use `inspect.verify(board, pitch_um, drill, top, bottom, in1, in2)` to inspect the files being delivered. Pass only the populated bytes in each slice and empty inner slices for a two-layer board. The parser supports the exact absolute metric Gerber and Excellon subset emitted by Fabrica. It checks the copper layer tags, 4.3 format, units, aperture table, dark and clear polarity, rectangular regions, round-ended strokes and flashes. It rejects other formats and commands.
+Use `inspect.verify_split(board, pitch_um, plated, plain, top, bottom, in1, in2)` for the two drill files from a [manufacturing ZIP](../../../manufacturing/README.md). This and `check_generated` verify that each tool operation belongs to its specified class, including both endpoints of each G85 slot. Use `inspect.verify(board, pitch_um, drill, top, bottom, in1, in2)` for a combined drill file. Pass only the populated bytes in each slice and empty inner slices for a two-layer board. The parser supports the exact absolute metric Gerber and Excellon subset emitted by Fabrica. It checks the copper layer tags, 4.3 format, units, aperture table, dark and clear polarity, rectangular regions, round-ended strokes and flashes. It rejects other formats and commands.
 
-The [report](components.omg) gives the first pair of shorted nets, first open net, additional disconnected components, floating copper and the first floating component's layer and position. One contact means one pad centre or one via probe on one layer. The drill checker matches every declared tool hit by diameter and position and rejects missing, duplicate and extra hits. The artwork must contain the correct outer diameter flash for each via on every layer after the last clearance operation. An intact conductive annulus is modeled as one component through the plated barrel. The board identifies the plated holes. The combined drill file does not certify plating.
+The [report](components.omg) gives the first pair of shorted nets, first open net, additional disconnected components, floating copper and the first floating component's layer and position. One contact means one pad centre or one via probe on one layer. The drill checker matches every declared tool hit by diameter and position and rejects missing, duplicate and extra hits. The artwork must contain the correct circular flash for a via or offset rectangular flash for a slotted pin on every layer after the last clearance operation. An intact conductive annulus is modeled as one component through the plated barrel. The board identifies the plated holes. The combined drill file does not certify plating.
 
 ## How the check works
 

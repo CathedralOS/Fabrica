@@ -23,7 +23,9 @@ Use at least the board's minimum clearance. Raise it to each affected zone's req
 
 ## Through-hole terminals
 
-An owned circular barrel flashes its full outside diameter on each copper layer and adds a mask opening on both sides with 75 µm radial expansion. These parts get no paste aperture. Unowned vias keep the existing tented mask policy. Code 22 indicates a missing, invalid or ambiguous drill parent. The combined Excellon stream records tool diameters and positions. Its coordinates alone cannot establish which drills need plating. Confirm plating, mask dams and finished hole tolerances separately.
+An owned circular barrel flashes its full outside diameter on each copper layer and adds a mask opening on both sides with 75 µm radial expansion. These parts get no paste aperture. Unowned vias keep the existing tented mask policy. Code 22 indicates a missing, invalid or ambiguous drill parent. Use [`add_slotted_pad`](../../core/board.omg) for a rectangular contact with a plated oblong hole. Supply the centre of the straight tool stroke, its diameter and a `Slot` with land dimensions, offset and stroke. Exactly one of `stroke_x_um` and `stroke_y_um` is positive. It must be even to place both tool endpoints on the integer grid. A 1.35 × 2.20 mm tool envelope has a 1,350 µm drill and an 850 µm Y stroke. The offset moves copper relative to the tool centre, as in KiCad. Both ends must remain strictly within the land. The minimum remaining copper web takes the place of a circular annulus in the sampler. The slot reader accepts axis-aligned rectangular lands without pad or footprint rotation in this subset.
+
+Use `emit_plated_drills` for vias, numbered through contacts and G85 slots, and `emit_nonplated_drills` for mechanical holes. The [production bundle](../../../manufacturing/README.md) includes both files. Each class has its own tool table even when diameters match. `emit_excellon` continues to emit a combined stream for existing analysis clients. Its coordinates alone cannot establish plating intent. Confirm tool selection, G85 support, plating, mask dams and finished hole tolerances with the board house.
 
 ## Verification boundaries
 

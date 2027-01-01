@@ -14,7 +14,7 @@ Every core Fabrica library package is pure Omega with **zero heap allocation**, 
 | :--- | :--- | :--- | :--- | :--- |
 | `geometry` | `source/geometry/` | `core/`, `solid_kernel/{core,boolean,ops,export}/`, `mold/` (`molded_relief.omg`, `mold_shell.omg`, `part_dsl.omg`), `subd/`, `loft/`, `mechanics/{enclosure,fasteners,structural,cables}/`, `reference/`, `tests/` | Unified guaranteed-2-manifold double-precision `Solid` CAD kernel (`Sketch2D`, extrude/revolve/loft/sweep, sector chamfer & G1 conic fillet, hollow shell & parting split, exact 3D booleans, analytic surface tags, direct `LoftVertex`/STL export), surface-conformal molded relief (`molded_relief.omg`), chordal tessellator, creased Catmull-Clark SubD & offline Scan-to-SubD fitter, 3-point desk grounding, stepped internal overlap lips & bulkhead collars, watertight port shrouds, 80-station C² spline cables, process-aware hole fits, ISO M1.6–M6 bosses, `Fabrica-Pipe` DSL, and 3D statics. | Yes (`reaches none`, zero alloc) |
 | `fabrica_design` | `source/design/` | `assembly/`, `audit/` (`device_audit.omg`, `fit_verify.omg`), `lint/` (`visual_lint.omg`, `zfight_lint.omg`, `scene_lint.omg`, `scene_interference.omg`, `light_leak_lint.omg`, `realism_lint.omg`), `tests/` | Unified **18-gate** hardware release audit: Gates 1–10 (`run_10gate_device_audit`), Gates 11–12 (`HardwareReferenceSpec` + `ref-diff`), Gate 13 (`zfight_lint` close + far-zoom), Gate 14 (`strict_smoothness_profile_cm()` + `scene_interference`), Gate 15 (`light_leak_lint` `pcb_hits == 0`), and Gates 16–18 (`realism_lint` hollow/port/silhouette/decal/flush-PCB proof). | Yes (`reaches none`, zero alloc) |
-| `fabrica_manufacturing` | `source/manufacturing/` | `cad/` (`solid_step.omg`, `step_ap214.omg`, `svg_blueprint.omg`), `three_mf/` (`plate_3mf.omg`, `three_mf.omg`), `mesh/` (`stl.omg`, `obj.omg`), `archive/` (`fab_pack.omg`, `zip32.omg`, `crc32.omg`), `tests/` | Direct zero-cap `solid_kernel::Solid` ISO 10303-21 **STEP AP214** exporter + legacy `step_ap214.omg` validator, dimensioned 4-quadrant orthographic + cross-section **SVG blueprint** exporter, multi-part auto-nested `.3mf` build plates, IEEE-754 binary `.stl` (+ `verify_binary_stl`), Wavefront `.obj`, and 11-file (2L) / 13-file (4L) JLCPCB/PCBWay `gerbers.zip` packager. | Yes (`reaches none`, zero alloc) |
+| `fabrica_manufacturing` | `source/manufacturing/` | `cad/` (`solid_step.omg`, `step_ap214.omg`, `svg_blueprint.omg`), `three_mf/` (`plate_3mf.omg`, `three_mf.omg`), `mesh/` (`stl.omg`, `obj.omg`), `archive/` (`fab_pack.omg`, `zip32.omg`, `crc32.omg`), `tests/` | Direct zero-cap `solid_kernel::Solid` ISO 10303-21 **STEP AP214** exporter + legacy `step_ap214.omg` validator, dimensioned 4-quadrant orthographic + cross-section **SVG blueprint** exporter, multi-part auto-nested `.3mf` build plates, IEEE-754 binary `.stl` (+ `verify_binary_stl`), Wavefront `.obj`, and 12-file (2L) / 14-file (4L) JLCPCB/PCBWay `gerbers.zip` packager. | Yes (`reaches none`, zero alloc) |
 | `fabrica_pcb` | `source/pcb/` | `core/` (`board.omg`, `netlist_bind.omg`, `packages.omg`, `layouts.omg`, `signal_mask.omg`, `interconnect.omg`), `router/`, `kicad/`, `cam/` (`drc.omg`, `connectivity.omg`, `gerber.omg`, `gerber_verify.omg`, `silk_font.omg`), `presets/`, `tests/` | `.fab` / `circuit::Circuit` → `pcb::Board` netlist compiler & 6-category verifier, 2L/4L PCB model (`In1.Cu`/`In2.Cu` `CopperZone` planes), 26 JEDEC/IPC-7351 packages, MST + Lee auto-router, cross-board connector verifier, DRC, connectivity, Gerber X2 / Excellon emitter + self-verifier, KiCad 8 codec, handheld & concert reference PCBs. | Yes (`reaches none`, zero alloc) |
 | `electrical` | `source/electrical/` | `power_tree.omg`, `concert_power.omg`, `dc_solver.omg`, `network.omg`, `contacts.omg`, `tests/` | Multi-rail DC/DC & LDO power tree solver (`SRC_AA_2X`/`4X`, `SRC_LIION_1S`, `SRC_USB_5V`, `SRC_STUDIO_24V`; `TOPO_BUCK`/`BOOST`/`INVERTING`/`LDO`/`LED_DRIVER`) with junction thermal estimation ($T_j$), runtime, brownout flags, and 6-rail isolated studio/OLED power model. | Yes (`reaches none`, zero alloc) |
 | `fabrica_rendering` | `source/rendering/` | `core/` (`math3d.omg`, `kinematics.omg`, `scene.omg`, `backend.omg`, `render.omg`), `mesh/` (`mesh_scene.omg`, `mesh_packet.omg`, `mesh_partition.omg`, `mesh_render.omg`, `primitives.omg`), `parts/` (`pcba_mesh.omg`, `parts_3d.omg`, `parts_connectors_3d.omg`, `pcb_texture.omg`, `cable_emit.omg`), `studio/` (`decal_mesh.omg`, `studio_crt.omg`), `gpu/`, `tests/` | Procedural `pcb::Board` → 3D populated PCBA generator (`emit_pcba_from_board`), standardized 3D IC/passive/connector parts library with 36–48 side smooth circular collars, binary GPU PBR contract (`MeshVertex` 40 B, `PartMatrix[128]`, `MeshUniforms` 320 B), 128-part `mat4` kinematics, isotropic PBR shaders, smooth decals, live RGBA8 3D PCB baker. | Yes (`reaches none`, zero alloc) |
@@ -161,7 +161,7 @@ let stl_len: u64 = |stl|::write_binary_stl(@verts[..], cur.vcount, @idx[..], cur
 let stl_ok: bool8 = |stl|::verify_binary_stl(@stl_out[..stl_len]);
 ```
 
-### Recipe 2: 4-Layer Auto-Routed PCB + Cross-Board Interconnect + 13-File JLCPCB Fab-Pack
+### Recipe 2: 4-Layer Auto-Routed PCB + Cross-Board Interconnect + 14-File JLCPCB Fab-Pack
 
 ```omega
 use {fabrica_pcb}/board.omg as pcb;
@@ -183,12 +183,12 @@ let ks: |pcb|::Board = |cb|::keyscan_optical_bank();
 let link: |ic|::BoardLink = |cb|::piano_to_keyscan_link();
 let ic_rep: |ic|::InterconnectReport = |ic|::verify_board_link(@dsp, @ks, @link);
 
-// 3. Audit RS-274X Gerber X2 + Excellon drill output and stream 13-file 4-layer JLCPCB ZIP.
+// 3. Audit RS-274X Gerber X2 + Excellon drill output and stream 14-file 4-layer JLCPCB ZIP.
 mutable gbr_buf: [u8; 65536];
 let n_top: u64 = |gerber|::emit_gerber_top(@sp_board, @mutable gbr_buf[..]);
 let audit_top: |gv|::GerberAudit = |gv|::verify_gerber(@gbr_buf[..n_top]);
 mutable zip_buf: [u8; 524288];
-let zip_len: u64 = |fab_pack|::write_gerber_zip(@sp_board, @mutable zip_buf[..]); // 13 files for 4L, 11 for 2L
+let zip_len: u64 = |fab_pack|::write_gerber_zip(@sp_board, @mutable zip_buf[..]); // 14 files for 4L, 12 for 2L
 ```
 
 ### Recipe 3: Multi-Rail Power & Thermal Simulation
