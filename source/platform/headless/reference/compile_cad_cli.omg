@@ -26,6 +26,10 @@ use {geometry}/cad_ingest/scan_denoise.omg as sd;
 use {geometry}/cad_ingest/bilateral_denoise.omg as bd;
 use {geometry}/cad_ingest/qem_simplify.omg as qem;
 use {geometry}/cad_ingest/crease_emit.omg as ce;
+use {geometry}/cad_ingest/fa_qem.omg as faq;
+use {geometry}/cad_ingest/seam_fair.omg as sf;
+use {geometry}/cad_ingest/skin/exterior_3d.omg as ext;
+use {geometry}/cad_ingest/skin/shell_thicken.omg as thk;
 use {geometry}/cad_ingest/trademark_erase.omg as tme;
 use {geometry}/cad_ingest/step/step_import.omg as si;
 use {geometry}/cad_ingest/step/step_tessellate.omg as st;
@@ -74,6 +78,11 @@ data ScanWork {
     heap: [|qem|::EdgeItem; 2097152];
 }
 
+data ExtWork {
+    zbuf: [f32; 2662400];
+    keep_mask: [u8; 3145728];
+}
+
 data StepWork {
     ents: [|si|::StepEntity; 262144];
     refs: [u32; 524288];
@@ -106,6 +115,10 @@ data CompileOpts [copy] {
     scale: f64;
     fb_count: u32;
     fbs: [|sd|::FlattenBox; 4];
+    exterior_only: bool8;
+    pull_dir: i32;
+    wall_mm: f64;
+    depth_tol_mm: f64;
 }
 
 machine read_arg(
@@ -304,6 +317,10 @@ public machine run_compile_cad(
         tz_mm: 0.0,
         scale: 1.0,
         fb_count: 0u32,
+        exterior_only: false,
+        pull_dir: 1i32,
+        wall_mm: 0.0,
+        depth_tol_mm: 1.0,
         ..
     };
     parse_flags(3u64, @mutable omg_buf[..], @mutable omg_len, @mutable stl_buf[..], @mutable stl_len, @mutable fn_buf[..], @mutable fn_len, @mutable opts);
@@ -409,6 +426,30 @@ public machine run_compile_cad(
             |slice|::bytes_equal(a, "--scale") -> {
                 let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
                 opts.scale = parse_f64_or(@vb[..vl], 1.0);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--exterior-only") -> {
+                opts.exterior_only = true;
+                1u64
+            },
+            |slice|::bytes_equal(a, "--pull") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                let pv: @[u8] = @vb[..vl];
+                opts.pull_dir = match {
+                    |slice|::bytes_equal(pv, "-y") -> -1i32,
+                    |slice|::bytes_equal(pv, "all") -> 0i32,
+                    _ -> 1i32
+                };
+                2u64
+            },
+            |slice|::bytes_equal(a, "--wall-mm") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                opts.wall_mm = parse_f64_or(@vb[..vl], 0.0);
+                2u64
+            },
+            |slice|::bytes_equal(a, "--depth-tol") -> {
+                let vl: u64 = read_arg(idx +| 1u64, @mutable vb[..]);
+                opts.depth_tol_mm = parse_f64_or(@vb[..vl], 1.0);
                 2u64
             },
             |slice|::bytes_equal(a, "--offset") -> {
@@ -673,25 +714,20 @@ machine compile_stl_scan(
     ok
 }
 
-machine compile_stl_work(
+machine run_ext_ingest(
     in_bytes: @[u8],
+    xf: |sd|::IngestTransform,
     opts: @CompileOpts,
+    ew: @mutable ExtWork,
     sw: @mutable ScanWork,
-    out_v: @mutable [|core|::LoftVertex],
-    out_i: @mutable [u32],
-    cur: @mutable |core|::MeshCursor
-) -> bool8
-    reaches |process|::StandardOutput
+    ext_rep: @mutable |ext|::ExteriorFilterReport
+) -> |sd|::IndexedCounts
+    reaches none
 {
-    let xf: |sd|::IngestTransform = |sd|::IngestTransform {
-        axis_mode: opts.axis_mode,
-        tx_mm: opts.tx_mm,
-        ty_mm: opts.ty_mm,
-        tz_mm: opts.tz_mm,
-        scale: opts.scale
-    };
-    let cnt: |sd|::IndexedCounts = |sd|::ingest_stl_lindstrom_qem(
+    $ext_rep = |ext|::filter_stl_exterior_3d(in_bytes, xf, opts.pull_dir, opts.depth_tol_mm, @mutable ew.zbuf[..], @mutable ew.keep_mask[..]);
+    |sd|::ingest_stl_lindstrom_qem_masked(
         in_bytes,
+        @ew.keep_mask[..],
         xf,
         opts.cell_mm,
         @mutable sw.ht_keys[..],
@@ -713,11 +749,94 @@ machine compile_stl_work(
         @mutable sw.ti0[..],
         @mutable sw.ti1[..],
         @mutable sw.ti2[..]
-    );
+    )
+}
+
+machine compile_stl_work(
+    in_bytes: @[u8],
+    opts: @CompileOpts,
+    sw: @mutable ScanWork,
+    out_v: @mutable [|core|::LoftVertex],
+    out_i: @mutable [u32],
+    cur: @mutable |core|::MeshCursor
+) -> bool8
+    reaches |process|::StandardOutput + |vm|::OsPageMemory
+{
+    let xf: |sd|::IngestTransform = |sd|::IngestTransform {
+        axis_mode: opts.axis_mode,
+        tx_mm: opts.tx_mm,
+        ty_mm: opts.ty_mm,
+        tz_mm: opts.tz_mm,
+        scale: opts.scale
+    };
+    mutable ext_rep: |ext|::ExteriorFilterReport = |ext|::ExteriorFilterReport { .. };
+    let cnt: |sd|::IndexedCounts = match opts.exterior_only {
+        false ->
+            |sd|::ingest_stl_lindstrom_qem(
+                in_bytes,
+                xf,
+                opts.cell_mm,
+                @mutable sw.ht_keys[..],
+                @mutable sw.ht_vals[..],
+                @mutable sw.vx[..],
+                @mutable sw.vy[..],
+                @mutable sw.vz[..],
+                @mutable sw.sx[..],
+                @mutable sw.sy[..],
+                @mutable sw.sz[..],
+                @mutable sw.cnt_v[..],
+                @mutable sw.mnx[..],
+                @mutable sw.mny[..],
+                @mutable sw.mnz[..],
+                @mutable sw.mxx[..],
+                @mutable sw.mxy[..],
+                @mutable sw.mxz[..],
+                @mutable sw.qs[..],
+                @mutable sw.ti0[..],
+                @mutable sw.ti1[..],
+                @mutable sw.ti2[..]
+            ),
+        true ->
+            match |pages|::allocate_zeroed::<ExtWork>(1u64) {
+                |pages|::ZeroedAllocation::Failed -> |sd|::IndexedCounts { .. },
+                |pages|::ZeroedAllocation::Ready { storage as own_ew } -> {
+                    mutable ew_pg: |pages|::PageBuffer<ExtWork> = move own_ew;
+                    let ew_sl: @mutable [ExtWork] = |pages|::as_mut_slice::<ExtWork>(@mutable ew_pg);
+                    let res_c: |sd|::IndexedCounts = match ew_sl.length >= 1u64 {
+                        false -> |sd|::IndexedCounts { .. },
+                        true -> run_ext_ingest(in_bytes, xf, opts, @mutable ew_sl[0u64], sw, @mutable ext_rep)
+                    };
+                    |pages|::release_plain::<ExtWork>(move ew_pg);
+                    res_c
+                }
+            }
+    };
+    mutable cur_v: u32 = cnt.vcount;
+    mutable cur_t: u32 = cnt.tcount;
+    match opts.exterior_only && cur_v >= 3u32 && cur_t >= 1u32 {
+        true -> {
+            let crep: |thk|::CompFilterReport = |thk|::keep_major_components_3d(
+                cur_v,
+                cur_t,
+                2u32,
+                @mutable sw.vx[..],
+                @mutable sw.vy[..],
+                @mutable sw.vz[..],
+                @mutable sw.ti0[..],
+                @mutable sw.ti1[..],
+                @mutable sw.ti2[..],
+                @mutable sw.uf_parent[..],
+                @mutable sw.cnt_v[..]
+            );
+            cur_v = crep.verts_out;
+            cur_t = crep.tris_out;
+        },
+        false -> {}
+    };
     apply_fbs(
         opts,
-        cnt.vcount,
-        cnt.tcount,
+        cur_v,
+        cur_t,
         @mutable sw.vx[..],
         @mutable sw.vy[..],
         @mutable sw.vz[..],
@@ -731,8 +850,8 @@ machine compile_stl_work(
         0u64
     );
     |bd|::bilateral_normal_denoise(
-        cnt.vcount,
-        cnt.tcount,
+        cur_v,
+        cur_t,
         @mutable sw.vx[..],
         @mutable sw.vy[..],
         @mutable sw.vz[..],
@@ -752,8 +871,8 @@ machine compile_stl_work(
         opts.sigma_deg
     );
     let qrep: |qem|::QemReport = |qem|::qem_simplify_mesh(
-        cnt.vcount,
-        cnt.tcount,
+        cur_v,
+        cur_t,
         opts.target_tris,
         opts.crease_deg,
         @mutable sw.vx[..],
@@ -772,9 +891,86 @@ machine compile_stl_work(
         @mutable sw.vf_idx[..],
         @mutable sw.heap[..]
     );
+    mutable th_rep: |thk|::ThickenReport = |thk|::ThickenReport { .. };
+    match opts.exterior_only && cur_v >= 3u32 && cur_t >= 1u32 {
+        true -> {
+            let cmp2: |thk|::CompFilterReport = |thk|::keep_major_components_3d(
+                cur_v,
+                cur_t,
+                0u32,
+                @mutable sw.vx[..],
+                @mutable sw.vy[..],
+                @mutable sw.vz[..],
+                @mutable sw.ti0[..],
+                @mutable sw.ti1[..],
+                @mutable sw.ti2[..],
+                @mutable sw.uf_parent[..],
+                @mutable sw.cnt_v[..]
+            );
+            cur_v = cmp2.verts_out;
+            cur_t = cmp2.tris_out;
+            let no_holes: |faq|::VouchedHoleList = |faq|::empty_vouched_holes();
+            _ = |sf|::fair_open_parting_seams(
+                cur_v,
+                cur_t,
+                @mutable sw.vx[..],
+                @mutable sw.vy[..],
+                @mutable sw.vz[..],
+                @sw.ti0[..],
+                @sw.ti1[..],
+                @sw.ti2[..],
+                @no_holes,
+                @mutable sw.e_keys[..],
+                @mutable sw.e_f0[..],
+                @mutable sw.e_f1[..],
+                @mutable sw.uf_parent[..],
+                @mutable sw.vf_off[..],
+                @mutable sw.v_locked[..],
+                @mutable sw.sx[..],
+                @mutable sw.sy[..],
+                @mutable sw.sz[..],
+                @mutable sw.cnt_v[..],
+                6u32,
+                0.35,
+                false,
+                0.0,
+                0.0
+            );
+            match opts.wall_mm >= 0.25 {
+                true -> {
+                    th_rep = |thk|::thicken_shell_3d(
+                        cur_v,
+                        cur_t,
+                        opts.wall_mm,
+                        @mutable sw.vx[..],
+                        @mutable sw.vy[..],
+                        @mutable sw.vz[..],
+                        @mutable sw.ti0[..],
+                        @mutable sw.ti1[..],
+                        @mutable sw.ti2[..],
+                        @mutable sw.sx[..],
+                        @mutable sw.sy[..],
+                        @mutable sw.sz[..],
+                        @mutable sw.farea[..],
+                        @mutable sw.fnx[..],
+                        @mutable sw.ht_keys[..],
+                        @mutable sw.ht_vals[..],
+                        @mutable sw.uf_parent[..],
+                        @mutable sw.e_keys[..],
+                        @mutable sw.e_f0[..],
+                        @mutable sw.e_f1[..]
+                    );
+                    cur_v = th_rep.total_verts;
+                    cur_t = th_rep.total_tris;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
     let ok_emit: bool8 = |ce|::emit_crease_split_loft(
-        cnt.vcount,
-        cnt.tcount,
+        cur_v,
+        cur_t,
         opts.crease_deg,
         @sw.vx[..],
         @sw.vy[..],
@@ -792,6 +988,24 @@ machine compile_stl_work(
         out_i,
         cur
     );
+    match opts.exterior_only {
+        true -> {
+            |console|::Console::write("EXT_3D raw=");
+            |refi|::write_u64(ext_rep.raw_tris as u64);
+            |console|::Console::write(" kept=");
+            |refi|::write_u64(ext_rep.kept_tris as u64);
+            |console|::Console::write(" thick_v=");
+            |refi|::write_u64(th_rep.total_verts as u64);
+            |console|::Console::write(" thick_t=");
+            |refi|::write_u64(th_rep.total_tris as u64);
+            |console|::Console::write(" open_stitched=");
+            |refi|::write_u64(th_rep.open_edges_stitched as u64);
+            |console|::Console::write(" clamped_v=");
+            |refi|::write_u64(th_rep.clamped_verts as u64);
+            |console|::Console::write_line("");
+        },
+        false -> {}
+    };
     |console|::Console::write("SCAN_COMPILE lindstrom_v=");
     |refi|::write_u64(cnt.vcount as u64);
     |console|::Console::write(" lindstrom_t=");
