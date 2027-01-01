@@ -111,6 +111,8 @@ An offset half-plane test is conservative on concave sections. The measurements 
 
 ## Refine selected edges
 
+Use [refine.grid_sample](refine.omg) before inserting new points in a curved grid. Supply the original row-major array, its column count, the lower column and row of the cell, and local parameters `u`, `v` in [0, 1]. Keep a full row and column of smooth neighbors beyond each end of that cell. The two passes interpolate along columns first, then rows, scaling the average of incoming and outgoing unit directions by each chord length. This preserves unequal spacing on straight rails and the original knots on curved rails. Sample repeated refinements against the same original grid. A missing neighbor, zero-length chord or invalid parameter rejects the sample. The caller still needs to check new face normals and separation from the opposing wall.
+
 Use [refine.build](refine.omg) for local angular resolution on an all-quad master before offsetting, splitting or assigning face metadata. Pass only the active point and quad prefixes. Each `Span` names four distinct consecutive IDs on a smooth, uniformly parameterized guide. Supply only the middle edge once, in either direction. The new vertex at the halfway parameter is `(9(a+b) − before − after) / 16`. This four-point interpolation retains the original samples. A sharp corner needs a different guide.
 
 In [the Catmull–Clark evaluator](../ops/solid_master.omg), level two leaves the active quads and points in the A buffers. `level_two` reads a vertex ID on the 4 × 4 patch of a parent quad by following its rotated children. The coordinates of the parent's four vertices are (0,0), (4,0), (4,4), (0,4). The parent must have all sixteen child quads in the supplied slice.
