@@ -5,6 +5,7 @@ Entry facade [`kernel.omg`](kernel.omg) + 6 focused doors.
 | Door | Purpose | Modules |
 | --- | --- | --- |
 | [`core/`](core/) | Half-edge `Solid` types, manifold topology ops, 2D sketches, face/edge selectors, BVH collider, transforms | `types.omg`, `solid_core.omg`, `sketch2d.omg`, `selectors.omg`, `collider.omg`, `solid_xform.omg` |
+| Groove following a curved surface | [solid_sweep.groove](ops/solid_sweep.omg) takes a counterclockwise closed path, one height per point along the frame normal, and a width, depth, overrun and draft. Subdivide long edges to capture the surface. Pair the resulting tool and check the finished depth and stock after cutting. | [Raised path and collapsed section](../tests/solid_kernel/sections_test.omg) |
 | Formed sheet profile | [bent_channel_profile](ops/solid_mech.omg) takes finished outside dimensions, stock thickness and inside bend radius. Extrude its sketch along the channel axis. | [Area and gauge tests](../tests/solid_kernel/solid_mech_test.omg) |
 | Round-ended slot or circular punch | [sketch_stadium_sag](core/sketch2d.omg) for an obround with true semicircular ends and configurable chord error, [extrude_sketch](ops/solid_prims.omg) to turn it into a cutter | [Profile tests](../tests/solid_kernel/solid_mech_test.omg) |
 | [`boolean/`](boolean/) | Exact 2-manifold 3D CSG booleans & 2D triangulation | `boolean3.omg`, `boolean_edges.omg`, `boolean_geom.omg`, `boolean_kernels.omg`, `boolean_result.omg`, `exact_tri2d.omg` |
