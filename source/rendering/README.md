@@ -100,6 +100,10 @@ frame or `registration.project` to inspect held-out points. Apply the same
 rigid pose and unit conversion to the camera as the model. Keep focal length
 in pixels. See the [known-camera and rejection tests](tests/registration_test.omg).
 
+For a second item resting on the same horizontal surface use `registration.on_ground`. Provide that item's already supported 3D landmark positions and at least three pixel observations. Reuse the first item's fixed camera and length unit. Each ray intersects the plane at its landmark's known Y. The solver finds the rigid planar placement with least squared horizontal error. It reports the pixel residuals separately. Both groups must share a calibrated scale for dimensional conclusions. Inspect residuals and held-out silhouettes even when a fit is valid. An unknown lens, uncertain contact heights and edited photographs can all affect the result.
+
+Use `registration.place` on individual points. Use `turntable.align_group` on one independent vertex range after resolving all joints. Convert the translation to scene units first. The operation rejects shared part IDs across the boundary and changes the selected part matrices together. Resolve kinematics again to restore the original placement. A visual comparison does not validate fit between the two items or route a cable between them.
+
 ## Inspecting an underside
 
 Turn the part and camera together with [turntable.invert](diagnostics/turntable.omg) before a CPU render. This half turn about X keeps camera coordinates unchanged while the studio lights illuminate the underside. Resolve all part matrices first. Call it again with the returned camera after the capture to restore the original scene. This inspection pass assumes no cutaway or clipping against world bounds. [The registration tests](tests/registration_test.omg) cover translation, orientation and the return trip.
