@@ -1,0 +1,257 @@
+// Sparse event overlay for routed outer copper. Keep this separate from
+// the material bake and from decisions about what constitutes activity.
+use {fabrica_pcb}/core/board.omg as pcb;
+use {fabrica_pcb}/core/signal_mask.omg as sig;
+use {fabrica_pcb}/cam/plot/copper.omg as plot;
+use {fabrica_pcb}/cam/plot/planes.omg;
+use artwork/atlas.omg;
+use artwork/coverage.omg as ink;
+use artwork/finish.omg;
+
+public data Hit [copy] {
+    at: u32;
+    rgb: u32;
+    net: u32;
+    samples: u16;
+    combined: u16;
+}
+
+public data Index [copy] {
+    used: u64;
+    found: u64;
+    failed: bool8;
+}
+
+public machine append(
+    hits: @mutable [Hit],
+    index: Index,
+    img: @[u8],
+    tile: |atlas|::Tile,
+    b: @|pcb|::Board,
+    layer: u32,
+    watch: u64
+) -> Index {
+    let valid: bool8 = !index.failed && index.used <= hits.length && |atlas|::valid(tile) && (tile.stride as u64) *| (tile.rows as u64) *| 4u64 <= img.length
+        && layer <= |pcb|::LAYER_BOTTOM && |plot|::ready(b, layer);
+    let g: |ink|::Grid = |ink|::Grid {
+        tile: tile,
+        width_um: b.outline.width_um,
+        height_um: b.outline.height_um
+    };
+    let count: u64 = (b.pad_count as u64) +| (b.via_count as u64) +| (b.trace_count as u64);
+    transition valid {
+        true -> marks(hits, index, img, @g, b, layer, watch, count, 0u64),
+        false -> Index { failed: true, .. }
+    }
+
+    machine marks(
+        hits: @mutable [Hit],
+        state: Index,
+        img: @[u8],
+        grid: @|ink|::Grid,
+        b: @|pcb|::Board,
+        layer: u32,
+        watch: u64,
+        count: u64,
+        i: u64
+    ) -> Index
+        terminates by count -| i
+    {
+        mutable after: Index = state;
+        match i < count {
+            true -> {
+                let m: |planes|::Mark = |plot|::mark(b, i);
+                match {
+                    !|plot|::valid_mark(b, @m) -> {
+                        after.failed = true;
+                    },
+                    !m.mechanical && (m.all_layers || m.layer == layer) && |sig|::net_is_active(watch, m.net) -> {
+                        let shape: |ink|::Stroke = |ink|::project(grid, @m, |ink|::COPPER, 0, false);
+                        after = rows(hits, state, img, grid.tile, @shape, m.net, shape.y0);
+                    },
+                    _ -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i < count && !after.failed {
+            true -> marks(hits, after, img, grid, b, layer, watch, count, i + 1u64),
+            false -> after
+        }
+    }
+}
+
+machine rows(
+    hits: @mutable [Hit],
+    state: Index,
+    img: @[u8],
+    tile: |atlas|::Tile,
+    shape: @|ink|::Stroke,
+    net: u32,
+    y: u64
+) -> Index
+    terminates by shape.y1 -| y
+{
+    let start: u64 = ((tile.top as u64) +| y) *| (tile.stride as u64) +| (tile.left as u64);
+    let after: Index = match y < shape.y1 {
+        true -> line(hits, state, img, start, shape, net, y, shape.x0),
+        false -> state
+    };
+    transition y < shape.y1 && !after.failed {
+        true -> rows(hits, after, img, tile, shape, net, y + 1u64),
+        false -> after
+    }
+}
+
+machine line(
+    hits: @mutable [Hit],
+    state: Index,
+    img: @[u8],
+    start: u64,
+    shape: @|ink|::Stroke,
+    net: u32,
+    y: u64,
+    x: u64
+) -> Index
+    terminates by shape.x1 -| x
+{
+    mutable after: Index = state;
+    let samples: u32 = match x < shape.x1 && x < 8192u64 && y < 8192u64 {
+        true -> |ink|::mask(shape, x as u32, y as u32),
+        false -> 0u32
+    };
+    let i: u64 = (start +| x) *| 4u64;
+    let j: u64 = i +| 1u64;
+    let k: u64 = i +| 2u64;
+    let n: u64 = state.used;
+    match samples != 0u32 {
+        true ->
+            match n < hits.length && i <= 0xffff_ffffu64 && i < img.length && j < img.length && k < img.length {
+                true -> {
+                    let base: u32 = ((img[i] as u32) << 16u8) | ((img[j] as u32) << 8u8) | (img[k] as u32);
+                    hits[n] = Hit {
+                        at: i as u32,
+                        rgb: base,
+                        net: net,
+                        samples: (samples & 0xffffu32) as u16,
+                        ..
+                    };
+                    after.used = n + 1u64;
+                    after.found = state.found | |sig|::bit_if(true, net);
+                },
+                false -> {
+                    after.failed = true;
+                }
+            },
+        false -> {}
+    };
+    transition x < shape.x1 && !after.failed {
+        true -> line(hits, after, img, start, shape, net, y, x + 1u64),
+        false -> after
+    }
+}
+
+// Borrow R and G as a 16-sample union during the update. Each record
+// reads the final union before any writes restore RGB. Repeated hits
+// then resolve identically, including two nets sharing one edge pixel.
+public machine show(
+    hits: @mutable [Hit],
+    index: Index,
+    img: @mutable [u8],
+    mask: u64,
+    colour: u32
+) -> bool8 {
+    let ok: bool8 = !index.failed && index.used <= hits.length && fits(@$hits, index.used, img.length, 0u64);
+    match ok {
+        true -> {
+            step(hits, index.used, img, mask, colour, 0u32, 0u64);
+            step(hits, index.used, img, mask, colour, 1u32, 0u64);
+            step(hits, index.used, img, mask, colour, 2u32, 0u64);
+            step(hits, index.used, img, mask, colour, 3u32, 0u64);
+        },
+        false -> {}
+    };
+    ok
+
+    machine fits(
+        hits: @[Hit],
+        count: u64,
+        size: u64,
+        i: u64
+    ) -> bool8
+        terminates by count -| i
+    {
+        transition {
+            i >= count -> true,
+            i >= hits.length || (hits[i].at as u64) +| 3u64 >= size -> false,
+            _ -> fits(hits, count, size, i + 1u64)
+        }
+    }
+}
+
+machine mix(
+    base: u32,
+    colour: u32,
+    shift: u8,
+    n: u32
+) -> u8
+    requires shift < 32u8
+{
+    let a: u32 = (base >> shift) & 255u32;
+    let b: u32 = (colour >> shift) & 255u32;
+    let m: u32 = (a *| (16u32 -| n) +| b *| n +| 8u32) / 16u32;
+    (m & 255u32) as u8
+}
+
+machine step(
+    hits: @mutable [Hit],
+    count: u64,
+    img: @mutable [u8],
+    mask: u64,
+    colour: u32,
+    pass: u32,
+    h: u64
+)
+    terminates by count -| h
+{
+    match h < count && h < hits.length {
+        true -> {
+            let hit: Hit = hits[h];
+            let i: u64 = hit.at as u64;
+            let j: u64 = i +| 1u64;
+            let k: u64 = i +| 2u64;
+            match i < img.length && j < img.length && k < img.length {
+                true ->
+                    match pass {
+                        0u32 -> {
+                            img[i] = 0u8;
+                            img[j] = 0u8;
+                        },
+                        1u32 ->
+                            match |sig|::net_is_active(mask, hit.net) {
+                                true -> {
+                                    img[i] = img[i] | ((hit.samples & 255u16) as u8);
+                                    img[j] = img[j] | ((hit.samples >> 8u8) as u8);
+                                },
+                                false -> {}
+                            },
+                        2u32 -> {
+                            hits[h].combined = (img[i] as u16) | ((img[j] as u16) << 8u8);
+                        },
+                        _ -> {
+                            let n: u32 = |finish|::count(hit.combined as u32);
+                            img[i] = mix(hit.rgb, colour, 16u8, n);
+                            img[j] = mix(hit.rgb, colour, 8u8, n);
+                            img[k] = mix(hit.rgb, colour, 0u8, n);
+                        }
+                    },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition h < count && h < hits.length {
+        true -> step(hits, count, img, mask, colour, pass, h + 1u64),
+        false -> {}
+    }
+}
