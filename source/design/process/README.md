@@ -28,6 +28,8 @@ Every face contributes area and draft. Parallel faces within 1e−7 of zero cosi
 
 Use [screen.draw](screen.omg) to retain the all-centroid obstruction count as 5106 in qualification evidence even when the stratified 5104 misses an obstruction. A blocked pair records both triangle indices. Code 5107 stays unknown when the orientation of any first hit is uncertain. Both codes stay unknown when there are no usable nonparallel samples.
 
+Use [screen.feature_draw](screen.omg) to track a single feature independently of the whole part. Code 5207 counts the union of blocked, parallel and below-draft faces. Each face contributes at most once. The feature must exist in the same survey. An uncertain first hit with no known failures leaves the result unverified. A blocked face retains its blocker as a witness.
+
 Use the sum of projected areas to compare revisions under the same pull direction. Both sides of a trapped gap contribute and regions can overlap in projection. The area estimates classify whole triangles by their centres. A small obstruction can still lie between probes. Inspect sections and specify the tooling split separately.
 
 ## Opposed wall census
@@ -48,6 +50,8 @@ Use [sections.build_index](sections.omg) on the finished solid. Pass its unchang
 - **Width** is the first transverse crossing from each flank centroid. The direction projects the inward normal onto the plane perpendicular to draw. Source normals must be within 30° of that plane. Accept opposite faces of the same tagged feature within 30° of the ray direction. Other first exits count as grazing exclusions. At least one width measurement is required.
 - **Backing** is measured from the lowest tagged vertex plane along the draw axis to the first inward exit beneath each tagged centroid. This common plane discounts the positive detail and gives a conservative bound on curved stock. An intervening pocket ends the measurement. A nonpositive bound fails the process screen. An exit on the detail itself, a reversed face, an ambiguous ray or a missed exit invalidates the survey.
 - **Evidence** from [screen.relief](screen.omg) retains the two face indices and source point of each minimum. Code 5201 tests a caller-supplied nominal width. Codes 5202 and 5203 apply the PA12 and ABS finished tolerance floors to the backing. Code 5204 leaves supplier detail capability unverified. These independent rows preserve the global 5101–5102 survey, including witnesses on the same detail.
+
+For a tilted land use [surface.raised_on](surface.omg) with the die's outward travel in `Relief.outward` and the land's outward normal as the last argument. Shoot along the actual draw axis. Project both the first material exit and the root plane onto the land normal for the backing measurement. This avoids subtracting the panel's inclination from its wall. The two directions must point into the same half space.
 
 Centroid sampling can miss a narrow crest or a local void. These bounds do not certify tool release, resolution or strength. The [coupon regression](../tests/qualification/process_test.omg) varies stroke width and removes backing stock independently.
 
