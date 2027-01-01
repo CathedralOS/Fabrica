@@ -1,0 +1,196 @@
+// Restore indexed connectivity at split shading seams. For manufacturing only,
+// keep the first normal/UV at each exact position. Never epsilon-weld features.
+use {omega}/language/core/float/float.omg as fbits;
+use {geometry}/loft/loft.omg;
+
+machine key(
+    v: f32
+) -> u32 {
+    let b: u32 = |fbits|::to_bits(v);
+    transition (b & 0x7fffffffu32) == 0u32 {
+        true -> 0u32,
+        false -> b
+    }
+}
+
+machine hash(
+    v: |loft|::LoftVertex
+) -> u64 {
+    let x: u64 = (key(v.px) as u64) *% 0x9e3779b185ebca87u64;
+    let y: u64 = (key(v.py) as u64) *% 0xc2b2ae3d27d4eb4fu64;
+    let z: u64 = (key(v.pz) as u64) *% 0x165667b19e3779f9u64;
+    let h: u64 = x ^ y ^ z;
+    h ^ (h >> 32u64)
+}
+
+machine clear(
+    slots: @mutable [u32],
+    i: u64
+)
+    requires i <= slots.length
+    terminates by slots.length - i
+{
+    match i < slots.length {
+        true -> {
+            slots[i] = 0u32;
+        },
+        false -> {}
+    };
+    transition i == slots.length {
+        true -> {},
+        false -> clear(slots, i + 1u64)
+    }
+}
+
+// Zero denotes an empty slot. A stored position is a global index plus one.
+machine find(
+    verts: @[|loft|::LoftVertex],
+    slots: @[u32],
+    v: |loft|::LoftVertex,
+    h: u64,
+    n: u64
+) -> u64
+    requires n <= slots.length && slots.length > 0u64
+    terminates by slots.length - n
+{
+    let pos: u64 = (h +% n) & (slots.length - 1u64);
+    let hit: bool8 = match pos < slots.length {
+        true -> {
+            let s: u64 = slots[pos] as u64;
+            match s > 0u64 && s <= verts.length {
+                true -> {
+                    let p: |loft|::LoftVertex = verts[s - 1u64];
+                    p.px == v.px && p.py == v.py && p.pz == v.pz
+                },
+                false -> true
+            }
+        },
+        false -> true
+    };
+    transition {
+        n == slots.length -> slots.length,
+        hit -> pos,
+        _ -> find(verts, slots, v, h, n + 1u64)
+    }
+}
+
+// Weld only the last appended part in place. Provide >= one remap per
+// source vertex and a power-of-two hash table (prefer 2x the vertex count).
+// On failure discard this part. Already packed parts remain untouched.
+public machine weld_positions(
+    verts: @mutable [|loft|::LoftVertex],
+    idx: @mutable [u32],
+    cur: @mutable |loft|::MeshCursor,
+    base_v: u32,
+    base_i: u32,
+    slots: @mutable [u32],
+    remap: @mutable [u32]
+) -> bool8
+    reaches none
+{
+    let vc: u64 = cur.vcount as u64;
+    let ic: u64 = cur.icount as u64;
+    let first: u64 = base_v as u64;
+    let start: u64 = base_i as u64;
+    let count: u64 = vc -| first;
+    let ok: bool8 = !cur.overflow && first <= vc && vc <= verts.length && ic <= idx.length && count >= 3u64 && start < ic && ((ic -| start) % 3u64) == 0u64
+        && count <= remap.length && count <= slots.length && (slots.length & (slots.length -| 1u64)) == 0u64;
+    let result: bool8 = match ok {
+        false -> false,
+        true -> {
+            clear(slots, 0u64);
+            let end: u64 = compact(verts, slots, remap, first, vc, first, first);
+            let good: bool8 = end <= 4294967295u64 && end > first && rewrite(idx, remap, first, count, start, ic);
+            match good {
+                true -> {
+                    cur.vcount = end as u32;
+                },
+                false -> {}
+            };
+            good
+        }
+    };
+    result
+}
+
+machine compact(
+    verts: @mutable [|loft|::LoftVertex],
+    slots: @mutable [u32],
+    remap: @mutable [u32],
+    first: u64,
+    vc: u64,
+    i: u64,
+    dst: u64
+) -> u64
+    requires i <= vc
+    terminates by vc - i
+{
+    let local: u64 = i -| first;
+    let next: u64 = match i < vc && i < verts.length && dst < 4294967295u64 && dst < verts.length && local < remap.length && slots.length > 0u64 {
+        true -> {
+            let v: |loft|::LoftVertex = verts[i];
+            let pos: u64 = find(@verts[..], @slots[..], v, hash(v), 0u64);
+            let bits: u32 = 0x7f800000u32;
+            match pos < slots.length && (key(v.px) & bits) != bits && (key(v.py) & bits) != bits && (key(v.pz) & bits) != bits {
+                true -> {
+                    let slot: u32 = slots[pos];
+                    match slot == 0u32 {
+                        true -> {
+                            verts[dst] = v;
+                            slots[pos] = (dst as u32) +| 1u32;
+                            remap[local] = dst as u32;
+                            dst +| 1u64
+                        },
+                        false -> {
+                            remap[local] = slot -| 1u32;
+                            dst
+                        }
+                    }
+                },
+                false -> 0u64
+            }
+        },
+        false -> 0u64
+    };
+    transition {
+        i == vc -> dst,
+        next == 0u64 -> 0u64,
+        _ -> compact(verts, slots, remap, first, vc, i + 1u64, next)
+    }
+}
+
+machine rewrite(
+    idx: @mutable [u32],
+    remap: @[u32],
+    first: u64,
+    count: u64,
+    i: u64,
+    end: u64
+) -> bool8
+    requires i <= end
+    terminates by end - i
+{
+    let ok: bool8 = match i < end && i < idx.length && count <= remap.length {
+        true -> {
+            let src: u64 = idx[i] as u64;
+            let ord: u64 = src -| first;
+            match src >= first && ord < count {
+                true -> {
+                    let d: u32 = remap[ord];
+                    idx[i] = d;
+                    match (end - i) % 3u64 == 1u64 && i >= 2u64 {
+                        true -> idx[i - 2u64] != idx[i - 1u64] && d != idx[i - 1u64] && d != idx[i - 2u64],
+                        false -> true
+                    }
+                },
+                false -> false
+            }
+        },
+        false -> false
+    };
+    transition {
+        i == end -> true,
+        !ok -> false,
+        _ -> rewrite(idx, remap, first, count, i + 1u64, end)
+    }
+}

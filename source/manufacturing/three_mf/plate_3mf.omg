@@ -4,13 +4,15 @@
 // `PrintPartSpec` sub-meshes, automatically normalizes every part flat onto
 // `z = 0`, shelf-packs all parts side-by-side onto one build plate with exact
 // `spacing_um` clearance, and streams a single valid ZIP32 `.3mf` archive.
+use {omega}/language/core/float/float_operations.omg as floats;
+use {omega}/language/core/numeric/numeric_policy.omg;
 use {omega}/language/core/collections/slice.omg;
 use {strings}/operations/integer.omg as strings_integer;
 use {geometry}/loft/loft.omg;
 use archive/zip32.omg;
 
 public const MAX_PLATE_PARTS: u64 = 16u64;
-const PLATE_ROW_MAX_UM: i64 = 240000i64;
+const PLATE_ROW_MAX_NM: i64 = 240000000i64;
 
 public data PrintPartSpec [copy] {
     v_offset: u32;
@@ -25,8 +27,8 @@ data PartLayout [copy] {
     min_x: i64;
     min_y: i64;
     min_z: i64;
-    tx_um: i64;
-    ty_um: i64;
+    tx_nm: i64;
+    ty_nm: i64;
 }
 
 data BBox64 [copy] {
@@ -77,40 +79,58 @@ machine write_u64(
     };
 }
 
-machine write_um_mm(
+// One nanometre is the XML output quantum. Keep the translation and
+// bounding box in this unit too, to avoid snapping close CSG vertices.
+machine to_nm(
+    value: f32,
+    scale: f64
+) -> i64 {
+    let n: f64 = |floats|::F64::from_f32(value) * scale;
+    let rounded: f64 = match n >= 0.0 {
+        true -> n + 0.5,
+        false -> n - 0.5
+    };
+    let result: i64 in |numeric_policy|::Saturating = |floats|::I64::from_f64(rounded);
+    result as - |numeric_policy|::Saturating
+}
+
+machine write_nm_mm(
     w: @mutable |zip32|::Writer,
     out: @mutable [u8],
-    um: i64
+    nm: i64
 ) {
-    let neg: bool8 = um < 0i64;
-    match neg {
-        true -> |zip32|::write_byte(w, out, 45u8),
-        false -> {}
+    let mag: u64 = match nm < 0i64 {
+        true -> {
+            |zip32|::write_byte(w, out, 45u8);
+            (0i64 -| nm) as u64
+        },
+        false -> nm as u64
     };
-    let mag: u64 = match neg {
-        true -> (0i64 -| um) as u64,
-        false -> um as u64
-    };
-    write_u64(w, out, mag / 1000u64);
-    let frac: u64 = mag % 1000u64;
+    write_u64(w, out, mag / 1000000u64);
+    let frac: u64 = mag % 1000000u64;
     match frac > 0u64 {
         true -> {
             |zip32|::write_byte(w, out, 46u8);
-            let d1: u8 = (48u64 + (frac / 100u64)) as u8;
-            let d2: u8 = (48u64 + ((frac / 10u64) % 10u64)) as u8;
-            let d3: u8 = (48u64 + (frac % 10u64)) as u8;
-            |zip32|::write_byte(w, out, d1);
-            match d2 != 48u8 || d3 != 48u8 {
-                true -> |zip32|::write_byte(w, out, d2),
-                false -> {}
-            };
-            match d3 != 48u8 {
-                true -> |zip32|::write_byte(w, out, d3),
-                false -> {}
-            };
+            digits(w, out, frac, 100000u64);
         },
         false -> {}
     };
+
+    machine digits(
+        w: @mutable |zip32|::Writer,
+        out: @mutable [u8],
+        frac: u64,
+        place: u64
+    )
+        requires place >= 1u64
+        terminates by place
+    {
+        |zip32|::write_byte(w, out, (48u64 + ((frac / place) % 10u64)) as u8);
+        transition place >= 10u64 && frac % place != 0u64 {
+            true -> digits(w, out, frac, place / 10u64),
+            false -> {}
+        }
+    }
 }
 
 machine write_escaped_name(
@@ -202,6 +222,7 @@ machine validate_all_parts(
 }
 
 machine scan_part_bbox(
+    scale: f64,
     verts: @[|loft|::LoftVertex],
     v_end: u64,
     i: u64,
@@ -213,9 +234,9 @@ machine scan_part_bbox(
     let next: BBox64 = match i < v_end {
         true -> {
             let v: |loft|::LoftVertex = verts[i];
-            let vx: i64 = |loft|::cm_to_um(v.px) as i64;
-            let vy: i64 = |loft|::cm_to_um(v.py) as i64;
-            let vz: i64 = |loft|::cm_to_um(v.pz) as i64;
+            let vx: i64 = to_nm(v.px, scale);
+            let vy: i64 = to_nm(v.py, scale);
+            let vz: i64 = to_nm(v.pz, scale);
             BBox64 {
                 min_x: match vx < acc.min_x {
                     true -> vx,
@@ -243,7 +264,7 @@ machine scan_part_bbox(
     };
     transition i == v_end {
         true -> acc,
-        false -> scan_part_bbox(verts, v_end, i + 1u64, next)
+        false -> scan_part_bbox(scale, verts, v_end, i + 1u64, next)
     }
 }
 
@@ -259,14 +280,36 @@ public machine write_multi_part_plate_3mf(
     spacing_um: i32,
     out: @mutable [u8]
 ) -> u64 {
+    write_plate(verts, indices, parts, spacing_um, 10000000.0, out)
+}
+
+// For source CAD already in mm. Avoid a lossy f32 round trip through cm.
+public machine write_mm_plate_3mf(
+    verts: @[|loft|::LoftVertex],
+    indices: @[u32],
+    parts: @[PrintPartSpec],
+    spacing_um: i32,
+    out: @mutable [u8]
+) -> u64 {
+    write_plate(verts, indices, parts, spacing_um, 1000000.0, out)
+}
+
+machine write_plate(
+    verts: @[|loft|::LoftVertex],
+    indices: @[u32],
+    parts: @[PrintPartSpec],
+    spacing_um: i32,
+    scale: f64,
+    out: @mutable [u8]
+) -> u64 {
     let pcnt: u64 = parts.length;
     let ok: bool8 = pcnt >= 1u64 && pcnt <= MAX_PLATE_PARTS && spacing_um >= 0 && validate_all_parts(verts, indices, parts, 0u64);
     let written: u64 = match !ok {
         true -> 0u64,
         false -> {
             mutable layouts: [PartLayout; 16];
-            let gap: i64 = spacing_um as i64;
-            pack_parts(verts, parts, pcnt, gap, @mutable layouts, gap, gap, 0i64, 0u64);
+            let gap: i64 = (spacing_um as i64) * 1000i64;
+            pack_parts(scale, verts, parts, pcnt, gap, @mutable layouts, gap, gap, 0i64, 0u64);
 
             mutable w: |zip32|::Writer = |zip32|::open();
             let types_xml: @[u8] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/></Types>";
@@ -287,7 +330,7 @@ public machine write_multi_part_plate_3mf(
                         out,
                         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"><resources>"
                     );
-                    emit_objects(@mutable w, out, verts, indices, parts, @layouts, pcnt, 0u64);
+                    emit_objects(@mutable w, out, scale, verts, indices, parts, @layouts, pcnt, 0u64);
                     |zip32|::write_bytes(@mutable w, out, "</resources><build>");
                     emit_build_items(@mutable w, out, @layouts, pcnt, 0u64);
                     |zip32|::write_bytes(@mutable w, out, "</build></model>");
@@ -307,6 +350,7 @@ public machine write_multi_part_plate_3mf(
     written
 
     machine pack_parts(
+        scale: f64,
         verts: @[|loft|::LoftVertex],
         parts: @[PrintPartSpec],
         pcnt: u64,
@@ -329,16 +373,16 @@ public machine write_multi_part_plate_3mf(
                 let bb: BBox64 = match v0 < verts.length && v0 + 1u64 <= v1 && v1 <= verts.length {
                     true -> {
                         let fv: |loft|::LoftVertex = verts[v0];
-                        let fx: i64 = |loft|::cm_to_um(fv.px) as i64;
-                        let fy: i64 = |loft|::cm_to_um(fv.py) as i64;
-                        let fz: i64 = |loft|::cm_to_um(fv.pz) as i64;
-                        scan_part_bbox(verts, v1, v0 + 1u64, BBox64 { min_x: fx, max_x: fx, min_y: fy, max_y: fy, min_z: fz })
+                        let fx: i64 = to_nm(fv.px, scale);
+                        let fy: i64 = to_nm(fv.py, scale);
+                        let fz: i64 = to_nm(fv.pz, scale);
+                        scan_part_bbox(scale, verts, v1, v0 + 1u64, BBox64 { min_x: fx, max_x: fx, min_y: fy, max_y: fy, min_z: fz })
                     },
                     false -> BBox64 { .. }
                 };
                 let pw: i64 = bb.max_x -| bb.min_x;
                 let pd: i64 = bb.max_y -| bb.min_y;
-                let wrap: bool8 = cur_x > gap && (cur_x +| pw) > PLATE_ROW_MAX_UM;
+                let wrap: bool8 = cur_x > gap && (cur_x +| pw) > PLATE_ROW_MAX_NM;
                 let px: i64 = match wrap {
                     true -> gap,
                     false -> cur_x
@@ -359,8 +403,8 @@ public machine write_multi_part_plate_3mf(
                     min_x: bb.min_x,
                     min_y: bb.min_y,
                     min_z: bb.min_z,
-                    tx_um: px,
-                    ty_um: py
+                    tx_nm: px,
+                    ty_nm: py
                 };
                 [px +| pw +| gap, py, next_row_d]
             },
@@ -368,13 +412,14 @@ public machine write_multi_part_plate_3mf(
         };
         transition p == pcnt {
             true -> {},
-            false -> pack_parts(verts, parts, pcnt, gap, layouts, next_state[0], next_state[1], next_state[2], p + 1u64)
+            false -> pack_parts(scale, verts, parts, pcnt, gap, layouts, next_state[0], next_state[1], next_state[2], p + 1u64)
         }
     }
 
     machine emit_part_verts(
         w: @mutable |zip32|::Writer,
         out: @mutable [u8],
+        scale: f64,
         verts: @[|loft|::LoftVertex],
         v_end: u64,
         ox: i64,
@@ -389,18 +434,18 @@ public machine write_multi_part_plate_3mf(
             true -> {
                 let v: |loft|::LoftVertex = verts[i];
                 |zip32|::write_bytes(w, out, "<vertex x=\"");
-                write_um_mm(w, out, (|loft|::cm_to_um(v.px) as i64) -| ox);
+                write_nm_mm(w, out, (to_nm(v.px, scale)) -| ox);
                 |zip32|::write_bytes(w, out, "\" y=\"");
-                write_um_mm(w, out, (|loft|::cm_to_um(v.py) as i64) -| oy);
+                write_nm_mm(w, out, (to_nm(v.py, scale)) -| oy);
                 |zip32|::write_bytes(w, out, "\" z=\"");
-                write_um_mm(w, out, (|loft|::cm_to_um(v.pz) as i64) -| oz);
+                write_nm_mm(w, out, (to_nm(v.pz, scale)) -| oz);
                 |zip32|::write_bytes(w, out, "\"/>");
             },
             false -> {}
         };
         transition i == v_end || w.overflow {
             true -> {},
-            false -> emit_part_verts(w, out, verts, v_end, ox, oy, oz, i + 1u64)
+            false -> emit_part_verts(w, out, scale, verts, v_end, ox, oy, oz, i + 1u64)
         }
     }
 
@@ -448,6 +493,7 @@ public machine write_multi_part_plate_3mf(
     machine emit_objects(
         w: @mutable |zip32|::Writer,
         out: @mutable [u8],
+        scale: f64,
         verts: @[|loft|::LoftVertex],
         indices: @[u32],
         parts: @[PrintPartSpec],
@@ -482,7 +528,7 @@ public machine write_multi_part_plate_3mf(
                 };
                 |zip32|::write_bytes(w, out, "\"><mesh><vertices>");
                 match v0 <= v1 && v1 <= verts.length {
-                    true -> emit_part_verts(w, out, verts, v1, lay.min_x, lay.min_y, lay.min_z, v0),
+                    true -> emit_part_verts(w, out, scale, verts, v1, lay.min_x, lay.min_y, lay.min_z, v0),
                     false -> {}
                 };
                 |zip32|::write_bytes(w, out, "</vertices><triangles>");
@@ -493,7 +539,7 @@ public machine write_multi_part_plate_3mf(
         };
         transition p == pcnt || w.overflow {
             true -> {},
-            false -> emit_objects(w, out, verts, indices, parts, layouts, pcnt, p + 1u64)
+            false -> emit_objects(w, out, scale, verts, indices, parts, layouts, pcnt, p + 1u64)
         }
     }
 
@@ -513,9 +559,9 @@ public machine write_multi_part_plate_3mf(
                 |zip32|::write_bytes(w, out, "<item objectid=\"");
                 write_u64(w, out, p + 1u64);
                 |zip32|::write_bytes(w, out, "\" transform=\"1 0 0 0 1 0 0 0 1 ");
-                write_um_mm(w, out, lay.tx_um);
+                write_nm_mm(w, out, lay.tx_nm);
                 |zip32|::write_byte(w, out, 32u8);
-                write_um_mm(w, out, lay.ty_um);
+                write_nm_mm(w, out, lay.ty_nm);
                 |zip32|::write_bytes(w, out, " 0\"/>");
             },
             false -> {}

@@ -1,6 +1,8 @@
-// Compact Compiled CAD Asset Format (`FCAD` v1) Codec & Zero-Alloc Runtime Decoder (`cad_ingest/cad_asset.omg`).
+// Compact Compiled CAD Asset Format (`FCAD` v1 and v2) Codec & Zero-Alloc Runtime Decoder (`cad_ingest/cad_asset.omg`).
 //
-// Binary layout (little-endian, 40-byte header + 8 B/vert + 6 B/tri):
+// v2 keeps f32 millimetres from the master instead of rounding narrow CSG features to the v1 grid.
+// v2 stride is 14 bytes (3 x f32 + 2 oct bytes). All other offsets use the same layout.
+// v1 binary layout (little-endian, 40-byte header + 8 B/vert + 6 B/tri):
 //   [0..3]   magic "FCAD"
 //   [4..5]   version (u16 = 1)
 //   [6..7]   flags (u16)
@@ -13,7 +15,7 @@
 //
 // Pure Omega (`reaches none`), zero heap allocation, `wasm32_freestanding`-compatible.
 // Streaming Base64 decoder decodes directly from an embedded `@[u8]` string literal into `LoftVertex`
-// + `u32` indices with zero intermediate buffer (~1-2 ms for 12,000 triangles).
+// + `u32` indices with zero intermediate buffer.
 use {omega}/language/core/float/float.omg as fbits;
 use {omega}/language/core/float/float_operations.omg as floats;
 use {omega}/language/core/numeric/numeric_conversion.omg as cv;
@@ -24,6 +26,7 @@ public const FCAD_VERSION: u16 = 1u16;
 public const FCAD_HEADER_BYTES: u64 = 40u64;
 
 public data FcadHeader [copy] {
+    stride: u64;
     vcount: u32;
     tcount: u32;
     min_x: f64;
@@ -106,7 +109,7 @@ machine u32_sat(
     s as - |numeric_policy|::Saturating
 }
 
-machine put_u16_le(
+public machine put_u16_le(
     dst: @mutable [u8],
     pos: u64,
     v: u16
@@ -122,7 +125,7 @@ machine put_u16_le(
     };
 }
 
-machine put_u32_le(
+public machine put_u32_le(
     dst: @mutable [u8],
     pos: u64,
     v: u32
@@ -140,7 +143,7 @@ machine put_u32_le(
     };
 }
 
-machine put_f32_le(
+public machine put_f32_le(
     dst: @mutable [u8],
     pos: u64,
     v: f64
@@ -834,34 +837,79 @@ machine b64_val(
     }
 }
 
+// Decode all three bytes together in FCAD field order. The low 24 bits
+// contain the first, second, third byte at shifts 0, 8, 16 respectively.
+machine b64_triplet(
+    b64: @[u8],
+    ci: u64
+) -> u64
+    reaches none
+{
+    let ci1: u64 = ci +| 1u64;
+    let ci2: u64 = ci +| 2u64;
+    let ci3: u64 = ci +| 3u64;
+    let out: u64 = match ci < b64.length && ci1 < b64.length && ci2 < b64.length && ci3 < b64.length {
+        false -> 0u64,
+        true -> {
+            let a: u32 = b64_val(b64[ci]);
+            let b: u32 = b64_val(b64[ci1]);
+            let c: u32 = b64_val(b64[ci2]);
+            let d: u32 = b64_val(b64[ci3]);
+            let x: u32 = (a << 2u32) | (b >> 4u32);
+            let y: u32 = ((b & 15u32) << 4u32) | (c >> 2u32);
+            let z: u32 = ((c & 3u32) << 6u32) | d;
+            (x | ((y & 255u32) << 8u32) | ((z & 255u32) << 16u32)) as u64
+        }
+    };
+    out
+}
+
+// A 2-, 4- or 6-byte field spans at most three quartets. Only read the
+// needed quartets. Callers mask off higher bytes outside their field.
+machine b64_window(
+    b64: @[u8],
+    off: u64,
+    size: u64
+) -> u64
+    reaches none
+{
+    let ci: u64 = (off / 3u64) *| 4u64;
+    let rem: u64 = off % 3u64;
+    let end: u64 = rem +| size;
+    let lo: u64 = b64_triplet(b64, ci);
+    let mid: u64 = match end > 3u64 {
+        true -> (b64_triplet(b64, ci +| 4u64) & 0xffffffu64) << 24u64,
+        false -> 0u64
+    };
+    let hi: u64 = match end > 6u64 {
+        true -> b64_triplet(b64, ci +| 8u64),
+        false -> 0u64
+    };
+    let bits: u64 = lo | mid;
+    transition rem {
+        0u64 -> bits,
+        1u64 -> (bits >> 8u64) | ((hi & 0xffu64) << 40u64),
+        _ -> (bits >> 16u64) | ((hi & 0xffffu64) << 32u64)
+    }
+}
+
 machine b64_byte_at(
     b64: @[u8],
     byte_idx: u64
 ) -> u8
     reaches none
 {
-    let g: u64 = byte_idx / 3u64;
-    let rem: u64 = byte_idx % 3u64;
-    let ci: u64 = g *| 4u64;
-    let ci1: u64 = ci +| 1u64;
-    let ci2: u64 = ci +| 2u64;
-    let ci3: u64 = ci +| 3u64;
-    let out: u8 = match ci < b64.length && ci1 < b64.length && ci2 < b64.length && ci3 < b64.length {
-        false -> 0u8,
-        true -> {
-            let v0: u32 = b64_val(b64[ci]);
-            let v1: u32 = b64_val(b64[ci1]);
-            let v2: u32 = b64_val(b64[ci2]);
-            let v3: u32 = b64_val(b64[ci3]);
-            let r: u8 = match rem {
-                0u64 -> (((v0 << 2u32) | (v1 >> 4u32)) & 0xffu32) as u8,
-                1u64 -> ((((v1 & 15u32) << 4u32) | (v2 >> 2u32)) & 0xffu32) as u8,
-                _ -> ((((v2 & 3u32) << 6u32) | v3) & 0xffu32) as u8
-            };
-            r
-        }
-    };
-    out
+    (b64_window(b64, byte_idx, 1u64) & 255u64) as u8
+}
+
+// Three consecutive little-endian u16s, packed in the low 48 bits.
+public machine b64_triangle(
+    b64: @[u8],
+    off: u64
+) -> u64
+    reaches none
+{
+    b64_window(b64, off, 6u64) & 0xffffffffffffu64
 }
 
 public machine b64_byte_pub(
@@ -888,7 +936,7 @@ machine b64_u16_le(
 ) -> u16
     reaches none
 {
-    (b64_byte_at(b64, off) as u16) | ((b64_byte_at(b64, off +| 1u64) as u16) << 8u16)
+    (b64_window(b64, off, 2u64) & 65535u64) as u16
 }
 
 machine b64_u32_le(
@@ -897,10 +945,7 @@ machine b64_u32_le(
 ) -> u32
     reaches none
 {
-    (b64_byte_at(b64, off) as u32) | ((b64_byte_at(b64, off +| 1u64) as u32) << 8u32) | ((b64_byte_at(b64, off +| 2u64) as u32) << 16u32) | ((b64_byte_at(
-        b64,
-        off +| 3u64
-    ) as u32) << 24u32)
+    (b64_window(b64, off, 4u64) & 0xffffffffu64) as u32
 }
 
 machine b64_f32_le(
@@ -912,14 +957,55 @@ machine b64_f32_le(
     |core|::f64_of(f32_from_bits_le(b64_u32_le(b64, off)))
 }
 
+// Shared by the geometry decoder and the direct-to-scene renderer.
+public machine vertex_mm(
+    b64: @[u8],
+    h: FcadHeader,
+    i: u64,
+    sx: f64,
+    sy: f64,
+    sz: f64
+) -> |core|::Vec3F
+    reaches none
+{
+    let off: u64 = FCAD_HEADER_BYTES +| i *| h.stride;
+    let result: |core|::Vec3F = match h.stride == 14u64 {
+        true -> |core|::v3(b64_f32_le(b64, off), b64_f32_le(b64, off +| 4u64), b64_f32_le(b64, off +| 8u64)),
+        false ->
+            |core|::v3(
+                h.min_x + |floats|::F64::from_u32(b64_u16_le(b64, off) as u32) * sx,
+                h.min_y + |floats|::F64::from_u32(b64_u16_le(b64, off +| 2u64) as u32) * sy,
+                h.min_z + |floats|::F64::from_u32(b64_u16_le(b64, off +| 4u64) as u32) * sz
+            )
+    };
+    result
+}
+
+public machine vertex_normal(
+    b64: @[u8],
+    h: FcadHeader,
+    i: u64
+) -> |core|::Vec3F
+    reaches none
+{
+    let end: u64 = FCAD_HEADER_BYTES +| (i +| 1u64) *| h.stride;
+    let oct: u16 = b64_u16_le(b64, end -| 2u64);
+    decode_oct_u8((oct & 255u16) as u8, (oct >> 8u16) as u8)
+}
+
 public machine parse_fcad_b64_header(
     b64: @[u8]
 ) -> FcadHeader
     reaches none
 {
     let raw_len: u64 = (b64.length / 4u64) *| 3u64;
+    let version: u16 = b64_u16_le(b64, 4u64);
+    let stride: u64 = match version == 2u16 {
+        true -> 14u64,
+        false -> 8u64
+    };
     let m_ok: bool8 = raw_len >= FCAD_HEADER_BYTES && b64_byte_at(b64, 0u64) == 70u8 && b64_byte_at(b64, 1u64) == 67u8 && b64_byte_at(b64, 2u64) == 65u8
-        && b64_byte_at(b64, 3u64) == 68u8 && b64_u16_le(b64, 4u64) == FCAD_VERSION;
+        && b64_byte_at(b64, 3u64) == 68u8 && (version == FCAD_VERSION || version == 2u16);
     let vc: u32 = match m_ok {
         true -> b64_u32_le(b64, 8u64),
         false -> 0u32
@@ -928,9 +1014,10 @@ public machine parse_fcad_b64_header(
         true -> b64_u32_le(b64, 12u64),
         false -> 0u32
     };
-    let need: u64 = FCAD_HEADER_BYTES +| (vc as u64) *| 8u64 +| (tc as u64) *| 6u64;
-    let ok: bool8 = m_ok && vc > 0u32 && tc > 0u32 && need <= raw_len;
+    let need: u64 = FCAD_HEADER_BYTES +| (vc as u64) *| stride +| (tc as u64) *| 6u64;
+    let ok: bool8 = m_ok && vc > 0u32 && vc <= 65535u32 && tc > 0u32 && ((need +| 2u64) / 3u64) *| 4u64 == b64.length;
     FcadHeader {
+        stride: stride,
         vcount: vc,
         tcount: tc,
         min_x: match ok {
@@ -982,7 +1069,7 @@ public machine decode_fcad_b64_to_loft(
             let sy: f64 = (hdr.max_y - hdr.min_y) / 65535.0;
             let sz: f64 = (hdr.max_z - hdr.min_z) / 65535.0;
             dec_verts(b64, hdr, frame, sx, sy, sz, verts, cur, 0u64, vc);
-            dec_tris(b64, FCAD_HEADER_BYTES +| vc *| 8u64, base_v, hdr.vcount, indices, cur, 0u64, tc);
+            dec_tris(b64, FCAD_HEADER_BYTES +| vc *| hdr.stride, base_v, hdr.vcount, indices, cur, 0u64, tc);
             !cur.overflow
         },
         false -> false
@@ -1007,11 +1094,11 @@ public machine decode_fcad_b64_to_loft(
     {
         match i < vc && !cur.overflow {
             true -> {
-                let off: u64 = FCAD_HEADER_BYTES +| i *| 8u64;
-                let lx: f64 = h.min_x + |floats|::F64::from_u32(b64_u16_le(b64, off) as u32) * sx;
-                let ly: f64 = h.min_y + |floats|::F64::from_u32(b64_u16_le(b64, off +| 2u64) as u32) * sy;
-                let lz: f64 = h.min_z + |floats|::F64::from_u32(b64_u16_le(b64, off +| 4u64) as u32) * sz;
-                let ln: |core|::Vec3F = decode_oct_u8(b64_byte_at(b64, off +| 6u64), b64_byte_at(b64, off +| 7u64));
+                let p: |core|::Vec3F = vertex_mm(b64, h, i, sx, sy, sz);
+                let lx: f64 = p.x;
+                let ly: f64 = p.y;
+                let lz: f64 = p.z;
+                let ln: |core|::Vec3F = vertex_normal(b64, h, i);
                 let sc: f64 = f.mm_to_unit;
                 let px: f64 = f.ox_cm + (f.ux * lx + f.vx * ly + f.wx * lz) * sc;
                 let py: f64 = f.oy_cm + (f.uy * lx + f.vy * ly + f.wy * lz) * sc;
@@ -1048,14 +1135,17 @@ public machine decode_fcad_b64_to_loft(
         match t < tc && !cur.overflow {
             true -> {
                 let off: u64 = base_off +| t *| 6u64;
-                let i0: u32 = b64_u16_le(b64, off) as u32;
-                let i1: u32 = b64_u16_le(b64, off +| 2u64) as u32;
-                let i2: u32 = b64_u16_le(b64, off +| 4u64) as u32;
+                let tri: u64 = b64_triangle(b64, off);
+                let i0: u32 = (tri & 65535u64) as u32;
+                let i1: u32 = ((tri >> 16u64) & 65535u64) as u32;
+                let i2: u32 = ((tri >> 32u64) & 65535u64) as u32;
                 match i0 < vc && i1 < vc && i2 < vc {
                     true -> {
                         _ = |core|::push_loft_tri(indices, cur, base_v +| i0, base_v +| i1, base_v +| i2);
                     },
-                    false -> {}
+                    false -> {
+                        cur.overflow = true;
+                    }
                 };
             },
             false -> {}

@@ -7,6 +7,9 @@ use {omega}/language/core/math/math.omg;
 use {omega}/language/core/float/float.omg as fbits;
 use {omega}/language/core/float/float_operations.omg as floats;
 use {geometry}/loft/loft.omg;
+use {geometry}/loft/loft_core.omg as lc;
+use {geometry}/cad_ingest/cad_asset.omg as ca;
+use {geometry}/solid_kernel/export/packed_solid.omg as packed;
 
 const STL_HEADER_LEN: u64 = 84u64;
 const STL_TRI_BYTES: u64 = 50u64;
@@ -109,29 +112,6 @@ public machine write_binary_stl(
         }
     };
     written
-
-    machine write_header(
-        header_text: @[u8],
-        out: @mutable [u8],
-        i: u64
-    )
-        requires i <= 80u64
-        terminates by 80u64 - i
-    {
-        match i < 80u64 && i < out.length {
-            true -> {
-                out[i] = match i < header_text.length {
-                    true -> header_text[i],
-                    false -> 0u8
-                };
-            },
-            false -> {}
-        };
-        transition i == 80u64 {
-            true -> {},
-            false -> write_header(header_text, out, i + 1u64)
-        }
-    }
 
     machine write_tris(
         verts: @[|loft|::LoftVertex],
@@ -280,5 +260,116 @@ public machine verify_binary_stl(
             !tri_ok -> false,
             _ -> check_tris(bytes, tc, t + 1u64)
         }
+    }
+}
+
+machine write_header(
+    header_text: @[u8],
+    out: @mutable [u8],
+    i: u64
+)
+    requires i <= 80u64
+    terminates by 80u64 - i
+{
+    match i < 80u64 && i < out.length {
+        true -> {
+            out[i] = match i < header_text.length {
+                true -> header_text[i],
+                false -> 0u8
+            };
+        },
+        false -> {}
+    };
+    transition i == 80u64 {
+        true -> {},
+        false -> write_header(header_text, out, i + 1u64)
+    }
+}
+
+// Stream FCAD v2 into a caller-owned binary STL. Reading the packed f32
+// millimetres avoids a second rounding via display space and large WASM frames.
+// v1 is display-only. A collapsed face or malformed index rejects the part.
+public machine write_solid_asset_stl(
+    asset: @[u8],
+    label: @[u8],
+    out: @mutable [u8]
+) -> u64
+    reaches none
+{
+    let h: |ca|::FcadHeader = |ca|::parse_fcad_b64_header(asset);
+    let count: u64 = h.tcount as u64;
+    let size: u64 = STL_HEADER_LEN +| STL_TRI_BYTES *| count;
+    let ok: bool8 = match h.valid && h.stride == 14u64 && size <= out.length {
+        true -> {
+            write_header(label, out, 0u64);
+            put_u32_le(out, 80u64, h.tcount);
+            faces(asset, h, out, count, 0u64)
+        },
+        false -> false
+    };
+    let same: bool8 = ok && size <= out.length && |packed|::matches_stl(asset, @out[..size]);
+    transition same {
+        true -> size,
+        false -> 0u64
+    }
+
+    machine faces(
+        asset: @[u8],
+        h: |ca|::FcadHeader,
+        out: @mutable [u8],
+        count: u64,
+        i: u64
+    ) -> bool8
+        reaches none
+        terminates by count -| i
+    {
+        let offset: u64 = |ca|::FCAD_HEADER_BYTES +| (h.vcount as u64) *| h.stride +| i *| 6u64;
+        let dest: u64 = STL_HEADER_LEN +| i *| STL_TRI_BYTES;
+        let end: u64 = dest +| 49u64;
+        let attr: u64 = dest +| 48u64;
+        let ok: bool8 = match i < count && end < out.length && attr < out.length {
+            true -> {
+                let a: u64 = |ca|::b64_u16_le_pub(asset, offset) as u64;
+                let b: u64 = |ca|::b64_u16_le_pub(asset, offset +| 2u64) as u64;
+                let c: u64 = |ca|::b64_u16_le_pub(asset, offset +| 4u64) as u64;
+                let vc: u64 = h.vcount as u64;
+                let p: |lc|::Vec3F = |ca|::vertex_mm(asset, h, a, 0.0, 0.0, 0.0);
+                let q: |lc|::Vec3F = |ca|::vertex_mm(asset, h, b, 0.0, 0.0, 0.0);
+                let r: |lc|::Vec3F = |ca|::vertex_mm(asset, h, c, 0.0, 0.0, 0.0);
+                let n: |lc|::Vec3F = |lc|::v3_cross(|lc|::v3_sub(q, p), |lc|::v3_sub(r, p));
+                let n2: f64 = |lc|::v3_dot(n, n);
+                match a < vc && b < vc && c < vc && n2 > 0.0 && |floats|::F64::is_finite(n2) {
+                    true -> {
+                        let length: f64 = |math|::sqrt_f64(n2);
+                        write_xyz(out, dest, |lc|::v3(n.x / length, n.y / length, n.z / length));
+                        write_xyz(out, dest +| 12u64, p);
+                        write_xyz(out, dest +| 24u64, q);
+                        write_xyz(out, dest +| 36u64, r);
+                        out[attr] = 0u8;
+                        out[end] = 0u8;
+                        true
+                    },
+                    false -> false
+                }
+            },
+            false -> false
+        };
+        transition {
+            i == count -> true,
+            i < count && ok -> faces(asset, h, out, count, i + 1u64),
+            _ -> false
+        }
+    }
+
+    machine write_xyz(
+        out: @mutable [u8],
+        off: u64,
+        p: |lc|::Vec3F
+    )
+        reaches none
+    {
+        put_f32_le(out, off, f32_of(p.x));
+        put_f32_le(out, off +| 4u64, f32_of(p.y));
+        put_f32_le(out, off +| 8u64, f32_of(p.z));
     }
 }

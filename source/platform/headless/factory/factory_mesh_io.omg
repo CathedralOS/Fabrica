@@ -8,9 +8,7 @@ use {fabrica_factory}/core/text_fmt.omg as fmt;
 use {geometry}/cad_ingest/crease_emit.omg as ce;
 use {geometry}/cad_ingest/scan_denoise.omg as sd;
 use {geometry}/loft/loft_core.omg as core;
-
-const MAX_STEP_VERTS: u32 = 4000u32;
-const MAX_STEP_FACES: u32 = 3200u32;
+use {geometry}/solid_kernel/core/types.omg as solid;
 
 machine min_u64(
     a: u64,
@@ -723,7 +721,7 @@ public machine write_indexed_stl_f64(
     }
 }
 
-// === Valid ISO 10303-21 STEP AP214 Writer for Arbitrary Indexed Meshes (< 16384 entity IDs) ===
+// === Faceted STEP AP214. Never subsample or silently clip the supplied shell. ===
 
 public machine write_indexed_step_ap214(
     vx: @[f64],
@@ -743,7 +741,8 @@ public machine write_indexed_step_ap214(
 {
     let vn: u64 = min_u64(vc as u64, min_u64(v_pt_ids.length, min_u64(vx.length, min_u64(vy.length, vz.length))));
     let tn: u64 = min_u64(tc as u64, min_u64(ti0.length, min_u64(ti1.length, ti2.length)));
-    let ok: bool8 = vn >= 3u64 && tn > 0u64 && face_ids.length >= 16u64 && out.length >= 2048u64;
+    let ok: bool8 = vn == (vc as u64) && tn == (tc as u64) && vn >= 4u64 && tn >= 4u64 && tn <= face_ids.length && vn +| tn *| 3u64 < 4294967200u64
+        && out.length >= 2048u64;
     let written: u64 = match !ok {
         true -> 0u64,
         false -> {
@@ -771,11 +770,6 @@ public machine write_indexed_step_ap214(
             mutable next_id: u32 = 18u32;
             mutable v_emitted: u32 = 0u32;
             mutable f_emitted: u32 = 0u32;
-            let stride: u64 = match tn >(MAX_STEP_FACES as u64) {
-                true -> (tn +| (MAX_STEP_FACES as u64) -| 1u64) / (MAX_STEP_FACES as u64),
-                false -> 1u64
-            };
-            let max_f: u64 = min_u64(MAX_STEP_FACES as u64, face_ids.length);
             emit_faces(
                 @mutable w,
                 out,
@@ -787,8 +781,7 @@ public machine write_indexed_step_ap214(
                 ti2,
                 vn,
                 tn,
-                stride,
-                max_f,
+                tn,
                 v_pt_ids,
                 face_ids,
                 @mutable next_id,
@@ -796,7 +789,7 @@ public machine write_indexed_step_ap214(
                 @mutable f_emitted,
                 0u64
             );
-            match f_emitted > 0u32 && !w.overflow {
+            match f_emitted == tc && !w.overflow {
                 true -> {
                     let sh_id: u32 = alloc_id(@mutable w, out, @mutable next_id);
                     |fmt|::bw_bytes(@mutable w, out, "=CLOSED_SHELL('',(");
@@ -887,15 +880,15 @@ public machine write_indexed_step_ap214(
                 match cur > 0u32 {
                     true -> cur,
                     false ->
-                        match ($vem) < MAX_STEP_VERTS && ($nid) < 16000u32 {
+                        match !w.overflow {
                             true -> {
                                 let id: u32 = alloc_id(w, out, nid);
                                 |fmt|::bw_bytes(w, out, "=CARTESIAN_POINT('',(");
-                                |fmt|::bw_f64_4(w, out, vx[v]);
+                                write_coordinate(w, out, vx[v]);
                                 |fmt|::bw_byte(w, out, 44u8);
-                                |fmt|::bw_f64_4(w, out, vy[v]);
+                                write_coordinate(w, out, vy[v]);
                                 |fmt|::bw_byte(w, out, 44u8);
-                                |fmt|::bw_f64_4(w, out, vz[v]);
+                                write_coordinate(w, out, vz[v]);
                                 |fmt|::bw_bytes(w, out, "));\n");
                                 v_pt_ids[v] = id;
                                 $vem = ($vem) +| 1u32;
@@ -909,6 +902,65 @@ public machine write_indexed_step_ap214(
         res
     }
 
+    machine direction(
+        w: @mutable |fmt|::BufWriter,
+        out: @mutable [u8],
+        nid: @mutable u32,
+        v: |solid|::Vec3
+    ) -> u32
+        reaches none
+    {
+        let id: u32 = alloc_id(w, out, nid);
+        let length: f64 = |solid|::v3_len(v);
+        match length > 1.0e-18 {
+            true -> {
+                |fmt|::bw_bytes(w, out, "=DIRECTION('',(");
+                write_coordinate(w, out, v.x / length);
+                |fmt|::bw_byte(w, out, 44u8);
+                write_coordinate(w, out, v.y / length);
+                |fmt|::bw_byte(w, out, 44u8);
+                write_coordinate(w, out, v.z / length);
+                |fmt|::bw_bytes(w, out, "));\n");
+            },
+            false -> {
+                w.overflow = true;
+            }
+        };
+        id
+    }
+
+    // AP214 faceted faces require an explicit surface. An unbounded FACE
+    // with a POLY_LOOP alone can import as an empty shape in Open Cascade.
+    machine plane(
+        w: @mutable |fmt|::BufWriter,
+        out: @mutable [u8],
+        nid: @mutable u32,
+        origin: u32,
+        a: |solid|::Vec3,
+        b: |solid|::Vec3,
+        c: |solid|::Vec3
+    ) -> u32
+        reaches none
+    {
+        let x: |solid|::Vec3 = |solid|::v3_sub(b, a);
+        let z: |solid|::Vec3 = |solid|::v3_cross(x, |solid|::v3_sub(c, a));
+        let normal: u32 = direction(w, out, nid, z);
+        let axis: u32 = direction(w, out, nid, x);
+        let frame: u32 = alloc_id(w, out, nid);
+        |fmt|::bw_bytes(w, out, "=AXIS2_PLACEMENT_3D('',#");
+        |fmt|::bw_u32(w, out, origin);
+        |fmt|::bw_bytes(w, out, ",#");
+        |fmt|::bw_u32(w, out, normal);
+        |fmt|::bw_bytes(w, out, ",#");
+        |fmt|::bw_u32(w, out, axis);
+        |fmt|::bw_bytes(w, out, ");\n");
+        let surface: u32 = alloc_id(w, out, nid);
+        |fmt|::bw_bytes(w, out, "=PLANE('',#");
+        |fmt|::bw_u32(w, out, frame);
+        |fmt|::bw_bytes(w, out, ");\n");
+        surface
+    }
+
     machine emit_faces(
         w: @mutable |fmt|::BufWriter,
         out: @mutable [u8],
@@ -920,7 +972,6 @@ public machine write_indexed_step_ap214(
         ti2: @[u32],
         vn: u64,
         tn: u64,
-        stride: u64,
         max_f: u64,
         v_pt_ids: @mutable [u32],
         face_ids: @mutable [u32],
@@ -930,11 +981,11 @@ public machine write_indexed_step_ap214(
         t: u64
     )
         requires vn <= vx.length && vn <= vy.length && vn <= vz.length && vn <= v_pt_ids.length
-        requires tn <= ti0.length && tn <= ti1.length && tn <= ti2.length && max_f <= face_ids.length && stride >= 1u64
+        requires tn <= ti0.length && tn <= ti1.length && tn <= ti2.length && max_f <= face_ids.length
         terminates by tn -| t
         reaches none
     {
-        let act: bool8 = t < tn && (($fem) as u64) < max_f && ($nid) < 16000u32 && !w.overflow;
+        let act: bool8 = t < tn && (($fem) as u64) < max_f && !w.overflow;
         match act {
             true -> {
                 let a: u64 = ti0[t] as u64;
@@ -945,7 +996,7 @@ public machine write_indexed_step_ap214(
                         let pa: u32 = ensure_pt(w, out, vx, vy, vz, vn, a, v_pt_ids, nid, vem);
                         let pb: u32 = ensure_pt(w, out, vx, vy, vz, vn, b, v_pt_ids, nid, vem);
                         let pc: u32 = ensure_pt(w, out, vx, vy, vz, vn, c, v_pt_ids, nid, vem);
-                        match pa > 0u32 && pb > 0u32 && pc > 0u32 && ($nid) +| 4u32 < 16000u32 {
+                        match pa > 0u32 && pb > 0u32 && pc > 0u32 {
                             true -> {
                                 let lp: u32 = alloc_id(w, out, nid);
                                 |fmt|::bw_bytes(w, out, "=POLY_LOOP('',(#");
@@ -959,10 +1010,21 @@ public machine write_indexed_step_ap214(
                                 |fmt|::bw_bytes(w, out, "=FACE_OUTER_BOUND('',#");
                                 |fmt|::bw_u32(w, out, lp);
                                 |fmt|::bw_bytes(w, out, ",.T.);\n");
+                                let sid: u32 = plane(
+                                    w,
+                                    out,
+                                    nid,
+                                    pa,
+                                    |solid|::v3(vx[a], vy[a], vz[a]),
+                                    |solid|::v3(vx[b], vy[b], vz[b]),
+                                    |solid|::v3(vx[c], vy[c], vz[c])
+                                );
                                 let fc: u32 = alloc_id(w, out, nid);
-                                |fmt|::bw_bytes(w, out, "=FACE('',(#");
+                                |fmt|::bw_bytes(w, out, "=FACE_SURFACE('',(#");
                                 |fmt|::bw_u32(w, out, bd);
-                                |fmt|::bw_bytes(w, out, "));\n");
+                                |fmt|::bw_bytes(w, out, "),#");
+                                |fmt|::bw_u32(w, out, sid);
+                                |fmt|::bw_bytes(w, out, ",.T.);\n");
                                 let fi: u64 = ($fem) as u64;
                                 face_ids[fi] = fc;
                                 $fem = ($fem) +| 1u32;
@@ -975,9 +1037,9 @@ public machine write_indexed_step_ap214(
             },
             false -> {}
         };
-        let nxt: u64 = t +| stride;
+        let nxt: u64 = t +| 1u64;
         transition act && nxt > t && nxt < tn {
-            true -> emit_faces(w, out, vx, vy, vz, ti0, ti1, ti2, vn, tn, stride, max_f, v_pt_ids, face_ids, nid, vem, fem, nxt),
+            true -> emit_faces(w, out, vx, vy, vz, ti0, ti1, ti2, vn, tn, max_f, v_pt_ids, face_ids, nid, vem, fem, nxt),
             false -> {}
         }
     }
@@ -1007,6 +1069,47 @@ public machine write_indexed_step_ap214(
         transition i == n {
             true -> {},
             false -> emit_frefs(w, out, fids, n, i + 1u64)
+        }
+    }
+}
+
+// Eight fractional mm digits keep narrow Boolean fragments distinct. This
+// describes serialization precision, not accuracy of the original measurements.
+machine write_coordinate(
+    w: @mutable |fmt|::BufWriter,
+    out: @mutable [u8],
+    value: f64
+)
+    reaches none
+{
+    let scaled: u64 in |numeric_policy|::Saturating = |floats|::U64::from_f64(|math|::abs_f64(value) * 100000000.0 + 0.5);
+    let mag: u64 = scaled as - |numeric_policy|::Saturating;
+    match {
+        !|floats|::F64::is_finite(value) || |math|::abs_f64(value) >= 1.0e10 -> {
+            w.overflow = true;
+        },
+        value < 0.0 && mag > 0u64 -> |fmt|::bw_byte(w, out, 45u8),
+        _ -> {}
+    };
+    |fmt|::bw_u64(w, out, mag / 100000000u64);
+    |fmt|::bw_byte(w, out, 46u8);
+    digits(w, out, mag, 10000000u64)
+
+    machine digits(
+        w: @mutable |fmt|::BufWriter,
+        out: @mutable [u8],
+        v: u64,
+        den: u64
+    )
+        requires den > 0u64
+        terminates by den
+        reaches none
+    {
+        |fmt|::bw_byte(w, out, (48u64 + (v / den) % 10u64) as u8);
+        let next: u64 = den / 10u64;
+        transition next > 0u64 && next < den {
+            true -> digits(w, out, v, next),
+            false -> {}
         }
     }
 }
