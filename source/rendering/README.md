@@ -12,9 +12,21 @@ Start at `build.omg` or choose the operation below.
 | [`diagnostics/`](diagnostics/) | Camera registration, silhouettes, depth and curvature inspection | [`registration.omg`](diagnostics/registration.omg), `rimcheck.omg`, `zebra_diag.omg`, `diag_mesh.omg` |
 | [`tests/`](tests/) | Pure-Omega rendering & depth-shading tests | `backend_test.omg`, `mesh_test.omg`, `pcba_test.omg`, `render_test.omg`, `shading_depth_test.omg` |
 
+## Cut bores in a profiled board
+
+Use [profile_board.emit_drilled](parts/profile_board.omg) with a counterclockwise outline in millimetres and the populated board. `MECHANICAL` is the nonplated gauge, also available through `emit_substrate`. `COMPONENTS` adds owned pins and plated mounting slots. `ALL_DRILLS` also cuts ordinary routing vias. The slot follows the drill stroke. Offsets of the surrounding copper leave the cutting path unchanged. This mesh represents substrate removal only. Validate annuli, copper connectivity and plating separately.
+
+Each bore adds its rim and two bridge occurrences to the triangulated profile. Budget 32 rim points for mechanical drills, 16 for plated tools up to 1.35 mm and 32 for larger tools. A routed slot adds two tangent endpoints. The assembled ring must fit in [MAX_RING](../geometry/cad_ingest/step/earclip_2d.omg), currently 2048. Use the boolean result to reject unsupported shapes or overflow. See [PcbaTests](tests/pcba_test.omg) for examples.
+
 ## Finding visible parts in a capture
 
 Call [render_with_parts](mesh/mesh_render.omg) with one extra byte per pixel. The opaque pass records the part that won each depth test. Background is 255 and part 0 is valid. Translucent overlays retain the underlying ID. Pass an empty slice for colour and depth alone. [coverage.measure](diagnostics/coverage.omg) counts visible pixels by part and gives inclusive bounds and a first witness for each. Use `coverage.locate` with the same camera and depth buffer to estimate the point in scene coordinates. Recast an exact ray for dimensional measurements. The counter rejects reserved IDs and short maps. Compare the actual IDs in several views with the parts permitted to show in each pose. A missed subpixel gap or a different angle can still expose an internal part.
+
+## Cut a section through a mechanism
+
+[section.render](diagnostics/section.omg) intersects closed oriented meshes with the XY plane of a right-handed frame in millimetres. The frame origin is the centre of the image. Supply positioned vertices, the active index range, millimetres per scene unit and row pitch. The RGBA image shows face colours. A red span indicates overlapping or reversed material. Check `valid` before using the image, then check `open_rows`, `reversed_rows` and `overlap_rows` separately. For example, [SectionTests](tests/section_test.omg) distinguishes flush contact from a 0.06 mm overlap even with a 0.5 mm pixel pitch.
+
+The scan checks continuous horizontal intervals at row centres. It ignores winding excursions of 0.00002 mm or less to accommodate floating point roundoff and cannot catch features between rows. Choose several planes and offsets away from coincident faces. Apply part transforms before using the mesh. A valid image requires visible material, at most 4096 nonhorizontal segments and at most 512 crossings per row. Empty sections, malformed indices and capacity overflow fail the operation. Use solid or mesh interference checks for the complete volume and motion path.
 
 ## Comparing an assembly with a photograph
 
