@@ -28,3 +28,7 @@ The origin is the lower-left corner of the board's bounding rectangle. Positive 
 [The contour builder](core/profile.omg) orders a counterclockwise exterior and clockwise internal windows. It supports up to eight separated rectangular cuts in any order. Each cut may remove a corner, a segment of one edge, or an internal rectangle. Touching or overlapping cuts and cuts spanning the entire board fail. The KiCad reader reconstructs the supported line profiles and compares every segment to the rebuilt contour. This subset cannot reconstruct arbitrary routed arcs. Use the reviewed mechanical source when those features matter.
 
 KiCad zone polygons define fill intent. Refill zones in KiCad and run its DRC before using its CAM exporter. The plotted Gerber readback applies to Fabrica's own output. It does not certify another tool's zone fill or settings.
+
+## Measuring drill locations on an external gauge
+
+Use [read_fit_drills](kicad/kicad.omg) when an independently verified, copper-free gauge has a perimeter the full board reader cannot represent. The supplied width and height must match the extents of the straight edge segments. Check the source separately if arc extrema extend beyond those lines. The reader returns hole centers in the lower-left frame, requires at least one drill and rejects parsed pads, tracks, vias or zones. It zeros both outline dimensions to prevent this measurement scratch from becoming a rectangular fabrication outline. See the [chamfered gauge regression](tests/profile_test.omg).
