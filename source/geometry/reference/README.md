@@ -9,6 +9,7 @@
 | Compare two STL files | [ref_diff.omg](ref_diff.omg) | Area sampling, surface distance and raster silhouettes |
 | Follow STL comparison internals | [mesh_source.omg](mesh_source.omg), [sampling.omg](sampling.omg), [distance.omg](distance.omg), [silhouette.omg](silhouette.omg), [numeric.omg](numeric.omg) | Import, sample, search, project and format numerical data |
 | Probe finished kernel triangles | [section_profile.omg](section_profile.omg) | Orthographic extremum or intersection at one fixed station |
+| Follow entering or leaving surfaces | [section_profile.oriented_column](section_profile.omg) | Sample one winding of a fixed section above a local height cutoff |
 | Measure how abruptly a section drops | [section_profile.peak_drop](section_profile.omg) | Largest sampled fall over a fixed span and its fraction of the full drop |
 | Compare local curves | [profile_diff.omg](profile_diff.omg) | Signed point-to-segment distances in both directions, displacement, RMS and change in turning angle |
 
@@ -17,6 +18,16 @@
 Give `outermost` an orthonormal right-handed frame in millimetres. Its station follows `x_dir`, the transverse dimension follows `y_dir` and the measured height increases along `normal`. In silhouette mode the algorithm checks all edges crossing the station and takes the greatest height over the full transverse span. In section mode the transverse coordinate is zero. It intersects that ray with the triangles. Recover a surface point with `frame_point(frame, u, hit.transverse, hit.height)`.
 
 Use a closed verified solid and its live vertex and triangle counts. The sampler consumes consecutive half-edge triples. Invalid indices, nonfinite vertices, zero-area triangles and invalid frames invalidate the query. A valid query can miss. Preserve that distinction when recording a bore, gap or absent surface. An outermost intersection cannot establish thickness or identify an undercut. Probe from other directions or use a closed section loop when needed.
+
+## Trace a surface through a column
+
+Call `oriented_column(vertices, edges, vc, tc, frame, min_height, positive, start, pitch, scratch, samples)` on an outward-wound mesh. Use the same right-handed frame and millimetres as `outermost`. Station `i` lies at `start + i * pitch` along the local X axis with transverse coordinate zero. Choose a finite, nonzero pitch of either sign.
+
+- For rays travelling opposite `frame.normal`, use `positive=true` for entering faces and `false` for leaving faces. The greatest height along the frame normal wins independently for each winding. The minimum height is inclusive at the actual intersection, including on triangles which straddle the cutoff.
+- Supply at least one `Hit` and caller-owned `HalfEdge` scratch. Allow three scratch entries per candidate triangle. Three times the source triangle count always suffices. Scratch holds temporary indices and source identifiers only. Reuse it for the other winding.
+- Discard the column if the function returns false. This includes insufficient scratch, invalid geometry or a bad frame. On success a ray may still miss. Test `found` before using `height` or the original `triangle` index. Edge-on facets supply no unique intersection.
+
+For a closed wall, require complete coverage and a strictly higher entry than exit at each station before taking their difference. Tangencies, inconsistent winding and overlapping parts can invalidate that pairing. The result measures distance along the ray. A separate closest-point or stock check is needed for minimum thickness.
 
 ## Measure a local drop
 
