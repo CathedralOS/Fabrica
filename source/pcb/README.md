@@ -77,6 +77,10 @@ Run `omega build --offline --compare-tests --group QfpTests::run source/pcb/buil
 
 Require `make` success. For an imported card run `isolated` against the expected channel count, then `supported` against every intended test pattern. The latter intersects each inner pad with its actual mask window at the board centre, checking the remaining edge allowance for each pin. It needs contacts in pin order followed by probes in pin order. Recheck final artwork, drill location, pitch, coating and process limits before testing hardware. Run [ProbeCardTests](footprints/probe_card_test.omg) for the off-face, incorrect net and reduced opening controls.
 
+## Drill capacity
+
+One [Board](core/board.omg) stores up to 256 plated terminals and routing vias combined and 64 nonplated holes. The drill reader and substrate mesh share the 320 operation bound. The copper sampler admits all 64 holes plus eight outline notches. The tool table allows 32 distinct diameters per file. Verify the separate profile triangulation limit before requesting a drilled mesh. When embedding the board, derive storage from the current type size. The additional 32 hole and owner pairs require 512 bytes per board.
+
 ## Plated connector pins
 
 Use [`add_through_pad`](core/board.omg) with a positive drill diameter, radial annulus, net ID and a `Pin` containing the footprint ID and terminal number. Use `add_via` for an unnumbered routing via. Each barrel occupies a single entry in `Board.vias` and gets one drill hit. `via_count` includes both kinds. `pad_count` counts rectangular surface pads. [Artwork rules](cam/plot/README.md) describe mask and paste treatment.
