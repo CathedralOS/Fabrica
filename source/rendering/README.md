@@ -6,11 +6,20 @@ Start at `build.omg` or choose the operation below.
 | --- | --- | --- |
 | [`core/`](core/) | 3D math, kinematic transforms, abstract scene & backend driver | `math3d.omg`, `kinematics.omg`, `scene.omg`, `backend.omg`, `render.omg` |
 | [`mesh/`](mesh/) | Mesh scenes, GPU vertex/uniform packets, X-Ray partitioning, CPU PBR rasterizer | `mesh_scene.omg`, `mesh_packet.omg`, `mesh_partition.omg`, `mesh_render.omg`, `mesh_shade_util.omg`, `primitives.omg` |
-| [`parts/`](parts/) | Procedural 3D IC/passive/connector/PCBA meshes, baked PCB textures, C² cable tubes | `parts_3d.omg`, `parts_connectors_3d.omg`, `parts_hardware_3d.omg`, `pcba_mesh.omg`, [`profile_board.omg`](parts/profile_board.omg), `pcb_texture.omg`, `cable_emit.omg`, [tube_sweep.omg](parts/tube_sweep.omg) |
+| [`parts/`](parts/) | Procedural 3D IC/passive/connector/PCBA meshes, baked PCB textures, C² cable tubes | `parts_3d.omg`, `parts_connectors_3d.omg`, `parts_hardware_3d.omg`, `pcba_mesh.omg`, [package_mount.omg](parts/package_mount.omg), [`profile_board.omg`](parts/profile_board.omg), `pcb_texture.omg`, `cable_emit.omg`, [tube_sweep.omg](parts/tube_sweep.omg) |
 | [`studio/`](studio/) | Smooth vector molded etchings/decals & shared Studio PVM CRT bench prop | `decal_font.omg`, `decal_mesh.omg`, `studio_crt.omg` |
 | [`gpu/`](gpu/) | Native Metal & shared WGSL/GLSL shader generators | `metal_renderer.omg`, `mesh_shader.omg`, `web_shaders.omg`, ... |
 | [`diagnostics/`](diagnostics/) | Camera registration, silhouettes, depth and curvature inspection | [`registration.omg`](diagnostics/registration.omg), `rimcheck.omg`, `zebra_diag.omg`, `diag_mesh.omg` |
 | [`tests/`](tests/) | Pure-Omega rendering & depth-shading tests | `backend_test.omg`, `mesh_test.omg`, `pcba_test.omg`, `render_test.omg`, `shading_depth_test.omg` |
+
+## Mount a known package
+
+1. Make a board frame with [pcba_mesh.board_frame](parts/pcba_mesh.omg). Its origin is the lower left corner of the bottom face.
+2. Call [profile_board.emit_board](parts/profile_board.omg) to cut the validated substrate.
+3. Supply a [package_mount.Pattern](parts/package_mount.omg) with the footprint ID, mechanical face (`ABOVE` or `BELOW`) and exact counts of surface contacts, plated terminals and nonplated holes. A plated slot counts once. Pass this pattern and the same board frame to `package_mount.locate`. Reject a false `valid`. Routing vias cannot substitute for pins. Ambiguous pin numbers, missing or duplicated owners and surface pads on the wrong face fail the lookup.
+4. Place the measured package at the returned frame. Both faces retain the board's X and Y axes. Multiply an outward distance by `outward` for local Z. A through-hole body can seat underneath artwork drawn on the top layer. Supply rotations, pin offsets and the mating shape from the design. Check the individual pin positions, drill fits and assembly stroke independently.
+
+The legacy [pcba_mesh.emit_pcba_from_board](parts/pcba_mesh.omg) entry point delegates to `emit_legacy_pcba_from_board` for existing consoles. It places preset package previews by reference or component kind on a rectangular substrate. Its face and pin estimates are unsuitable as evidence for fit, aperture or PCB fabrication. Use the explicit procedure above for new products. The [mount tests](tests/board_texture_test.omg) cover both installation faces and rejection of an unowned via, a duplicate terminal and a duplicate footprint.
 
 ## Bake the PCB preview
 
