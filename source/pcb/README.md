@@ -7,10 +7,25 @@ Start with `build.omg` or select an operation.
 | [`core/`](core/) | Board data, package footprints, netlist binding, interconnects, live signal masks | `board.omg`, [board profile](core/profile.omg), [segment distances](core/segments.omg), `domains.omg`, [package geometry](core/packages.omg), [catalogue suggestions](core/catalog.omg), `layouts.omg`, `netlist_bind.omg`, `signal_mask.omg`, `interconnect.omg` |
 | [`footprints/`](footprints/) | Pin geometry, folded strip and land fit | [rectangular QFP](footprints/qfp.omg), [gull-wing leads](footprints/gullwing.omg), [tests](footprints/qfp_test.omg) |
 | [`router/`](router/) | [Dense two-face routing](router/dense/README.md), Manhattan and wavefront routing | `router.omg`, `router_clearance.omg`, `router_grid.omg`, `router_strategies.omg` |
-| [`kicad/`](kicad/) | KiCad `.kicad_pcb` lexer, parser, and emitter | `kicad.omg`, [edge reconstruction](kicad/profile.omg), `kicad_emit.omg`, `kicad_lex.omg`, `kicad_parse.omg`, `kicad_parse_footprint.omg`, `kicad_parse_items.omg` |
+| [`kicad/`](kicad/) | KiCad `.kicad_pcb` lexer, parser, and emitter | `kicad.omg`, [PADS schematic terminals](kicad/pads.omg), [IPC-D-356A readback](kicad/ipc356.omg), [edge reconstruction](kicad/profile.omg), `kicad_emit.omg`, `kicad_lex.omg`, `kicad_parse.omg`, `kicad_parse_footprint.omg`, `kicad_parse_items.omg` |
 | [`cam/`](cam/) | Exact integer DRC, copper connectivity, RS-274X Gerbers, vector silkscreen and [reviewed assembly records](cam/plot/README.md#assembly-records) | `drc.omg`, [routed perimeter](cam/perimeter.omg), [through cuts](cam/rework.omg), `connectivity.omg`, [contact states](cam/contacts.omg), [membrane contacts](cam/membrane.omg), [artwork and drill checks](cam/plot/README.md), [post-pour readback](cam/readback/README.md), `gerber.omg`, `gerber_verify.omg`, `silk_font.omg` |
 | [`presets/`](presets/) | Reference multi-board presets | [handheld](presets/handheld.omg), [placement](presets/placement.omg), `concert_boards.omg` |
 | [`tests/`](tests/) | Pure-Omega Psi + native parity test suite | [profile agreement](tests/profile_test.omg), [contact tests](tests/contacts_test.omg), [plane artwork](tests/plane_artwork_test.omg), [electrical readback](tests/readback_test.omg), `board_test.omg`, `connectivity_kicad_test.omg`, `eda_advanced_test.omg`, `netlist_bind_test.omg`, `packages_test.omg`, `concert_boards_test.omg` |
+
+## KiCad schematic and board readback
+
+Export the schematic with `kicad-cli sch export netlist --format pads -o design.pads design.kicad_sch`. Use `pads.extract` to read the selected reference’s connected decimal terminals in file order. `pads.matches` compares each terminal to its signal name, including case and polarity notation. Pass the original bytes while inspecting the output. Require `ok` and check the terminal inventory before comparing to the board. The KiCad subset requires whitespace-free signal names and a numeric pin of one to nine digits on the selected reference. Signals can wrap across lines. The part descriptions and unselected terminal names are ignored.
+
+Run `omega build --offline --compare-tests --group PadsTests::run source/pcb/build.omg` for the schematic reader.
+
+Export a board with `kicad-cli pcb export ipcd356 -o design.d356 design.kicad_pcb` using KiCad 10. Pass the bytes, exact reference (up to six bytes) and a caller-owned slice of [TestPoint](kicad/ipc356.omg) to `ipc356.extract`. Inspect the output only when `ok` is true. A missing component, insufficient capacity, invalid selected point or incomplete file fails the query. Use `line` for the one-based failure location.
+
+- Read the fixed 80-column KiCad 10 IPC-D-356A subset with CUST 0 and LF or CRLF. It includes plated, surface and unplated points. The reader checks the document structure and the selected records. The caller determines the required count, pin identities and allowed duplicates, including repeated shielding or unnumbered tooling.
+- Keep the original file alive for `matches(bytes, point.net, expected)` and `point.pin`. A nondecimal or absent pin has `number = -1`. Check names against this export, accounting for sanitization, case folding and length limits. NNAME aliases use their declared value. An ordinary name with no alias retains its own spelling.
+- Coordinates use the IPC frame with positive Y up. Each 0.0001 inch tick is exactly 2.54 µm. Each coordinate and dimension is rounded to the nearest integer µm, allowing up to 1.77 µm total discrepancy against continuous geometry. Preserve the source origin and rotation when cross-checking drills.
+- The pad record describes nominal access and mask flags. Inspect actual mask and copper plots, cut and drill files, stackup and continuity independently. Mask graphics, slot endpoints, radii, trace connectivity and 3D contact preload cannot be inferred from this data.
+
+Run `omega build --offline --compare-tests --group Ipc356Tests::run source/pcb/build.omg` for [parser regressions](kicad/netlist_test.omg).
 
 ## Rectangular quad flat packs
 
