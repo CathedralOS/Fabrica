@@ -10,6 +10,23 @@ Entry facade [`kernel.omg`](kernel.omg) + 5 focused doors.
 | [`relations/`](relations/README.md) | Connected surface patches, shared seams, endpoint witnesses and dihedral limits | [reach.omg](relations/reach.omg), [tests](../tests/solid_kernel/relations_test.omg) |
 | [`export/`](export/) | Crease-aware rendering, binary STL and FCAD v2 triangle parity | [solid_export.omg](export/solid_export.omg), [packed_solid.omg](export/packed_solid.omg), [headless compiler guide](../../platform/headless/solid/README.md) |
 
+## Turn a shaft or an annular guide
+
+Use `revolve_sketch` for a circular profile or [turned.form](core/turned.omg)
+for transitions between round and polygonal sections. Supply 3 to 512
+`Section` values in counterclockwise (radius, height) order without repeating
+the first point. Leave every ring off the axis for a bore, or put the first
+and last points on the axis to close both ends. Height follows the frame
+normal. A polygon takes its **circumradius** and starts with a corner on
+the local X axis. Its across-flats dimension for even N is 2R cos(π/N).
+
+Choose 16 to 128 angular samples divisible by every facet count. Each flat
+then has both endpoints and shares vertices with the adjacent rings. The
+builder labels curved transitions to polygons as freeform so a cylinder
+normal cannot hide a flat. Check the input profile for crossings and the
+result with `build_halfedge_pairs` and a separation audit. See the
+[axis and mixed-section regressions](../tests/solid_kernel/turned_test.omg).
+
 ## Preserve a feature through a Boolean
 
 Use [features.identify](core/features.omg) on each unmarked cutter before batching. The high word holds the product's feature number (1–2047), manufacturing role and an opt-in crease. The low word retains the topology flags. Reuse the feature number across related operations, for example a boss, bore and counterbore, and distinguish them by role. The headless [slot helpers](../../platform/headless/solid/solid_arena.omg) propagate stamping failures.
