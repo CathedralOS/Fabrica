@@ -68,6 +68,22 @@ Require both `ok` and `stable`. Missing or invalid geometry, no front or rear sp
 
 At each station the centre of a moving section stays within `2(d + s) sin(|throw| / 4)` of its mid-stroke position, where d is the pivot offset magnitude and s is centreline distance. Expanding each disk by that amount plus the running gap encloses every intermediate position. The cutter joins the tangents of these expanding disks and pads the result for chord error on both polygons. This conservative estimate can leave more space near a tip than a tightly fitted stop requires. The operation rejects excessive curvature, bends over 90°, rotations over 0.35 rad and profiles that would fold inward.
 
+For a pad which changes thickness along its length, use `faced_outline`.
+`Facing` gives the extra thickness at the root and tip in millimetres.
+Positive values add stock along the positive station normal. Negative
+values remove it. The contact rail on the opposite side keeps its
+centreline offset. The exposed face interpolates the two additions
+with cubic easing. Both end caps shift their centre by half the local
+addition and increase their radius by the same amount. Place a marking
+die with `facing_station` to include both the height and slope change.
+
+Use a separate ring for each bevel inset. The operation offsets along
+the local face normal and rejects collapsed end radii and offsets that
+cannot be bounded away from a local fold. The existing `pocket` bounds
+only the original bar. A thickened face may exceed its reach, especially
+at the rounded free end. Check the whole motion against the finished
+housing with [hinge separation](../../design/assembly/rocking.omg).
+
 [SwingCapTests](../tests/mechanics/swing_cap_test.omg) check straight, reflected and offset levers, impose a gap against the polygon edges at three positions and reject an undersized stationary opening.
 
 ## Follow a translating cam with a flat hinged leaf
