@@ -9,6 +9,10 @@ Start with a placed [Board](../../core/board.omg) with no tracks, routing vias o
 
 This is a single-width signal router. It does not solve plane design, return paths, current capacity, timing, differential constraints or impedance. Review the [fabrication artwork](../../cam/readback/README.md) and assembled clearances independently.
 
+## Runtime replay
+
+Use [packet.pack and packet.install](packet.omg) for single-width copper on an unchanged placement. The printable packet records grid pitch, board dimensions, widths, original terminal and net counts, then two stations per track and one per routing via. Its net indices refer to the original net table in its original order. Regenerate after any change to the placement. The header checks dimensions and counts only. Compare a full board export before and after replay to verify the result. Runtime decoding omits the grid and queue.
+
 ## Tests
 
 From the Fabrica root, allow stack for the test workspace and run [DenseTests](route_test.omg).
