@@ -34,6 +34,14 @@ Additional blockers in the bake stay in their registered pose for lighting, incl
 
 The [emitter](mesh/cad_emit.omg) stores both channels in the unused UV fields of untextured FCAD vertices and sets group 15. Reserve that group for these samples on paired parts. The CPU, Metal, WGSL and GLSL vertex stages select a channel before interpolation. Packet sizes and draw counts stay unchanged. Compare the result with a [full assembly trace](studio/README.md) at rest and through the motion range. See the [pose tests](tests/shading_depth_test.omg).
 
+## Omit covered triangles in a closed view
+
+Use [partition_with_interior](mesh/mesh_partition.omg) at mesh build time. Supply one half-open `OpaqueRange` per participating part ID, in source opaque index units. Use `[0, scene.opaque_icount)` for the whole part or record the start and end of one enclosed group as the parts are emitted. Empty entries leave the part unchanged. Only complete, plain opaque triangles with the same part on all three vertices enter the optional suffix. The original [partition_scene_indices](mesh/mesh_partition.omg) keeps its order and API.
+
+Retain the returned `Interior` with that mesh generation. After filling the uniforms, call `set_interior_hidden` with the current pose decision before packing. It varies only the first colour count, word 65. The next offset, word 66, still bounds the full static draw for shadows. The [WebGPU and WebGL 2 host](../distribution/desktop/web/scene3d_mesh_gpu.js) reads the colour count on every frame. Keep the index upload and mesh generation fixed. Ship the host together with its producer.
+
+The caller must qualify coverage. Compare full and shortened draws with real controls, apertures, transparent surfaces and multisampling. Keep the full draw in untested views or states, including any opened enclosure. X-ray and cutaway automatically retain the full range. The helper leaves CPU geometry, selection, sectioning and manufacturing outputs intact. See [the partition and fallback tests](tests/coverage_test.omg).
+
 ## Light a neutral indicator from a coloured source
 
 Keep the unpowered surface colour on the mesh. Set [PartJoint.emission_rgb](core/kinematics.omg) to the source display colour as `0xRRGGBB` and toggle [PART_STATE_EMISSIVE](mesh/mesh_packet.omg) in the joint flags before resolving the scene. Leave the source at zero to use the original vertex colour in either state. If a light guide disconnects from its source, turn off the receiving part independently. Power and colour stay local to each joint. Only visibility propagates through the parent chain.

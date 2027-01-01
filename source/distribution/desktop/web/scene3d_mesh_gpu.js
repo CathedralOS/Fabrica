@@ -1,5 +1,5 @@
 // Thin WebGPU + WebGL 2 Command Executor for Fabrica 3D Triangle-Mesh PBR Scenes.
-// Zero triangle-index partitioning in JS (`Fabrica/source/rendering/mesh_partition.omg`),
+// Zero triangle-index partitioning in JS (`Fabrica/source/rendering/mesh/mesh_partition.omg`),
 // zero console-specific VRAM decoding in JS (`gpu_screen_rgba_ptr`), and zero hardcoded
 // WGSL/GLSL shaders in JS (`Fabrica/source/rendering/gpu/web_shaders.omg` embedded as
 // passive `<script id="sh-s3d-*" type="text/plain">` blocks).
@@ -11,8 +11,12 @@ function s3dShader(id) {
 
 function readPrepartitionedRanges(uView, rawOp, rawXr, rawTr) {
   if ((uView[2] & 128) !== 0) {
+    const full = uView[66] - uView[64];
+    const contiguous = full >= uView[65] && full % 3 === 0 && uView[66] <= rawOp;
     return {
-      solidInternalOff: uView[64], solidInternalCount: uView[65],
+      // The next static offset bounds the full internal shadow pass,
+      // even if the first frame requests only a prefix for color.
+      solidInternalOff: uView[64], solidInternalCount: contiguous ? full : uView[65],
       decalInternalOff: uView[66], decalInternalCount: uView[67],
       decalShellOff: uView[68], decalShellCount: uView[69],
       solidShellOff: uView[70], solidShellCount: uView[71],
@@ -28,6 +32,15 @@ function readPrepartitionedRanges(uView, rawOp, rawXr, rawTr) {
     glacierShellOff: rawOp + rawXr, glacierShellCount: 0,
     transOtherOff: rawOp + rawXr, transOtherCount: rawTr
   };
+}
+
+// Read the color count every frame. Visibility does not invalidate the
+// index buffer. Legacy and unpartitioned producers keep their full draw.
+function s3dInternalColorCount(uView, ranges) {
+  const full = ranges.solidInternalCount;
+  const requested = uView[65];
+  if ((uView[2] & (128 | 2 | 4)) !== 128 || requested > full || requested % 3 !== 0) return full;
+  return requested;
 }
 
 // One-generation RGBA8 updates are optional. Validate the entire packet
@@ -301,6 +314,7 @@ function createScene3DWebGPU(device, format) {
       if (bgDirty) { shadowBindGroup = makeShadowBG(); bindGroup = makeBG(); }
       const xrayOn = (uView[2] & 2) !== 0;
       const shadowsOn = (uView[2] & 32) !== 0;
+      const internalColor = s3dInternalColorCount(uView, cachedPart);
       const hasSolidDraw = cachedPart.solidInternalCount > 0 || (!xrayOn && cachedPart.solidShellCount > 0);
       const decalDraw = xrayOn ? cachedPart.decalInternalCount : (cachedPart.decalInternalCount + cachedPart.decalShellCount);
       const trFirst = xrayOn ? cachedPart.solidShellOff : cachedPart.glacierShellOff;
@@ -324,7 +338,7 @@ function createScene3DWebGPU(device, format) {
       pass.setPipeline(bgPipeline); pass.setBindGroup(0, bindGroup); pass.draw(3, 1, 0, 0);
       if (hasSolidDraw) {
         pass.setPipeline(opaquePipeline); pass.setBindGroup(0, bindGroup); pass.setIndexBuffer(idxBuf, 'uint32');
-        if (cachedPart.solidInternalCount > 0) pass.drawIndexed(cachedPart.solidInternalCount, 1, cachedPart.solidInternalOff, 0, 0);
+        if (internalColor > 0) pass.drawIndexed(internalColor, 1, cachedPart.solidInternalOff, 0, 0);
         if (!xrayOn && cachedPart.solidShellCount > 0) pass.drawIndexed(cachedPart.solidShellCount, 1, cachedPart.solidShellOff, 0, 0);
       }
       if (decalDraw > 0) {
@@ -597,6 +611,7 @@ function createScene3DWebGL2(gl) {
 
       const xrayOn = (uView[2] & 2) !== 0;
       const shadowsOn = (uView[2] & 32) !== 0;
+      const internalColor = s3dInternalColorCount(uView, cachedPart);
       const hasSolidDraw = cachedPart.solidInternalCount > 0 || (!xrayOn && cachedPart.solidShellCount > 0);
       const decalDraw = xrayOn ? cachedPart.decalInternalCount : (cachedPart.decalInternalCount + cachedPart.decalShellCount);
       const trFirst = xrayOn ? cachedPart.solidShellOff : cachedPart.glacierShellOff;
@@ -631,7 +646,7 @@ function createScene3DWebGL2(gl) {
         gl.depthMask(true); gl.disable(gl.BLEND); gl.useProgram(opProg);
         if (hasSolidDraw) {
           gl.disable(gl.POLYGON_OFFSET_FILL);
-          if (cachedPart.solidInternalCount > 0) gl.drawElements(gl.TRIANGLES, cachedPart.solidInternalCount, gl.UNSIGNED_INT, cachedPart.solidInternalOff * 4);
+          if (internalColor > 0) gl.drawElements(gl.TRIANGLES, internalColor, gl.UNSIGNED_INT, cachedPart.solidInternalOff * 4);
           if (!xrayOn && cachedPart.solidShellCount > 0) gl.drawElements(gl.TRIANGLES, cachedPart.solidShellCount, gl.UNSIGNED_INT, cachedPart.solidShellOff * 4);
         }
         if (decalDraw > 0) {
