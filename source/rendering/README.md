@@ -14,6 +14,10 @@ Start at `build.omg` or choose the operation below.
 | [`diagnostics/`](diagnostics/) | Camera registration, silhouettes, depth and curvature inspection | [`registration.omg`](diagnostics/registration.omg), `rimcheck.omg`, `zebra_diag.omg`, `diag_mesh.omg` |
 | [`tests/`](tests/) | Pure-Omega rendering & depth-shading tests | `backend_test.omg`, `mesh_test.omg`, `pcba_test.omg`, `render_test.omg`, `shading_depth_test.omg` |
 
+## Mount printed stock
+
+[adhesive.border](parts/adhesive.omg) places the edge wall and two end caps against the bed at local Z = 0. Fill the remaining rectangular field once with `adhesive.patch` for each run of the [approved print plan](../manufacturing/README.md#print-and-cut-a-planar-label). All faces sit at the combined film and adhesive thickness. No triangles are emitted for the hidden adhesive bond. Use the host's part ID, local frame, material range and matching index buffer. Check [FilmTests](tests/adhesive_test.omg) for a substrate that hides in the X-ray pass.
+
 ## Reuse identical render vertices
 
 Run [vertex_reuse.compact](mesh/vertex_reuse.omg) after finishing any edits that address vertices by offset. Supply the live scene, vertex array, all three index buckets and temporary storage of at least one word per original vertex plus one cache word for a nonempty scene. Reuse the GPU index staging buffer before packing. Up to 65,536 extra words improve locality. A collision only evicts a candidate. The pass compares all ten words, including UVs and normal bits. It validates index spans before the first edit, remaps the three buckets in place and updates `vcount`. It preserves primitive order and does not change CAD seams or merge nearby coordinates.
