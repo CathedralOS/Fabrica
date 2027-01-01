@@ -29,3 +29,7 @@ low RMS. Pass the fitted basis to `mesh_render.render_from_camera` for a
 frame or `registration.project` to inspect held-out points. Apply the same
 rigid pose and unit conversion to the camera as the model. Keep focal length
 in pixels. See the [known-camera and rejection tests](tests/registration_test.omg).
+
+## Inspecting an underside
+
+Turn the part and camera together with [turntable.invert](diagnostics/turntable.omg) before a CPU render. This half turn about X keeps camera coordinates unchanged while the studio lights illuminate the underside. Resolve all part matrices first. Call it again with the returned camera after the capture to restore the original scene. This inspection pass assumes no cutaway or clipping against world bounds. [The registration tests](tests/registration_test.omg) cover translation, orientation and the return trip.
