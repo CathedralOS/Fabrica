@@ -20,6 +20,7 @@ Use these operations when a continuous cover must meet a wall at existing vertic
 | Measure a rim | [nesting.land](nesting.omg) | Compare concentric or offset rings at a common station. For each outer edge, test every inner vertex against the inward half-plane translated by the required positive width in mm. |
 | Register film or lettering on a formed face | [nesting.register](nesting.omg) | Pass the exact face section, orthonormal frame and finished vertices. The signed minimum margin uses the inward half-planes of all edges. Low and high offsets are measured from the face station along its normal. Require a valid result and compare all three measurements with the application tolerances. This bounds the whole triangle batch on a convex face. Check disconnected components separately for seat contact. |
 | Check exterior draw | [nesting.draft](nesting.omg) | Supply only the run of receding outer rings in increasing station order. Set a positive angle in degrees, strictly below 90°. Each span needs a signed setback of at least its axial run times the tangent of that angle. |
+| Refine triangular blanks | [subdivide.insert](subdivide.omg) | Insert an explicit station on each sampled edge and split its paired neighbor in the same operation |
 | Refine a row of quad edges | [refine.build](refine.omg) | Insert one four-point interpolant on each selected edge and remesh both incident cells. Opposite splits continue a strip, single splits close it. |
 | Open a paired solid | [rim.open_prefix](rim.omg) | Work on a copy. The omitted faces must be the first N triangles. Supply one scratch link per original vertex and an exact-length index slice. The cut must produce a single boundary cycle from the given anchor. |
 | Sew two strips | [bridge.cell](bridge.omg) | Use matching index pairs a–b and c–d, with diagonal a–d. A shared endpoint may collapse one triangle at a pole. Set patch tags before sewing and reverse the winding for a mirror. |
@@ -73,6 +74,14 @@ In [the Catmull–Clark evaluator](../ops/solid_master.omg), level two leaves th
 Pass one scratch `Quad4` per input face. For Q quads, V points and S spans allow V+S vertices, 2(Q+S) triangles and three halfedges per triangle. Each span scans the faces to verify its neighboring guide edges and both windings of the split edge. Use this for bounded local strips in the compiler. The two incident quads share one new ID. Continue a row by splitting the opposite edge of a cell. End the row in a three-triangle fan. Splits on adjacent edges of one cell, duplicates, missing neighbors, reversed midpoint progression and child facets facing away from the parent fail. A failure invalidates the output.
 
 Check the returned topology, intersections and offset orientation. Interpolation can overshoot a tight bend. The stencil checks cannot determine which edges follow a design guide or certify global clearance. The [cube regression](../../tests/solid_kernel/sections_test.omg) spans two rows and checks their shared edge, signed volume and invalid requests.
+
+## Refine a triangular blank
+
+Use [subdivide.insert](subdivide.omg) before offsetting a paired triangulated blank. Supply the active subset of edge samples. Each station holds a halfedge index from the original and the intended point on the new surface in the same frame. Either orientation identifies the edge. For example, take the midpoint in the draw plane and evaluate the surface there. Supply each undirected edge only once. Do not select a protected feature boundary or an edge of a face carrying an analytic surface ID.
+
+For V vertices, T faces and S inserted stations provide capacity for V+S vertices, T+2S faces, 3(T+2S) halfedges, a pairing table sized for the result, and 3T temporary indices. Children keep their original face tags, operation and material. One child uses the old face index. Each pair shares one inserted vertex. Cells with two new vertices use the shorter diagonal in the remaining quadrilateral.
+
+Require `ok` and recheck the expected topology. A reversed or degenerate child can invalidate the working mesh. Discard it on failure. This local orientation check leaves global self-collision, surface error, offset folds, clearance and minimum wall to separate measurements. Rebuild the edge selection after each pass.
 
 ## Complete a replacement
 
