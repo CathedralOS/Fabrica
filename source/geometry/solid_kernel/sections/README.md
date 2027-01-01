@@ -13,8 +13,20 @@ Use these operations when a continuous cover must meet a wall at existing vertic
 | Follow a curved deck | [panel.station and rim](panel.omg) | A rounded rectangular grid with dedicated corner stations in a +Y frame. Use an inset to create a constant-width edge treatment. Supply the part's heights. The rim uses [grid-capped dome indexing](../ops/solid_csg_builder.omg). |
 | Cut or print identification marks | [glyph.contour](glyph.omg) | Request a centred outline by ASCII, ring and height in mm. Ring 0 is the boundary. Rings 1 and 2 are counters. Empty ring 0 means the glyph is unavailable. The same coordinates drive the [cutting dies](../../../platform/headless/solid/lettering.omg) and [print masks](../../../manufacturing/cad/print_mask.omg). |
 | Form a bowed housing or socket | [formed.profile and loft](formed.omg) | Use 2–24 rounded rectangular rings with 48 corresponding stations. Offset runs along local Y. `flared` takes the difference in width between the top and bottom ends. It keeps the station centre width and rejects an end narrower than or equal to the corner diameter. The parabolic bow raises the positive-Y wall and dies out at both sides and on the opposite wall. A return to earlier axial stations can form a recessed bore. |
+| Measure a rim | [nesting.land](nesting.omg) | Compare concentric or offset rings at a common station. For each outer edge, test every inner vertex against the inward half-plane translated by the required positive width in mm. |
+| Check exterior draw | [nesting.draft](nesting.omg) | Supply only the run of receding outer rings in increasing station order. Set a positive angle in degrees, strictly below 90°. Each span needs a signed setback of at least its axial run times the tangent of that angle. |
 | Open a paired solid | [rim.open_prefix](rim.omg) | Work on a copy. The omitted faces must be the first N triangles. Supply one scratch link per original vertex and an exact-length index slice. The cut must produce a single boundary cycle from the given anchor. |
 | Sew two strips | [bridge.cell](bridge.omg) | Use matching index pairs a–b and c–d, with diagonal a–d. A shared endpoint may collapse one triangle at a pole. Set patch tags before sewing and reverse the winding for a mirror. |
+
+## Match a crown
+
+To fit measured intermediate depths, apply `formed.crowned(row, blend)`. The blend ranges from 0 (the default parabola) to 1 (quartic). At the positive-Y edge the nominal rise is `bow × (1 − u²) × (1 + blend × u²)`, with `u = 2x / width` before flare. Both profiles have the same peak rise and end displacement. Use interior samples to constrain the blend. The finite set of vertices need not include the peak itself. Check intermediate positions on the finished part.
+
+## Read section measurements
+
+Use an orthonormal frame. Both checks measure the 48-point profiles used in the loft, including the bow and flare. Check `valid` and `passed` before using the dimensions. `draft` identifies the smallest signed slope by its first row index, projected gap and axial run. With `reverse` clear, the reported edge belongs to that row and the vertex belongs to the next. The reverse check measures the outer endpoints against the corresponding edge on the smaller ring. This covers both possible diagonals of each ruled cell as corner radii change.
+
+An offset half-plane test is conservative on concave sections. The measurements apply to the supplied profiles before cutting or joining. They make no claim about internal returns, tooling access, released parts or final wall thickness. Run `SectionLoftTests::run` in [the geometry build](../../build.omg) for straight, bowed and flared examples.
 
 ## Complete a replacement
 
