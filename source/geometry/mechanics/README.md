@@ -21,6 +21,8 @@ Use `travel` to check a translating or rocking presser. Supply a nonnegative ang
 
 Use `section` for the loaded outline or `build` with a right-handed unit frame for a solid strip and verification report. The two faces span 72 vertices and 140 triangles. See [FormedLeadTests](../tests/mechanics/formed_lead_test.omg). The ideal straight cantilever estimate gives equivalent transverse tip force in newtons and root bending stress in MPa. The force along insertion, friction, bend stresses, residual set, yield, plating and wear require separate validation.
 
+For a square edge, use zero bevel with equal tip and body half thickness. For a surface-mounted contact, use `smt_section` or `build_smt`. Specify the inside heel radius and straight foot length with `Toe`. The straight tail ends at the bend tangent. The mating plane is at Y = tail_end + radius + thickness, with the flat starting at X = tail_offset + radius + thickness / 2. Both arcs use eight chords, so mid-chord stock is cos(π/32) times the bend stock. Provide at least 108 vertices, 636 half-edges and 212 triangle slots. Check the heel, solder joint, placement tolerances and land runout separately.
+
 ## Form a conductor onto a solder pad
 
 [formed_lead.omg](cables/formed_lead.omg) builds a constant rectangular section from a pin to a flat, centred foot. The land frame uses millimetres, with +X across the pad, +Y in the direction of the toe and +normal up from the copper. Supply the centre of the pin-side end and the initial lateral slope dX/dY in this frame. The horizontal fanout ends tangent to a pair of opposite quarter bends. Both specified radii apply at the centre line.
