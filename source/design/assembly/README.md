@@ -10,6 +10,7 @@
 | Does a shaft or swept plate edge clear the finished surface? | [Triangle clipping](bore.omg) |
 | What happens between the travel stops? | [Continuous motion checks](sweeps.omg) |
 | How close can a rocking or hinged part come to a housing? | [Continuous surface bound](rocking.omg) · [tests](../tests/qualification/rocking_test.omg) |
+| Can a spindle tilt in any direction inside its bearing? | [Conical motion](sweeps.omg) · [tests](../tests/qualification/rocking_test.omg) |
 | Which contacts close a circuit? | [Switch constraints](constraints.omg), [sockets](socket.omg) |
 | What defines the reference envelope? | [Reference features](reference_spec.omg) |
 
@@ -43,3 +44,20 @@ omega build --offline --compare-tests --group MechanicalMatesTests::run --psi-wo
 Use [`rocking.hinge`](rocking.omg) on a pair of final, paired solids for a one-sided rotation. Provide the axis as a unit vector, the pivot in assembly millimetres and a signed angle in radians up to a quarter turn. The function encloses the orbit of each vertex by a linear tangent interval plus a second-order bound from the orbit radius. Triangle bisection tightens overlapping boxes. The target distance controls refinement effort.
 
 A valid positive lower bound applies throughout the indicated rotation. A zero bound calls for further inspection. Check initial seating and containment separately. Include the complete moving geometry and any solids added after cutting the nominal opening. [Regression cases](../tests/qualification/rocking_test.omg) cover the sense of rotation, intermediate contact with both endpoint poses clear, and invalid axes.
+
+## Ball joints
+
+Use `sweeps.ball_joint` on paired moving and fixed solids with a fixed
+pivot and a unit axis directed toward the head. The motion is every
+orientation within a cone of the specified half-angle, including axial
+spin. Each moving triangle must fit entirely in a ball, one of two
+coaxial half-cylinders, or remain above the housing throughout the tilt.
+The tester uses supporting planes for each fixed triangle and checks
+the complete face, including its interior. Runtime is linear in the two
+triangle counts with constant scratch space.
+
+Require `valid` and a positive `lower_mm` large enough for the intended
+tolerances. The individual values identify the limiting envelope.
+An unused head has a large positive sentinel. A nonpositive bound is
+inconclusive. The proof covers surface separation. Independently establish
+initial seating, insertion order, retention, material and wear allowances.
