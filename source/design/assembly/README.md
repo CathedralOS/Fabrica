@@ -45,6 +45,17 @@ Use [`rocking.hinge`](rocking.omg) on a pair of final, paired solids for a one-s
 
 A valid positive lower bound applies throughout the indicated rotation. A zero bound calls for further inspection. Check initial seating and containment separately. Include the complete moving geometry and any solids added after cutting the nominal opening. [Regression cases](../tests/qualification/rocking_test.omg) cover the sense of rotation, intermediate contact with both endpoint poses clear, and invalid axes.
 
+## Height of a curved opening
+
+Use [bore.span](bore.omg) with an axial interval and a positive search
+radius. Require `valid`, `found` and `measured_span`. Read `first_mm` and
+`last_mm` for the exterior bounds of the stock reaching that cylinder.
+The search clips individual triangular faces, including slopes whose
+vertices all fall outside the cylinder. Bisection stops at a 0.0005 mm
+interval or 32 subdivisions. This is a numerical resolution of the mesh
+query. Calibrate physical dimensions separately. An internal gap between
+the reported bounds is possible.
+
 ## Ball joints
 
 Use `sweeps.ball_joint` on paired moving and fixed solids with a fixed
