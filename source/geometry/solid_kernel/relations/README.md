@@ -13,6 +13,8 @@ Check the **finished paired solid** after Boolean operations, welding and cleanu
 | Can two islands impersonate one surface? | [forest.omg](forest.omg) joins by rank and stores independent endpoint marks per component. |
 | Can a duplicated shading normal hide a sharp edge? | [mesh.omg](mesh.omg) reconstructs geometric normals from the positions and checks reciprocal pairs. |
 
+Use `against_base` for unmarked base stock only. Use `against_flags` if the opposing surface has both unmarked and feature-labelled regions. Supply a nonzero low-word mask such as `TAG_INNER | TAG_CAVITY` and ensure every part of the selected family has those flags. Reusing an ID on opposite sides of a housing makes an ID-only test ambiguous. A face in both selections invalidates the result. Shared edges between distinct selected faces give zero clearance.
+
 ## Ask about connectivity
 
 Import `{geometry}/solid_kernel/relations/reach.omg`. Start with `between(surface, from_box, to_box)`. For a headless solid slot `part` and request `r`, run the following.

@@ -40,7 +40,7 @@ A blocked orientation on each side bounds free spin about the fixed axis. It doe
 
 Use [engrave](engrave.omg) with a closed sketch at the nominal surface, a right-handed frame, depth, positive overrun and draft slope in millimetres per millimetre. Build the outer cutter with `outline`. For each preserved island use `counter` with a positive extension past both ends. Each hole must remove material and reduce the tool Euler characteristic by two. Require `cut` to remove a positive minimum volume while preserving the part Euler characteristic. Discard the scratch result on failure. Finish and inspect intersections, residual walls, dimensions, tool access and draft after cutting.
 
-[Lettering](lettering.omg) provides centred solid tooling for a small set of uppercase symbols (A, B, C, G, I, L, N, O, R, S, T). The nominal height controls the pitch. Unknown glyphs fail. Other marks can supply their own outlines. [MarkingTests](../tests/marking_test.omg) check draft direction for the die and both counters, invalid tooling and missing contours.
+[Lettering](lettering.omg) provides centred solid tooling for a small set of uppercase symbols (A, B, C, G, I, L, N, O, R, S, T). The nominal height controls the pitch. Unknown glyphs fail. Pass a nonzero ID to `cut_feature` to mark a row of recesses after the counters have been formed. This lets downstream wall checks distinguish die surfaces from the main cavity. Other marks can supply their own outlines. [MarkingTests](../tests/marking_test.omg) check draft direction for the die and both counters, invalid tooling and missing contours.
 
 ## Reducing redundant cuts
 
