@@ -16,6 +16,7 @@
 | Sample a regular section efficiently | [section_profile.fixed_column](#sample-a-column-once) | Multiple fixed stations with source triangles and explicit coverage |
 | Inspect both lips of a split | [joint.inspect](joint.omg) | Signed gaps, turns in plan and changes of inclination for each lip and the midpoint |
 | Compare tilt and local curvature at the same material point | [ring.patch and ring.deviation](#compare-two-surface-patches) | Signed offset and sag difference in mm, normal angle in degrees |
+| Compare the signed rates of normal change | [ring.curvature](ring.omg) | Principal rates and skew in inverse millimetres |
 | Infer a hole or boss centre and radius from measured sections | [circle.fit and circle.bore](#fit-a-circular-section) | Fit, spread and deviations at corresponding stations |
 | Separate draft error from a displaced section | [line.fit and line.against](#compare-a-section-with-a-straight-datum) | Slope, projected RMS and signed peak at a fixed station |
 | Fit a local mounting plane around an opening | [ring.fit](ring.omg) | Height, slopes and residuals in the assembly fixture |
@@ -197,6 +198,27 @@ height of the surrounding ring. Check both plane residuals too. A close
 point can lie on a false ledge. A tilt can cancel out around a sharp
 ridge. Use several locations across each transition and keep the
 physical probe radius fixed between tessellations.
+
+### Compare principal curvatures
+
+Use [ring.curvature](ring.omg) to estimate how quickly the unit
+normal turns along a surface. Supply a rigid frame at the centre and
+3 to 256 neighbouring frames in the same millimetre coordinates.
+Each origin is a surface hit and each normal points to the same
+side of the sheet. For geometry comparisons, fit these directions
+from ring samples of equal physical radius. Stored mesh normals
+can include shading adjustments. Measure them separately.
+
+Require `valid`. A reversed or orthogonal normal, coincident
+projection onto the centre, malformed frame or nearly collinear
+footprint invalidates the estimate. The fit relates tangent-plane
+displacements to projected normal differences by least squares.
+Its symmetric part gives `xx_per_mm`, `xy_per_mm` and `yy_per_mm`
+in the centre frame. The larger and smaller signed eigenvalues
+are `major_per_mm` and `minor_per_mm`. An outward sphere of radius R
+gives +1/R on both axes. The skew component records the departure
+from symmetry. Report it alongside the footprint size, spacings
+and any changes in sampling scale. This is a local estimate.
 
 ## Inspect a band
 
