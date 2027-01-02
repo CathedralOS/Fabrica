@@ -3,10 +3,39 @@
 | Task | Entry |
 | --- | --- |
 | Inspect a resolved opaque assembly under soft lighting | [scene_trace.prepare](scene_trace.omg) and [study.render](study.omg) |
+| Find exposed components sharing a selection ID with their enclosure | [exposure.survey](exposure.omg) |
 | Inspect fine seams at four samples per pixel | [sampling.four and sampling.resolve](sampling.omg) |
 | Emit vector strokes in a part frame | [decal_mesh](decal_mesh.omg) and [decal_font](decal_font.omg) |
 | Add a CRT to the bench | [studio_crt](studio_crt.omg) |
 | Inspect selected assemblies in one mesh pool | [isolation.exchange](isolation.omg) and [round-trip tests](isolation_test.omg) |
+
+## Check exposure by emitted range
+
+Record the opaque index count before and after emitting a target. Pass
+that half-open [OpaqueRange](../mesh/mesh_partition.omg) with the
+prepared scene, camera and far distance in centimetres to
+[exposure.survey](exposure.omg). Use the original index order, before
+GPU partitioning. Rebase ranges after any change to that order.
+
+The offline tracer preserves each triangle's source offset during
+filtering. X-ray stream geometry can occlude the target. The nearest
+two-sided hit at each pixel centre counts even if the target and cover
+share a material and a part ID. `first_source` is the original index
+offset. `first_face` indexes the prepared scene. Only use these witnesses
+when `valid` is true and `exposed` is positive.
+
+Keep the entire target in frame, more than 0.001 cm in front of the
+camera and closer than the far distance. Use an orthonormal pinhole
+camera with focal length 64–1,000,000 pixels. The [coverage tests](../tests/coverage_test.omg)
+check invalid ranges, filtering, the eye plane and a subpixel target.
+A valid survey requires a pixel-centre ray that intersects the isolated
+target even if another triangle blocks that ray in the assembly.
+
+The projected extreme vertices bound each projected segment when
+both depths are positive. The guard adds one pixel on every side. Only
+centres outside this padded box count toward `excluded`. Check that
+`rays + excluded` equals the image area. `covered` counts scene hits on
+traced rays. A clear view samples one camera and one pose.
 
 ## Isolate an assembly
 
