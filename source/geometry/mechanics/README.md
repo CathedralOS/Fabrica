@@ -7,7 +7,7 @@ Select the subsystem for the measurement or part.
 | [`enclosure/`](enclosure/) | Port shrouds, stepped overlap lips, apertures, hinges, [swing keys](enclosure/swing_cap.omg), desk grounding, precision features | `port_shroud.omg`, `overlap_lip.omg`, `aperture.omg`, `hinge.omg`, `desk_ground.omg`, [pitch_support.omg](enclosure/pitch_support.omg), `precision_features.omg`, [leaf_follower.omg](enclosure/leaf_follower.omg) |
 | [`fasteners/`](fasteners/) | Process-aware fits, ISO metric bosses/inserts, PCB-driven mates, counterbored screw wells | `fits.omg`, `fit.omg`, `fasteners_cad.omg`, `enclosure_mates.omg`, `screw_well.omg` |
 | [`structural/`](structural/) | 3D-print DFM checks, statics, and structural stands | `dfm_print.omg`, `statics.omg`, `structural.omg`, [card_contact.omg](structural/card_contact.omg), [key_dome.omg](structural/key_dome.omg), [torsion_pin.omg](structural/torsion_pin.omg) |
-| [Right angle terminal](cables/angle_terminal.omg) | Sketch a single quarter turn in rectangular strip. Supply inside radius, centreline rise and run, tip bevel and maximum sag in mm. Extrude across `width`. Use [tail_fit](structural/card_contact.omg) to check the far corner against a plated bore. | `angle_terminal.omg` |
+| [Right angle terminal](cables/angle_terminal.omg) | Sketch a single quarter turn in rectangular strip. Supply inside radius, centreline rise and run, tip bevel and maximum sag in mm. Extrude across `width` for constant stock. For a stamped widening on the flat see [terminal webs](#stamp-a-wider-terminal-web). Use [tail_fit](structural/card_contact.omg) to check the far corner against a plated bore. | `angle_terminal.omg` |
 | [`cables/`](cables/) | Socket-driven PBD wire harness, C² cubic B-splines, checked G¹ cable paths | `cable_harness.omg`, `cable_spline.omg`, [formed_lead.omg](cables/formed_lead.omg), [route.omg](cables/route.omg) |
 | [`motion/`](motion/README.md) | Check [linear clearance](motion/axial_clearance.omg), rack travel and transmissive scale motion | [Rack and pinion](motion/involute.omg), [Code wheel](motion/encoder.omg), [Optical sampling](motion/quadrature.omg) |
 
@@ -167,3 +167,21 @@ After qualification, `frames` evaluates the exact endpoint tangents and transpor
 A failed clearance or radius check can mean the bounds are too coarse. Increase subdivisions before changing geometry. Bounds use ordinary floating point, so retain a numerical margin. This is a geometric screen for a stationary open path. It does not simulate gravity, strain, friction, a moving harness or the assembly sequence.
 
 Run `omega build --offline --compare-tests --group RoutedCableTests::run --psi-work-budget 200000000 source/geometry/build.omg` at the repository root to exercise the [route checks](../tests/mechanics/cable_harness_test.omg).
+
+## Stamp a wider terminal web
+
+Use [`angle_terminal.stamp`](cables/angle_terminal.omg) to flare
+a single flat section between a formed bend and a mating tip. Supply
+an orthonormal right-handed frame at the centre of the tail, +Y along
+the rise, −X along the run. `Web.start` and `finish` bound the full
+width, with an additional `ramp` on each end. `positive` and `negative`
+are distances from the centreline along either sign of the frame
+normal, so the blank can grow on just one edge.
+
+Check `fits` first. The entire widening must be on straight stock.
+The stamp reuses the bend and bevel specified by `outline` and fails
+if your sag would need more than 24 sections including the shoulders.
+Provide room for 96 vertices, 188 triangles and 96 surfaces. Check the
+return value, pair the resulting solid and test formed clearances.
+Flat blank dimensions, bend allowance and tooling remain process inputs.
+See the [volume and invalid geometry tests](../tests/mechanics/formed_lead_test.omg).
