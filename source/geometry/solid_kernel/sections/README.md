@@ -243,6 +243,8 @@ A return smaller than the wall thickness can fold a constant normal offset. In t
 
 Use [pitch.frame](pitch.omg) for a rotation about positive X in radians between −π and π, followed by a translation in assembly axes. Check `valid` before applying `forward` to survey points or `inverse` to assembly points. Supply finite points. A shifted X origin carries all columns by the same amount. Give the split tool the shifted X interval too.
 
+Use `basis` to pass the same rotation and translation to a `Frame3` consumer such as [section registration](../../../design/qualification/README.md). An invalid pitch produces a zero frame. Check `rigid_frame` before mapping any points.
+
 Call `resample(frame, columns, source, heights, target, max_extension, out)`. Each `Rows` describes the first Z coordinate, positive Z spacing and row count including both ends. Supply at least two source rows and one target row. The two grids may have different Z spacing. Each slice contains exactly its row count times the column count. Store X columns contiguously within each Z row. Express all lengths in the same units.
 
 Each straight source segment is rotated before intersecting assembly Z. The routine checks strictly increasing projected Z in **every** column, even outside the target interval. A fold means the rotated survey cannot provide one continuous height for that draw direction. Change the frame or retain a 3D tool. A finite nonnegative `max_extension` permits extending just the first or last segment by that distance along assembly Z. Use zero to forbid extrapolation. The caller must keep the extensions outside critical stock.
