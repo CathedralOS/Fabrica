@@ -40,6 +40,7 @@ Use these operations when a continuous cover must meet a wall at existing vertic
 | Open a paired solid | [rim.open_prefix](rim.omg) | Work on a copy. The omitted faces must be the first N triangles. Supply one scratch link per original vertex and an exact-length index slice. The cut must produce a single boundary cycle from the given anchor. |
 | Sew two strips | [bridge.cell](bridge.omg) | Use matching index pairs a–b and c–d, with diagonal a–d. A shared endpoint may collapse one triangle at a pole. Set patch tags before sewing and reverse the winding for a mirror. |
 | Select a diagonal on a smooth strip | [bridge.sew_cell](bridge.omg) | Use the same arguments as `cell`. Set the last argument `minimize_turn` to true to compare both legal diagonals and retain the smaller angle between face normals. |
+| Refine a long twisted cell | [bridge.long_turn and sew_strip](bridge.omg) | `long_turn` selects a–b and c–d when their combined length exceeds the transverse sum times the requested ratio and both diagonals exceed the allowed normal turn. Pass the cosine of that angle. Supply new indices sampled from the source profiles, with one shared index per divided edge. `sew_strip` accepts `INVALID_U32` for an intact edge and fans into a neighbouring cell with only one division. Preserve marked edges and check adjacent turns, section errors and folds after sewing. |
 
 ## Guide a descending column
 
