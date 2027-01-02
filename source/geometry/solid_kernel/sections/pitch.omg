@@ -1,0 +1,229 @@
+// A regular height survey in XZ becomes a set of polylines after
+// rotation about X and translation. Recover heights on assembly Z rows.
+// X columns move with the fixture. There is no interpolation across X.
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use solid_kernel/core/types.omg as g;
+use solid_kernel/sections/profile.omg;
+
+public data Frame [copy] {
+    valid: bool8;
+    cosine: f64;
+    sine: f64;
+    offset: |g|::Vec3;
+}
+
+public data Rows [copy] {
+    count: u32;
+    first_z: f64;
+    step_z: f64;
+}
+
+public data Report [copy] {
+    ok: bool8;
+    folded: bool8;
+    beyond: bool8;
+    column: u32;
+    source_row: u32;
+    extension: f64;
+}
+
+public machine frame(
+    angle_rad: f64,
+    offset: |g|::Vec3
+) -> Frame
+    reaches none
+{
+    let valid: bool8 = |math|::abs_f64(angle_rad) <= |g|::PI && |profile|::finite(offset);
+    let pose: Frame = match {
+        !valid -> Frame { .. },
+        angle_rad == 0.0 -> Frame { valid: true, cosine: 1.0, offset: offset, .. },
+        |math|::abs_f64(angle_rad) == |g|::PI -> Frame { valid: true, cosine: -1.0, offset: offset, .. },
+        angle_rad == 0.5 * |g|::PI -> Frame { valid: true, sine: 1.0, offset: offset, .. },
+        angle_rad == -0.5 * |g|::PI -> Frame { valid: true, sine: -1.0, offset: offset, .. },
+        _ -> Frame {
+                valid: true,
+                cosine: |math|::cos(angle_rad),
+                sine: |math|::sin(angle_rad),
+                offset: offset
+            }
+    };
+    pose
+}
+
+public machine forward(
+    f: Frame,
+    p: |g|::Vec3
+) -> |g|::Vec3
+    reaches none
+{
+    |g|::v3(p.x + f.offset.x, f.cosine * p.y - f.sine * p.z + f.offset.y, f.sine * p.y + f.cosine * p.z + f.offset.z)
+}
+
+public machine inverse(
+    f: Frame,
+    p: |g|::Vec3
+) -> |g|::Vec3
+    reaches none
+{
+    let y: f64 = p.y - f.offset.y;
+    let z: f64 = p.z - f.offset.z;
+    |g|::v3(p.x - f.offset.x, f.cosine * y + f.sine * z, f.cosine * z - f.sine * y)
+}
+
+machine station(
+    r: Rows,
+    i: u32
+) -> f64
+    reaches none
+{
+    r.first_z + r.step_z * |g|::f64_u32(i)
+}
+
+machine ordered(
+    r: Rows,
+    i: u32
+) -> bool8
+    requires i < r.count
+    terminates by r.count - i
+    reaches none
+{
+    let z: f64 = station(r, i);
+    let ok: bool8 = |floats|::F64::is_finite(z) && (i == 0u32 || z > station(r, i -| 1u32));
+    transition ok && i + 1u32 < r.count {
+        true -> ordered(r, i + 1u32),
+        false -> ok
+    }
+}
+
+data Plan [copy] {
+    fixture: Frame;
+    cols: u32;
+    src: Rows;
+    dst: Rows;
+    budget: f64;
+}
+
+// Row-major source and destination, one sample per X column.
+// Only the end segments may be extrapolated. Charge the actual distance
+// along assembly Z at each end of each column. Reject the entire surface
+// before writing any output if even one column folds or exceeds budget.
+public machine resample(
+    fixture: Frame,
+    columns: u32,
+    source: Rows,
+    values: @[f64],
+    destination: Rows,
+    max_extension: f64,
+    out: @mutable [f64]
+) -> Report
+    reaches none
+{
+    let norm: f64 = fixture.cosine * fixture.cosine + fixture.sine * fixture.sine;
+    let valid: bool8 = fixture.valid && |profile|::finite(fixture.offset) && |math|::abs_f64(norm - 1.0) < 1.0e-12 && columns > 0u32 && source.count >= 2u32
+        && destination.count > 0u32 && (columns as u64) * (source.count as u64) == values.length && (columns as u64) * (destination.count as u64) == out.length
+        && max_extension >= 0.0 && |floats|::F64::is_finite(max_extension) && source.step_z > 0.0 && destination.step_z > 0.0 && ordered(source, 0u32)
+        && ordered(destination, 0u32);
+    let p: Plan = Plan {
+        fixture: fixture,
+        cols: columns,
+        src: source,
+        dst: destination,
+        budget: max_extension
+    };
+    let ready: Report = match valid {
+        true -> grid(@p, values, out, false, 0u32, 0.0, columns),
+        false -> Report { .. }
+    };
+    transition ready.ok {
+        true -> grid(@p, values, out, true, 0u32, 0.0, columns),
+        false -> ready
+    }
+}
+
+machine grid(
+    p: @Plan,
+    values: @[f64],
+    out: @mutable [f64],
+    write: bool8,
+    x: u32,
+    prior: f64,
+    remaining: u32
+) -> Report
+    terminates by remaining
+    reaches none
+{
+    let check: Report = column(p, values, out, write, x, 0u32, 0u32, prior, (p.src.count as u64) + (p.dst.count as u64));
+    transition remaining > 0u32 && check.ok && x +| 1u32 < p.cols {
+        true -> grid(p, values, out, write, x +| 1u32, check.extension, remaining - 1u32),
+        false -> check
+    }
+}
+
+// Merge two sorted sequences in one pass. Keep scanning the source
+// after the final output row, so folds outside the requested span fail.
+machine column(
+    p: @Plan,
+    values: @[f64],
+    out: @mutable [f64],
+    write: bool8,
+    x: u32,
+    i: u32,
+    j: u32,
+    prior: f64,
+    remaining: u64
+) -> Report
+    terminates by remaining
+    reaches none
+{
+    let ia: u64 = (i as u64) * (p.cols as u64) + (x as u64);
+    let ib: u64 = ia +| (p.cols as u64);
+    let k: u64 = (j as u64) * (p.cols as u64) + (x as u64);
+    let a: |g|::Vec3 = match ia < values.length {
+        true -> forward(p.fixture, |g|::v3(0.0, values[ia], station(p.src, i))),
+        false -> |g|::Vec3 { .. }
+    };
+    let b: |g|::Vec3 = match ib < values.length {
+        true -> forward(p.fixture, |g|::v3(0.0, values[ib], station(p.src, i +| 1u32))),
+        false -> |g|::Vec3 { .. }
+    };
+    let finite: bool8 = ia < values.length && ib < values.length && |profile|::finite(a) && |profile|::finite(b);
+    let pending: bool8 = j < p.dst.count;
+    let z: f64 = match pending {
+        true -> station(p.dst, j),
+        false -> b.z
+    };
+    let more: bool8 = i +| 2u32 < p.src.count;
+    let take: bool8 = pending && (!more || z <= b.z);
+    let gap: f64 = match take {
+        true -> |math|::max_f64(prior, |math|::max_f64(a.z - z, z - b.z)),
+        false -> prior
+    };
+    let span: f64 = b.z - a.z;
+    let safe: bool8 = finite && span > 0.0 && |floats|::F64::is_finite(span) && gap <= p.budget;
+    let y: f64 = match {
+        !take || !safe -> 0.0,
+        z == a.z -> a.y,
+        z == b.z -> b.y,
+        _ -> a.y + (b.y - a.y) * ((z - a.z) / span)
+    };
+    let ok: bool8 = safe && (!take || (k < out.length && |floats|::F64::is_finite(y)));
+    match ok && take && write && k < out.length {
+        true -> {
+            out[k] = y;
+        },
+        false -> {}
+    };
+    transition {
+        remaining > 0u64 && ok && take -> column(p, values, out, write, x, i, j +| 1u32, gap, remaining - 1u64),
+        remaining > 0u64 && ok && more -> column(p, values, out, write, x, i +| 1u32, j, gap, remaining - 1u64),
+        _ -> Report {
+                ok: ok && !pending,
+                folded: finite && span <= 0.0,
+                beyond: gap > p.budget,
+                column: x,
+                source_row: i,
+                extension: gap
+            }
+    }
+}
