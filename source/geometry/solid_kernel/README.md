@@ -33,6 +33,12 @@ samples describe a chord of the same freeform surface. Use `round` for an
 analytic shoulder or taper. This distinction affects normal continuity and
 vertex sharing. STL and faceted STEP retain the same physical triangles.
 
+Use `turned.inclined(section, dx, dy)` when a rim meets a sloping surface.
+At local (x, y) the ring height is `section.height + dx*x + dy*y`. Its XY
+projection and the spindle axis stay fixed. Adjacent sections of equal radius
+must keep vertical clearance at every angle. Bands touching an inclined
+section are freeform triangles. Check nonlocal spacing on the finished part.
+
 Use `turned.corrugate` to fill a run of sampled rings for a grip or
 annular seal. Specify the outer and inner crest radii, axial height at
 the axis, quadratic fall per mm of radius squared, groove depth and
