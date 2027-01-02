@@ -23,7 +23,9 @@ Start one `Book` per writer before emitting the first part. Each successful writ
 
 `fabrica.qualification.1` stores SHA-256 of the exact manifest including its final LF. Check each linked file against its own hash. Each check has a stable part, feature and code, a name, source, unit, comparison, threshold, observed value and number of observations. `null` means no observation. A spatial witness gives millimetres and zero-based face indices in the corresponding solid. Results compare full-precision values before rounding to at most four decimal places in the mantissa. Nonzero magnitudes below 0.01 use a power of ten so they remain visible. The `assumed` count overlaps result categories. A row marked `pass` holds within its stated model. Passing samples stay `sampled`. Unknowns and assumptions block a positive overall verdict. The verdict covers only submitted rows. Validate required identities independently.
 
-The `points` table and its `columns` describe signed XYZ sections. Axes 1, 2 and 3 mean X, Y and Z. SVGs project onto XZ with +Z down. The plot leaves unobserved regions blank. Keep all claimed error bounds local to the measured sections.
+The `points` table and its `columns` describe signed sections. With any points present, `section_frame.origin_mm` gives the survey origin in exported part coordinates. The three vectors in `section_frame.axes_in_part` are the directions of survey X, Y and Z in that order. Section axes are numbered from 1 in the point table. Earlier reports without this field use the identity frame. Positions already refer to the exported part.
+
+To recover the reference position subtract `signed_mm * axes_in_part[axis - 1]` from a point. To recover the local survey coordinate along a given axis take the dot product of that unit vector with the point minus `origin_mm`. Fractional direction cosines use up to twelve decimal places. SVGs project part positions onto XZ with +Z down and label the section axes separately. The plot leaves unobserved regions blank. Keep all claimed error bounds local to the measured sections.
 
 ## Physical observations
 

@@ -13,7 +13,9 @@ Call `init` on a report for each candidate. Write one record per (part, feature,
 
 Use `can_review` on a metrology summary to check for failures or missing inputs before prototype review. `can_ship` is stricter and now rejects empty, degraded and sample-only evidence. Both evaluate only the supplied clauses. For mixed sources, inspect the report status and check coverage of the required plan. Never infer physical fit, electrical safety or process qualification from model checks alone.
 
-Use `sample_axis` to retain the original XYZ position and signed deviation in millimetres. Axis 1 measures X, 2 measures Y and 3 measures Z. `sample` uses Y. Report the location, direction and budget alongside any summary statistic.
+Use `sample_axis` to retain the measured XYZ position and signed deviation in millimetres. Axis 1 measures section X, 2 measures section Y and 3 measures section Z. `sample` uses section Y. Report the location, direction and budget alongside any summary statistic.
+
+By default section coordinates coincide with part coordinates. If a survey uses another frame, call `register_sections` before sampling. Supply the survey origin in the exported part and its three unit axes as a right-handed `Frame3`. Pass positions to `sample_axis` in survey coordinates. The report transforms each position into the part, keeping the signed deviation and original axis. The transform applies to all samples in that report. Scale, shear, reflection and registration after sampling invalidate the report. Supply `locate` witnesses directly in part coordinates. See [the JSON format](../../factory/qualification/README.md#machine-contracts).
 
 - [Assembly](../assembly/README.md) defines contacts and checks motion between endpoints.
 - [Process](../process/README.md) separates modeled dimensions from manufacturing assumptions.
