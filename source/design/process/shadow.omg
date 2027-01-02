@@ -4,6 +4,8 @@
 use {geometry}/solid_kernel/core/types.omg as g;
 use {geometry}/solid_kernel/core/collider.omg as bvh;
 use process/sections.omg as ray;
+use {geometry}/solid_kernel/core/features.omg as feature;
+use {omega}/language/core/float/float_operations.omg as floats;
 use {omega}/language/core/math/math.omg;
 
 // Match the straight-pull centroid and section resolutions.
@@ -54,51 +56,153 @@ public machine inspect(
 ) -> Survey
     reaches none
 {
+    let result: Withdrawal = evaluate(hdr, points, edges, triangles, pull, 0u32, 0.0, leaves, nodes, hits, pairs);
+    result.survey
+}
+
+// A single moving die cannot choose a different direction per face.
+// Only exits are selected. Every face of the product remains a blocker.
+public data Withdrawal [copy] {
+    survey: Survey;
+    feature_id: u32;
+    selected: u32;
+    reversed: u32;
+    below_draft: u32;
+    worst_face: u32;
+    min_dot: f64;
+}
+
+public machine withdraw(
+    hdr: @|g|::SolidHeader,
+    points: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    triangles: @[|g|::TriMeta],
+    pull: |g|::Vec3,
+    id: u32,
+    min_draft_deg: f64,
+    leaves: @mutable [|bvh|::BvhLeaf],
+    nodes: @mutable [|bvh|::BvhNode],
+    hits: @mutable [u32],
+    pairs: @mutable [Pair]
+) -> Withdrawal
+    reaches none
+{
+    let result: Withdrawal = match id > 0u32 && id <= 2047u32 && min_draft_deg > 0.0 && min_draft_deg < 90.0 {
+        true -> evaluate(hdr, points, edges, triangles, pull, id, |math|::sin(min_draft_deg * |g|::PI / 180.0), leaves, nodes, hits, pairs),
+        false -> Withdrawal { .. }
+    };
+    result
+}
+
+machine evaluate(
+    hdr: @|g|::SolidHeader,
+    points: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    triangles: @[|g|::TriMeta],
+    pull: |g|::Vec3,
+    id: u32,
+    limit: f64,
+    leaves: @mutable [|bvh|::BvhLeaf],
+    nodes: @mutable [|bvh|::BvhNode],
+    hits: @mutable [u32],
+    pairs: @mutable [Pair]
+) -> Withdrawal
+    reaches none
+{
     let len: f64 = |g|::v3_len(pull);
-    mutable r: Survey = Survey { .. };
-    match |ray|::finite_point(pull) && len > 1.0e-10 {
+    mutable w: Withdrawal = Withdrawal { feature_id: id, .. };
+    match |ray|::finite_point(pull) && len > 1.0e-10 && |floats|::F64::is_finite(len) && (hdr.tcount as u64) <= triangles.length {
         true -> {
             let tree: |bvh|::BvhTree = |ray|::build_index(hdr, points, edges, triangles, leaves, nodes, hits);
             match !tree.overflow && nodes.length > 0u64 {
                 true -> {
                     let span: f64 = |g|::v3_len(|g|::aabb_size(nodes[0u64].box)) + 0.001;
-                    r.faces = hdr.tcount;
-                    r.axis = |g|::v3_scale(pull, 1.0 / len);
-                    let travel: |g|::Vec3 = |g|::v3_scale(r.axis, span);
-                    r.valid = span <= 1.0e6 && scan(hdr, points, edges, @tree, @$leaves, @$nodes, hits, travel, pairs, @mutable r, 0u32);
+                    w.survey.faces = hdr.tcount;
+                    w.survey.axis = |g|::v3_scale(pull, 1.0 / len);
+                    let travel: |g|::Vec3 = |g|::v3_scale(w.survey.axis, span);
+                    let ok: bool8 = span <= 1.0e6 && scan(
+                        hdr,
+                        points,
+                        edges,
+                        triangles,
+                        id,
+                        limit,
+                        @tree,
+                        @$leaves,
+                        @$nodes,
+                        hits,
+                        travel,
+                        pairs,
+                        @mutable w,
+                        0u32
+                    );
+                    w.survey.valid = ok && match id == 0u32 {
+                        true -> w.survey.parallel < hdr.tcount,
+                        false -> w.selected > 0u32
+                    };
                 },
                 false -> {}
             };
         },
         false -> {}
     };
-    r.valid = r.valid && r.parallel < hdr.tcount;
-    r
+    w
 
     machine scan(
         hdr: @|g|::SolidHeader,
         points: @[|g|::Vec3],
         edges: @[|g|::HalfEdge],
+        triangles: @[|g|::TriMeta],
+        id: u32,
+        limit: f64,
         tree: @|bvh|::BvhTree,
         leaves: @[|bvh|::BvhLeaf],
         nodes: @[|bvh|::BvhNode],
         hits: @mutable [u32],
         travel: |g|::Vec3,
         pairs: @mutable [Pair],
-        r: @mutable Survey,
+        w: @mutable Withdrawal,
         i: u32
     ) -> bool8
         reaches none
         terminates by hdr.tcount -| i
     {
         let f: |ray|::Face = |ray|::face(hdr, points, edges, i);
-        let dot: f64 = |g|::v3_dot(f.normal, r.axis);
+        let dot: f64 = |g|::v3_dot(f.normal, w.survey.axis);
+        let k: u64 = i as u64;
+        let selected: bool8 = id != 0u32 && k < triangles.length && |feature|::id(triangles[k].face_tags) == id;
+        match selected {
+            true -> {
+                match w.selected == 0u32 || dot < w.min_dot {
+                    true -> {
+                        w.min_dot = dot;
+                        w.worst_face = i;
+                    },
+                    false -> {}
+                };
+                w.selected = w.selected +| 1u32;
+                match dot < 0.0 - PARALLEL {
+                    true -> {
+                        w.reversed = w.reversed +| 1u32;
+                    },
+                    false -> {}
+                };
+                match dot < limit || dot <= PARALLEL {
+                    true -> {
+                        w.below_draft = w.below_draft +| 1u32;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
         let ok: bool8 = match {
             !f.valid -> false,
+            id != 0u32 && !selected -> true,
             dot < 0.0 - PARALLEL -> true,
             dot <= PARALLEL -> {
-                r.parallel = r.parallel +| 1u32;
-                r.excluded_projection_mm2 = r.excluded_projection_mm2 + 0.5 * f.area2 * |math|::abs_f64(dot);
+                w.survey.parallel = w.survey.parallel +| 1u32;
+                w.survey.excluded_projection_mm2 = w.survey.excluded_projection_mm2 + 0.5 * f.area2 * |math|::abs_f64(dot);
                 true
             },
             _ -> {
@@ -111,11 +215,11 @@ public machine inspect(
                     max: |g|::v3_add(bounds.max, travel)
                 };
                 let n: u32 = |bvh|::bvh_query_box(tree, leaves, nodes, |g|::aabb_union(bounds, end), ORDER_MM, hits);
-                n <= hdr.tcount && n > 0u32 && compare(hdr, points, edges, @$hits, pairs, r, @f, i, n)
+                n <= hdr.tcount && n > 0u32 && compare(hdr, points, edges, @$hits, pairs, @mutable w.survey, @f, i, n)
             }
         };
         transition ok && i < hdr.tcount && i +| 1u32 < hdr.tcount {
-            true -> scan(hdr, points, edges, tree, leaves, nodes, hits, travel, pairs, r, i + 1u32),
+            true -> scan(hdr, points, edges, triangles, id, limit, tree, leaves, nodes, hits, travel, pairs, w, i + 1u32),
             false -> ok
         }
     }
