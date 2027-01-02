@@ -4,9 +4,16 @@
 
 | Task | Entry point |
 | --- | --- |
+| Identify closed section contours in unordered segments | [contours.measure](contours.omg) |
 | Find the common direction of parallel holes, bosses or guides | [axis.fit](axis.omg) |
 | Place a right-handed frame on two of those axes and an independent plane | [pair.register](pair.omg) |
 | Read coordinates in that frame | [pair.coordinates](pair.omg) · [frame_point](../../geometry/solid_kernel/core/types.omg) for the reverse transform |
+
+## Section contours
+
+Supply up to 8192 unordered [slice segments](../../geometry/reference/ref_extract.omg), one `Link` of scratch per segment and space for each `Loop`. For each endpoint require exactly one reciprocal partner on another segment. The absolute tolerance applies separately in each coordinate and must be in [0, 1] mm. Keep it small relative to the minimum distance between distinct vertices. The bounded search takes quadratic time per section and belongs in offline metrology.
+
+Require `valid` before using any output. Invalid coordinates outside ±1,000,000 mm, inadequate storage or an invalid tolerance reject the survey. Count only cycles with at least three edges. Each result gives both coordinate extents. Check `unused_edges` for open or ambiguous chains. Discard a section with unused edges when evaluating a closed solid. When measuring an incomplete archive, record these omissions separately. A cycle alone does not exclude self-crossings, establish circularity or identify a bore.
 
 ## Section centres
 
