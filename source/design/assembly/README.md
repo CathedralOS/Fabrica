@@ -6,7 +6,7 @@
 | --- | --- |
 | Where does a part sit in the assembly tree? | [Assembly graph](assembly.omg) |
 | How far can two features be displaced, tipped or separated? | [Datum frames and mates](mates.omg) |
-| Can a fastener enter and bear on a complete ring? | [Counterbore](#counterbore) · [tests](../tests/qualification/rocking_test.omg) |
+| Can a fastener enter and bear on a complete ring? | [Counterbore](#counterbore) · [Blind pilot](#blind-pilot) · [tests](../tests/qualification/rocking_test.omg) |
 | Does a screw engage without bottoming? | [Axial stack](fastener.omg) |
 | Does a shaft or swept plate edge clear the finished surface? | [Triangle clipping](bore.omg) |
 | Do two extruded profiles clear each other with registration error? | [Profile prisms](#profile-prisms) · [regressions](../tests/qualification/profile_prism_test.omg) |
@@ -198,6 +198,12 @@ This checks closure along one axis. Use the insertion probe below for motion obl
 Run [fastener.counterbore](fastener.omg) on the final closed solid, including all unions that could refill a cut. Supply a rigid datum with its normal in the insertion direction. Express axial stations from that origin in millimeters. Start outside the body and extend the exit past the last possible obstruction. Use the largest required head or tool radius and shank radius, including allowances.
 
 The head must travel freely to the near side of the specified seat tolerance. The narrower shank must pass all the way through. Beyond the far side of that tolerance an entire annular land must carry the specified backing thickness. Choose its radii within the actual overlap of the head and bearing shoulder. The checks clip against the whole solid. They assume a closed, outward-oriented, non-self-intersecting boundary. Require `passed`. On failure check `valid` and the separate head, shank and land results for boundary faces or unexpected material. This assesses geometric fit. Measure preload, thread engagement and bearing pressure separately.
+
+## Blind pilot
+
+Use [fastener.pilot](fastener.omg) for a straight receiver with a flat end. Point the axis into the hole. Supply an approach position before or at entry, the nominal entry and bottom positions, a positive axial tolerance and the required backing depth in mm. Set the clear radius inside the smallest bore and the inner wall radius outside the largest bore. Choose the outer wall radius to include the required supporting material.
+
+Require `passed` on the paired, closed, outward-oriented solid. The core must be empty from approach to one tolerance short of the end. The full annulus must be solid from one tolerance past entry through the back of the gauge. From one tolerance past the nominal bottom, material must fill the entire disk out to the outer wall radius through the specified backing depth. A boundary touch fails. Inspect `valid` and the individual `path`, `wall` and `end` results. This does not assess a drill cone, lead-in, thread formation or strength.
 
 ## Prism occupancy
 
