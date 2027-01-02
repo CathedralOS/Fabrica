@@ -10,7 +10,7 @@
 | Follow STL comparison internals | [mesh_source.omg](mesh_source.omg), [sampling.omg](sampling.omg), [distance.omg](distance.omg), [silhouette.omg](silhouette.omg), [numeric.omg](numeric.omg) | Import, sample, search, project and format numerical data |
 | Locate a registered witness in 3D | [proximity.inspect](../solid_kernel/relations/README.md#measure-a-point-against-a-surface) | Shortest triangle distance, witness, normal and optional material sign |
 | Probe finished kernel triangles | [section_profile.omg](section_profile.omg) | Orthographic extremum or intersection at one fixed station |
-| Find both lips and obstructions through a slot | [section_profile.opening](#measure-a-clear-opening-through-a-part) | Exact projected interval surrounding an air witness at fixed X |
+| Find both lips and obstructions through a slot | [section_profile.opening](#measure-a-clear-opening-through-a-part) | Common clear interval at a fixed X or across a finite strip |
 | Sample a regular section efficiently | [section_profile.fixed_column](#sample-a-column-once) | Multiple fixed stations with source triangles and explicit coverage |
 | Inspect both lips of a split | [joint.inspect](joint.omg) | Signed gaps, turns in plan and changes of inclination for each lip and the midpoint |
 | Fit a local mounting plane around an opening | [ring.fit](ring.omg) | Height, slopes and residuals in the assembly fixture |
@@ -42,6 +42,22 @@ indices. The clear length is `high - low`. A valid blocked result gives
 the first `blocker` triangle in mesh order. A valid result with neither flag
 means the projection is open on at least one side. Invalid geometry
 anywhere in the input invalidates the whole result.
+
+For a rectangular gauge use `section_profile.clear_strip` with left and
+right X in place of a single station. It clips every projected triangle
+to that closed strip and returns the common clear Y interval around the
+witness. A wafer hidden between two clear sample lines can block the
+whole strip. A single corner touching the witness counts. A reversed
+range fails. Equal endpoints give the original single section.
+
+For a lower estimate of projected open area, tile the region with
+nonoverlapping strips and sum `(right - left) * (high - low)` for valid
+bounded openings. Use zero area for a blocked strip. Investigate invalid
+or unbounded strips. Allow for numeric precision and profile tolerance.
+Each rectangle must clear everywhere across its width, so curved lips
+can exclude usable area. Compare finer partitions to measure this loss.
+This measures geometric line of sight. Flow and cooling also depend on
+pressure, restriction along the path and conditions outside the part.
 
 Place the witness using independent datums. Compare each limit separately.
 A slot can have the right length and still be displaced. Test several
