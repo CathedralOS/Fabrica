@@ -17,6 +17,24 @@ Use the [package](build.omg) for reusable checks and the tables below to find th
 
 Run the [scene tests](tests/scene_lint_test.omg) with `omega build --offline --compare-tests --group SceneLintTests::run source/design/build.omg` from the repository root.
 
+To prove an interference test actually includes a given part and finish, use
+[scene_interference.check_indexed_stock](lint/scene_interference.omg) on the
+same resolved mesh. Allocate a caller-sized array using `require_stock(part_id,
+material)` for each distinct pair. Pass the active vertex and index counts,
+all three streams, resolved part matrices, the mutable rows and a positive
+scene-to-mm scale. An empty matrix table means identity for every part.
+
+Require `valid && passed`. Each row gives the number of indexed faces with the
+exact material flags and part ID on all three vertices. Only visible physical
+triangles that retain area after transformation count. Hidden parts, decals,
+orphan vertices and mixed faces supply no evidence. A truncated triangle,
+bad index or short matrix table invalidates the scan even after every row
+has a hit. The inventory proves presence. Check interference and minimum
+clearance separately.
+
+Run the [stock tests](tests/indexed_stock_test.omg) with
+`omega build --offline --compare-tests --group IndexedStockTests::run source/design/build.omg`.
+
 [Gate 13](lint/zfight_lint.omg) retains the raw triangle pair count and up to 16 witnesses. Require `passed`. Insufficient entry storage or an exhausted search budget now blocks a pass even when no candidates were found. For an exhaustive offline traversal, bound `max_checks_per_cell` by the grid entry capacity and check `storage_overflow` and `truncated_queries` on both runs.
 
 Triangles spanning more than 64 padded grid cells bypass the hash. The linter transforms up to 64 such triangles at a time and reuses them for every query. Regular pairs are tested during the first pass. A mixed pair belongs to its regular triangle and an oversized pair belongs to its lower triangle index. The [batch test](tests/scene_lint_test.omg) checks the same 12 overlaps with all oversized, all regular and mixed input. Compare complete totals between implementations. The traversal order determines which witnesses and part rows fill the bounded lists.

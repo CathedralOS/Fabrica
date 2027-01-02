@@ -52,6 +52,8 @@ data Box3 [copy] {
 
 data Tri3 [copy] {
     valid: bool8;
+    malformed: bool8;
+    material: u32;
     part_id: u32;
     p0x: f64;
     p0y: f64;
@@ -74,6 +76,7 @@ data Tri3 [copy] {
 }
 
 data SceneBufSpec [copy] {
+    inventory: bool8;
     vc: u64;
     n_op: u32;
     n_xr: u32;
@@ -226,7 +229,7 @@ machine fetch_tri_part(
         _ -> false
     };
     let res: Tri3 = match !ok_i {
-        true -> Tri3 { .. },
+        true -> Tri3 { malformed: true, .. },
         false -> {
             let i0: u64 = match {
                 in_op -> op_idx[b0] as u64,
@@ -244,7 +247,7 @@ machine fetch_tri_part(
                 _ -> tr_idx[b2] as u64
             };
             match i0 < sb.vc && i1 < sb.vc && i2 < sb.vc && sb.vc <= verts.length {
-                false -> Tri3 { .. },
+                false -> Tri3 { malformed: true, .. },
                 true -> {
                     let v0: |mp|::MeshVertex = verts[i0];
                     let pid: u32 = |mp|::meta_part_id(v0.meta);
@@ -260,9 +263,18 @@ machine fetch_tri_part(
                                 false -> |mp|::identity_part_matrix()
                             };
                             let hid: bool8 = has_m && (pm.flags_pad[0] & |mp|::PART_STATE_HIDDEN) != 0u32;
-                            match is_dec || hid || !vert_finite(v0) || !vert_finite(v1) || !vert_finite(v2) {
-                                true -> Tri3 { .. },
-                                false -> {
+                            let material: u32 = match sb.inventory {
+                                true -> |mp|::meta_mat_flags(v0.meta),
+                                false -> 0u32
+                            };
+                            match {
+                                sb.inventory && part_mats.length != 0u64 && (!has_m
+                                    || (|mp|::meta_part_id(v1.meta) as u64) >= part_mats.length
+                                    || (|mp|::meta_part_id(v2.meta) as u64) >= part_mats.length) -> Tri3 { malformed: true, .. },
+                                sb.inventory && (|mp|::meta_part_id(v1.meta) != pid || |mp|::meta_part_id(v2.meta) != pid
+                                    || |mp|::meta_mat_flags(v1.meta) != material || |mp|::meta_mat_flags(v2.meta) != material) -> Tri3 { .. },
+                                is_dec || hid || !vert_finite(v0) || !vert_finite(v1) || !vert_finite(v2) -> Tri3 { .. },
+                                _ -> {
                                     let p0x: f64 = xform_x(v0, @pm, has_m, sb.scale);
                                     let p0y: f64 = xform_y(v0, @pm, has_m, sb.scale);
                                     let p0z: f64 = xform_z(v0, @pm, has_m, sb.scale);
@@ -282,12 +294,14 @@ machine fetch_tri_part(
                                     let cy: f64 = e1z * e2x - e1x * e2z;
                                     let cz: f64 = e1x * e2y - e1y * e2x;
                                     let l2: f64 = cx * cx + cy * cy + cz * cz;
-                                    match l2 < 1.0e-12 {
+                                    match l2 < 1.0e-12 || (sb.inventory && !|floats|::F64::is_finite(l2)) {
                                         true -> Tri3 { .. },
                                         false -> {
                                             let inv: f64 = 1.0 / |math|::sqrt_f64(l2);
                                             Tri3 {
                                                 valid: true,
+                                                malformed: false,
+                                                material: material,
                                                 part_id: pid,
                                                 p0x: p0x,
                                                 p0y: p0y,
@@ -476,6 +490,172 @@ machine tri_tri_pierce(
     res
 }
 
+// One row per exact (part, material flags) requirement. Reset and filled by
+// check_indexed_stock. Keys must be unique.
+public data IndexedStock [copy] {
+    part_id: u32;
+    material: u32;
+    triangles: u32;
+}
+
+public data StockReport [copy] {
+    valid: bool8;
+    passed: bool8;
+    found: u64;
+}
+
+public machine require_stock(
+    part_id: u32,
+    material: u32
+) -> IndexedStock {
+    IndexedStock { part_id: part_id, material: material, .. }
+}
+
+// Empty matrices place all parts at identity. When supplied, a table must
+// cover every indexed owner. Empty stock requests are not evidence. Use
+// counts only with valid == true; malformed input invalidates the scan.
+public machine check_indexed_stock(
+    verts: @[|mp|::MeshVertex],
+    vcount: u32,
+    opaque_idx: @[u32],
+    opaque_icount: u32,
+    xray_idx: @[u32],
+    xray_icount: u32,
+    trans_idx: @[u32],
+    trans_icount: u32,
+    part_mats: @[|mp|::PartMatrix],
+    rows: @mutable [IndexedStock],
+    unit_to_mm: f32
+) -> StockReport
+    reaches none
+{
+    let n_op: u32 = opaque_icount / 3u32;
+    let n_xr: u32 = xray_icount / 3u32;
+    let n_tr: u32 = trans_icount / 3u32;
+    let sb: SceneBufSpec = SceneBufSpec {
+        inventory: true,
+        vc: vcount as u64,
+        n_op: n_op,
+        n_xr: n_xr,
+        total: n_op +| n_xr +| n_tr,
+        scale: f64_of(unit_to_mm)
+    };
+    let keys: bool8 = prepare(rows, 0u64, rows.length > 0u64);
+    let spans: bool8 = sb.vc <= verts.length && span(opaque_icount, opaque_idx.length)
+        && span(xray_icount, xray_idx.length) && span(trans_icount, trans_idx.length);
+    mutable report: StockReport = StockReport {
+        valid: keys && spans && |floats|::F32::is_finite(unit_to_mm) && sb.scale > 0.0, ..
+    };
+    match report.valid && sb.total > 0u32 {
+        true -> scan(0u32, @sb, verts, opaque_idx, xray_idx, trans_idx, part_mats, rows, @mutable report),
+        false -> {}
+    };
+    match !report.valid && report.found > 0u64 {
+        true -> {
+            _ = prepare(rows, 0u64, false);
+            report.found = 0u64;
+        },
+        false -> {}
+    };
+    report.passed = report.valid && report.found == rows.length;
+    report
+
+    machine span(
+        count: u32,
+        capacity: u64
+    ) -> bool8 {
+        count % 3u32 == 0u32 && (count as u64) <= capacity
+    }
+
+    machine unique(
+        rows: @[IndexedStock],
+        i: u64,
+        j: u64
+    ) -> bool8
+        requires i < rows.length
+        terminates by i -| j
+    {
+        transition {
+            j >= i -> true,
+            rows[i].part_id == rows[j].part_id && rows[i].material == rows[j].material -> false,
+            _ -> unique(rows, i, j + 1u64)
+        }
+    }
+
+    machine prepare(
+        rows: @mutable [IndexedStock],
+        i: u64,
+        valid: bool8
+    ) -> bool8
+        terminates by rows.length -| i
+    {
+        mutable ok: bool8 = valid;
+        match i < rows.length {
+            true -> {
+                rows[i].triangles = 0u32;
+                ok = ok && (rows[i].part_id as u64) < |mp|::MAX_MESH_PARTS
+                    && rows[i].material < |mp|::MAT_DECAL_FLAG_BIT && unique(@$rows, i, 0u64);
+            },
+            false -> {}
+        };
+        transition i < rows.length {
+            true -> prepare(rows, i + 1u64, ok),
+            false -> ok
+        }
+    }
+
+    machine record(
+        rows: @mutable [IndexedStock],
+        i: u64,
+        tr: @Tri3,
+        report: @mutable StockReport
+    )
+        terminates by rows.length -| i
+    {
+        let hit: bool8 = i < rows.length && rows[i].part_id == tr.part_id && rows[i].material == tr.material;
+        match hit && i < rows.length {
+            true -> {
+                match rows[i].triangles == 0u32 {
+                    true -> { report.found = report.found +| 1u64; },
+                    false -> {}
+                };
+                rows[i].triangles = rows[i].triangles +| 1u32;
+            },
+            false -> {}
+        };
+        transition !hit && i < rows.length {
+            true -> record(rows, i + 1u64, tr, report),
+            false -> {}
+        }
+    }
+
+    machine scan(
+        t: u32,
+        sb: @SceneBufSpec,
+        verts: @[|mp|::MeshVertex],
+        op: @[u32],
+        xr: @[u32],
+        tr: @[u32],
+        mats: @[|mp|::PartMatrix],
+        rows: @mutable [IndexedStock],
+        report: @mutable StockReport
+    )
+        requires t < sb.total
+        terminates by sb.total - t
+    {
+        let face: Tri3 = fetch_tri_part(t, 0u32, false, sb, verts, op, xr, tr, mats);
+        match {
+            face.malformed -> { report.valid = false; },
+            face.valid -> record(rows, 0u64, @face, report),
+            _ -> {}
+        };
+        transition report.valid && t + 1u32 < sb.total {
+            true -> scan(t + 1u32, sb, verts, op, xr, tr, mats, rows, report),
+            false -> {}
+        }
+    }
+}
+
 // Full closed-state pairwise interference check across `opaque_idx`, `xray_idx`, and `trans_idx`.
 public machine check_closed_state_interference_full(
     verts: @[|mp|::MeshVertex],
@@ -497,6 +677,7 @@ public machine check_closed_state_interference_full(
     let n_tr: u32 = trans_icount / 3u32;
     let total: u32 = n_op +| n_xr +| n_tr;
     let sb: SceneBufSpec = SceneBufSpec {
+        inventory: false,
         vc: vcount as u64,
         n_op: n_op,
         n_xr: n_xr,
