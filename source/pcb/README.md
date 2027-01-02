@@ -47,6 +47,23 @@ Export a board with `kicad-cli pcb export ipcd356 -o design.d356 design.kicad_pc
 
 Run `omega build --offline --compare-tests --group Ipc356Tests::run source/pcb/build.omg` for [parser regressions](kicad/netlist_test.omg).
 
+## Direct wire terminations
+
+Choose [`WIRE_TERMINAL`](core/board.omg) for wires soldered straight into
+plated holes. Set a placement rectangle, a positive footprint ID and an
+outer layer. Leave part ID and component height at zero. Attach at least
+one uniquely numbered plated pin. Surface lands and mechanical holes
+require their own footprint. Keep the cable and solder envelope in the
+assembly. A populated connector still takes its own component kind, part
+and placement.
+
+The [regression](footprints/contact_bank_test.omg) checks one mask opening
+per pin on each face, plated drill output, empty paste, KiCad readback
+and rejection of component installation. The [KiCad writer](kicad/kicad_emit.omg)
+marks these sites for exclusion from position and bill-of-materials
+exports. The site remains in Fabrica’s footprint inventory and contributes
+no component body to the 3D assembly.
+
 ## Bare contact banks
 
 For card fingers and test contacts with a common rectangular mask opening, choose `CONTACT_BANK` on one outer layer per footprint. Set the footprint centre and positive even dimensions to the **finished mask opening** in micrometres, with zero body height. Give every pad a unique pin, a positive net ID, its own copper bounds and the same layer as the footprint. Name and number the banks independently on opposite faces. The board owns the terminal count. No nominal package, lead set or plating specification is inferred.
