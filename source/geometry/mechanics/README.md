@@ -71,6 +71,8 @@ Require both `ok` and `stable`. Missing or invalid geometry, no front or rear sp
 
 For one point in millimetres, use `apply_bench_rest_pose_mm`. For a batch, call [desk_ground.prepare](enclosure/desk_ground.omg) once on the solved pose. Pass the resulting `BenchTransform` to `point_mm` for positions and `rotate` for directions. These preserve the X then Z order. Only positions receive the vertical offset. Prepare another transform after any pose change.
 
+For final assembly verification use [support_audit](enclosure/support_audit.omg). Call `begin` with the solved pose, the same unplaced mass centre in millimetres, the witness tolerance in millimetres and the minimum allowed reaction fraction. Feed every placed point in millimetres to `observe`, identifying the surfaces that may carry load. Use the frame of the solved plane with no subsequent model translation. Require `passed`. All three distinct support points must be found in the final placement, and every point must remain at or above the plane within tolerance. The smallest barycentric coordinate gives the smallest fraction of vertical weight supported in the assumed three-contact state. This is a rigid, static calculation. It does not simulate pressure, additional load paths or elasticity.
+
 [DeskGroundTests](../tests/mechanics/desk_ground_test.omg) include mixed units, a narrow foot among 1,025 vertices, permutation and an off-centre load.
 
 
