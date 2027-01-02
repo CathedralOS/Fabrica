@@ -12,12 +12,23 @@
 //
 // Eliminates the JS `partitionMeshIndices` triangle-classification loop from
 // `scene3d_mesh_gpu.js` so WebGPU and WebGL 2 simply upload `gpu_indices` as-is.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/numeric/numeric_conversion.omg as cv;
 use mesh/mesh_packet.omg as mp;
 use mesh/mesh_scene.omg as ms;
 
 const META_DECAL_BIT: u32 = 128u32;
 const META_XRAY_BIT: u32 = 65536u32; // 256 << 8
 const META_GLACIER_BIT: u32 = 262144u32; // 1024 << 8
+
+// A bounded prefix per stream. Even heavily interleaved meshes need only
+// 1,536 bytes of scratch. Later spans are classified again on output.
+const CACHED_RUNS: u64 = 32u64;
+
+data Run [copy] {
+    group: u64;
+    limit: u64;
+}
 
 // Half-open range of source opaque indices. One per part, stored before
 // vertex remapping. Use [0, scene.opaque_icount) for a whole part.
@@ -45,41 +56,37 @@ machine in_range(
 
 machine bucket(
     interior: @[OpaqueRange],
-    index: u64,
-    n: u64,
     verts: @[|mp|::MeshVertex],
-    vcount: u64,
-    i0: u32,
-    i1: u32,
-    i2: u32,
+    src: @[u32],
+    index: u64,
     kind: u32
 ) -> u64
+    requires src.length >= 3u64 && index <= src.length - 3u64
     reaches none
 {
-    let a: u64 = i0 as u64;
-    let b: u64 = i1 as u64;
-    let c: u64 = i2 as u64;
-    let m0: u32 = match (a < vcount) && (a < verts.length) {
+    let a: u64 = src[index] as u64;
+    let b: u64 = src[index + 1u64] as u64;
+    let c: u64 = src[index + 2u64] as u64;
+    let m0: u32 = match a < verts.length {
         true -> verts[a].meta,
         false -> 0u32
     };
-    let m1: u32 = match (b < vcount) && (b < verts.length) {
+    let m1: u32 = match b < verts.length {
         true -> verts[b].meta,
         false -> 0u32
     };
-    let m2: u32 = match (c < vcount) && (c < verts.length) {
+    let m2: u32 = match c < verts.length {
         true -> verts[c].meta,
         false -> 0u32
     };
     let meta: u32 = m0 | m1 | m2;
+    let plain: bool8 = kind == 0u32 && (meta & (META_DECAL_BIT | META_GLACIER_BIT | META_XRAY_BIT)) == 0u32;
     let part: u64 = |mp|::meta_part_id(m0) as u64;
-    let same: bool8 = part == |mp|::meta_part_id(m1) as u64 && part == |mp|::meta_part_id(m2) as u64;
-    let eligible: bool8 = kind == 0u32 && in_range(interior, part, index, n);
+    let eligible: bool8 = plain && in_range(interior, part, index, src.length) && part == |mp|::meta_part_id(m1) as u64 && part == |mp|::meta_part_id(m2) as u64;
     transition {
         kind == 1u32 -> classify_xray(meta),
         kind != 0u32 -> classify_trans(meta),
-        (meta & (META_DECAL_BIT | META_GLACIER_BIT | META_XRAY_BIT)) == 0u32 && eligible && a < vcount && b < vcount && c < vcount && a < verts.length && b < verts.length && c < verts.length && same ->
-            6u64,
+        eligible && a < verts.length && b < verts.length && c < verts.length -> 6u64,
         _ -> classify_opaque(meta)
     }
 }
@@ -164,6 +171,11 @@ public machine partition_with_interior(
     reaches none
 {
     let vc: u64 = s.vcount as u64;
+    let used: u64 = match vc <= verts.length {
+        true -> vc,
+        false -> verts.length
+    };
+    let vertices: @[|mp|::MeshVertex] = @verts[..used];
     let op_lim: u64 = match (s.opaque_icount as u64) <= opaque_idx.length {
         true -> s.opaque_icount as u64,
         false -> opaque_idx.length
@@ -177,10 +189,16 @@ public machine partition_with_interior(
         false -> trans_idx.length
     };
 
+    let opaque: @[u32] = @opaque_idx[..op_lim];
+    let xray: @[u32] = @xray_idx[..xr_lim];
+    let trans: @[u32] = @trans_idx[..tr_lim];
     mutable counts: [u32; 7];
-    count_pass(interior, verts, vc, opaque_idx, op_lim, 0u64, 0u32, @mutable counts);
-    count_pass(interior, verts, vc, xray_idx, xr_lim, 0u64, 1u32, @mutable counts);
-    count_pass(interior, verts, vc, trans_idx, tr_lim, 0u64, 2u32, @mutable counts);
+    mutable opaque_runs: [Run; CACHED_RUNS];
+    mutable xray_runs: [Run; CACHED_RUNS];
+    mutable trans_runs: [Run; CACHED_RUNS];
+    count_pass(interior, vertices, opaque, 0u64, 0u32, @mutable counts, @mutable opaque_runs[..], 0u64);
+    count_pass(interior, vertices, xray, 0u64, 1u32, @mutable counts, @mutable xray_runs[..], 0u64);
+    count_pass(interior, vertices, trans, 0u64, 2u32, @mutable counts, @mutable trans_runs[..], 0u64);
 
     let off0: u32 = 0u32;
     let suffix: u32 = counts[0u64];
@@ -191,9 +209,9 @@ public machine partition_with_interior(
     let off5: u32 = off4 +| counts[4u64];
 
     mutable cursors: [u32; 7] = [off0, off1, off2, off3, off4, off5, suffix];
-    write_pass(interior, verts, vc, opaque_idx, op_lim, 0u64, 0u32, @mutable cursors, out_gpu);
-    write_pass(interior, verts, vc, xray_idx, xr_lim, 0u64, 1u32, @mutable cursors, out_gpu);
-    write_pass(interior, verts, vc, trans_idx, tr_lim, 0u64, 2u32, @mutable cursors, out_gpu);
+    write_pass(interior, vertices, opaque, 0u64, 0u32, @mutable cursors, out_gpu, @opaque_runs[..], 0u64);
+    write_pass(interior, vertices, xray, 0u64, 1u32, @mutable cursors, out_gpu, @xray_runs[..], 0u64);
+    write_pass(interior, vertices, trans, 0u64, 2u32, @mutable cursors, out_gpu, @trans_runs[..], 0u64);
 
     s.part_ranges[0u64] = off0;
     s.part_ranges[1u64] = off1;
@@ -218,106 +236,144 @@ public machine partition_with_interior(
         }
     }
 
-    machine count_pass(
+    machine run_end(
         interior: @[OpaqueRange],
         verts: @[|mp|::MeshVertex],
-        vc: u64,
         src: @[u32],
-        lim: u64,
-        i: u64,
+        offset: u64,
         kind: u32,
-        counts: @mutable [u32; 7]
-    )
-        requires lim <= src.length && i <= lim
-        terminates by lim - i
+        group: u64
+    ) -> u64
+        requires offset <= src.length
+        terminates by src.length - offset
         reaches none
     {
-        transition (lim >= 3u64) && (i <= lim - 3u64) {
-            false -> {},
-            true -> step_count(interior, verts, vc, src, lim, i, kind, counts)
+        let more: bool8 = src.length >= 3u64 && offset <= src.length - 3u64 && bucket(interior, verts, src, offset, kind) == group;
+        transition more {
+            false -> offset,
+            true -> run_end(interior, verts, src, offset + 3u64, kind, group)
         }
     }
 
-    machine step_count(
+    machine count_pass(
         interior: @[OpaqueRange],
         verts: @[|mp|::MeshVertex],
-        vc: u64,
         src: @[u32],
-        lim: u64,
-        i: u64,
+        first: u64,
         kind: u32,
-        counts: @mutable [u32; 7]
+        counts: @mutable [u32; 7],
+        runs: @mutable [Run],
+        ordinal: u64
     )
-        requires lim <= src.length && lim >= 3u64 && i <= lim - 3u64
-        terminates by lim - i
+        requires first <= src.length
+        terminates by src.length - first
         reaches none
     {
-        let b: u64 = bucket(interior, i, lim, verts, vc, src[i], src[i + 1u64], src[i + 2u64], kind);
-        match b < 7u64 {
+        let limit: u64 = match src.length >= 3u64 && first <= src.length - 3u64 {
             true -> {
-                counts[b] = counts[b] +| 3u32;
+                let group: u64 = bucket(interior, verts, src, first, kind);
+                let end: u64 = match ordinal < runs.length {
+                    true -> {
+                        let stop: u64 = run_end(interior, verts, src, first + 3u64, kind, group);
+                        runs[ordinal] = Run { group: group, limit: stop };
+                        stop
+                    },
+                    false -> first + 3u64
+                };
+                match group < counts.length {
+                    true -> {
+                        counts[group] = counts[group] +| |cv|::narrow_u64_to_u32_saturating(end -| first);
+                    },
+                    false -> {}
+                };
+                end
             },
-            false -> {}
+            false -> first
         };
-        count_pass(interior, verts, vc, src, lim, i + 3u64, kind, counts);
+        transition first < limit && limit <= src.length {
+            true -> count_pass(interior, verts, src, limit, kind, counts, runs, ordinal +| 1u64),
+            false -> {}
+        }
     }
 
     machine write_pass(
         interior: @[OpaqueRange],
         verts: @[|mp|::MeshVertex],
-        vc: u64,
         src: @[u32],
-        lim: u64,
-        i: u64,
+        first: u64,
         kind: u32,
         cursors: @mutable [u32; 7],
-        out_gpu: @mutable [u32]
+        out_gpu: @mutable [u32],
+        runs: @[Run],
+        ordinal: u64
     )
-        requires lim <= src.length && i <= lim
-        terminates by lim - i
+        requires first <= src.length
+        terminates by src.length - first
         reaches none
     {
-        transition (lim >= 3u64) && (i <= lim - 3u64) {
-            false -> {},
-            true -> step_write(interior, verts, vc, src, lim, i, kind, cursors, out_gpu)
+        let run: Run = match ordinal < runs.length {
+            true -> runs[ordinal],
+            false -> Run { .. }
+        };
+        let active: bool8 = first < run.limit && run.limit <= src.length;
+        match active && run.group < cursors.length {
+            true -> {
+                let destination: u64 = cursors[run.group] as u64;
+                let room: u64 = out_gpu.length -| destination;
+                let length: u64 = run.limit - first;
+                // Keep the previous partial-buffer behaviour. Never write
+                // only the first corner or two of a triangle.
+                let count: u64 = match length <= room {
+                    true -> length,
+                    false -> room -| (room % 3u64)
+                };
+                _ = |slice|::copy_range::<u32>(src, out_gpu, first, destination, count);
+                cursors[run.group] = cursors[run.group] +| |cv|::narrow_u64_to_u32_saturating(count);
+            },
+            false -> {}
+        };
+        transition {
+            active -> write_pass(interior, verts, src, run.limit, kind, cursors, out_gpu, runs, ordinal +| 1u64),
+            src.length >= 3u64 && first <= src.length - 3u64 -> write_tail(interior, verts, src, first, kind, cursors, out_gpu),
+            _ -> {}
         }
     }
 
-    machine step_write(
+    // Past the cache, process each triangle directly. Alternating materials
+    // remain linear even when every triangle forms a separate run.
+    machine write_tail(
         interior: @[OpaqueRange],
         verts: @[|mp|::MeshVertex],
-        vc: u64,
         src: @[u32],
-        lim: u64,
-        i: u64,
+        offset: u64,
         kind: u32,
         cursors: @mutable [u32; 7],
         out_gpu: @mutable [u32]
     )
-        requires lim <= src.length && lim >= 3u64 && i <= lim - 3u64
-        terminates by lim - i
+        requires src.length >= 3u64 && offset <= src.length - 3u64
+        terminates by src.length - offset
         reaches none
     {
-        let i0: u32 = src[i];
-        let i1: u32 = src[i + 1u64];
-        let i2: u32 = src[i + 2u64];
-        let b: u64 = bucket(interior, i, lim, verts, vc, i0, i1, i2, kind);
-        match b < 7u64 {
+        let group: u64 = bucket(interior, verts, src, offset, kind);
+        match group < cursors.length {
             true -> {
-                let dst: u64 = cursors[b] as u64;
-                match (out_gpu.length >= 3u64) && (dst <= out_gpu.length - 3u64) {
+                let destination: u64 = cursors[group] as u64;
+                match out_gpu.length >= 3u64 && destination <= out_gpu.length - 3u64 {
                     true -> {
-                        out_gpu[dst] = i0;
-                        out_gpu[dst + 1u64] = i1;
-                        out_gpu[dst + 2u64] = i2;
-                        cursors[b] = cursors[b] +| 3u32;
+                        out_gpu[destination] = src[offset];
+                        out_gpu[destination + 1u64] = src[offset + 1u64];
+                        out_gpu[destination + 2u64] = src[offset + 2u64];
+                        cursors[group] = cursors[group] +| 3u32;
                     },
                     false -> {}
                 };
             },
             false -> {}
         };
-        write_pass(interior, verts, vc, src, lim, i + 3u64, kind, cursors, out_gpu);
+        transition offset + 3u64 <= src.length - 3u64 {
+            true -> write_tail(interior, verts, src, offset + 3u64, kind, cursors, out_gpu),
+            false -> {}
+        }
     }
 }
 

@@ -54,6 +54,8 @@ Retain the returned `Interior` with that mesh generation. After filling the unif
 
 The caller must qualify coverage. Compare full and shortened draws with real controls, apertures, transparent surfaces and multisampling. Keep the full draw in untested views or states, including any opened enclosure. X-ray and cutaway automatically retain the full range. The helper leaves CPU geometry, selection, sectioning and manufacturing outputs intact. See [the partition and fallback tests](tests/coverage_test.omg).
 
+The partitioner classifies every triangle, then copies adjacent runs to their draw ranges in source order. It records up to 32 runs per input stream in 1,536 bytes total. Additional triangles use the same classifier directly during output. A short output buffer receives only whole triangles and disables the optional interior reduction. The [coverage tests](tests/coverage_test.omg) exercise alternating materials beyond the cache and a truncated run.
+
 ## Light a neutral indicator from a coloured source
 
 Keep the unpowered surface colour on the mesh. Set [PartJoint.emission_rgb](core/kinematics.omg) to the source display colour as `0xRRGGBB` and toggle [PART_STATE_EMISSIVE](mesh/mesh_packet.omg) in the joint flags before resolving the scene. Leave the source at zero to use the original vertex colour in either state. If a light guide disconnects from its source, turn off the receiving part independently. Power and colour stay local to each joint. Only visibility propagates through the parent chain.
