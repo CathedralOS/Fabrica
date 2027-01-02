@@ -128,6 +128,19 @@ Use `formed.opposed(row, return_bow)` to set an independent rise outward along n
 
 Use `formed.rounded_return(row, radius)` for a different corner radius along negative Y. The positive-Y edge keeps the section radius. Both radii must be positive, fit the narrower width after flare and sum to less than the height. The side tangencies stay in order even when one radius spans more than half the height. This preserves the 48 or 64 corresponding stations. Recheck `nesting.draft` after changing radii since a wider section can cut back inside its neighbour near a corner. See the [profile and withdrawal tests](../../tests/solid_kernel/formed_test.omg).
 
+### Allocate stations to corners and spans
+
+The default profile uses seven chords per quarter and seventeen per bowed span. To improve the approximation at fixed ring size call `formed.balance(@mutable rows[..])` once on the whole family before making any profiles, checking withdrawal or lofting. The call chooses one allocation for the positive-Y edge and a second for an opposed return. Every row keeps its corner tangencies at the same indices. The 16-point straight return of a 48-point ring stays fixed. An invalid section or a mixture of 48- and 64-point families leaves all rows unchanged.
+
+Each 32-point block spends `k` chords on each corner, leaving `31 − 2k` on the span. The search compares all 15 allocations. It minimizes the larger of two values over all rows.
+
+- Nominal quarter-circle sag is `radius × (1 − cos(π / (4k)))`.
+- The span interpolation bound is `rise × u² × (1 − q + 6q u²) / (31 − 2k)²`, where `u = 1 − 2 × radius / width` and `q` is the quartic blend. This follows from the maximum second derivative of the span and the square of its chord step divided by eight.
+
+The allocation preserves the radii, flare and rise parameters. The vertex positions sample those same curves at different stations. Bow and flare warp the circular arcs. Check the finished surfaces, clearances and withdrawal after choosing the sampling. `formed.loft` and `nesting.draft` reject incompatible corner allocations even if the point counts match. The [allocation tests](../../tests/solid_kernel/formed_test.omg) cover tangencies, fixed budgets, invalid families and mismatched draws.
+
+### Fit the span
+
 To fit measured intermediate depths, apply `formed.crowned(row, blend)`. The blend ranges from 0 (the default parabola) to 1 (quartic). At the positive-Y edge the nominal rise is `bow × (1 − u²) × (1 + blend × u²)`, with `u = 2x / width` before flare. Both profiles have the same peak rise and end displacement. Use interior samples to constrain the blend. The finite set of vertices need not include the peak itself. Check intermediate positions on the finished part.
 
 ## Incline a section
