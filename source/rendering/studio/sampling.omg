@@ -1,4 +1,4 @@
-// Offline 2x2 sampling for finished opaque frames.
+// Offline 2x2 and 4x4 sampling for finished opaque frames.
 // Retain the full owner and depth buffers for subpixel inspection.
 use {omega}/language/core/float/float_operations.omg as floats;
 use core/math3d.omg as m;
@@ -27,93 +27,152 @@ public machine resolve(
 ) -> bool8
     reaches none
 {
-    let w: u64 = doubled.width as u64;
-    let h: u64 = doubled.height as u64;
-    let ok: bool8 = w >= 2u64 && h >= 2u64 && w % 2u64 == 0u64 && h % 2u64 == 0u64 && w *| h <= rgba.length / 4u64;
-    ok && pixel(rgba, w / 2u64, (w / 2u64) *| (h / 2u64), 0u64)
+    grid(doubled, rgba, false)
+}
 
-    // In row order, the four input pixels always follow the last write.
+// Fourfold dimensions, e.g. four(four(camera)). Accumulate all sixteen
+// linear samples before the one and only display quantization.
+public machine resolve_sixteen(
+    fourfold: @|m|::CameraRays,
+    rgba: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    grid(fourfold, rgba, true)
+}
+
+data Sum [copy] {
+    r: f64;
+    g: f64;
+    b: f64;
+    opaque: bool8;
+}
+
+machine grid(
+    camera: @|m|::CameraRays,
+    rgba: @mutable [u8],
+    wide: bool8
+) -> bool8
+    reaches none
+{
+    let side: u64 = match wide {
+        true -> 4u64,
+        false -> 2u64
+    };
+    let w: u64 = camera.width as u64;
+    let h: u64 = camera.height as u64;
+    let width: u64 = w / side;
+    let count: u64 = width *| (h / side);
+    let ok: bool8 = w >= side && h >= side && w % side == 0u64 && h % side == 0u64 && w *| h <= rgba.length / 4u64;
+    mutable table: [f64; 256];
+    decode(@mutable table, 0u64);
+    ok && pixel(rgba, @table, width, count, wide, 0u64)
+
+    machine decode(
+        table: @mutable [f64; 256],
+        i: u64
+    )
+        requires i < 256u64
+        terminates by 256u64 - i
+        reaches none
+    {
+        table[i] = |light|::linear_channel(|floats|::F64::from_u64(i) / 255.0);
+        transition i < 255u64 {
+            true -> decode(table, i + 1u64),
+            false -> {}
+        }
+    }
+
+    // Each input block is read in row order before writing the output
+    // pixel into the consumed prefix. The 2x2 path retains the exact sum order.
     machine pixel(
         rgba: @mutable [u8],
+        table: @[f64; 256],
         width: u64,
         count: u64,
+        wide: bool8,
         i: u64
     ) -> bool8
-        reaches none
-        terminates by count -| i
         requires width > 0u64
+        terminates by count -| i
+        reaches none
     {
-        let a: u64 = (i +| (i / width) *| width) *| 8u64;
-        let b: u64 = a +| width *| 8u64;
-        let dest: u64 = i *| 4u64;
-        let wrote: bool8 = combine(rgba, a, b, dest) && combine(rgba, a +| 1u64, b +| 1u64, dest +| 1u64) && combine(rgba, a +| 2u64, b +| 2u64, dest +| 2u64)
-            && alpha(rgba, a +| 3u64, b +| 3u64, dest +| 3u64);
+        let pitch: u64 = match wide {
+            true -> 16u64,
+            false -> 8u64
+        };
+        let stride: u64 = width *| pitch;
+        let row: u64 = i / width;
+        let first: u64 = i *| pitch +| row *| stride *| match wide {
+            true -> 3u64,
+            false -> 1u64
+        };
+        let out: u64 = i *| 4u64;
+        let top: Sum = scan(@$rgba, table, first, wide, Sum { opaque: true,.. });
+        let mid: Sum = scan(@$rgba, table, first +| stride, wide, top);
+        let value: Sum = match wide {
+            true -> {
+                let third: Sum = scan(@$rgba, table, first +| 2u64 *| stride, true, mid);
+                scan(@$rgba, table, first +| 3u64 *| stride, true, third)
+            },
+            false -> mid
+        };
+        let gain: f64 = match wide {
+            true -> 0.0625,
+            false -> 0.25
+        };
+        let wrote: bool8 = match out < rgba.length && out +| 1u64 < rgba.length && out +| 2u64 < rgba.length && out +| 3u64 < rgba.length {
+            true -> {
+                rgba[out] = |raster|::clamp_u8(|light|::display_channel(gain * value.r));
+                rgba[out +| 1u64] = |raster|::clamp_u8(|light|::display_channel(gain * value.g));
+                rgba[out +| 2u64] = |raster|::clamp_u8(|light|::display_channel(gain * value.b));
+                rgba[out +| 3u64] = 255u8;
+                value.opaque
+            },
+            false -> false
+        };
         transition wrote && i < count && i +| 1u64 < count {
-            true -> pixel(rgba, width, count, i + 1u64),
+            true -> pixel(rgba, table, width, count, wide, i + 1u64),
             false -> wrote
         }
     }
 
-    machine combine(
-        rgba: @mutable [u8],
-        a: u64,
-        b: u64,
-        out: u64
-    ) -> bool8
+    machine scan(
+        rgba: @[u8],
+        table: @[f64; 256],
+        at: u64,
+        wide: bool8,
+        prior: Sum
+    ) -> Sum
         reaches none
     {
-        let c: u64 = a +| 4u64;
-        let d: u64 = b +| 4u64;
-        let valid: bool8 = match a < rgba.length && b < rgba.length && c < rgba.length && d < rgba.length && out < rgba.length {
-            true -> {
-                let col: u8 = sample(rgba[a], rgba[c], rgba[b], rgba[d]);
-                rgba[out] = col;
-                true
-            },
-            false -> false
+        let first: Sum = pair(rgba, table, at, prior);
+        transition wide {
+            true -> pair(rgba, table, at +| 8u64, first),
+            false -> first
+        }
+    }
+
+    machine pair(
+        rgba: @[u8],
+        table: @[f64; 256],
+        at: u64,
+        prior: Sum
+    ) -> Sum
+        reaches none
+    {
+        let result: Sum = match at < rgba.length && at +| 1u64 < rgba.length && at +| 2u64 < rgba.length && at +| 3u64 < rgba.length && at +| 4u64 < rgba.length
+                && at +| 5u64 < rgba.length && at +| 6u64 < rgba.length && at +| 7u64 < rgba.length {
+            true ->
+                Sum {
+                    r: prior.r + table[rgba[at] as u64] + table[rgba[at +| 4u64] as u64],
+                    g: prior.g + table[rgba[at +| 1u64] as u64] + table[rgba[at +| 5u64] as u64],
+                    b: prior.b + table[rgba[at +| 2u64] as u64] + table[rgba[at +| 6u64] as u64],
+                    opaque: prior.opaque && rgba[at +| 3u64] == 255u8 && rgba[at +| 7u64] == 255u8
+                },
+            false -> Sum { .. }
         };
-        valid
-    }
-
-    machine alpha(
-        rgba: @mutable [u8],
-        a: u64,
-        b: u64,
-        out: u64
-    ) -> bool8
-        reaches none
-    {
-        let c: u64 = a +| 4u64;
-        let d: u64 = b +| 4u64;
-        let valid: bool8 = match a < rgba.length && b < rgba.length && c < rgba.length && d < rgba.length && out < rgba.length {
-            true -> {
-                let ok: bool8 = rgba[a] == 255u8 && rgba[c] == 255u8 && rgba[b] == 255u8 && rgba[d] == 255u8;
-                rgba[out] = 255u8;
-                ok
-            },
-            false -> false
-        };
-        valid
-    }
-
-    machine sample(
-        a: u8,
-        b: u8,
-        c: u8,
-        d: u8
-    ) -> u8
-        reaches none
-    {
-        let sum: f64 = channel(a) + channel(b) + channel(c) + channel(d);
-        |raster|::clamp_u8(|light|::display_channel(0.25 * sum))
-    }
-
-    machine channel(
-        value: u8
-    ) -> f64
-        reaches none
-    {
-        |light|::linear_channel(|floats|::F64::from_u8(value) / 255.0)
+        result
     }
 }
 
