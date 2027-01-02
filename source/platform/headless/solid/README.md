@@ -161,6 +161,21 @@ thickness on both parts, especially where the reinforcement ends.
 
 ## Add stock to an offset from measured sections
 
+Where matching wall normals converge, first try `translate_band` on
+the paired freeform cavity. Supply a unit pull axis and a perpendicular
+displacement in mm. A weight of one moves a section as a unit, zero
+locks the land, and intermediate weights blend the runout. Keep each
+move shorter than its original paired vertex offset. Choose a positive
+minimum dot product between corresponding face normals. A failed face
+check rolls back the entire shift to preserve the requested section.
+
+This is a local shape operation. It cannot establish containment or
+wall thickness. Recompute the requests on the shifted surface, call
+`form` and compare `peak_raw_mm` against the stock budget. This is the
+widest transverse section at an active vertex before the solver adds
+stock. A shift can exceed that budget even when every face retains
+its orientation. Check the finished tool and wall independently.
+
 Use [core_relief.form](core_relief.omg) after pairing a cavity and
 before changing the indexing of either solid. Provide a paired master
 and a freeform cavity with identical vertex order and halfedges.
@@ -190,7 +205,7 @@ on a vertex can limit its displacement. A depth target at one vertex
 cannot guarantee clearance between vertices or in another section.
 
 Run [the box fixture](../tests/core_relief_test.omg) for held vertices,
-limited stock and invalid requests. Check final sections for normal
+limited stock, coherent translation, rollback and invalid requests. Check final sections for normal
 thickness, [projected overlap](../../../design/process/shadow.omg),
 mold split, self-intersections and contact through full assembly travel.
 

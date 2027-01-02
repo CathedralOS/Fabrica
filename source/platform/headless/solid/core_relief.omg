@@ -33,6 +33,7 @@ public data Report [copy] {
     limited: u32;
     moved: u32;
     iterations: u32;
+    peak_raw_mm: f64;
     peak_target_mm: f64;
     peak_move_mm: f64;
     peak_shortfall_mm: f64;
@@ -157,6 +158,7 @@ machine propose(
                             let profile: |draw|::Report = |draw|::solve(@cut.s[k..], setup.slope, @mutable cut.b[k..]);
                             let target: f64 = cut.b[64u64].low_mm - setup.range_mm;
                             let step: f64 = |math|::min_f64(target, cut.s[64u64].most_mm - setup.range_mm);
+                            out.peak_raw_mm = |math|::max_f64(out.peak_raw_mm, setup.range_mm - cut.s[64u64].outside_mm);
                             out.sampled = out.sampled +| 1u32;
                             match !profile.feasible {
                                 true -> {
@@ -204,6 +206,98 @@ machine correspond(
     transition ok && i < 196608u64 && i +| 1u64 < n {
         true -> correspond(master, inner, i + 1u64),
         false -> ok
+    }
+}
+
+machine paired(
+    skin: @|arena|::SolidSlot,
+    inner: @|arena|::SolidSlot,
+    count: u64
+) -> bool8
+    reaches none
+{
+    !skin.hdr.overflow && !inner.hdr.overflow && skin.hdr.paired && inner.hdr.paired && skin.hdr.vcount == inner.hdr.vcount && skin.hdr.tcount == inner.hdr.tcount
+        && (inner.hdr.tcount as u64) <= 65536u64 && count == (inner.hdr.vcount as u64) && count > 0u64 && count <= 32768u64 && correspond(skin, inner, 0u64)
+}
+
+// Translate a band of the offset as a unit, across the pull. Independent
+// changes along converging normals can fold the return. Give every point
+// of the moving section weight one, locked lands zero and taper only in
+// the runout. Reject the whole motion on a bad face. Local rollback would
+// change the requested section. Measure actual stock again with form.
+public machine translate_band(
+    skin: @|arena|::SolidSlot,
+    inner: @mutable |arena|::SolidSlot,
+    w: @mutable |arena|::SolidCsgWork,
+    axis: |g|::Vec3,
+    shift_mm: |g|::Vec3,
+    weights: @[f64],
+    minimum_dot: f64
+) -> |g|::SolidVerifyReport
+    reaches none
+{
+    let extent: f64 = |g|::v3_len(shift_mm);
+    let ready: bool8 = extent > 0.0 && |floats|::F64::is_finite(extent) && minimum_dot > 0.0 && minimum_dot <= 1.0 && |math|::abs_f64(|g|::v3_len2(axis) - 1.0) < 1.0e-10
+        && |math|::abs_f64(|g|::v3_dot(shift_mm, axis)) <= 1.0e-10 * extent && paired(skin, @$inner, weights.length) && prepare(
+        skin,
+        @$inner,
+        w,
+        shift_mm,
+        weights,
+        0u64,
+        false
+    );
+    mutable result: |g|::SolidVerifyReport = |g|::SolidVerifyReport { .. };
+    match ready {
+        true -> {
+            let original: |offset|::OffsetOrientation = |offset|::inspect_offset(@skin.hdr, @skin.t[..], @inner.hdr, @inner.t[..]);
+            match original.ok {
+                true -> {
+                    write(inner, @$w, true, 0u64);
+                    result = |arena|::slot_pair(inner, w);
+                    let state: |offset|::OffsetOrientation = |offset|::inspect_offset(@skin.hdr, @skin.t[..], @inner.hdr, @inner.t[..]);
+                    result.ok = result.ok && state.ok && state.minimum_dot >= minimum_dot;
+                    match !result.ok {
+                        true -> {
+                            write(inner, @$w, false, 0u64);
+                            _ = |arena|::slot_pair(inner, w);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    result
+
+    machine prepare(
+        skin: @|arena|::SolidSlot,
+        inner: @|arena|::SolidSlot,
+        w: @mutable |arena|::SolidCsgWork,
+        shift: |g|::Vec3,
+        weights: @[f64],
+        i: u64,
+        moved: bool8
+    ) -> bool8
+        reaches none
+        terminates by weights.length -| i
+    {
+        let valid: bool8 = match i < weights.length && i < 32768u64 {
+            true -> {
+                let f: f64 = weights[i];
+                w.dp[i] = inner.v[i];
+                w.dq[i] = |g|::v3_scale(shift, f);
+                f >= 0.0 && f <= 1.0 && (f == 0.0 || |g|::v3_len2(w.dq[i]) < |g|::v3_len2(|g|::v3_sub(inner.v[i], skin.v[i])))
+            },
+            false -> false
+        };
+        let any: bool8 = moved || (i < weights.length && weights[i] > 0.0);
+        transition valid && i < weights.length && i +| 1u64 < weights.length {
+            true -> prepare(skin, inner, w, shift, weights, i + 1u64, any),
+            false -> valid && any
+        }
     }
 }
 
@@ -352,10 +446,8 @@ public machine form(
     reaches none
 {
     mutable r: Report = Report { .. };
-    let valid: bool8 = !skin.hdr.overflow && !inner.hdr.overflow && skin.hdr.paired && inner.hdr.paired && skin.hdr.vcount == inner.hdr.vcount
-        && skin.hdr.tcount == inner.hdr.tcount && requests.length == (inner.hdr.vcount as u64) && requests.length > 0u64 && requests.length <= 32768u64
-        && setup.slope >= 0.0 && |floats|::F64::is_finite(setup.slope * setup.slope) && setup.range_mm > 0.0 && setup.range_mm <= 1.0e6 && setup.step_mm > 0.0
-        && setup.step_mm <= 1.0e6 && |math|::abs_f64(|g|::v3_len2(setup.axis) - 1.0) < 1.0e-10 && correspond(skin, @$inner, 0u64);
+    let valid: bool8 = paired(skin, @$inner, requests.length) && setup.slope >= 0.0 && |floats|::F64::is_finite(setup.slope * setup.slope) && setup.range_mm > 0.0
+        && setup.range_mm <= 1.0e6 && setup.step_mm > 0.0 && setup.step_mm <= 1.0e6 && |math|::abs_f64(|g|::v3_len2(setup.axis) - 1.0) < 1.0e-10;
     match valid {
         true -> {
             mutable t: Trees;
