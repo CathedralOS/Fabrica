@@ -125,6 +125,8 @@ For a uniform circular torsion bar, use [torsion_pin.twist](structural/torsion_p
 
 ## Check a routed cable
 
+For a wire leaving one board and entering a perpendicular board, call [route.elbow](cables/route.omg) at the two insulation ends. Supply the unit tangents in the direction of travel. The final rise sets the radius of a quarter turn. Forward reach must exceed the rise and lateral shift must fit within their sum. The first cubic steers up to 90° to meet the bend. Check both cubics with `measure` and test the stripped ends separately. See [the offset and mirrored cases](../tests/mechanics/cable_harness_test.omg).
+
 Use [route.omg](cables/route.omg) when a cable follows specified guides, a coil or a laid-out service loop. Supply cubic spans in millimetres. `join` takes unit tangent directions along the route and handle lengths. Each pair of adjoining spans must meet at the same point with the same directed tangent. Use `point` and `direction` to sample the same curve for a section sweep.
 
 1. Call `measure` with a positive subdivision count and caller-owned scratch for one `Piece` per subdivision per span, up to 65,536. Require a valid report. Each piece stores the subcurve including both Bézier handles, its bounding box and cumulative upper lengths. A degenerate tangent or a nonpositive speed bound rejects the path.
