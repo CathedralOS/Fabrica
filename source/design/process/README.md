@@ -14,6 +14,7 @@ Run the checks on final, paired [solid kernel](../../geometry/solid_kernel/core/
 | Evaluate a shell | [surface.omg](surface.omg) | Thinnest sampled section and point, low-draft area, obstructed pull witnesses |
 | Locate straight-pull obstructions by manufacturing feature | [release.survey](release.omg) | Blocked area, projected area, opposed face labels and air gap |
 | Find overhangs between centroid rays | [shadow.inspect](shadow.omg) | Projected face-pair area, interior points and supported radii |
+| Solve a sectional draft envelope | [core_draw.solve](core_draw.omg) | Minimum stock, available relief, limiting depths and conflicts |
 | Inspect a thin local feature | [sections.build_index](sections.omg), [surface.localized](surface.omg) | Every selected centroid, closest parallel wall, exit ID and excluded counts |
 | Audit opposed walls by feature pair | [surface.census](surface.omg), [screen.wall_pair](screen.omg) | All face centroids, named section minima and all other measured material |
 | Measure raised lettering or a drafted rib | [surface.raised](surface.omg), [screen.relief](screen.omg) | Opposing flank widths and the backing beneath every tagged centroid |
@@ -22,6 +23,50 @@ Run the checks on final, paired [solid kernel](../../geometry/solid_kernel/core/
 | Check whether two threaded pilots can locate a board | [locator.omg](locator.omg) | Necessary diameter interval for registration and residual wall |
 | Check separate pin registration and rotation at distant contacts | [registration.omg](registration.omg) | Centered and floating seating, remote displacement with tolerance bands |
 | Check a screw joint | [fasteners.omg](fasteners.omg) | Measured grip, pilot and boss radii, floor, tip, net tension and thread shear |
+
+## Constraining a core section
+
+Use [core_draw.solve](core_draw.omg) to investigate a positive-area
+obstruction before changing the outer surface. Section the wall in a
+plane containing the pull. Use one transverse direction inward, one
+fixed origin for all depths, and increasing height along withdrawal.
+Include every change of slope of the wall and the permitted bounds.
+Reject ambiguous sections or a change of material interval. A finite
+set of samples constrains only the indicated stations.
+
+Give `Station` the measured `outside_mm` and `inside_mm`, then two
+**absolute** limits on the new inner boundary, all along that same
+inward coordinate.
+
+- To preserve all existing material set `least_mm` to the existing
+  inside depth, or to the outer depth plus required stock if larger.
+- To allow relief, set the lower limit to outer depth plus the minimum
+  sectional stock. Pin a joint by setting both limits to its current
+  inside depth.
+- Set `most_mm` to the nearest keep-out less clearance, or the outer
+  depth plus a justified maximum stock allowance, whichever is smaller.
+
+Use the tangent of the required draft angle as `slope`. For a 1° screen
+this is approximately 0.017455. After subtracting slope times height,
+the inner depth must be nondecreasing. A prefix maximum of the lower
+limits gives the least permissible depth. A suffix minimum of the upper
+limits gives the greatest. Each pass retains the station that controls
+each bound. Both passes use linear time and one output per input.
+
+Discard all outputs if `valid` is false. If `feasible` is false on valid
+input, the lower bound from `forcing` overshoots the upper limit at
+`blocked` by `deficit_mm`. This can be a local conflict at one station.
+When feasible, joining successive `low_mm` values gives a minimum-stock
+piecewise linear solution at the supplied resolution. `max_wall_mm` and
+`max_add_mm` describe that lower envelope, while `max_cut_mm` measures
+how far the current wall exceeds the **upper** envelope. Choosing
+arbitrary values between the two curves can violate draft.
+
+This is a necessary one-plane check. The sectional thickness can exceed
+the true normal thickness. Oblique sections can also overstate draft.
+Recheck the rebuilt three-dimensional solid for actual wall thickness,
+paired faces, withdrawal, component travel and assembly clearance.
+See [the analytical fixtures](../tests/core_draw_test.omg).
 
 ## Straight-pull investigation
 
