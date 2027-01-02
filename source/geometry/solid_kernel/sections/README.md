@@ -6,6 +6,7 @@ Use these operations when a continuous cover must meet a wall at existing vertic
 
 | Task | Operation | Contract |
 | --- | --- | --- |
+| Preserve analytic arcs and bores | [Contour and radial sweep](#sweep-a-constant-section-with-true-arcs) | Validate the section, then sample with separate outer and inner sag limits |
 | Fit a printed field to a convex die | [print_field.partition](print_field.omg) | Two straight rails span the field. The returned end caps and the field cover its CCW face once. Check the physical mounting bed separately. |
 | Close a through-section | [solid_sweep.loft_loop](../ops/solid_sweep.omg) | Supply at least three equally sampled, consistently wound sections with aligned vertex indices. For a washer, supply outer base, outer top, inner top and inner base. The last ring joins the first with no caps. Reject unequal counts, overflowed sketches and short slices. Pair the half-edges and inspect folds separately. |
 | Interpolate a 3D guide | [profile.sample](profile.omg) | Finite knots at strictly increasing parameters. Each component uses monotone cubic Hermite interpolation with secant end slopes and weighted harmonic means in the interior. A component turning point has zero derivative. |
@@ -261,3 +262,44 @@ Call `resample(frame, columns, source, heights, target, max_extension, out)`. Ea
 Each straight source segment is rotated before intersecting assembly Z. The routine checks strictly increasing projected Z in **every** column, even outside the target interval. A fold means the rotated survey cannot provide one continuous height for that draw direction. Change the frame or retain a 3D tool. A finite nonnegative `max_extension` permits extending just the first or last segment by that distance along assembly Z. Use zero to forbid extrapolation. The caller must keep the extensions outside critical stock.
 
 Check `Report.ok` before cutting. On success `extension` is the largest distance used. On failure output is untouched. Use `folded`, `beyond`, zero-based `column` and `source_row` to locate a reversed span or excessive extension. Other failures include nonfinite data, mismatched dimensions and collapsed station spacing. See [PitchTests](../../tests/solid_kernel/pitch_test.omg) for signed rotations, analytic planes and negative controls.
+
+## Sweep a constant section with true arcs
+
+Start with [contour.inspect](contour.omg). Supply 2–128 counterclockwise
+edges and 0–16 round through bores in section coordinates, all in mm.
+Each edge starts at its own `start` and ends at the next one, wrapping
+back to the first. Use `bend = 0` for a line. Use +1 for a
+counterclockwise circular arc around `centre` or −1 for clockwise.
+Split arcs over 180° at an intermediate point on the same circle.
+For a circle, give the two ends of a diameter as the starts of two
+positive semicircles. Keep the two radii equal within 1e−8 mm.
+
+Check `valid` before reading net `area_mm2`. A self-intersection,
+reversed perimeter, disconnected arc, touching bore or bore outside the
+material rejects the section. The intersection tests and the signed
+circular segment correction operate on the curves. The numerical
+tolerance does not establish a production clearance. To sample a
+validated span, pass its edge, endpoint, zero-based ordinal and number
+of intervals to `sample`. Check the returned validity and chord sag.
+
+For one circular bore, [radial_prism.make](../ops/radial_prism.omg)
+connects each sampled outside point to a bore point along the same ray.
+Supply a rigid frame at the first end and a positive length along its
+normal. Choose a division count for each outer edge, including straight
+ones. The rays must advance in positive order, covering one turn. Keep
+each step below 180°. The smaller endpoint radius times the cosine of
+half the step must exceed the bore radius. A concave section hiding its
+own outline from the bore may be valid for exchange while failing this
+mesh operation.
+
+For N total divisions, provide at least 4N vertices, 8N triangles and
+24N halfedges plus pairing scratch. N must be between 3 and 8,192.
+Set separate outside and bore sag limits in mm. Require `solid.ok`
+and read `peak` for the worst measured departures. The section area
+times length gives `volume_mm3`. Compare it with the independent
+mesh volume in `solid.signed_volume_mm3`. Keep the [analytic STEP
+writer](../../../manufacturing/README.md#exchange-a-swept-section)
+on the original curves. It accepts the same section, frame and length.
+
+Run the [geometry tests](../../tests/solid_kernel/contour_test.omg)
+with `omega build --offline --compare-tests --group ContourTests::run source/geometry/build.omg`.
