@@ -134,6 +134,15 @@ The added stock continues through `reach_mm` and tapers back over
 `runout_mm`. The ordinary band remains a lower bound at every weight.
 Blend patch boundaries in the product frame.
 
+Use `mapped_cavity` where the flank inclination changes along the rim.
+Pass one `CoreTaper` and one weight per master vertex in the same order.
+Each profile controls the slope, reach and runout at its own station.
+The caller chooses the transition between regions. Short maps and
+invalid profiles fail, including an invalid profile at zero weight.
+The ordinary `tapered_cavity` entry point still shares one profile
+across all vertices. Both routes pair the offset and reject inverted
+faces before returning a usable result.
+
 `tapered_offset_mm` queries the nominal thickness before miter compensation.
 A negative result signals invalid input. [Parting tests](../tests/parting_test.omg)
 compare both draw directions, partial and zero weights, runout and
