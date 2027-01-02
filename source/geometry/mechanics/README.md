@@ -113,6 +113,32 @@ including tapers and actuator openings, with
 
 [SwingCapTests](../tests/mechanics/swing_cap_test.omg) check straight, reflected and offset levers, impose a gap against the polygon edges at three positions and reject an undersized stationary opening.
 
+## Check radial clearance and available play
+
+Use [journal.assess](fasteners/journal.omg) before checking a hinged
+leaf or a sliding guide. Supply two radius ranges in millimetres and
+the maximum axis offset at this station. A round surface uses a zero
+step. For a polygon, supply an upper bound in radians on the largest
+angle between adjacent radial samples around the entire boundary.
+For a regular 16-sided pin the step is 2π/16. For an irregular one,
+measure the worst step, including the closing edge.
+
+The low radius and half-step cosine bound the inscribed disk. The high
+radius bounds the circumscribed disk. The tightest fit uses the bore's
+inscribed disk and the whole pin. The maximum travel uses the pin's
+inscribed disk and the whole bore. Subtract position error from available
+clearance and add it to possible movement. Check `valid` before using
+either value. A negative clearance means the proposed tolerances permit
+interference. A valid report alone makes no assertion of fit.
+
+For two bearings in series, compare each clearance against its running
+requirement and add their maximum travels when bounding adjacent parts.
+Do not count a shared axis error twice. The bounds assume a centred
+circular profile or ordered angular samples connected by chords. Check
+axis tilt along the length, neighbouring solids, spring load and motion
+separately. [Journal tests](../tests/mechanics/journal_test.omg) include
+an example where a nominal circular gap becomes interference at the flats.
+
 ## Follow a translating cam with a flat hinged leaf
 
 Use [leaf_follower.solve](enclosure/leaf_follower.omg) to find the smallest rotation from the closed stop that clears a translating cam under a restoring torque. Distances are in millimetres. In the hinge section +X points towards the free end at rest. +Y follows the cam's insertion axis. Positive rotation moves +X towards +Y. Supply the distance from pivot to free edge, half the leaf thickness and the hub radius.
