@@ -13,6 +13,7 @@
 | What happens between the travel stops? | [Continuous motion checks](sweeps.omg) |
 | At what height does a lid first hit a fixed rectangular part? | [Closure clearance](#closure-clearance) · [regressions](../tests/qualification/rocking_test.omg) |
 | Does an entire rectangular volume contain material or air? | [Prism occupancy](#prism-occupancy) · [tests](../tests/qualification/rocking_test.omg) |
+| Does a wire clear the finished solid along its entire run? | [Cable clearance](#cable-clearance) · [tests](../tests/qualification/rocking_test.omg) |
 | Will a rectangular part slide into an angled pocket? | [Insertion probe](#rectangular-insertion) · [regressions](../tests/qualification/rocking_test.omg) |
 | Does a contact face cover a pad through its stroke? | [Pad travel at both endpoints](#pad-travel-at-both-endpoints) · [tests](../tests/qualification/rocking_test.omg) |
 | Can a hinge tolerate shaft play outside the bearing? | [Journal sweep](#journal-sweep) · [tests](../tests/qualification/rocking_test.omg) |
@@ -198,6 +199,21 @@ The entire swept volume is connected. Once the full boundary test excludes every
 - Require `inside` for uninterrupted stock or `outside` for uninterrupted void.
 - When both are false, inspect `passage`. An obstructing triangle, an invalid input or an ambiguous classification prevents either conclusion. Tangencies count as obstructions.
 - [Regression tests](../tests/qualification/rocking_test.omg) cover a stationary web, a translated gauge ending across a boundary, a sweep that leaves and returns to air and invalid dimensions.
+
+## Cable clearance
+
+[Check a connected path of cubic spans](cable.omg) against a closed solid.
+Supply scratch for one piece per subdivision of each span. The control hulls
+exclude distant faces. The remaining triangle tests include each chord's
+deviation from the curve. The initial point must be in air and the lower bound
+must exceed the endpoint join tolerance for the whole path to be outside.
+
+Require both `valid` and `outside`. Subtract jacket radius, tolerance and
+relative motion from `lower_mm` before testing clearance. This is a lower
+bound on centreline distance, capped at `limit_mm`. A zero bound can mean
+either interference or insufficient subdivision. Only read the face and
+piece indices when `found` is true. A wire wholly buried in material can
+have positive distance to every face and still fail the outside test.
 
 ## Rectangular insertion
 
