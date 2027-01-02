@@ -7,6 +7,7 @@ Use the [package](build.omg) for reusable checks and the tables below to find th
 | [Assembly](assembly/README.md) | Multi-part assembly graphs, constraints, sockets, and OEM reference envelopes | `assembly.omg`, `constraints.omg`, `socket.omg`, `reference_spec.omg`, [board seating](assembly/seating.omg) |
 | [`audit/`](audit/) | Hardware release audit gates & post-mesh bore/interference verification | `device_audit.omg`, `fit_verify.omg` |
 | [`lint/`](lint/) | Visual smoothness, close/far-zoom z-fight, light-leak, and realism linters | `visual_lint.omg`, `scene_lint.omg`, `scene_interference.omg`, [crease review](lint/crease_review.omg), `zfight_lint.omg`, [overlap summary](lint/zfight_summary.omg), `light_leak_lint.omg`, `realism_lint.omg` |
+| [Datums](datum/README.md) | Register measured axes to a mating plane | [Parallel axes](datum/axis.omg), [two anchors](datum/pair.omg) |
 | [Metrology](metrology/README.md) | Independent probes and export readback | [step reach](metrology/step_reach.omg), [verdict](metrology/verdict.omg), [opening](metrology/opening_gate.omg), [surface](metrology/stratified_probe.omg) |
 | [Process](process/README.md) | Material intervals, wall sections, draft, pull obstruction and fastener limits | [Profiles](process/profile.omg), [surface](process/surface.omg) |
 | [Qualification](qualification/README.md) | Bounded evidence records, signed samples and conservative verdicts | [evidence](qualification/evidence.omg) |
