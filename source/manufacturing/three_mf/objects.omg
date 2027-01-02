@@ -1,0 +1,191 @@
+// Read the object table emitted by plate_3mf.omg. Accept only the stored,
+// ordered plate dialect. Keep names in their original XML-escaped form.
+// This checks framing and object identity. It does not validate geometry
+// or read arbitrary third-party XML.
+use archive/stored.omg;
+use three_mf/opc.omg;
+use {omega}/language/core/collections/slice.omg;
+
+// A 32-byte plate name can grow to six times its size with XML escaping.
+public data Name [copy] {
+    bytes: [u8; 192];
+    length: u64;
+}
+public data Inventory [copy] {
+    valid: bool8;
+    count: u64;
+    names: [Name; 16];
+}
+
+public machine named(
+    plate: @Inventory,
+    i: u64,
+    escaped: @[u8]
+) -> bool8
+    reaches none
+{
+    transition plate.valid && i < plate.count && i < plate.names.length && plate.names[i].length <= plate.names[i].bytes.length {
+        true -> |slice|::bytes_equal(@plate.names[i].bytes[..plate.names[i].length], escaped),
+        false -> false
+    }
+}
+
+machine consume(
+    xml: @[u8],
+    at: u64,
+    token: @[u8]
+) -> u64
+    reaches none
+{
+    let ok: bool8 = at <= xml.length && token.length <= xml.length - at && |slice|::bytes_equal(@xml[at..at + token.length], token);
+    transition ok {
+        true -> at +| token.length,
+        false -> xml.length
+    }
+}
+
+// Require a canonical one-based id, then the delimiters used by the
+// plate writer. The maximum supported inventory has sixteen entries.
+machine number(
+    xml: @[u8],
+    at: u64,
+    id: u64
+) -> u64
+    reaches none
+{
+    let p: u64 = match id >= 10u64 {
+        true -> consume(xml, at, "1"),
+        false -> at
+    };
+    let matched: bool8 = id > 0u64 && id <= 16u64 && p < xml.length && (xml[p] as u64) == 48u64 + id % 10u64;
+    transition matched {
+        true -> p +| 1u64,
+        false -> xml.length
+    }
+}
+
+// Consume one quoted field and its canonical delimiter. Numeric
+// interpretation is deliberately outside this inventory.
+machine field(
+    xml: @[u8],
+    start: u64,
+    tail: @[u8]
+) -> u64
+    reaches none
+{
+    let end: u64 = match start < xml.length {
+        true -> |slice|::find_byte(xml, 34u8, start),
+        false -> xml.length
+    };
+    let clean: bool8 = end > start && end < xml.length && |slice|::find_byte(@xml[start..end], 60u8, 0u64) == end - start;
+    transition clean {
+        true -> consume(xml, end, tail),
+        false -> xml.length
+    }
+}
+
+machine rows(
+    xml: @[u8],
+    at: u64,
+    opening: @[u8],
+    middle: @[u8],
+    last: @[u8]
+) -> u64
+    reaches none
+    terminates by xml.length -| at
+{
+    let a: u64 = consume(xml, at, opening);
+    let b: u64 = field(xml, a, middle);
+    let c: u64 = field(xml, b, last);
+    let next: u64 = field(xml, c, "\"/>");
+    transition {
+        a == xml.length -> at,
+        next < xml.length && next > at -> rows(xml, next, opening, middle, last),
+        _ -> xml.length
+    }
+}
+
+machine objects(
+    xml: @[u8],
+    list: @mutable Inventory,
+    at: u64
+) -> u64
+    reaches none
+    terminates by xml.length -| at
+{
+    let close: u64 = consume(xml, at, "</resources><build>");
+    let i: u64 = list.count;
+    let id: u64 = number(xml, consume(xml, at, "<object id=\""), i +| 1u64);
+    let start: u64 = consume(xml, id, "\" type=\"model\" name=\"");
+    let stop: u64 = match start < xml.length {
+        true -> |slice|::find_byte(xml, 34u8, start),
+        false -> xml.length
+    };
+    let name: bool8 = match i < list.names.length && start < stop && stop < xml.length {
+        true -> {
+            list.names[i].length = stop - start;
+            |slice|::find_byte(@xml[start..stop], 60u8, 0u64) == stop - start && |slice|::copy_bytes_range(
+                xml,
+                @mutable list.names[i].bytes[..],
+                start,
+                0u64,
+                stop - start
+            )
+        },
+        false -> false
+    };
+    let first: u64 = consume(xml, stop, "\"><mesh><vertices>");
+    let vertices: u64 = rows(xml, first, "<vertex x=\"", "\" y=\"", "\" z=\"");
+    let second: u64 = consume(xml, vertices, "</vertices><triangles>");
+    let faces: u64 = rows(xml, second, "<triangle v1=\"", "\" v2=\"", "\" v3=\"");
+    let next: u64 = consume(xml, faces, "</triangles></mesh></object>");
+    let valid: bool8 = name && vertices > first && faces > second && next > at && next < xml.length;
+    match valid {
+        true -> {
+            list.count = i +| 1u64;
+        },
+        false -> {}
+    };
+    transition {
+        close < xml.length && i > 0u64 -> close,
+        valid && next > at -> objects(xml, list, next),
+        _ -> xml.length
+    }
+}
+
+machine items(
+    xml: @[u8],
+    at: u64,
+    count: u64,
+    i: u64
+) -> bool8
+    reaches none
+    terminates by count -| i
+{
+    let id: u64 = number(xml, consume(xml, at, "<item objectid=\""), i +| 1u64);
+    let x: u64 = consume(xml, id, "\" transform=\"1 0 0 0 1 0 0 0 1 ");
+    let next: u64 = field(xml, x, "\"/>");
+    let valid: bool8 = next > x && next >= 5u64 && next < xml.length && |slice|::bytes_equal(@xml[next - 5u64..next], " 0\"/>");
+    transition {
+        i == count && at <= xml.length -> |slice|::bytes_equal(@xml[at..], "</build></model>"),
+        i < count && valid -> items(xml, next, count, i + 1u64),
+        _ -> false
+    }
+}
+
+public machine inspect(
+    data: @[u8]
+) -> Inventory
+    reaches none
+{
+    mutable list: Inventory;
+    let d: |stored|::Directory = |stored|::inspect(data, 3u64);
+    let xml: @[u8] = |stored|::member(data, @d, "3D/3dmodel.model");
+    let header: u64 = consume(xml, 0u64, |opc|::resources());
+    let start: u64 = objects(xml, @mutable list, header);
+    list.valid = d.problem == 0u32 && |slice|::bytes_equal(|stored|::member(data, @d, "[Content_Types].xml"), |opc|::types()) && |slice|::bytes_equal(
+        |stored|::member(data, @d, "_rels/.rels"),
+        |opc|::relationships()
+    ) && start < xml.length && items(xml, start, list.count, 0u64);
+    list
+}
