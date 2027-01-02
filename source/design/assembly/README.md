@@ -6,6 +6,7 @@
 | --- | --- |
 | Where does a part sit in the assembly tree? | [Assembly graph](assembly.omg) |
 | How far can two features be displaced, tipped or separated? | [Datum frames and mates](mates.omg) |
+| Can a fastener enter and bear on a complete ring? | [Counterbore](#counterbore) · [tests](../tests/qualification/rocking_test.omg) |
 | Does a screw engage without bottoming? | [Axial stack](fastener.omg) |
 | Does a shaft or swept plate edge clear the finished surface? | [Triangle clipping](bore.omg) |
 | Do two extruded profiles clear each other with registration error? | [Profile prisms](#profile-prisms) · [regressions](../tests/qualification/profile_prism_test.omg) |
@@ -174,6 +175,12 @@ Use [closure.measure](closure.omg) for a rectangular leading face approaching a 
 Each triangle is projected to the local frame and [clipped](../../geometry/solid_kernel/relations/clip.omg) to the full column. The smallest local Z gives the first contact relative to the seat. The model expands both half sizes and decreases the returned gap by 0.0000001 mm as numerical guards. Require `valid` before interpreting the result. With `found` set, `face` and `point` identify the limiting triangle and world-space contact. Positive `gap_mm` means more travel is possible. A negative result can indicate a transit obstruction even for separated final solids. With no hit, the entire column misses this shell and the gap has no finite reported value.
 
 This checks closure along one axis. Use the insertion probe below for motion oblique to the box and check other bodies, tool access, deformation and insertion order independently.
+
+## Counterbore
+
+Run [fastener.counterbore](fastener.omg) on the final closed solid, including all unions that could refill a cut. Supply a rigid datum with its normal in the insertion direction. Express axial stations from that origin in millimeters. Start outside the body and extend the exit past the last possible obstruction. Use the largest required head or tool radius and shank radius, including allowances.
+
+The head must travel freely to the near side of the specified seat tolerance. The narrower shank must pass all the way through. Beyond the far side of that tolerance an entire annular land must carry the specified backing thickness. Choose its radii within the actual overlap of the head and bearing shoulder. The checks clip against the whole solid. They assume a closed, outward-oriented, non-self-intersecting boundary. Require `passed`. On failure check `valid` and the separate head, shank and land results for boundary faces or unexpected material. This assesses geometric fit. Measure preload, thread engagement and bearing pressure separately.
 
 ## Prism occupancy
 
