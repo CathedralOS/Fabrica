@@ -124,3 +124,22 @@ This linear check has no scratch allocation. It does not establish global nonint
 Compare a flat render with the exported corner normals under identical grazing light. If the flat mesh has a kink, inspect the actual stations and triangle angles. For a highlight that splits only on the smooth mesh, check whether the same topological vertex gets different normals inside one continuous sector.
 
 Both export paths walk adjacent freeform triangles up to a local crease, protected edge, material change or surface boundary. The sum starts at a deterministic edge and weights each face by its angle at the vertex. Varying the radial sampling distance alone must leave the shared normal unchanged. Planes and analytic surfaces retain their own normals. Run [`curved_fan_uses_local_dihedrals`](../tests/solid_kernel/solid_bevel_export_test.omg) in `SolidBevelExportTests::run` for a four-face example with both smooth and split cases.
+
+## Size the edge pairing table
+
+Use [solid_core.pairing_slots](core/solid_core.omg) for the shortest
+power-of-two table accepted by `build_halfedge_pairs`. Supply the
+triangle count. Return zero means a halfedge would exceed the signed
+index range. For H = three times the triangle count, reserve at least
+H + floor(H/2) + 4 slots and at least eight in total before rounding up.
+A box takes 64 slots, a 284-triangle die takes 2,048, and 65,536
+triangles take 524,288.
+
+Direct calls use the largest power-of-two prefix of the supplied
+table. The [headless arena](../../platform/headless/solid/solid_arena.omg)
+passes only the required prefix, so clearing and tallying scale with
+the active mesh. Scratch entries beyond the prefix are unspecified.
+A later call can reuse the buffer with a different prefix. A short table,
+insufficient vertex, face or halfedge storage, or an out-of-range index
+count rejects pairing and invalidates any earlier `paired` flag. See
+the [kernel regressions](../tests/solid_kernel/solid_kernel_test.omg).
