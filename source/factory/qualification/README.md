@@ -7,6 +7,7 @@
 | Check exported bytes against later readback | [receipts](receipts.omg) · `start`, `record`, `verify`, `complete` | Reject duplicates, omissions, unexpected files or changed bytes |
 | Index solids and files | [manifest](manifest.omg) · `start`, `add`, `attach`, `finish` | False or zero length |
 | Serialize checks and signed measurements | [report](report.omg) · `fingerprint`, `json` | Zero length |
+| Write centroid and positive-area pull diagnostics | [draw](draw.omg) · `emit`, `shadows` | Zero length on missing bins, incomplete pairs or stale face count |
 | Plot observed sections | [sections](sections.omg) · `render` | Zero length |
 | Register a physical acceptance plan | [trial](trial.omg) · `init`, `require_reading`, `template`, `inspect`, `copy_donor` | False or zero length |
 
@@ -35,3 +36,7 @@ Call `inspect` with an empty slice to record all physical requirements as unknow
 Pass the [straight-pull survey](../../design/process/README.md) and its feature bins to [draw.emit](draw.omg) with the part ID and verified binary STL. Preserve triangle order. A nonzero length yields one `draw-1` JSON object. Compare `stl_sha256` to the part receipt before using any triangle index. The reporter checks the declared and encoded triangle counts and rejects missing bins or truncated output. The caller must establish that the survey and the STL use the same geometry.
 
 The top-level counts include every triangle. `features` contains the nonempty bins in ascending ID order. When `blocked` is positive, inspect `face`, `role`, `point_mm` and the opposing `blocker`, `blocker_id` and `blocker_role`. Other rows have no witness. Parallel and uncertain regions still need inspection. Keep these diagnostic files alongside the qualification report.
+
+Use [draw.shadows](draw.omg) for a companion `shadow-1` report from [shadow.inspect](../../design/process/shadow.omg). Supply the exact same part and binary STL, the survey and its complete retained witness buffer in original order. The writer checks face indices, the total and missed projected areas, witness coverage and destination capacity. Require a nonzero length. A valid file describes measurements, including unresolved regions. It grants no tooling clearance.
+
+Each array in `rows` follows `columns`. Join `exit_face` and `entry_face` against the feature ranges for the same STL digest. Sort by `radius_mm` to find an interior disk, or by `area_mm2` for a broad pair. Inspect both along the normalized `axis`. The entry can lie behind an earlier obstruction. A third material span contributes additional pairs. Consult the [measurement limits](../../design/process/README.md#positive-area-obstructions) before comparing revisions. Reported coordinates are rounded. For tiny patches reproduce from the mesh and face indices.

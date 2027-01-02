@@ -13,6 +13,7 @@ Run the checks on final, paired [solid kernel](../../geometry/solid_kernel/core/
 | Trace one internal reflection | [optics.omg](optics.omg) | Measured entry, turning face, exit, outgoing direction and critical-angle margin |
 | Evaluate a shell | [surface.omg](surface.omg) | Thinnest sampled section and point, low-draft area, obstructed pull witnesses |
 | Locate straight-pull obstructions by manufacturing feature | [release.survey](release.omg) | Blocked area, projected area, opposed face labels and air gap |
+| Find overhangs between centroid rays | [shadow.inspect](shadow.omg) | Projected face-pair area, interior points and supported radii |
 | Inspect a thin local feature | [sections.build_index](sections.omg), [surface.localized](surface.omg) | Every selected centroid, closest parallel wall, exit ID and excluded counts |
 | Audit opposed walls by feature pair | [surface.census](surface.omg), [screen.wall_pair](screen.omg) | All face centroids, named section minima and all other measured material |
 | Measure raised lettering or a drafted rib | [surface.raised](surface.omg), [screen.relief](screen.omg) | Opposing flank widths and the backing beneath every tagged centroid |
@@ -33,6 +34,19 @@ Use [screen.draw](screen.omg) to retain the all-centroid obstruction count as 51
 Use [screen.feature_draw](screen.omg) to track a single feature independently of the whole part. Code 5207 counts the union of blocked, parallel and below-draft faces. Each face contributes at most once. The feature must exist in the same survey. An uncertain first hit with no known failures leaves the result unverified. A blocked face retains its blocker as a witness.
 
 Use the sum of projected areas to compare revisions under the same pull direction. Both sides of a trapped gap contribute and regions can overlap in projection. The area estimates classify whole triangles by their centres. A small obstruction can still lie between probes. Inspect sections and specify the tooling split separately.
+
+### Positive-area obstructions
+
+For a second measurement use [shadow.inspect](shadow.omg) on the same verified, non-self-intersecting, outward-facing closed mesh. Pass the pull vector, the same scratch sizes as `release.survey` and a slice of `shadow.Pair`. The function rebuilds the index. Check `valid` first. The report keeps totals, the largest projected overlap and the widest recorded witness even when the slice is empty. To enumerate every pair require `retained == pairs` and read exactly that many records. The [factory writer](../../factory/qualification/README.md) requires this complete table.
+
+Sweep each exit triangle along the pull. Clip its surface against the three edge planes of every candidate entry triangle extruded along the same axis. The resulting convex patch must have positive projected area and a forward entry. A shared edge alone has zero area. The vertex average gives a point on the exit face. Translate by `axis * distance_mm` to find the other face. For the first re-entry, cast an [indexed section](sections.omg) from that point. Another layer may intervene.
+
+- `area_mm2` sums projected areas of ordered exit-to-entry pairs. A line through two material intervals contributes once. Through three intervals it contributes three times. Do not use the sum as a footprint union or compare it directly to the two-sided centroid estimate.
+- `radius_mm` is the shortest projected distance from that witness to any of the six supporting triangle edges. It places an interior disk on **one** pair. Subdivision can shrink this radius without changing the material. A long distance on a microscopic disk deserves a precision check before selecting a tool change.
+- `neither_centroid` means neither projected centroid lies on the other triangle. Either face may still have a centroid hit against a different face.
+- Faces with absolute cosine at most 1e−7 count as parallel with their projected area reported separately. Positive-area candidates with forward ordering unresolved at 1e−6 mm, reversed ordering within the patch, area at most 1e−12 mm² or an unsupported interior point accumulate in `unresolved` and `unresolved_mm2`. These are numerical limits. No manufacturing allowance or release verdict follows from them.
+
+Use [SheetTests](../tests/sheet_test.omg) to reproduce a 0.125 mm overhang between centroids, the corresponding edge contact, tilted and reversed pulls, near-coincident surfaces and incomplete scratch.
 
 ## Opposed wall census
 
