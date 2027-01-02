@@ -6,6 +6,13 @@
 | Inspect fine seams at four samples per pixel | [sampling.four and sampling.resolve](sampling.omg) |
 | Emit vector strokes in a part frame | [decal_mesh](decal_mesh.omg) and [decal_font](decal_font.omg) |
 | Add a CRT to the bench | [studio_crt](studio_crt.omg) |
+| Inspect selected assemblies in one mesh pool | [isolation.exchange](isolation.omg) and [round-trip tests](isolation_test.omg) |
+
+## Isolate an assembly
+
+Capture [vertex_reuse.prefix](../mesh/vertex_reuse.omg) at assembly boundaries after completing each compaction. Each `Span` contains a pair of these prefixes. Its triangles must be complete in all three index streams and reference only vertices in that span. Supply disjoint spans in draw order and the saved full prefix to `exchange`. Pass `restore = false` on entry. The live counts then cover only the selected assemblies. Repartition indices and upload the current counts after a successful transition.
+
+Keep the same backing arrays and preserve all displaced entries beyond the live counts. A shorter packet saves drawing work and upload bandwidth. It does not make the displaced storage disposable. Save and restore any range borrowed by temporary geometry before reversing the exchange. Use the same spans and full prefix with `restore = true` on exit. The operation keeps joints, framing bounds and part IDs, invalidates prepartitioning, and rejects bad inputs before moving data. Rebase any application-owned index ranges separately.
 
 ## Compare a physical assembly with a live preview
 
