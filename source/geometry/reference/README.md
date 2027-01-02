@@ -9,6 +9,7 @@
 | Compare two STL files | [ref_diff.omg](ref_diff.omg) | Area sampling, surface distance and raster silhouettes |
 | Follow STL comparison internals | [mesh_source.omg](mesh_source.omg), [sampling.omg](sampling.omg), [distance.omg](distance.omg), [silhouette.omg](silhouette.omg), [numeric.omg](numeric.omg) | Import, sample, search, project and format numerical data |
 | Probe finished kernel triangles | [section_profile.omg](section_profile.omg) | Orthographic extremum or intersection at one fixed station |
+| Find a rim inside a transverse band | [section_profile.band](section_profile.omg) | Extremum on the cut between two inclusive limits |
 | Follow entering or leaving surfaces | [section_profile.oriented_column](section_profile.omg) | Sample one winding of a fixed section above a local height cutoff |
 | Check the position and sharpness of a rim, depression or ridge | [chord.omg](chord.omg) | Compare heights and signed rise over a fixed chord on the finished triangles |
 | Measure how abruptly a section drops | [section_profile.peak_drop](section_profile.omg) | Largest sampled fall over a fixed span and its fraction of the full drop |
@@ -19,6 +20,12 @@
 Give `outermost` an orthonormal right-handed frame in millimetres. Its station follows `x_dir`, the transverse dimension follows `y_dir` and the measured height increases along `normal`. In silhouette mode the algorithm checks all edges crossing the station and takes the greatest height over the full transverse span. In section mode the transverse coordinate is zero. It intersects that ray with the triangles. Recover a surface point with `frame_point(frame, u, hit.transverse, hit.height)`.
 
 Use a closed verified solid and its live vertex and triangle counts. The sampler consumes consecutive half-edge triples. Invalid indices, nonfinite vertices, zero-area triangles and invalid frames invalidate the query. A valid query can miss. Preserve that distinction when recording a bore, gap or absent surface. An outermost intersection cannot establish thickness or identify an undercut. Probe from other directions or use a closed section loop when needed.
+
+## Inspect a band
+
+Call [`section_profile.band`](section_profile.omg) with the frame and station from `outermost`, replacing the final flag with lower and upper transverse limits. Use millimetres and pass the limits in increasing order. Equal limits measure a slice of zero width. The query includes tangencies and triangles coplanar with the section. A valid hit carries its original face index and transverse position.
+
+Selecting only triangle edge crossings within the band can miss a sloped segment that runs through it. The sampler also considers intersections at both band limits. Linear height reaches its maximum at an endpoint of the clipped segment or a vertex of the clipped polygon. [Tests](../tests/mechanics/section_profile_test.omg) include two boundaries within one facet, a coplanar facet, a single vertex and invalid input.
 
 ## Trace a surface through a column
 
