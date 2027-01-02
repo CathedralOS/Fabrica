@@ -9,6 +9,7 @@
 | Compare two STL files | [ref_diff.omg](ref_diff.omg) | Area sampling, surface distance and raster silhouettes |
 | Follow STL comparison internals | [mesh_source.omg](mesh_source.omg), [sampling.omg](sampling.omg), [distance.omg](distance.omg), [silhouette.omg](silhouette.omg), [numeric.omg](numeric.omg) | Import, sample, search, project and format numerical data |
 | Probe finished kernel triangles | [section_profile.omg](section_profile.omg) | Orthographic extremum or intersection at one fixed station |
+| Sample a regular section efficiently | [section_profile.fixed_column](#sample-a-column-once) | Multiple fixed stations with source triangles and explicit coverage |
 | Inspect both lips of a split | [joint.inspect](joint.omg) | Signed gaps, turns in plan and changes of inclination for each lip and the midpoint |
 | Fit a local mounting plane around an opening | [ring.fit](ring.omg) | Height, slopes and residuals in the assembly fixture |
 | Find a rim inside a transverse band | [section_profile.band](section_profile.omg) | Extremum on the cut between two inclusive limits |
@@ -23,6 +24,12 @@
 Give `outermost` an orthonormal right-handed frame in millimetres. Its station follows `x_dir`, the transverse dimension follows `y_dir` and the measured height increases along `normal`. In silhouette mode the algorithm checks all edges crossing the station and takes the greatest height over the full transverse span. In section mode the transverse coordinate is zero. It intersects that ray with the triangles. Recover a surface point with `frame_point(frame, u, hit.transverse, hit.height)`.
 
 Use a closed verified solid and its live vertex and triangle counts. The sampler consumes consecutive half-edge triples. Invalid indices, nonfinite vertices, zero-area triangles and invalid frames invalidate the query. A valid query can miss. Preserve that distinction when recording a bore, gap or absent surface. An outermost intersection cannot establish thickness or identify an undercut. Probe from other directions or use a closed section loop when needed.
+
+## Sample a column once
+
+Use [fixed_column](section_profile.omg) to inspect a grip slope, sharp break or run of material at equally spaced positions along local X. Each entry is the highest intersection at local Y = 0. The first entry corresponds to `start` and successive entries advance by the signed, nonzero `pitch`. Supply 1–65,536 hits in caller-owned storage. The sampler transforms each triangle once and preserves the face order used by `outermost(..., false)`. It needs no triangle scratch buffer.
+
+Reject the entire column if `valid` is false. Invalid frames, coincident stations and malformed triangles anywhere in the mesh invalidate the result. A valid result can contain holes. Read `missing` and inspect each hit’s `found` and `triangle` before using its height. Require `complete` when the full span should be solid. Feed those hits directly to [the drop test](section_profile.omg) or [the bend locator](chord.omg). To follow only entering or leaving surfaces use `oriented_column`.
 
 ## Inspect a parting line
 
