@@ -1,6 +1,7 @@
 // Replace a band of a Y-up sheet with measured X sections. Each
 // section has its own longitudinal coordinates. Common row numbers
 // follow a physical feature across the sheet even when it curves.
+use {omega}/language/core/math/math.omg;
 use solid_kernel/core/types.omg as g;
 use solid_kernel/sections/profile.omg;
 
@@ -119,5 +120,153 @@ machine inspect(
         i == count -> true,
         ok && i < count -> inspect(p, stride, first, width, count, i + 1u64),
         _ -> false
+    }
+}
+
+// A side guide is measured at Y = start.y + rise * (X - start.x).
+// In plan, the straight portion ends at start and continues on a
+// tangent circle bending toward -Z. Radius zero keeps a straight line.
+public data Guide [copy] {
+    start: |g|::Vec3;
+    rise: f64;
+    slope: f64;
+    radius: f64;
+}
+
+// Full guide influence between enter.y and leave.x. Fade to the original
+// section across the two X intervals. Return to it below the lower guide.
+public data Limits [copy] {
+    enter: |g|::Vec2;
+    leave: |g|::Vec2;
+    runout: f64;
+}
+
+data Crossing [copy] {
+    valid: bool8;
+    y: f64;
+    dz: f64;
+}
+
+machine projection(
+    point: |g|::Vec3,
+    line: Guide,
+    limits: Limits
+) -> Crossing
+    reaches none
+{
+    let x: f64 = point.x;
+    let delta: f64 = x - line.start.x;
+    let h: f64 = line.radius / |math|::sqrt_f64(1.0 + line.slope * line.slope);
+    let u: f64 = delta - line.slope * h;
+    let curved: bool8 = delta > 0.0 && line.radius > 0.0;
+    let inside: bool8 = x >= limits.enter.x && x <= limits.leave.y && (!curved || |math|::abs_f64(u) < line.radius);
+    let target: f64 = match inside && curved {
+        true -> line.start.z - h + |math|::sqrt_f64(line.radius * line.radius - u * u),
+        false -> line.start.z + line.slope * delta
+    };
+    let lead: f64 = |g|::clamp_f64((x - limits.enter.x) / (limits.enter.y - limits.enter.x), 0.0, 1.0);
+    let trail: f64 = |g|::clamp_f64((limits.leave.y - x) / (limits.leave.y - limits.leave.x), 0.0, 1.0);
+    let distance: f64 = (target -point.z) * lead * trail;
+    Crossing {
+        valid: inside && distance >= -1.0e6 && distance <= 1.0e6,
+        y: point.y,
+        dz: distance
+    }
+}
+
+machine intercept(
+    points: @[|g|::Vec3],
+    line: Guide,
+    limits: Limits,
+    hit: Crossing,
+    i: u64
+) -> Crossing
+    reaches none
+    terminates by points.length -| i
+{
+    let j: u64 = i +| 1u64;
+    let available: bool8 = j < points.length;
+    let a: |g|::Vec3 = match i < points.length {
+        true -> points[i],
+        false -> |g|::Vec3 { .. }
+    };
+    let b: |g|::Vec3 = match j < points.length {
+        true -> points[j],
+        false -> |g|::Vec3 { .. }
+    };
+    let da: f64 = a.y - line.start.y - line.rise * (a.x - line.start.x);
+    let db: f64 = b.y - line.start.y - line.rise * (b.x - line.start.x);
+    let touch: bool8 = da >= 0.0 && db < 0.0;
+    let next: Crossing = match available && touch {
+        true -> projection(|g|::v3_lerp(a, b, da / (da - db)), line, limits),
+        false -> hit
+    };
+    let valid: bool8 = |profile|::finite(a) && |profile|::finite(b) && da > db && (!touch || next.valid);
+    transition {
+        !available -> hit,
+        !valid -> Crossing { .. },
+        i < points.length -> intercept(points, line, limits, next, i + 1u64),
+        _ -> Crossing { .. }
+    }
+}
+
+machine supported(
+    line: Guide
+) -> bool8
+    reaches none
+{
+    |profile|::finite(line.start) && line.radius >= 0.0 && line.radius <= 1.0e6 && line.slope >= -1.0e6 && line.slope <= 1.0e6 && line.rise >= -1.0e6
+        && line.rise <= 1.0e6
+}
+
+// Adjust Z only in a descending column from a shared surface net. Apply
+// this before interpolation, hollowing or splitting either finished part.
+// Discard the scratch column if either guiding plane is not crossed once.
+public machine guide_column(
+    points: @mutable [|g|::Vec3],
+    upper: Guide,
+    lower: Guide,
+    limits: Limits
+) -> bool8
+    reaches none
+{
+    let range: bool8 = limits.enter.x >= -1.0e6 && limits.enter.x < limits.enter.y && limits.enter.y <= limits.leave.x && limits.leave.x < limits.leave.y
+        && limits.leave.y <= 1.0e6 && limits.runout > 0.0 && limits.runout <= 1.0e6;
+    let ready: bool8 = range && supported(upper) && supported(lower);
+    let top: Crossing = match ready {
+        true -> intercept(@$points, upper, limits, Crossing { .. }, 0u64),
+        false -> Crossing { .. }
+    };
+    let bottom: Crossing = match top.valid {
+        true -> intercept(@$points, lower, limits, Crossing { .. }, 0u64),
+        false -> Crossing { .. }
+    };
+    bottom.valid && top.y > bottom.y && move_column(points, top, bottom, limits.runout, 0u64)
+
+    machine move_column(
+        p: @mutable [|g|::Vec3],
+        a: Crossing,
+        b: Crossing,
+        length_mm: f64,
+        i: u64
+    ) -> bool8
+        reaches none
+        terminates by p.length -| i
+    {
+        let ok: bool8 = match i < p.length {
+            true -> {
+                let y: f64 = p[i].y - b.y;
+                let t: f64 = |g|::clamp_f64(y / (a.y - b.y), 0.0, 1.0);
+                let d: f64 = b.dz + t * (a.dz - b.dz);
+                let weight: f64 = |g|::clamp_f64(1.0 + y / length_mm, 0.0, 1.0);
+                p[i].z = p[i].z + d * weight;
+                |profile|::finite(p[i])
+            },
+            false -> false
+        };
+        transition ok && i < p.length {
+            true -> move_column(p, a, b, length_mm, i + 1u64),
+            false -> i == p.length
+        }
     }
 }
