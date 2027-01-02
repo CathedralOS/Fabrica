@@ -20,6 +20,7 @@ Use these operations when a continuous cover must meet a wall at existing vertic
 | Round an inclined land | [profile.inclined_land and arc_point](profile.omg) | Join three directed lines with two circular arcs. The radii can differ and the turns can have either sign. [Check the available runs](#inclined-lands) before lofting. |
 | Round a return | [profile.tangent_return](profile.omg) | Cut two meeting Hermite spans at local parameters strictly between 0 and 1. The result keeps the lead and tail at their original positions and connects them with a tangent cubic. Check `ok`, then sample the three spans with [trace](profile.omg), sharing endpoints. |
 | Set a local wall offset | [profile.inset](profile.omg) | Supply the outward normals of the two planes and a positive thickness. Their common inward displacement is limited by the requested miter ratio. Opposing normals, zero normals and over-limit miters fail. |
+| Fit two rails before splitting a side wall | [rails.guide_column](#guide-a-descending-column) | Supply the original column, two surveyed rails and an end transition for each side. Recheck the hollow shell. |
 | Register a family of curved section lines | [rails.register](rails.omg) | Give one column of (Z,Y) stations per X, ordered by increasing Z. Corresponding stations can move along Z with the contour. Mirror about the first X if needed. Both diagonals of every cell must preserve positive projected area, including the transition collar. Discard the grid after a failure. |
 | Follow a curved deck | [panel.station and rim](panel.omg) | A rounded rectangular grid with dedicated corner stations in a +Y frame. Use an inset to create a constant-width edge treatment. Supply the part's heights. The rim uses [grid-capped dome indexing](../ops/solid_csg_builder.omg). |
 | Cut or print identification marks | [glyph.contour](glyph.omg) | Request a centred outline by ASCII, ring and height in mm. Ring 0 is the boundary. Rings 1 and 2 are counters. Empty ring 0 means the glyph is unavailable. The same coordinates drive the [cutting dies](../../../platform/headless/solid/lettering.omg) and [print masks](../../../manufacturing/cad/print_mask.omg). |
@@ -35,6 +36,31 @@ Use these operations when a continuous cover must meet a wall at existing vertic
 | Open a paired solid | [rim.open_prefix](rim.omg) | Work on a copy. The omitted faces must be the first N triangles. Supply one scratch link per original vertex and an exact-length index slice. The cut must produce a single boundary cycle from the given anchor. |
 | Sew two strips | [bridge.cell](bridge.omg) | Use matching index pairs a–b and c–d, with diagonal a–d. A shared endpoint may collapse one triangle at a pole. Set patch tags before sewing and reverse the winding for a mirror. |
 | Select a diagonal on a smooth strip | [bridge.sew_cell](bridge.omg) | Use the same arguments as `cell`. Set the last argument `minimize_turn` to true to compare both legal diagonals and retain the smaller angle between face normals. |
+
+## Guide a descending column
+
+Use [`rails.guide_column`](rails.omg) on a scratch copy of a surface net
+when one side of a housing follows separate curves at two heights.
+Express the column in one local frame, with X along the wall, Y up and
+positive Z toward the measured edge. Define each guide by a point, the
+rise of the section plane per unit X, its plan slope and a radius.
+
+The plane has Y = start.y + rise × (X − start.x). The column must descend
+strictly relative to each plane and cross it once, ending below it.
+In X,Z the rail is straight up to `start`, then continues on a tangent
+circle turning toward −Z. Stop before the vertical tangent. Use zero
+radius for a straight rail. Give each of `enter` and `leave` the increasing
+X limits for one end transition. Both intersections must fall inside
+the overall range. The upper one must lie above the lower one.
+
+The function samples both intersections on the original polyline.
+It applies Z offsets to the existing vertices, blends the two offsets
+between the planes and fades to the original column over `runout`
+millimetres below the lower intersection. X and Y stay fixed. The
+mesh and its offsets can miss a target between vertices, particularly
+on a bend or across a plane. Measure finished sections and check for
+folds after hollowing. [StationMeshTests](../../tests/solid_kernel/station_mesh_test.omg)
+exercise oblique intersections, endpoint transitions and invalid guides.
 
 ## Sew a smooth strip
 
