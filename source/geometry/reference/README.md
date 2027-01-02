@@ -10,6 +10,7 @@
 | Follow STL comparison internals | [mesh_source.omg](mesh_source.omg), [sampling.omg](sampling.omg), [distance.omg](distance.omg), [silhouette.omg](silhouette.omg), [numeric.omg](numeric.omg) | Import, sample, search, project and format numerical data |
 | Probe finished kernel triangles | [section_profile.omg](section_profile.omg) | Orthographic extremum or intersection at one fixed station |
 | Follow entering or leaving surfaces | [section_profile.oriented_column](section_profile.omg) | Sample one winding of a fixed section above a local height cutoff |
+| Check the position and sharpness of a rim, depression or ridge | [chord.omg](chord.omg) | Compare heights and signed rise over a fixed chord on the finished triangles |
 | Measure how abruptly a section drops | [section_profile.peak_drop](section_profile.omg) | Largest sampled fall over a fixed span and its fraction of the full drop |
 | Compare local curves | [profile_diff.omg](profile_diff.omg) | Signed point-to-segment distances in both directions, displacement, RMS and change in turning angle |
 
@@ -54,3 +55,11 @@ The implementation uses caller-owned memory, at most 1,024 stations, one triangl
 Choose the controls that may move and scale each by a permitted trial step, for example 0.50 mm of guide movement or 0.01 rad of hinge rotation. Call `adjustment.begin` with the number of controls. Use `observe` for every station with target minus current reading and a gradient in that same order. To obtain a gradient by finite differences, independently move each control by one trial step, rebuild, and subtract the baseline reading at the same station. A weight multiplies the squared error. Missing or invalid sections must invalidate the fit. Never insert a zero reading for a missed ray.
 
 `propose` uses Givens rotations and triangular back substitution. It rejects missing or nearly dependent directions by the ratio of diagonal pivots. This ratio is a rank screen, not a condition number. Multiplying each returned step by the corresponding control scale yields the trial change. If any step would exceed its bound, all changes shrink by the same factor. The predicted cost includes the unsolved part of the residual. Test each rebuilt design against independent sections, thickness, separation and assembly travel. The local estimate cannot verify a physical part.
+
+## Local curvature at a fixed scale
+
+Use [chord.measure](chord.omg) with a section frame, a station and a positive half-span in millimetres. Choose the span from the physical width of the feature. The result keeps the three triangle witnesses. Its signed rise is the height of the centre above the mean of its two neighbours. A linear tilt cancels. A broad hill can match the height of a sharper rim and still miss its rise.
+
+Zero-initialize a `Survey`, then call `compare` for every target, even if a ray falls through a hole. Require `errors(..., expected).complete` before using the RMS or peak errors. The survey records zero-based worst indices. A negative target describes a depression. Reversed curvature produces a negative ratio. Targets within 1e-9 mm of zero contribute only to absolute errors. Check `fractions` before interpreting `minimum_fraction`. See [the sloping chord example](../tests/mechanics/section_profile_test.omg).
+
+This is a three-point section test. It cannot infer a fillet radius, certify stock or exclude folds between the rays.
