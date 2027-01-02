@@ -16,7 +16,7 @@
 | Sample a regular section efficiently | [section_profile.fixed_column](#sample-a-column-once) | Multiple fixed stations with source triangles and explicit coverage |
 | Inspect both lips of a split | [joint.inspect](joint.omg) | Signed gaps, turns in plan and changes of inclination for each lip and the midpoint |
 | Compare tilt and local curvature at the same material point | [ring.patch and ring.deviation](#compare-two-surface-patches) | Signed offset and sag difference in mm, normal angle in degrees |
-| Infer a hole or boss centre and radius from measured sections | [circle.fit](#fit-a-circular-section) | Fit, spread and deviations at corresponding stations |
+| Infer a hole or boss centre and radius from measured sections | [circle.fit and circle.bore](#fit-a-circular-section) | Fit, spread and deviations at corresponding stations |
 | Fit a local mounting plane around an opening | [ring.fit](ring.omg) | Height, slopes and residuals in the assembly fixture |
 | Check a circular junction and its tessellation | [revolved.inspect](#check-an-intentional-turn-around-a-circle) | Arc coverage, radial deviation, face angles, turn error and source triangles |
 | Find a rim inside a transverse band | [section_profile.band](section_profile.omg) | Extremum on the cut between two inclusive limits |
@@ -110,6 +110,10 @@ A constant gap can follow a kink. Two opposite bends can also cancel in the midp
 [Tests](../tests/mechanics/section_profile_test.omg) include a kink with a constant gap, opposing bends that cross and a sloping joint following an angled path.
 
 ## Fit a circular section
+
+To measure an internal wall directly on finished triangles, build a [sight index](../solid_kernel/relations/sight.omg) once. Call [circle.bore](circle.omg) with those same facets, leaves, nodes and tree. Set a rigid frame at an independently surveyed point in the void. Supply a positive search radius in mm and a buffer of 4–4096 points. The buffer size sets the number of equally spaced rays in the transverse plane, starting on the frame X axis. Avoid planes on a ledge and use multiple depths.
+
+Check both `valid` and `fit.valid`. The former checks inputs and traversal. A missing ray or an outward-facing first hit prevents a fit. Read `missing` and `reversed` before trusting a result. A valid fit gives local XY readings in the buffer, a centre in that frame and the same centre in world coordinates in `world`. Compare the centre against the survey and other depths. Check the radius, spread and peak deviation independently. A polygonal hole reads slightly small between its vertices. A fitted wall by itself establishes neither continuity nor insertion clearance. Use [continuous gauges](../../design/assembly/README.md#counterbore) on the closed body for those checks.
 
 Give [circle.fit](circle.omg) at least three noncollinear points in the same 2D frame, in mm. A split opening can supply one point from each half at each lateral station. Register the halves before fitting and reject missing hits. For a row of openings, fit each one separately. Compare centre displacement, radius and residuals against the board and the mating part before moving either.
 
