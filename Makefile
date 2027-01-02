@@ -271,9 +271,14 @@ test-concert-piano: concert-piano-export
 
 fabrica-bundle-html:
 	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/bundle_html_cli source/distribution/desktop/bundle_html_build.omg
-	rm -f build/fabrica-bundle-html && cp build/bundle_html_cli/omega-program build/fabrica-bundle-html
+	rm -f build/fabrica-bundle-html && cp build/bundle_html_cli/fabrica_bundle_html build/fabrica-bundle-html
 
-test-bundle-html: fabrica-bundle-html
+.PHONY: test-mesh-bridge
+test-mesh-bridge:
+	"$(OMEGA)" build --target $(HOST_TARGET) --build-dir build/mesh_bridge source/distribution/desktop/tests/transport/build.omg
+	build/mesh_bridge/fabrica_bridge_test
+
+test-bundle-html: fabrica-bundle-html test-mesh-bridge
 	mkdir -p build/bundle_html_test
 	printf '\000asm\001\000\000\000' > build/bundle_html_test/synthetic.wasm
 	build/fabrica-bundle-html source/distribution/desktop/web/wasm.html.in build/bundle_html_test/synthetic.wasm build/test_bundle.html "Fabrica Test Workbench"

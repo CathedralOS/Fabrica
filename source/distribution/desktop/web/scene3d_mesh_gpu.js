@@ -56,6 +56,7 @@ function s3dVertexPatch(app, state, mem) {
   const src = (Number(app.mesh_verts_ptr(state)) >>> 0) + offset;
   return { offset, data: new Uint8Array(mem, src, size) };
 }
+// End s3dVertexPatch
 
 // One-generation RGBA8 updates are optional. Validate the entire packet
 // before issuing any writes. First draw, resize, skipped generations and
@@ -207,7 +208,7 @@ function createScene3DWebGPU(device, format) {
   }
   let shadowBindGroup = makeShadowBG();
   let bindGroup = makeBG();
-  let lastGen = -1, lastVertices = -1, lastPcbGen = -1, pcbUploadedOnce = false;
+  let lastGen = null, lastVertices = null, lastPcbGen = -1, pcbUploadedOnce = false;
   let cachedPart = readPrepartitionedRanges(uScratch, 0, 0, 0);
 
   return {
@@ -507,7 +508,7 @@ function createScene3DWebGL2(gl) {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
 
-  let lastGen = -1, lastVertices = -1, lastPcbGen = -1, pcbUploadedOnce = false;
+  let lastGen = null, lastVertices = null, lastPcbGen = -1, pcbUploadedOnce = false;
   let cachedPart = readPrepartitionedRanges(uScratchGl, 0, 0, 0);
 
   return {
