@@ -22,6 +22,10 @@ actual drill or slot. The plated wall continues to both outside faces.
 The tool must fit strictly inside the land even with its copper offset.
 The [through-hole test](../tests/pcba_test.omg) casts rays through the
 open bore, through the foil and alongside the land. No solder is assumed.
+Each foil also closes on its own side of the laminate. The
+[oblique section test](../tests/section_test.omg) crosses only one land
+and checks for open or overlapping intervals with and without the board.
+A missing contact face can pass the bore rays while failing this cut.
 
 Both [formed leads](../parts/quad_flat_pack.omg) and [can tabs](electrolytic.omg) use [raised_land.inspect](raised_land.omg). A raised rectangular land may include one same-net plated cut entirely underneath a supported flat. Multiple cuts, partly exposed drills, nonplated cuts and wrong-net plated holes require a different drawing or emitter. The caller must discard an invalid assembly. For sizing and process review separately obtain the [bearing report](../../pcb/footprints/bearing.omg). No fill, cap plating or solder is assumed.
 
