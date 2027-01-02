@@ -4,7 +4,7 @@
 | --- | --- |
 | Inspect a resolved opaque assembly under soft lighting | [scene_trace.prepare](scene_trace.omg) and [study.render](study.omg) |
 | Find exposed components sharing a selection ID with their enclosure | [exposure.survey](exposure.omg) |
-| Inspect fine seams at four samples per pixel | [sampling.four and sampling.resolve](sampling.omg) |
+| Inspect fine seams at four or sixteen samples per pixel | [sampling.four, sampling.resolve and sampling.resolve_sixteen](sampling.omg) |
 | Emit vector strokes in a part frame | [decal_mesh](decal_mesh.omg) and [decal_font](decal_font.omg) |
 | Add a CRT to the bench | [studio_crt](studio_crt.omg) |
 | Inspect selected assemblies in one mesh pool | [isolation.exchange](isolation.omg) and [round-trip tests](isolation_test.omg) |
@@ -57,3 +57,5 @@ This pass can reveal obscured holes, floating markings and bad transitions. Use 
 
 
 For an opaque raster or study, `sampling.four` doubles the dimensions and focal length together. Allocate colour, owner and depth for the larger frame. Count exposed samples and inspect ownership at full resolution before calling `sampling.resolve`. It averages four linear light values per output pixel and writes display RGB into the front quarter of the same buffer. Discard the buffer on failure, including any nonopaque input. The original camera describes the resolved colour frame only.
+
+For a 4 × 4 grid, call `sampling.four` twice on the camera and allocate for sixteen times the original pixel count. Pass the fourfold camera and the finished opaque frame to `sampling.resolve_sixteen`. It averages all sixteen linear values before rounding once, then writes the original frame size into the front sixteenth of the buffer. Two successive 2 × 2 resolves introduce an extra display conversion and can shift an output channel by a code value. Both APIs use a 256-entry decode table local to the call.
