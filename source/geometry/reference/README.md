@@ -28,6 +28,8 @@ Use [ring.fit](ring.omg) when a part must follow a finished rim. Center a rigid 
 
 The least-squares plane gives height in millimetres at the frame origin plus `slope_x * x + slope_y * y`. Height follows the normal. Both slopes are dimensionless. Inspect `rms_mm`, `peak_mm` and the zero-based `worst` station before relying on the plane. A complete set of rays can still cross a bevel or a step. Check the finished mating faces separately, especially when the contact and exposed surfaces use different datums.
 
+Use [ring.alignment](ring.omg) to check two finished surfaces independently of the fit. Measure each surface at both ends of a centered span on the same axis. The rim span must cover the land span. `rise_error_mm` compares the two rises at the width of the land. `minus_gap_mm` and `plus_gap_mm` are the signed land heights above the interpolated rim at those endpoints. A translated cap can have zero rise error while both gaps are negative. Reject a missing measurement or extrapolation. [Regression tests](../tests/mechanics/section_profile_test.omg) include both cases.
+
 ## Inspect a band
 
 Call [`section_profile.band`](section_profile.omg) with the frame and station from `outermost`, replacing the final flag with lower and upper transverse limits. Use millimetres and pass the limits in increasing order. Equal limits measure a slice of zero width. The query includes tangencies and triangles coplanar with the section. A valid hit carries its original face index and transverse position.
