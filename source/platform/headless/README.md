@@ -54,3 +54,9 @@ a failed run cannot be confused with earlier results.
 and injection ABS wall limits, triangle draft and sampled obstruction rays
 along ±Y. The screen always withholds manufacturing release. Check material,
 tolerance, parting strategy and assembly clearances separately.
+
+The `binary-mm-pull-y-v2` manifest also includes a separate [wall deficit sweep](../../design/process/README.md#find-local-wall-deficits) in the associated report. It tests a nominal 1.20 mm FDM limit and a 0.98 opposing cosine at every triangle centre. Read codes 5110–5112 beside the 96-stratum process checks. The FDM limit carries no shrink or material allowance. A single short exit is enough to reject this target. Check the witness against the part and intended process. A thin edge can be intentional.
+
+## Interpret dfm-check
+
+`dfm-check` reports a coarse single-device mesh screen. The `single-part-envelope-v2` JSON renames `manifold_ok` to `closure_ok`, the per-profile `wall_ok` to `min_bbox_span_ok`, and the top-level `min_wall_um` to `nominal_wall_um`. The per-profile `min_wall_um` is the requested limit. The report says `wall_measured: false`. Closure checks area-vector cancellation, face degeneracy, indices and signed volume. `fits_bed` compares unplaced axis spans. Check local walls using `qualify` and [job placement](../../manufacturing/three_mf) independently. The legacy [Omega report](../../geometry/mechanics/structural/dfm_print.omg) retains its field names.

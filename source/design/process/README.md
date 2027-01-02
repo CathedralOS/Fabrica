@@ -198,6 +198,16 @@ Run the [tests](../tests/sheet_test.omg) from the Fabrica root with `omega build
 
 Use [locator.interval](locator.omg) for two identical pins with the first centered. Fit the maximum pitch mismatch into the second pin's radial play. Include the board pitch error separately and use the smallest allowed drill. The wall calculation applies the process limits to the flats around the larger of the screw thread and pilot. Use an across-flats ratio of one for a cylinder or cos(π/n) for an even regular n-sided post. Check `valid` and `feasible` before proposing a diameter. A negative interval identifies incompatible requirements under this datum strategy. A feasible interval still needs thread, load, warp and assembly checks.
 
+## Find local wall deficits
+
+Start with the [finished STL command](../../platform/headless/README.md#screen-a-finished-part) for a machine-readable report. For a kernel solid, call [sections.build_index](sections.omg) on the finished paired mesh, then [surface.deficits](surface.omg) with the same mesh, index, scratch for at least one hit per face, a positive threshold in mm and a minimum opposing cosine in (0, 1]. Rebuild the index after any edit.
+
+The probe at each triangle centroid travels inward as far as the threshold. Only a strictly shorter first exit can fail. A shared vertex excludes an incident face. Check `adjacent`, `thin.grazing`, `thin.missed` (no shorter exit) and `thin.ambiguous` separately. A complete sweep means all centroids were visited without ambiguity. The minimum is available only for a nonzero `thin.measured` count. A failure in a partial sweep remains evidence of short stock. `source_mm2` adds the areas of failing source triangles and can include both sides of a wall. It does not estimate the footprint of a defect.
+
+[screen.wall_deficits](screen.omg) records a count in 5110, the shortest opposed exit with source and exit face numbers in 5111 when present, and ambiguous rays in 5112. A partial sweep without any observed failures leaves 5110 unknown. A clear sweep is sampled. Sloping sills, shared-vertex tapers and short defects between centroids still need [local probes](surface.omg) and section measurements. Compare the original sections before changing an interface.
+
+The two sides of a raised letter can form an opposed pair. Follow the recorded face numbers to the feature, check its stroke against the selected process and check the substrate independently with [screen.relief](screen.omg). Never interpret a narrow stroke as a through-wall measurement or silently discard a short reading.
+
 ## Shared reporting policy
 
 [screen.skin](screen.omg) uses 96 area strata, a two-sided Y pull, the MJF PA12 and injection ABS assumptions above, and the [evidence format](../qualification/README.md). It emits checks 5101–5105 covering wall limits, area below one degree of draft, pull obstructions and minimum draft. Look up the thin-wall and obstruction witnesses by face index in the finished part. Section probing is a screening method. A short narrow region can fall between probes. Check critical webs separately. Use [surface.inspect](surface.omg) directly for a different axis, budget or draft requirement.
