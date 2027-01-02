@@ -12,12 +12,29 @@ Entry facade [`kernel.omg`](kernel.omg) + 6 focused doors.
 | Formed sheet profile | [bent_channel_profile](ops/solid_mech.omg) takes finished outside dimensions, stock thickness and inside bend radius. Extrude its sketch along the channel axis. | [Area and gauge tests](../tests/solid_kernel/solid_mech_test.omg) |
 | Elliptical openings and mating lofts | [sketch_ellipse](core/sketch2d.omg) takes centre, full diameters, start parameter in radians within ±2π and an exact count of 4–512. Invalid input returns an empty sketch. Use multiples of four at zero phase for both extrema. The chord error is bounded by the larger radius times `1 − cos(π/count)`. Match the phase across sections. | [Station and area tests](../tests/solid_kernel/solid_mech_test.omg) |
 | Round-ended slot or circular punch | [sketch_stadium_sag](core/sketch2d.omg) for an obround with true semicircular ends and configurable chord error, [extrude_sketch](ops/solid_prims.omg) to turn it into a cutter | [Profile tests](../tests/solid_kernel/solid_mech_test.omg) |
+| Slots ending on a common arc | [sketch_rail_slot](core/sketch2d.omg) takes a shared lower edge, slot centre X, half width, top Y, corner radius and chord error in mm. Place the straight edge of the rail at `y_mm` between `left_mm` and `right_mm`. Each end turns up through a quarter circle of radius `radius_mm`. Give equal X limits for a semicircle. A slot may cross either or both tangencies. | [Tangencies and rejection cases](../tests/solid_kernel/solid_mech_test.omg) |
 | Swept cap and stepped pocket | [stadium_point_48 and make_stepped_stadium_solid](ops/solid_csg_builder.omg) share 48 angular stations across a round neck and an elongated recess. Supply the radius and half the centreline length for each profile. `stadium_point_with_flats` keeps those stations and inserts equal intervals along the two chords. With `n` insertions per side, index `0` through `47 + 2n` cyclically. This lets a cambered actuator surface use a finer mesh along the straight sides without changing the footprint. The radial chord error is `r × (1 − cos(π/48))` | [Section tests](../tests/solid_kernel/sections_test.omg) |
 | [`boolean/`](boolean/) | Exact 2-manifold 3D CSG booleans & 2D triangulation | `boolean3.omg`, `boolean_edges.omg`, `boolean_geom.omg`, `boolean_kernels.omg`, `boolean_result.omg`, `exact_tri2d.omg` |
 | [`ops/`](ops/) | Primitives, extrude/revolve/sweep, bevel/fillet, hollow shelling, 3D parting split, master solids, mechanical & CSG builders | `solid_prims.omg`, `solid_sweep.omg`, `solid_bevel.omg`, `solid_bevel_math.omg`, `solid_shell.omg`, `solid_parting.omg`, [solid_panel.omg](ops/solid_panel.omg), `solid_master.omg`, `solid_mech.omg`, `solid_csg_builder.omg` |
 | [`sections/`](sections/README.md) | Survey interpolation, tangent and crease joins, local offsets and replacement surfaces sharing a wall | [profile.omg](sections/profile.omg), [rim.omg](sections/rim.omg), [bridge.omg](sections/bridge.omg) |
 | [`relations/`](relations/README.md) | Connected surface patches, shared seams, endpoint witnesses and dihedral limits | [reach.omg](relations/reach.omg), [tests](../tests/solid_kernel/relations_test.omg) |
 | [`export/`](export/) | Crease-aware rendering, binary STL and FCAD v2 triangle parity | [solid_export.omg](export/solid_export.omg), [corner normals](export/corner.omg), [packed_solid.omg](export/packed_solid.omg), [headless compiler guide](../../platform/headless/solid/README.md) |
+
+## Cut slots to one boundary
+
+Choose an `ArcRail` in the sketch plane. For each opening build the slot
+against this same rail, then extrude the returned counterclockwise sketch.
+Use the extrusion frame to orient the whole row. The lower fillet centres
+follow a parallel curve at the corner radius, so a slot near either end
+can have different lengths along its two sides. A rectangular cutter sized
+at its centre leaves steps across the row.
+
+An empty result means the slot cannot be drawn. Require a positive corner
+radius smaller than both half width and rail radius, two positive side runs
+and room for both fillet centres on the offset rail. The requested arc sag
+is halved on the rail. The usual `sketch_arc` sampling limits apply,
+including the 128 segment cap. Check the finished cut at the centre and on
+both flanks. Check spacing and wall thickness independently.
 
 ## Turn a shaft or an annular guide
 
