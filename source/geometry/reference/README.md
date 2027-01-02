@@ -9,6 +9,7 @@
 | Compare two STL files | [ref_diff.omg](ref_diff.omg) | Area sampling, surface distance and raster silhouettes |
 | Follow STL comparison internals | [mesh_source.omg](mesh_source.omg), [sampling.omg](sampling.omg), [distance.omg](distance.omg), [silhouette.omg](silhouette.omg), [numeric.omg](numeric.omg) | Import, sample, search, project and format numerical data |
 | Probe finished kernel triangles | [section_profile.omg](section_profile.omg) | Orthographic extremum or intersection at one fixed station |
+| Inspect both lips of a split | [joint.inspect](joint.omg) | Signed gaps, turns in plan and changes of inclination for each lip and the midpoint |
 | Fit a local mounting plane around an opening | [ring.fit](ring.omg) | Height, slopes and residuals in the assembly fixture |
 | Find a rim inside a transverse band | [section_profile.band](section_profile.omg) | Extremum on the cut between two inclusive limits |
 | Follow entering or leaving surfaces | [section_profile.oriented_column](section_profile.omg) | Sample one winding of a fixed section above a local height cutoff |
@@ -21,6 +22,16 @@
 Give `outermost` an orthonormal right-handed frame in millimetres. Its station follows `x_dir`, the transverse dimension follows `y_dir` and the measured height increases along `normal`. In silhouette mode the algorithm checks all edges crossing the station and takes the greatest height over the full transverse span. In section mode the transverse coordinate is zero. It intersects that ray with the triangles. Recover a surface point with `frame_point(frame, u, hit.transverse, hit.height)`.
 
 Use a closed verified solid and its live vertex and triangle counts. The sampler consumes consecutive half-edge triples. Invalid indices, nonfinite vertices, zero-area triangles and invalid frames invalidate the query. A valid query can miss. Preserve that distinction when recording a bore, gap or absent surface. An outermost intersection cannot establish thickness or identify an undercut. Probe from other directions or use a closed section loop when needed.
+
+## Inspect a parting line
+
+A constant gap can follow a kink. Two opposite bends can also cancel in the midpoint. Check both lips in addition to clearance.
+
+1. In one rigid frame, take a continuous run of 3–65,536 [pairs](joint.omg). Use equal increasing station spacing along `u` in mm. Record the transverse position `v` on the traced curve. Probe the upper and lower surfaces in opposite directions at that same location. Express both heights in the same positive direction. Mark a pair observed only when both probes hit. Separate runs at intentional corners.
+2. Use `inspect(rows, radius)` with a positive half-span in station intervals. Require `valid`. Missing samples, repeated or irregular stations and a span that cannot fit invalidate the run. Choose pitch and span before comparing two parts. Hold the physical half-span constant when varying the sampling density.
+3. Read the signed minimum and maximum gaps and their indices. A negative gap reports overlap along the probe. Read the worst plan turn and the change of inclination of the upper, lower and midpoint curves. Angles are absolute degrees at the reported interior indices. Each inclination uses the chord length in plan, so a bending outline alone does not steepen the slope. These are sampled, projected measurements. Check wall stock, tooling and the assembled fit separately.
+
+[Tests](../tests/mechanics/section_profile_test.omg) include a kink with a constant gap, opposing bends that cross and a sloping joint following an angled path.
 
 ## Fit a circular land
 
