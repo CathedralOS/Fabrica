@@ -5,10 +5,51 @@ Select an export below or start at `build.omg`.
 | Door | Purpose | Modules |
 | --- | --- | --- |
 | [`archive/`](archive/) | Read and write stored ZIP32, direct Gerber and drill packages | `crc32.omg`, `zip32.omg`, [Reader](archive/stored.omg), [Plotter](archive/fab_pack.omg) |
-| [`three_mf/`](three_mf/) | 3MF container, print-bed plates, shell & XML writers | `three_mf.omg`, `three_mf_shell.omg`, `three_mf_xml.omg`, `plate_3mf.omg`, [Package members](three_mf/opc.omg), [Object inventory](three_mf/objects.omg) |
+| [`three_mf/`](three_mf/) | 3MF container, print-bed plates, shell & XML writers | `three_mf.omg`, `three_mf_shell.omg`, `three_mf_xml.omg`, [Job writer](three_mf/plate_3mf.omg), [Bed plan](three_mf/bed.omg), [Package members](three_mf/opc.omg), [Object inventory](three_mf/objects.omg) |
 | [`mesh/`](mesh/) | Exact position welding, binary STL and Wavefront OBJ exporters | `stl.omg`, `obj.omg`, `weld.omg`, [recover.omg](mesh/recover.omg) |
 | [`cad/`](cad/) | Analytic STEP AP214 & dimensioned SVG blueprints | [Validated drilled stock](cad/drill_plate.omg), `step_ap214.omg`, `solid_step.omg`, `svg_blueprint.omg` |
 | [`tests/`](tests/) | Export verification tests | [ZIP and CAM tests](tests/archive_test.omg), [Gauge tests](tests/drill_plate_test.omg), `blueprint_step_test.omg`, `three_mf_test.omg` |
+
+## Plan separate build jobs
+
+The plate writer takes a shared vertex and index pool and 1–16 named parts.
+Keep each part's indices in global vertex coordinates. Pass millimetre
+positions to `plan_mm` and `write_mm_job_3mf`. For centimetre lofts use
+`plan_cm` and `write_cm_job_3mf`. Both use the same [bed](three_mf/bed.omg)
+in micrometres. For example, given millimetre vertices and an output buffer,
+a caller can plan a 300 mm build volume with 6 mm clearance and write
+the first job as follows.
+
+```omega
+use three_mf/bed.omg;
+use three_mf/plate_3mf.omg as plate;
+
+// Inside the caller
+let machine_bed: |bed|::Bed = |bed|::Bed {
+    x_um: 300000, y_um: 300000, z_um: 300000, margin_um: 6000, gap_um: 6000
+};
+let plan: |bed|::Plan = |plate|::plan_mm(verts, indices, parts, machine_bed);
+let bytes: u64 = match plan.valid {
+    true -> |plate|::write_mm_job_3mf(verts, indices, parts, machine_bed, 0u64, out),
+    false -> 0u64
+};
+```
+
+For each job index from zero to `job_count - 1`, save the returned number
+of bytes as a **separate archive**. A zero byte count is a failure.
+`jobs[i].first` and `count` identify the contiguous part range in input
+order. The writer recomputes placements from current geometry. Keep inputs
+unchanged between jobs. Invalid plans have no jobs. Check `issue` and
+`failing_part` for an invalid or oversized part.
+
+The planner uses the axis-aligned bounds at the XML nanometre precision.
+It translates each part's minimum Z to zero, reserves the XY margin
+on all four sides and fills rows in order with the requested minimum gap.
+It never rotates parts. This deterministic shelf layout can use more
+beds than an optimized arrangement. Check supports, adhesion, walls and
+slicer clearances separately. The older `write_mm_plate_3mf` and
+`write_multi_part_plate_3mf` emit a **combined layout only** with no bed
+fit guarantee. See [BedTests](tests/bed_test.omg) for a multi-job example.
 
 ## Check a stored plate
 

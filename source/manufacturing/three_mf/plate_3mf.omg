@@ -1,9 +1,7 @@
 // Pure-Omega multi-part 3D printer build-plate `.3mf` archive packager.
 //
-// Accepts a shared `|loft|::LoftVertex` + `u32` index pool and a slice of
-// `PrintPartSpec` sub-meshes, automatically normalizes every part flat onto
-// `z = 0`, shelf-packs all parts side-by-side onto one build plate with exact
-// `spacing_um` clearance, and streams a single valid ZIP32 `.3mf` archive.
+// Use plan_mm or plan_cm to check a bed and write each separate job.
+// The older plate writers produce combined layouts without bed bounds.
 use {omega}/language/core/float/float_operations.omg as floats;
 use {omega}/language/core/numeric/numeric_policy.omg;
 use {omega}/language/core/collections/slice.omg;
@@ -11,9 +9,10 @@ use {strings}/operations/integer.omg as strings_integer;
 use {geometry}/loft/loft.omg;
 use archive/zip32.omg;
 use three_mf/opc.omg;
+use three_mf/bed.omg;
 
 public const MAX_PLATE_PARTS: u64 = 16u64;
-const PLATE_ROW_MAX_NM: i64 = 240000000i64;
+const LAYOUT_ROW_UM: i32 = 240000;
 
 public data PrintPartSpec [copy] {
     v_offset: u32;
@@ -22,22 +21,6 @@ public data PrintPartSpec [copy] {
     i_count: u32;
     name: [u8; 32];
     name_len: u32;
-}
-
-data PartLayout [copy] {
-    min_x: i64;
-    min_y: i64;
-    min_z: i64;
-    tx_nm: i64;
-    ty_nm: i64;
-}
-
-data BBox64 [copy] {
-    min_x: i64;
-    max_x: i64;
-    min_y: i64;
-    max_y: i64;
-    min_z: i64;
 }
 
 // Construct a `PrintPartSpec` copying up to 32 ASCII bytes of `name`.
@@ -189,87 +172,196 @@ machine validate_part_indices(
     }
 }
 
-machine validate_all_parts(
+machine measure_all(
+    scale: f64,
     verts: @[|loft|::LoftVertex],
     indices: @[u32],
     parts: @[PrintPartSpec],
+    bounds: @mutable [|bed|::Bounds; 16],
     p: u64
-) -> bool8
-    requires p <= parts.length
+) -> u64
+    requires p < parts.length && parts.length <= 16u64
+    reaches none
     terminates by parts.length - p
 {
-    let part_ok: bool8 = match p < parts.length {
+    let sp: PrintPartSpec = parts[p];
+    let v0: u64 = sp.v_offset as u64;
+    let vc: u64 = sp.v_count as u64;
+    let i0: u64 = sp.i_offset as u64;
+    let ic: u64 = sp.i_count as u64;
+    let i_end: u64 = i0 + ic;
+    let v_end: u64 = v0 + vc;
+    let valid: bool8 = vc >= 3u64 && ic >= 3u64 && (ic % 3u64) == 0u64 && v_end <= verts.length && i_end <= indices.length && (sp.name_len as u64) <= 32u64
+        && validate_part_indices(indices, i0, i_end, sp.v_offset, sp.v_offset +| sp.v_count, i0);
+    let measured: bool8 = match valid && v0 < v_end && v_end <= verts.length {
         true -> {
-            let sp: PrintPartSpec = parts[p];
-            let v0: u64 = sp.v_offset as u64;
-            let vc: u64 = sp.v_count as u64;
-            let i0: u64 = sp.i_offset as u64;
-            let ic: u64 = sp.i_count as u64;
-            let i_end: u64 = i0 + ic;
-            let v_end: u64 = v0 + vc;
-            let bounds_ok: bool8 = vc >= 3u64 && ic >= 3u64 && (ic % 3u64) == 0u64 && v_end <= verts.length && i_end <= indices.length && (sp.name_len as u64) <= 32u64;
-            match bounds_ok {
-                true -> validate_part_indices(indices, i0, i_end, sp.v_offset, sp.v_offset +| sp.v_count, i0),
-                false -> false
-            }
+            bounds[p] = scan_part_bbox(
+                scale,
+                verts,
+                v_end,
+                v0,
+                |bed|::Bounds {
+                    min_x: NM_LIMIT,
+                    max_x: -NM_LIMIT,
+                    min_y: NM_LIMIT,
+                    max_y: -NM_LIMIT,
+                    min_z: NM_LIMIT,
+                    max_z: -NM_LIMIT
+                }
+            );
+            bounds[p].min_x <= bounds[p].max_x
         },
-        false -> true
+        false -> false
     };
     transition {
-        p == parts.length -> true,
-        !part_ok -> false,
-        _ -> validate_all_parts(verts, indices, parts, p + 1u64)
+        !measured -> p,
+        p + 1u64 < parts.length -> measure_all(scale, verts, indices, parts, bounds, p + 1u64),
+        _ -> parts.length
     }
 }
+
+// Keep rounded integer nanometres exact in the f64 conversion and leave
+// enough headroom for offsets, spacing and sixteen-part layout bounds.
+const NM_LIMIT: i64 = 4503599627370495i64;
 
 machine scan_part_bbox(
     scale: f64,
     verts: @[|loft|::LoftVertex],
     v_end: u64,
     i: u64,
-    acc: BBox64
-) -> BBox64
+    acc: |bed|::Bounds
+) -> |bed|::Bounds
     requires v_end <= verts.length && i <= v_end
+    reaches none
     terminates by v_end - i
 {
-    let next: BBox64 = match i < v_end {
+    let next: |bed|::Bounds = match i < v_end {
         true -> {
             let v: |loft|::LoftVertex = verts[i];
             let vx: i64 = to_nm(v.px, scale);
             let vy: i64 = to_nm(v.py, scale);
             let vz: i64 = to_nm(v.pz, scale);
-            BBox64 {
-                min_x: match vx < acc.min_x {
-                    true -> vx,
-                    false -> acc.min_x
-                },
-                max_x: match vx > acc.max_x {
-                    true -> vx,
-                    false -> acc.max_x
-                },
-                min_y: match vy < acc.min_y {
-                    true -> vy,
-                    false -> acc.min_y
-                },
-                max_y: match vy > acc.max_y {
-                    true -> vy,
-                    false -> acc.max_y
-                },
-                min_z: match vz < acc.min_z {
-                    true -> vz,
-                    false -> acc.min_z
-                }
+            let finite: bool8 = |floats|::F32::is_finite(v.px) && |floats|::F32::is_finite(v.py) && |floats|::F32::is_finite(v.pz) && vx >= -NM_LIMIT
+                && vx <= NM_LIMIT && vy >= -NM_LIMIT && vy <= NM_LIMIT && vz >= -NM_LIMIT && vz <= NM_LIMIT;
+            match finite {
+                true ->
+                    |bed|::Bounds {
+                        min_x: match vx < acc.min_x {
+                            true -> vx,
+                            false -> acc.min_x
+                        },
+                        max_x: match vx > acc.max_x {
+                            true -> vx,
+                            false -> acc.max_x
+                        },
+                        min_y: match vy < acc.min_y {
+                            true -> vy,
+                            false -> acc.min_y
+                        },
+                        max_y: match vy > acc.max_y {
+                            true -> vy,
+                            false -> acc.max_y
+                        },
+                        min_z: match vz < acc.min_z {
+                            true -> vz,
+                            false -> acc.min_z
+                        },
+                        max_z: match vz > acc.max_z {
+                            true -> vz,
+                            false -> acc.max_z
+                        }
+                    },
+                false -> |bed|::Bounds { min_x: 1i64, .. }
             }
         },
         false -> acc
     };
-    transition i == v_end {
-        true -> acc,
+    transition i == v_end || next.min_x > next.max_x {
+        true -> next,
         false -> scan_part_bbox(scale, verts, v_end, i + 1u64, next)
     }
 }
 
-// Pack multiple parts from a shared `LoftVertex` + index pool flat onto `z = 0`
+machine prepare(
+    verts: @[|loft|::LoftVertex],
+    indices: @[u32],
+    parts: @[PrintPartSpec],
+    scale: f64,
+    physical: bool8,
+    spec: |bed|::Bed,
+    bounds: @mutable [|bed|::Bounds; 16]
+) -> |bed|::Plan
+    reaches none
+{
+    let count: u64 = parts.length;
+    let stop: u64 = match count > 0u64 && count <= 16u64 {
+        true -> measure_all(scale, verts, indices, parts, bounds, 0u64),
+        false -> 0u64
+    };
+    transition {
+        stop != count || count == 0u64 || count > 16u64 -> |bed|::Plan { issue: |bed|::BAD_PART, failing_part: stop, .. },
+        physical -> |bed|::plan(@bounds[..count], spec),
+        _ -> |bed|::layout(@bounds[..count], spec.gap_um, LAYOUT_ROW_UM)
+    }
+}
+
+// Millimetre CAD positions. Bed parameters use micrometres.
+public machine plan_mm(
+    verts: @[|loft|::LoftVertex],
+    indices: @[u32],
+    parts: @[PrintPartSpec],
+    spec: |bed|::Bed
+) -> |bed|::Plan
+    reaches none
+{
+    mutable bounds: [|bed|::Bounds; 16];
+    prepare(verts, indices, parts, 1000000.0, true, spec, @mutable bounds)
+}
+
+// Emit only the requested zero-based job. Remeasure the supplied mesh
+// and replan so a stale or modified plan cannot bypass bed limits.
+public machine write_mm_job_3mf(
+    verts: @[|loft|::LoftVertex],
+    indices: @[u32],
+    parts: @[PrintPartSpec],
+    spec: |bed|::Bed,
+    job: u64,
+    out: @mutable [u8]
+) -> u64
+    reaches none
+{
+    write_plate(verts, indices, parts, 1000000.0, true, spec, job, out)
+}
+
+// Centimetre loft positions. Bed parameters use micrometres.
+public machine plan_cm(
+    verts: @[|loft|::LoftVertex],
+    indices: @[u32],
+    parts: @[PrintPartSpec],
+    spec: |bed|::Bed
+) -> |bed|::Plan
+    reaches none
+{
+    mutable bounds: [|bed|::Bounds; 16];
+    prepare(verts, indices, parts, 10000000.0, true, spec, @mutable bounds)
+}
+
+// Emit only the requested zero-based job. Remeasure the supplied mesh
+// and replan so a stale or modified plan cannot bypass bed limits.
+public machine write_cm_job_3mf(
+    verts: @[|loft|::LoftVertex],
+    indices: @[u32],
+    parts: @[PrintPartSpec],
+    spec: |bed|::Bed,
+    job: u64,
+    out: @mutable [u8]
+) -> u64
+    reaches none
+{
+    write_plate(verts, indices, parts, 10000000.0, true, spec, job, out)
+}
+
+// Combined layout only. Pack multiple parts from a shared `LoftVertex` + index pool flat onto `z = 0`
 // with `spacing_um` side-by-side gap and write a complete `.3mf` ZIP32 archive.
 // Note: each part's indices in `indices[i_offset .. i_offset + i_count)` refer
 // to global vertex slots `[v_offset .. v_offset + v_count)`.
@@ -281,10 +373,10 @@ public machine write_multi_part_plate_3mf(
     spacing_um: i32,
     out: @mutable [u8]
 ) -> u64 {
-    write_plate(verts, indices, parts, spacing_um, 10000000.0, out)
+    write_plate(verts, indices, parts, 10000000.0, false, |bed|::Bed { gap_um: spacing_um,.. }, 0u64, out)
 }
 
-// For source CAD already in mm. Avoid a lossy f32 round trip through cm.
+// Combined layout only, for source CAD already in mm. Avoid a lossy f32 round trip through cm.
 public machine write_mm_plate_3mf(
     verts: @[|loft|::LoftVertex],
     indices: @[u32],
@@ -292,34 +384,39 @@ public machine write_mm_plate_3mf(
     spacing_um: i32,
     out: @mutable [u8]
 ) -> u64 {
-    write_plate(verts, indices, parts, spacing_um, 1000000.0, out)
+    write_plate(verts, indices, parts, 1000000.0, false, |bed|::Bed { gap_um: spacing_um,.. }, 0u64, out)
 }
 
 machine write_plate(
     verts: @[|loft|::LoftVertex],
     indices: @[u32],
     parts: @[PrintPartSpec],
-    spacing_um: i32,
     scale: f64,
+    physical: bool8,
+    spec: |bed|::Bed,
+    job: u64,
     out: @mutable [u8]
 ) -> u64 {
-    let pcnt: u64 = parts.length;
-    let ok: bool8 = pcnt >= 1u64 && pcnt <= MAX_PLATE_PARTS && spacing_um >= 0 && validate_all_parts(verts, indices, parts, 0u64);
+    mutable bounds: [|bed|::Bounds; 16];
+    let plan: |bed|::Plan = prepare(verts, indices, parts, scale, physical, spec, @mutable bounds);
+    let range: |bed|::Job = match plan.valid && job < plan.job_count && job < plan.jobs.length {
+        true -> plan.jobs[job],
+        false -> |bed|::Job { .. }
+    };
+    let first: u64 = range.first;
+    let end: u64 = first +| range.count;
+    let ok: bool8 = first < end && end <= parts.length && end <= bounds.length && end <= plan.placements.length;
     let written: u64 = match !ok {
         true -> 0u64,
         false -> {
-            mutable layouts: [PartLayout; 16];
-            let gap: i64 = (spacing_um as i64) * 1000i64;
-            pack_parts(scale, verts, parts, pcnt, gap, @mutable layouts, gap, gap, 0i64, 0u64);
-
             mutable w: |zip32|::Writer = |zip32|::open();
             let handle: |zip32|::EntryHandle = |opc|::begin(@mutable w, out);
-            match handle.ok {
+            match handle.ok && first < end && end <= parts.length && end <= 16u64 {
                 true -> {
                     |zip32|::write_bytes(@mutable w, out, |opc|::resources());
-                    emit_objects(@mutable w, out, scale, verts, indices, parts, @layouts, pcnt, 0u64);
+                    emit_objects(@mutable w, out, scale, verts, indices, @parts[first..end], @bounds[first..end], first, end - first, 0u64);
                     |zip32|::write_bytes(@mutable w, out, "</resources><build>");
-                    emit_build_items(@mutable w, out, @layouts, pcnt, 0u64);
+                    emit_build_items(@mutable w, out, @plan.placements[first..end], end - first, 0u64);
                     |zip32|::write_bytes(@mutable w, out, "</build></model>");
                 },
                 false -> {}
@@ -335,73 +432,6 @@ machine write_plate(
         }
     };
     written
-
-    machine pack_parts(
-        scale: f64,
-        verts: @[|loft|::LoftVertex],
-        parts: @[PrintPartSpec],
-        pcnt: u64,
-        gap: i64,
-        layouts: @mutable [PartLayout; 16],
-        cur_x: i64,
-        cur_y: i64,
-        row_d: i64,
-        p: u64
-    )
-        requires pcnt <= 16u64 && pcnt == parts.length && p <= pcnt
-        terminates by pcnt - p
-    {
-        let active: bool8 = p < pcnt;
-        let next_state: [i64; 3] = match active {
-            true -> {
-                let sp: PrintPartSpec = parts[p];
-                let v0: u64 = sp.v_offset as u64;
-                let v1: u64 = v0 + (sp.v_count as u64);
-                let bb: BBox64 = match v0 < verts.length && v0 + 1u64 <= v1 && v1 <= verts.length {
-                    true -> {
-                        let fv: |loft|::LoftVertex = verts[v0];
-                        let fx: i64 = to_nm(fv.px, scale);
-                        let fy: i64 = to_nm(fv.py, scale);
-                        let fz: i64 = to_nm(fv.pz, scale);
-                        scan_part_bbox(scale, verts, v1, v0 + 1u64, BBox64 { min_x: fx, max_x: fx, min_y: fy, max_y: fy, min_z: fz })
-                    },
-                    false -> BBox64 { .. }
-                };
-                let pw: i64 = bb.max_x -| bb.min_x;
-                let pd: i64 = bb.max_y -| bb.min_y;
-                let wrap: bool8 = cur_x > gap && (cur_x +| pw) > PLATE_ROW_MAX_NM;
-                let px: i64 = match wrap {
-                    true -> gap,
-                    false -> cur_x
-                };
-                let py: i64 = match wrap {
-                    true -> cur_y +| row_d +| gap,
-                    false -> cur_y
-                };
-                let next_row_d: i64 = match wrap {
-                    true -> pd,
-                    false ->
-                        match pd > row_d {
-                            true -> pd,
-                            false -> row_d
-                        }
-                };
-                layouts[p] = PartLayout {
-                    min_x: bb.min_x,
-                    min_y: bb.min_y,
-                    min_z: bb.min_z,
-                    tx_nm: px,
-                    ty_nm: py
-                };
-                [px +| pw +| gap, py, next_row_d]
-            },
-            false -> [cur_x, cur_y, row_d]
-        };
-        transition p == pcnt {
-            true -> {},
-            false -> pack_parts(scale, verts, parts, pcnt, gap, layouts, next_state[0], next_state[1], next_state[2], p + 1u64)
-        }
-    }
 
     machine emit_part_verts(
         w: @mutable |zip32|::Writer,
@@ -484,17 +514,18 @@ machine write_plate(
         verts: @[|loft|::LoftVertex],
         indices: @[u32],
         parts: @[PrintPartSpec],
-        layouts: @[PartLayout; 16],
+        layouts: @[|bed|::Bounds],
+        base: u64,
         pcnt: u64,
         p: u64
     )
-        requires pcnt <= 16u64 && pcnt == parts.length && p <= pcnt
+        requires pcnt <= 16u64 && pcnt == parts.length && layouts.length == pcnt && p <= pcnt
         terminates by pcnt - p
     {
         match !w.overflow && p < pcnt {
             true -> {
                 let sp: PrintPartSpec = parts[p];
-                let lay: PartLayout = layouts[p];
+                let lay: |bed|::Bounds = layouts[p];
                 let v0: u64 = sp.v_offset as u64;
                 let v1: u64 = v0 + (sp.v_count as u64);
                 let i0: u64 = sp.i_offset as u64;
@@ -510,7 +541,7 @@ machine write_plate(
                     true -> write_escaped_name(w, out, @sp.name, nlen, 0u64),
                     false -> {
                         |zip32|::write_bytes(w, out, "Part ");
-                        write_u64(w, out, p + 1u64);
+                        write_u64(w, out, base +| p +| 1u64);
                     }
                 };
                 |zip32|::write_bytes(w, out, "\"><mesh><vertices>");
@@ -526,23 +557,23 @@ machine write_plate(
         };
         transition p == pcnt || w.overflow {
             true -> {},
-            false -> emit_objects(w, out, scale, verts, indices, parts, layouts, pcnt, p + 1u64)
+            false -> emit_objects(w, out, scale, verts, indices, parts, layouts, base, pcnt, p + 1u64)
         }
     }
 
     machine emit_build_items(
         w: @mutable |zip32|::Writer,
         out: @mutable [u8],
-        layouts: @[PartLayout; 16],
+        layouts: @[|bed|::Placement],
         pcnt: u64,
         p: u64
     )
-        requires pcnt <= 16u64 && p <= pcnt
+        requires pcnt <= 16u64 && layouts.length == pcnt && p <= pcnt
         terminates by pcnt - p
     {
         match !w.overflow && p < pcnt {
             true -> {
-                let lay: PartLayout = layouts[p];
+                let lay: |bed|::Placement = layouts[p];
                 |zip32|::write_bytes(w, out, "<item objectid=\"");
                 write_u64(w, out, p + 1u64);
                 |zip32|::write_bytes(w, out, "\" transform=\"1 0 0 0 1 0 0 0 1 ");
