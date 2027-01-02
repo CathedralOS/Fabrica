@@ -57,6 +57,19 @@ projection and the spindle axis stay fixed. Adjacent sections of equal radius
 must keep vertical clearance at every angle. Bands touching an inclined
 section are freeform triangles. Check nonlocal spacing on the finished part.
 
+Use [turned.crown](core/turned.omg) for the outside band of a domed cap,
+guide or bushing. Supply a circular rim, a smaller and higher inner section
+and space for 3–512 stations including the two ends. The generating arc
+has its centre on the spindle axis. For radii R, r and rise H, the centre
+lies `(R² − r² − H²) / (2H)` below the rim. A negative offset requires a
+return past the equator and is rejected. The nominal arc is circular before
+any incline. The plane slopes interpolate by fraction of rise, with an
+independent check against reversal from the difference in slopes.
+A polygonal final station meets the circle at its corners. Its flats and
+the last connecting strip need separate inspection. Discard a failed
+result and check the complete solid, including the crown and adjoining
+walls, for clearances and intersections.
+
 Use `turned.corrugate` to fill a run of sampled rings for a grip or
 annular seal. Specify the outer and inner crest radii, axial height at
 the axis, quadratic fall per mm of radius squared, groove depth and
