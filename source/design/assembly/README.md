@@ -96,8 +96,13 @@ at every height. The upper bound on radius is affine in height so
 checking the three corners of each triangle suffices. The supporting
 normal inclines by both angles and the radial offset projects by the
 cosine of the flare angle. A zero slope gives the cylindrical calculation.
-`upper_face` identifies the limiting fixed triangle for the upper pin
-bound. The actual first contact may be elsewhere.
+Use `upper_face`, `lower_pin_face` and `ball_face` to locate the limiting
+fixed triangles in the paired housing. For each pin the centroid direction
+and each projected edge normal give candidate planes. Each plane must
+support all three vertices together. Keep the strongest bound per face
+and then the weakest across faces. A wide face can have a poor centroid
+direction even with a straight edge across the axis. The actual first
+contact may be elsewhere.
 
 Require `valid` and a positive `lower_mm` large enough for the intended
 tolerances. The individual values identify the limiting envelope.
