@@ -120,6 +120,13 @@ first crossing invalidates the sample. For a complete disk the station
 count is the rim count plus one for the centre. Positive travel means the
 surface approaches the gauge. Use the minimum for actuation, the maximum
 for overtravel and the least incidence cosine to detect side contact.
+For a fixed free height, subtract `rest_near_mm` to estimate the greatest
+preload and `held_near_mm` for the greatest compression. Subtract
+`held_far_mm` for the least compression at the held stop.
+These distances use the same gauge origin as the centre reading.
+Calculate travel at matched stations since the nearest point at rest can
+correspond to the nearest point at full stroke. Subtracting independently
+chosen extrema in that case can understate the travel.
 The [tilted face test](../tests/qualification/rocking_test.omg) gives 0.75 mm
 at the centre but only 0.375 mm at one edge. This samples two poses.
 Check intermediate clearance, pad compression and switch force separately.
