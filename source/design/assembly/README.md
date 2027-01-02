@@ -88,6 +88,17 @@ The tester uses supporting planes for each fixed triangle and checks
 the complete face, including its interior. Runtime is linear in the two
 triangle counts with constant scratch space.
 
+For a widening upper pin call `sweeps.flared_joint`. Specify the radius
+at the pivot plane in `upper_mm` and pass radial growth per axial mm
+as the last argument. Check the angle of tilt plus the flare half-angle
+is below π/2. The moving profile must fit within the specified radius
+at every height. The upper bound on radius is affine in height so
+checking the three corners of each triangle suffices. The supporting
+normal inclines by both angles and the radial offset projects by the
+cosine of the flare angle. A zero slope gives the cylindrical calculation.
+`upper_face` identifies the limiting fixed triangle for the upper pin
+bound. The actual first contact may be elsewhere.
+
 Require `valid` and a positive `lower_mm` large enough for the intended
 tolerances. The individual values identify the limiting envelope.
 An unused head has a large positive sentinel. A nonpositive bound is
