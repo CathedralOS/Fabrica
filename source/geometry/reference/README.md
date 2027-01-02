@@ -10,6 +10,7 @@
 | Follow STL comparison internals | [mesh_source.omg](mesh_source.omg), [sampling.omg](sampling.omg), [distance.omg](distance.omg), [silhouette.omg](silhouette.omg), [numeric.omg](numeric.omg) | Import, sample, search, project and format numerical data |
 | Locate a registered witness in 3D | [proximity.inspect](../solid_kernel/relations/README.md#measure-a-point-against-a-surface) | Shortest triangle distance, witness, normal and optional material sign |
 | Probe finished kernel triangles | [section_profile.omg](section_profile.omg) | Orthographic extremum or intersection at one fixed station |
+| Find both lips and obstructions through a slot | [section_profile.opening](#measure-a-clear-opening-through-a-part) | Exact projected interval surrounding an air witness at fixed X |
 | Sample a regular section efficiently | [section_profile.fixed_column](#sample-a-column-once) | Multiple fixed stations with source triangles and explicit coverage |
 | Inspect both lips of a split | [joint.inspect](joint.omg) | Signed gaps, turns in plan and changes of inclination for each lip and the midpoint |
 | Fit a local mounting plane around an opening | [ring.fit](ring.omg) | Height, slopes and residuals in the assembly fixture |
@@ -25,6 +26,29 @@
 Give `outermost` an orthonormal right-handed frame in millimetres. Its station follows `x_dir`, the transverse dimension follows `y_dir` and the measured height increases along `normal`. In silhouette mode the algorithm checks all edges crossing the station and takes the greatest height over the full transverse span. In section mode the transverse coordinate is zero. It intersects that ray with the triangles. Recover a surface point with `frame_point(frame, u, hit.transverse, hit.height)`.
 
 Use a closed verified solid and its live vertex and triangle counts. The sampler consumes consecutive half-edge triples. Invalid indices, nonfinite vertices, zero-area triangles and invalid frames invalidate the query. A valid query can miss. Preserve that distinction when recording a bore, gap or absent surface. An outermost intersection cannot establish thickness or identify an undercut. Probe from other directions or use a closed section loop when needed.
+
+## Measure a clear opening through a part
+
+Call [section_profile.opening](section_profile.omg) with the mesh, frame,
+X station and a Y coordinate expected to lie in air. The sight line runs
+along the frame normal. The routine projects the intersection of each
+triangle with the section onto Y. It keeps the nearest material below and
+above the witness, including grazing contact, faces parallel to the sight
+line and obstructions behind the front lip. It uses one pass and constant
+storage.
+
+Require `valid && bounded` before reading `low`, `high` or their triangle
+indices. The clear length is `high - low`. A valid blocked result gives
+the first `blocker` triangle in mesh order. A valid result with neither flag
+means the projection is open on at least one side. Invalid geometry
+anywhere in the input invalidates the whole result.
+
+Place the witness using independent datums. Compare each limit separately.
+A slot can have the right length and still be displaced. Test several
+stations across its width and check the webs separately. For a finite
+gauge, check the swept volume as well. The projection includes the entire
+supplied mesh, so include other parts only when they should obstruct the
+sight line.
 
 ## Sample a column once
 
