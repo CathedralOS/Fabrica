@@ -13,6 +13,8 @@ Use these operations when a continuous cover must meet a wall at existing vertic
 | Fit a row budget | [adaptive.select](adaptive.omg) | Select a common subset of stations with the smallest sampled peak interpolation error for the given row count and minimum pitch. |
 | Specify the join | [profile.join and trace](profile.omg) | A span has endpoints and local derivatives. For tangent continuity align the end derivative of one span with the start derivative of the next. Use distinct directions for a crease. The output slice sets the number of samples including both ends. |
 | Distribute stations on a return | [profile.trace_by_turn](profile.omg) | Keep a fixed vertex count and spend more stations where the tangent changes quickly. |
+| Carry a recess through tessellation | [recess_track.grid](recess_track.omg) | Build tangent and rim stations from a straight run and a semicircular end. Keep the margin on the surrounding surface. |
+| Open a selected region | [rim.open_selected](rim.omg) | Give one mask byte per triangle, with nonzero for removal. Require a single retained boundary cycle. Zero means discard the scratch copy. |
 | Sweep a recess | [profile.recess](profile.omg) | Supply nonnegative distance from a point or path, run to the rim, depth at centre and convex lip radius. Returns positive drop and its signed derivative. Check `ok`. Both arcs are tangent at the join and horizontal at the ends. |
 | Round an inclined land | [profile.inclined_land and arc_point](profile.omg) | Join three directed lines with two circular arcs. The radii can differ and the turns can have either sign. [Check the available runs](#inclined-lands) before lofting. |
 | Round a return | [profile.tangent_return](profile.omg) | Cut two meeting Hermite spans at local parameters strictly between 0 and 1. The result keeps the lead and tail at their original positions and connects them with a tangent cubic. Check `ok`, then sample the three spans with [trace](profile.omg), sharing endpoints. |
@@ -192,6 +194,12 @@ The componentwise interpolator preserves the range of each coordinate between kn
 Give `inclined_land(a, b, c, d, first_mm, second_mm)` four ordered 2D points in millimetres. The sharp corners at B and C define the slope of the shelf between them. A and D bound the available wall lengths. Each radius uses a setback of `r × tan(|turn| / 2)` along each neighboring line. Check `Land.ok` before using the result. Nonfinite inputs, nonpositive radii, collinear directions, unresolvable tangencies, exhausted runs and intersecting arms fail. All three remaining straight runs and both setbacks must exceed 1e−10 mm. The absolute sine of each turn must exceed 1e−12.
 
 Follow A to `first.start`, sample the first arc, retain the `length_mm` straight from `first.finish` to `second.start`, sample the second arc and continue from `second.finish` to D. Pass each returned arc to `arc_point(arc, t)` for a fraction of its signed sweep between 0 and 1 inclusive. Check `ArcPoint.ok` for each point and unit tangent. End samples reuse the stored tangent points. Positive turns run counterclockwise. Check the lofted triangles separately for draft, wall and folds, especially where adjacent profiles have different radii.
+
+### Keep a rim in the mesh
+
+[recess_track.depth](recess_track.omg) measures the drop from a reference surface in local U,V coordinates. The closed end lies along positive V. Use the same tool in `grid`. Divide the bowl and return independently by angle. Each complete row follows both straight flanks and their semicircle. Row zero shares a single pole. The last two rows are the exact rim and a positive margin outside it.
+
+Call `point` at each station and place the result on the intended surface in the host frame. Use `index` to address the samples. An invalid station has index `grid.vertices`. Close the straight end on the reference surface, including any run-out inside the cut. [The offline replacement operation](../../../platform/headless/solid/README.md) accepts this point array and a mask.
 
 ### Circular recesses
 
