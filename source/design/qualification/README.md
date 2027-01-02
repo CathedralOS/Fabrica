@@ -2,7 +2,9 @@
 
 [Design map](../README.md) · [Record API](evidence.omg) · [Verdicts](../metrology/verdict.omg) · [Examples and negative tests](../tests/qualification/evidence_test.omg)
 
-Call `init` on a report for each candidate. Write one record per (part, feature, check code). A count of zero identifies the whole part only in the feature column. Give each row a stable machine-readable name, measurement source, unit, comparison direction and sampling count. The API accepts 512 checks and 1,024 signed deviation samples per evaluation. Caller-owned storage works without a heap. Use `locate` to attach one witness position in millimetres and its triangle indices to an existing check. Any duplicate identity, invalid number, conflicting positive result or overflow invalidates the evaluation. Negative findings are ordinary results.
+Call `init` on a report for each candidate. Write one record per (part, feature, check code). A count of zero identifies the whole part only in the feature column. Give each row a stable machine-readable name, measurement source, unit, comparison direction and sampling count. Use `locate` to attach one witness position in millimetres and its triangle indices to an existing check. Any duplicate identity, invalid number, conflicting positive result or overflow invalidates the evaluation. Negative findings are ordinary results.
+
+Each caller-owned `Report` holds 1,024 checks and an independent 1,024 signed deviation samples without a heap. Derive bounds from `report.rows.length` and `report.points.length`. Include trial rows in the check budget. On overflow the report retains the earlier entries for diagnosis, marks the whole evaluation invalid and refuses further evidence until `init`. Check `status` before release. The summary alone cannot detect an omitted row.
 
 | Check | Meaning |
 | --- | --- |
