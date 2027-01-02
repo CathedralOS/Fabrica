@@ -1,0 +1,389 @@
+// Add stock to a previously offset cavity by drawing its own measured
+// sections along a specified pull. Candidate and master must still share
+// the same vertex and halfedge indexing. Verify final pulls separately.
+use {geometry}/solid_kernel/core/types.omg as g;
+use {geometry}/solid_kernel/core/collider.omg as bvh;
+use {geometry}/solid_kernel/ops/solid_parting.omg as offset;
+use {omega}/language/core/math/math.omg;
+use {omega}/language/core/float/float_operations.omg as floats;
+use {fabrica_design}/process/sections.omg as ray;
+use {fabrica_design}/process/core_draw.omg as draw;
+use solid/solid_arena.omg as arena;
+
+public data Settings [copy] {
+    axis: |g|::Vec3;
+    slope: f64;
+    step_mm: f64;
+    range_mm: f64;
+}
+
+// Zero length locks a vertex. Otherwise measure as far as length_mm
+// back toward the opening. Keep the current stock wherever it already
+// exceeds the allowed growth envelope.
+public data Request [copy] {
+    length_mm: f64;
+    max_wall_mm: f64;
+}
+
+public data Report [copy] {
+    solid: |g|::SolidVerifyReport;
+    sampled: u32;
+    constrained: u32;
+    proposed: u32;
+    limited: u32;
+    moved: u32;
+    iterations: u32;
+    peak_target_mm: f64;
+    peak_move_mm: f64;
+    peak_shortfall_mm: f64;
+    rejected_or_end: u32;
+}
+
+data Trees {
+    skin: |bvh|::BvhTree;
+    inner: |bvh|::BvhTree;
+}
+
+data Cut {
+    s: [|draw|::Station; 65];
+    b: [|draw|::Bounds; 65];
+}
+
+machine station(
+    skin: @|arena|::SolidSlot,
+    inner: @|arena|::SolidSlot,
+    trees: @Trees,
+    w: @mutable |arena|::SolidCsgWork,
+    setup: @Settings,
+    limit: Request,
+    p: |g|::Vec3,
+    direction: |g|::Vec3,
+    cut: @mutable Cut,
+    j: u64
+) -> u64
+    reaches none
+    terminates by 65u64 -| j
+{
+    let drop: f64 = match j < 65u64 {
+        true -> |math|::min_f64(limit.length_mm, |g|::f64_u32(j as u32) * setup.step_mm),
+        false -> limit.length_mm
+    };
+    let plane: |g|::Vec3 = |g|::v3_sub(p, |g|::v3_scale(setup.axis, drop));
+    let origin: |g|::Vec3 = |g|::v3_sub(plane, |g|::v3_scale(direction, setup.range_mm));
+    let travel: f64 = 2.0 * setup.range_mm;
+    let a: |ray|::Crossings = |ray|::indexed(
+        @skin.hdr,
+        @skin.v[..],
+        @skin.he[..],
+        @trees.skin,
+        @w.la[..],
+        @w.na[..],
+        @mutable w.uf_par[..],
+        origin,
+        direction,
+        travel
+    );
+    let b: |ray|::Crossings = |ray|::indexed(
+        @inner.hdr,
+        @inner.v[..],
+        @inner.he[..],
+        @trees.inner,
+        @w.lb[..],
+        @w.nb[..],
+        @mutable w.uf_par[..],
+        origin,
+        direction,
+        travel
+    );
+    let ok: bool8 = a.valid && b.valid && a.first && b.first && a.near_dot < 0.0 && b.near_dot < 0.0 && b.near_mm > a.near_mm && (!a.second || a.far_mm > b.near_mm)
+        && (j != 0u64 || |math|::abs_f64(b.near_mm - setup.range_mm) < 0.000001);
+    match ok && j < 65u64 {
+        true -> {
+            let depth: f64 = match j == 0u64 {
+                true -> setup.range_mm,
+                false -> b.near_mm
+            };
+            cut.s[64u64 - j] = |draw|::Station {
+                height_mm: 0.0 - drop,
+                outside_mm: a.near_mm,
+                inside_mm: depth,
+                least_mm: depth,
+                most_mm: |math|::max_f64(depth, a.near_mm + limit.max_wall_mm)
+            };
+        },
+        false -> {}
+    };
+    transition {
+        !ok || j >= 65u64 -> 0u64,
+        drop >= limit.length_mm -> 1u64 + j,
+        j < 64u64 -> station(skin, inner, trees, w, setup, limit, p, direction, cut, j + 1u64),
+        _ -> 0u64
+    }
+}
+
+machine propose(
+    skin: @|arena|::SolidSlot,
+    inner: @|arena|::SolidSlot,
+    trees: @Trees,
+    w: @mutable |arena|::SolidCsgWork,
+    setup: @Settings,
+    requests: @[Request],
+    cut: @mutable Cut,
+    out: @mutable Report,
+    i: u64
+) -> bool8
+    reaches none
+    terminates by requests.length -| i
+{
+    let ok: bool8 = match i < requests.length && i < 32768u64 {
+        true -> {
+            let b: |g|::Vec3 = inner.v[i];
+            let r: Request = requests[i];
+            w.dp[i] = b;
+            w.dq[i] = |g|::v3_zero();
+            w.vwsum[i] = 0.0;
+            out.rejected_or_end = i as u32;
+            match {
+                r.length_mm == 0.0 -> true,
+                !(r.length_mm > 0.0 && r.length_mm <= 64.0 * setup.step_mm && r.max_wall_mm > 0.0 && r.max_wall_mm < setup.range_mm) -> false,
+                _ -> {
+                    let m: |g|::Vec3 = |g|::v3_sub(b, skin.v[i]);
+                    let horizontal: |g|::Vec3 = |g|::v3_sub(m, |g|::v3_scale(setup.axis, |g|::v3_dot(m, setup.axis)));
+                    let d: |g|::Vec3 = |g|::v3_norm(horizontal);
+                    let count: u64 = station(skin, inner, trees, w, setup, r, b, d, cut, 0u64);
+                    let k: u64 = 65u64 -| count;
+                    match count >= 2u64 && count <= 65u64 && k < 65u64 && |g|::v3_len2(horizontal) > 1.0e-12 {
+                        true -> {
+                            let profile: |draw|::Report = |draw|::solve(@cut.s[k..], setup.slope, @mutable cut.b[k..]);
+                            let target: f64 = cut.b[64u64].low_mm - setup.range_mm;
+                            let step: f64 = |math|::min_f64(target, cut.s[64u64].most_mm - setup.range_mm);
+                            out.sampled = out.sampled +| 1u32;
+                            match !profile.feasible {
+                                true -> {
+                                    out.constrained = out.constrained +| 1u32;
+                                },
+                                false -> {}
+                            };
+                            match target > 0.0 {
+                                true -> {
+                                    w.dq[i] = |g|::v3_scale(d, step);
+                                    w.vwsum[i] = target;
+                                    out.proposed = out.proposed +| 1u32;
+                                    out.peak_target_mm = |math|::max_f64(out.peak_target_mm, target);
+                                },
+                                false -> {}
+                            };
+                            profile.valid && target >= 0.0 && step >= 0.0
+                        },
+                        false -> false
+                    }
+                }
+            }
+        },
+        false -> false
+    };
+    transition ok && i < requests.length && i +| 1u64 < requests.length {
+        true -> propose(skin, inner, trees, w, setup, requests, cut, out, i + 1u64),
+        false -> ok
+    }
+}
+
+machine correspond(
+    master: @|arena|::SolidSlot,
+    inner: @|arena|::SolidSlot,
+    i: u64
+) -> bool8
+    reaches none
+    terminates by 196608u64 -| i
+{
+    let n: u64 = (inner.hdr.tcount as u64) * 3u64;
+    let ok: bool8 = match i < n && i < 196608u64 {
+        true -> master.he[i].start_vert == inner.he[i].start_vert && inner.t[i / 3u64].surf_id == 0u16,
+        false -> false
+    };
+    transition ok && i < 196608u64 && i +| 1u64 < n {
+        true -> correspond(master, inner, i + 1u64),
+        false -> ok
+    }
+}
+
+machine write(
+    inner: @mutable |arena|::SolidSlot,
+    w: @|arena|::SolidCsgWork,
+    apply: bool8,
+    i: u64
+)
+    reaches none
+    terminates by 32768u64 -| i
+{
+    let live: bool8 = i < 32768u64 && i < (inner.hdr.vcount as u64);
+    match live && i < 32768u64 {
+        true -> {
+            inner.v[i] = match apply {
+                true -> |g|::v3_add(w.dp[i], w.dq[i]),
+                false -> w.dp[i]
+            };
+        },
+        false -> {}
+    };
+    transition live {
+        true -> write(inner, w, apply, i + 1u64),
+        false -> {}
+    }
+}
+
+// All vertices incident on a newly distorted face give back half
+// their addition. Check against the original orientation floor after
+// each pass, since reducing one change may affect neighboring faces.
+machine rollback(
+    master: @|arena|::SolidSlot,
+    inner: @|arena|::SolidSlot,
+    w: @mutable |arena|::SolidCsgWork,
+    minimum: f64,
+    k: u64
+)
+    reaches none
+    terminates by 65536u64 -| k
+{
+    let more: bool8 = k < 65536u64 && k < (inner.hdr.tcount as u64);
+    match more && k < 65536u64 {
+        true -> {
+            let dot: f64 = |g|::v3_dot(master.t[k].normal, inner.t[k].normal);
+            match dot < minimum {
+                true -> {
+                    let a: u64 = inner.he[3u64 * k].start_vert as u64;
+                    let b: u64 = inner.he[3u64 * k + 1u64].start_vert as u64;
+                    let c: u64 = inner.he[3u64 * k + 2u64].start_vert as u64;
+                    match a < 32768u64 && b < 32768u64 && c < 32768u64 {
+                        true -> {
+                            w.dq[a] = |g|::v3_scale(w.dq[a], 0.5);
+                            w.dq[b] = |g|::v3_scale(w.dq[b], 0.5);
+                            w.dq[c] = |g|::v3_scale(w.dq[c], 0.5);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> rollback(master, inner, w, minimum, k + 1u64),
+        false -> {}
+    }
+}
+
+machine sweep(
+    master: @|arena|::SolidSlot,
+    inner: @mutable |arena|::SolidSlot,
+    w: @mutable |arena|::SolidCsgWork,
+    minimum: f64,
+    i: u32,
+    out: @mutable Report
+)
+    reaches none
+    terminates by 16u32 -| i
+{
+    write(inner, @$w, true, 0u64);
+    let solid: |g|::SolidVerifyReport = |arena|::slot_pair(inner, w);
+    let state: |offset|::OffsetOrientation = |offset|::inspect_offset(@master.hdr, @master.t[..], @inner.hdr, @inner.t[..]);
+    out.iterations = i +| 1u32;
+    let retry: bool8 = solid.ok && state.minimum_dot < minimum && i < 15u32;
+    match retry {
+        true -> rollback(master, @$inner, w, minimum, 0u64),
+        false -> {
+            out.solid = solid;
+            out.solid.ok = solid.ok && state.ok && state.minimum_dot >= minimum;
+        }
+    };
+    transition retry && i < 15u32 {
+        true -> sweep(master, inner, w, minimum, i + 1u32, out),
+        false -> {}
+    }
+}
+
+machine summarize(
+    w: @|arena|::SolidCsgWork,
+    n: u64,
+    i: u64,
+    out: @mutable Report
+)
+    reaches none
+    terminates by n -| i
+{
+    match i < n && i < 32768u64 {
+        true -> {
+            let used: f64 = |g|::v3_len(w.dq[i]);
+            let left: f64 = w.vwsum[i] - used;
+            match used > 0.0 {
+                true -> {
+                    out.moved = out.moved +| 1u32;
+                },
+                false -> {}
+            };
+            match left > 1.0e-9 {
+                true -> {
+                    out.limited = out.limited +| 1u32;
+                },
+                false -> {}
+            };
+            out.peak_move_mm = |math|::max_f64(out.peak_move_mm, used);
+            out.peak_shortfall_mm = |math|::max_f64(out.peak_shortfall_mm, left);
+        },
+        false -> {}
+    };
+    transition i < n && i +| 1u64 < n {
+        true -> summarize(w, n, i + 1u64, out),
+        false -> {}
+    }
+}
+
+// Verify withdrawal on the final solid. The unchanged skin and
+// every intervening face still need independent inspection.
+// A failed proposal leaves the prior cavity available for diagnosis.
+public machine form(
+    skin: @|arena|::SolidSlot,
+    inner: @mutable |arena|::SolidSlot,
+    w: @mutable |arena|::SolidCsgWork,
+    setup: @Settings,
+    requests: @[Request]
+) -> Report
+    reaches none
+{
+    mutable r: Report = Report { .. };
+    let valid: bool8 = !skin.hdr.overflow && !inner.hdr.overflow && skin.hdr.paired && inner.hdr.paired && skin.hdr.vcount == inner.hdr.vcount
+        && skin.hdr.tcount == inner.hdr.tcount && requests.length == (inner.hdr.vcount as u64) && requests.length > 0u64 && requests.length <= 32768u64
+        && setup.slope >= 0.0 && |floats|::F64::is_finite(setup.slope * setup.slope) && setup.range_mm > 0.0 && setup.range_mm <= 1.0e6 && setup.step_mm > 0.0
+        && setup.step_mm <= 1.0e6 && |math|::abs_f64(|g|::v3_len2(setup.axis) - 1.0) < 1.0e-10 && correspond(skin, @$inner, 0u64);
+    match valid {
+        true -> {
+            mutable t: Trees;
+            t.skin = |ray|::build_index(@skin.hdr, @skin.v[..], @skin.he[..], @skin.t[..], @mutable w.la[..], @mutable w.na[..], @mutable w.uf_par[..]);
+            t.inner = |ray|::build_index(@inner.hdr, @inner.v[..], @inner.he[..], @inner.t[..], @mutable w.lb[..], @mutable w.nb[..], @mutable w.uf_par[..]);
+            let prior: |offset|::OffsetOrientation = |offset|::inspect_offset(@skin.hdr, @skin.t[..], @inner.hdr, @inner.t[..]);
+            mutable cut: Cut;
+            let ok: bool8 = prior.ok && !t.skin.overflow && !t.inner.overflow && propose(skin, @$inner, @t, w, setup, requests, @mutable cut, @mutable r, 0u64);
+            match ok && r.sampled > 0u32 {
+                true -> {
+                    r.rejected_or_end = inner.hdr.vcount;
+                    // A parallel offset of a box has minimum_dot=1.
+                    // Allow at most the requested draft turn unless the
+                    // starting cavity already turns more sharply.
+                    let floor: f64 = |math|::min_f64(prior.minimum_dot, 1.0 / |math|::sqrt_f64(1.0 + setup.slope * setup.slope));
+                    sweep(skin, inner, w, floor, 0u32, @mutable r);
+                    match r.solid.ok {
+                        true -> summarize(@$w, requests.length, 0u64, @mutable r),
+                        false -> {
+                            write(inner, @$w, false, 0u64);
+                            _ = |arena|::slot_pair(inner, w);
+                        }
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    r
+}

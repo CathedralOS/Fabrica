@@ -5,6 +5,7 @@ A product compiler owns its dimensions, mating frames, operations and physical p
 | Step | Entry | Invariant |
 | --- | --- | --- |
 | Author | [solid_arena.omg](solid_arena.omg) | Construct a `SolidSlot` in millimetres. Keep inputs, scratch and result slots distinct. Check each Boolean and the intended geometric change. |
+| Add inner stock from paired sections | [core_relief.omg](core_relief.omg) | Measure the proposed taper and check unresolved limits before splitting. |
 | Make a drafted cutter | [draft_die.omg](draft_die.omg) | Verify nested sections and a closed, positively oriented loft before a Boolean. |
 | Prepare | [finish.omg](finish.omg) | Run `finish_mm` once on each completed part with an explicit tolerance. The N64 uses 0.001 mm. Check the report before any export. |
 | Locate a detached piece | [shells.diagnose](../../../geometry/solid_kernel/relations/README.md#locate-detached-faces) | If finishing fails, inspect the smallest component before resetting the slot. A sealed internal void can have zero open edges. |
@@ -154,6 +155,41 @@ compare both draw directions, partial and zero weights, runout and
 invalid profiles. On curved walls the actual draft depends on the
 profile, tessellation and seam slope. Check the finished tool path and
 thickness on both parts, especially where the reinforcement ends.
+
+## Add stock to an offset from measured sections
+
+Use [core_relief.form](core_relief.omg) after pairing a cavity and
+before changing the indexing of either solid. Provide a paired master
+and a freeform cavity with identical vertex order and halfedges.
+The operation preserves the outside, connectivity and every locked
+vertex. An invalid request or unsuccessful search leaves the prior
+cavity for diagnosis. Require `report.solid.ok` before using the result.
+
+1. Supply a unit axis, slope as tangent of the target draft angle,
+   positive sampling step and radial probe range in millimetres.
+2. Give each vertex a `Request`. Zero length locks it. A positive length
+   measures back toward the opening over at most 64 steps. The transverse
+   direction comes from the paired wall offset normal to the pull. The
+   range must exceed both the local transverse wall and `max_wall_mm`.
+3. Review the [section bounds](../../../design/process/core_draw.omg)
+   from both actual surfaces. The current depth is the minimum. Growth
+   stops at the specified transverse allowance. Existing thicker stock
+   stays intact. A missed, ambiguous or inverted interval fails the fit.
+4. Read `constrained` for conflicting section limits, `limited` for
+   curtailed vertex moves and `peak_shortfall_mm` for the largest
+   unmet proposal. These can remain nonzero on a paired result.
+
+The operation uses the existing CSG scratch and two spatial indices.
+It halves additions at faces turning too far relative to the master
+and retries up to 16 passes. The allowed turn is the larger of the
+original worst turn and the requested draft angle. Each face incident
+on a vertex can limit its displacement. A depth target at one vertex
+cannot guarantee clearance between vertices or in another section.
+
+Run [the box fixture](../tests/core_relief_test.omg) for held vertices,
+limited stock and invalid requests. Check final sections for normal
+thickness, [projected overlap](../../../design/process/shadow.omg),
+mold split, self-intersections and contact through full assembly travel.
 
 ## Make an opposing die for a housing
 
