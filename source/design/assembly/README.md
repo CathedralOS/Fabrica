@@ -8,6 +8,7 @@
 | How far can two features be displaced, tipped or separated? | [Datum frames and mates](mates.omg) |
 | Does a screw engage without bottoming? | [Axial stack](fastener.omg) |
 | Does a shaft or swept plate edge clear the finished surface? | [Triangle clipping](bore.omg) |
+| Do two extruded profiles clear each other with registration error? | [Profile prisms](#profile-prisms) · [regressions](../tests/qualification/profile_prism_test.omg) |
 | What happens between the travel stops? | [Continuous motion checks](sweeps.omg) |
 | At what height does a lid first hit a fixed rectangular part? | [Closure clearance](#closure-clearance) · [regressions](../tests/qualification/rocking_test.omg) |
 | Will a rectangular part slide into an angled pocket? | [Insertion probe](#rectangular-insertion) · [regressions](../tests/qualification/rocking_test.omg) |
@@ -16,6 +17,33 @@
 | Which contacts close a circuit? | [Switch constraints](constraints.omg), [sockets](socket.omg) |
 | Are components supported by the top of the board? | [Seating](seating.omg) · [scene adapter](../lint/realism_lint.omg) · [regressions](../tests/realism_lint_test.omg) |
 | What defines the reference envelope? | [Reference features](reference_spec.omg) |
+
+## Profile prisms
+
+Call [`profile_prism::clearance`](profile_prism.omg) for solids described by
+two filled outlines and height intervals in millimetres. Use a common
+orthonormal frame with both extrusions along the same axis. The polygons
+may be concave, in either winding, with implicit closing edges. Exclude
+holes and repeated closing vertices. A vertical board is a narrow rectangle
+in plan with its full height along the assembly axis.
+
+Supply the complete height bands including tolerance. Bound relative
+in-plane displacement of **every point** by `drift_mm`. Include placement,
+profile and approximation error on both parts. A rigid displacement of
+a polygon has an affine displacement vector, so its largest length is
+bounded by the maximum at the vertices. Account for any tilt separately.
+
+Check `valid` before reading the result. Input coordinates and drift must
+be finite within ±1,000,000 mm, drift nonnegative and both bands of
+positive thickness. Reject folded, crossing and repeated edges. Keep
+more than 0.000001 mm between nonadjacent edges in one profile.
+The distance search covers edge crossings and containment in either
+direction. `first` and `second` are a closest pair in plan. `planar_mm`
+and `axial_mm` give the two gaps before subtracting drift. `lower_mm`
+combines the remaining nonnegative gaps by Euclidean distance with a
+0.000001 mm guard per component. Zero means that positive clearance
+has not been established. The measure does not report penetration depth.
+Use the [sweep tests](sweeps.omg) to check insertion and rotation.
 
 ## PCBA seating
 
