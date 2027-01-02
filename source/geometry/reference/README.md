@@ -8,6 +8,7 @@
 | Inspect STL or KiCad input | [ref_extract.omg](ref_extract.omg) | Bounds, slices, contours and PCB edge extraction |
 | Compare two STL files | [ref_diff.omg](ref_diff.omg) | Area sampling, surface distance and raster silhouettes |
 | Follow STL comparison internals | [mesh_source.omg](mesh_source.omg), [sampling.omg](sampling.omg), [distance.omg](distance.omg), [silhouette.omg](silhouette.omg), [numeric.omg](numeric.omg) | Import, sample, search, project and format numerical data |
+| Locate a registered witness in 3D | [proximity.inspect](../solid_kernel/relations/README.md#measure-a-point-against-a-surface) | Shortest triangle distance, witness, normal and optional material sign |
 | Probe finished kernel triangles | [section_profile.omg](section_profile.omg) | Orthographic extremum or intersection at one fixed station |
 | Sample a regular section efficiently | [section_profile.fixed_column](#sample-a-column-once) | Multiple fixed stations with source triangles and explicit coverage |
 | Inspect both lips of a split | [joint.inspect](joint.omg) | Signed gaps, turns in plan and changes of inclination for each lip and the midpoint |
