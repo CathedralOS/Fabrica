@@ -9,6 +9,7 @@
 | Compare two STL files | [ref_diff.omg](ref_diff.omg) | Area sampling, surface distance and raster silhouettes |
 | Follow STL comparison internals | [mesh_source.omg](mesh_source.omg), [sampling.omg](sampling.omg), [distance.omg](distance.omg), [silhouette.omg](silhouette.omg), [numeric.omg](numeric.omg) | Import, sample, search, project and format numerical data |
 | Probe finished kernel triangles | [section_profile.omg](section_profile.omg) | Orthographic extremum or intersection at one fixed station |
+| Fit a local mounting plane around an opening | [ring.fit](ring.omg) | Height, slopes and residuals in the assembly fixture |
 | Find a rim inside a transverse band | [section_profile.band](section_profile.omg) | Extremum on the cut between two inclusive limits |
 | Follow entering or leaving surfaces | [section_profile.oriented_column](section_profile.omg) | Sample one winding of a fixed section above a local height cutoff |
 | Check the position and sharpness of a rim, depression or ridge | [chord.omg](chord.omg) | Compare heights and signed rise over a fixed chord on the finished triangles |
@@ -20,6 +21,12 @@
 Give `outermost` an orthonormal right-handed frame in millimetres. Its station follows `x_dir`, the transverse dimension follows `y_dir` and the measured height increases along `normal`. In silhouette mode the algorithm checks all edges crossing the station and takes the greatest height over the full transverse span. In section mode the transverse coordinate is zero. It intersects that ray with the triangles. Recover a surface point with `frame_point(frame, u, hit.transverse, hit.height)`.
 
 Use a closed verified solid and its live vertex and triangle counts. The sampler consumes consecutive half-edge triples. Invalid indices, nonfinite vertices, zero-area triangles and invalid frames invalidate the query. A valid query can miss. Preserve that distinction when recording a bore, gap or absent surface. An outermost intersection cannot establish thickness or identify an undercut. Probe from other directions or use a closed section loop when needed.
+
+## Fit a circular land
+
+Use [ring.fit](ring.omg) when a part must follow a finished rim. Center a rigid frame on the opening with its normal pointing out. Choose a positive radius on uninterrupted material. From 4 to 256 evenly spaced rays sample the outermost height, starting on the frame X axis and advancing toward its Y axis. A missing ray invalidates the whole fit.
+
+The least-squares plane gives height in millimetres at the frame origin plus `slope_x * x + slope_y * y`. Height follows the normal. Both slopes are dimensionless. Inspect `rms_mm`, `peak_mm` and the zero-based `worst` station before relying on the plane. A complete set of rays can still cross a bevel or a step. Check the finished mating faces separately, especially when the contact and exposed surfaces use different datums.
 
 ## Inspect a band
 
