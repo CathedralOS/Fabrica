@@ -156,6 +156,8 @@ To check a post that passes through the board plane, build `profile.for_board` o
 
 Use [perimeter.contains_pad](cam/perimeter.omg) for an individual centred rectangular land on a verified [board profile](core/profile.omg). Supply the required positive clearance in micrometres. This checks half-micrometre bounds against the complete contour including internal windows. Use [raised_land.rectangular](../rendering/packages/README.md#solid-surface-lands) for a solid surface land with whole-footprint and support checks.
 
+For a poured plane crossing an outline notch, set the [plane setback](cam/plot/README.md#plane-setback) independently of the zone clearance. Inspect the plotted cut as well as the authored envelope.
+
 To check an additional fabrication margin, use [`perimeter.inspect_margin(board, gap_um)`](cam/perimeter.omg) on the source layout and the imported artwork. This works for a rectangular outline, windows, notches and explicit routed profiles. Keep the nominal net spacing in the board definition. Choose the gap independently from the fabrication process. Values below the board spacing or the explicit perimeter requirement are invalid. The same feature and index diagnostics apply.
 
 For example, at 200 µm net spacing a 1 mm plated square centred 750 µm from the edge has a 250 µm margin. A 500 µm edge check rejects that land even if connectivity and ordinary spacing pass. Measure the whole land, not just the drill. Inspect lead projection, mask expansion and cutter tolerances separately. A third-party design checker may exempt edge contacts from its copper test. The [profile regression](tests/profile_test.omg) includes a failed plated land, an exact boundary and a routed cut.

@@ -37,6 +37,14 @@ omega build --offline --compare-tests --group OrderTests::run source/pcb/build.o
 
 Use at least the board's minimum clearance. Raise it to each affected zone's requirement where larger. Different-net zones require separation and all planes need a positive net ID and board edge margin. The overlap screen uses rectangular bounds, including the swept bounds of diagonal traces. At a split, a single clear mark may cut a same-net plane as well as clearing another. This unsupported case returns zero until the layout or the artwork is clipped. No unbounded region subdivision is attempted.
 
+### Plane setback
+
+Use [`BoardOutline.plane_edge_um`](../../core/board.omg) for a minimum distance from a pour to a milled board edge. Zero preserves the original plot rules. For a positive value up to 50,000 µm, place zone rectangles that far inside the outer dimensions. At a rectangular notch, [the plotter](planes.omg) clears at least that distance, keeping any larger board or zone gap. Other nets and mounting holes keep their normal isolation. For an explicitly routed perimeter the whole zone must already fit and the profile clearance must cover the requested setback.
+
+[Gerber readback](../readback/gerber.omg) checks the actual dark regions and subsequent rectangular clear flashes. It rejects a missing or undersized notch cut even when connectivity is unchanged. The supported plot style uses one rectangle covering each affected notch. This test concerns the pour. Verify pads and traces separately, including copper imaged after the clear pass. [`perimeter.inspect_margin`](../perimeter.omg) checks the untrimmed rectangles and can report overlaps when the plotter cuts them back.
+
+The KiCad board property `Fabrica.PlaneEdgeUm` preserves this request when Fabrica rereads its original export. External editors can discard this metadata. Keep the source board, set the board-edge rule in the KiCad project separately and refill zones before plotting. Increasing the zone's pad clearance can disconnect narrow plane bridges.
+
 ## Through-hole terminals
 
 An owned circular barrel flashes its full outside diameter on each copper layer and adds a mask opening on both sides with 75 µm radial expansion. These parts get no paste aperture. Unowned vias keep the existing tented mask policy. Code 22 indicates a missing, invalid or ambiguous drill parent.
