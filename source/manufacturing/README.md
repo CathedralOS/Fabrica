@@ -108,11 +108,13 @@ For a through-drilled rectangular fixture, supply a `StepPart` and minimum edge 
 
 ## Recheck an installed FCAD asset
 
-[recover.from_fcad](mesh/recover.omg) decodes the base64 asset using [cad_asset](../geometry/cad_ingest/cad_asset.omg) at unit scale in millimetres, [welds](mesh/weld.omg) vertices split on exactly equal positions and rebuilds paired halfedges. Supply decode and weld scratch for the render vertex count, a power-of-two slot count and remapping storage. Reserve at least three indices and three halfedges per triangle. Supply solid output buffers, a freeform surface slot and hash storage for pairing. Require the returned solid verification report to pass before performing a clearance check.
+Use [recover.exact_fcad](mesh/recover.omg) for a closed solid in archived millimetres. It validates canonical base64, v2–v4 float32 positions, both declared visibility lengths when present, exact bounds and original triangle count. It [welds](mesh/weld.omg) equal positions across shading seams. Success requires finite, nondegenerate paired triangles, positive total signed volume and one connected fan for every welded vertex. Failure resets the solid header to an invalid, unpaired state. This checks indexed topology. It does not certify self-intersection freedom or require one connected component.
+
+For headless tools, [solid_arena.slot_from_fcad](../platform/headless/solid/solid_arena.omg) provides this check with existing command scratch. For smaller callers, size the decode vertices and remap for the render vertex count and supply a power-of-two weld table at least that large. Reserve one solid position per welded point, three indices and halfedges per triangle, a freeform surface slot, triangle metadata and [pairing_slots](../geometry/solid_kernel/core/solid_core.omg) hash entries. Use [recover.from_fcad](mesh/recover.omg) for diagnostics, including open-edge counts and legacy quantized v1 archives. Its verification report alone does not enforce the full archive checks.
 
 The result contains the exported triangles in their unposed frame. Recovering an asset cannot restore its construction features, material assignments or analytic surfaces. Apply the assembly transform separately. No epsilon merge is applied. Restore and label each critical part separately so a failed check can name the colliding pair.
 
-[Tests](tests/recover_test.omg) exercise unit scale, split normals, a missing face and exhausted weld storage. Run `omega build --offline --compare-tests --group RecoverTests::run source/manufacturing/build.omg` from the repository root.
+[Tests](tests/recover_test.omg) exercise unit scale, split normals, all four version policies, split seams, missing faces, collapsed triangles, orphan points, pinched vertex fans, malformed visibility data and exhausted weld storage. Run `omega build --offline --compare-tests --psi-work-budget 100000000 --group RecoverTests::run source/manufacturing/build.omg` from the repository root.
 
 ## Print artwork
 
