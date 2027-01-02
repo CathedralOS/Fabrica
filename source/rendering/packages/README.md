@@ -10,6 +10,14 @@ The assembled exterior shares edges at the copper, terminal, carrier and cup. A 
 
 Run [CanTests](electrolytic_test.omg) with `omega build --offline --compare-tests --group CanTests::run --psi-work-budget 1000000000 source/rendering/build.omg` from the repository root. Cases exercise the actual vertex stream, winding, bearing, opposite polarity, off-centre seats, malformed stock, capacity and recommended land dimensions.
 
+## Solid surface lands
+
+Use [raised_land.rectangular](raised_land.omg) for closed rectangular copper pads that stay on the board when a connector moves. Pass the bare underside frame, board, [mount pattern](../parts/package_mount.omg), positive foil gauge in micrometres and a style with the board's part ID. Select `ABOVE` for the top face or `BELOW` for the bottom. Omit the same owners from the laminate texture. The package drawing must start terminal contact at the **outer** face of the foil. Leave raised pads under formed leads to their corresponding package emitters.
+
+The pattern must match all terminals and locators of one footprint. The emitter checks each surface pad against the complete board contour at the prescribed positive clearance, then checks its full rectangular support against all drills and slots. Any cut needs a separate [drilled land](#drilled-lands). Invalid input or short output buffers return false before emitting any geometry. Budget 24 vertices and 36 opaque indices per surface land. These sections describe the nominal stack. Check DRC, solder, finish and mask allowances separately.
+
+[The section tests](raised_land_test.omg) intersect the indexed faces of 18 µm foil on both sides of a 1.600 mm board and 35 µm foil on top. The general [box_s](../parts/parts_3d.omg) presentation primitive keeps its 20 µm minimum. At 18 µm it penetrates the laminate by 1 µm and raises the terminal seat by 1 µm. `rectangular` uses the same triangles with measured bounds. Run `omega build --offline --compare-tests --group RaisedLandTests::run --psi-work-budget 1000000000 source/rendering/build.omg` from the repository root.
+
 ## Drilled lands
 
 Use [profile_board.emit_drilled](../parts/profile_board.omg) with `ALL_DRILLS` when assembling plated land contacts. The substrate cuts every barrel as negative space. Its wall follows the recorded drill or axial slot with shared tangent normals. On a 0.30 mm drill, eight chords bound the inward radial error to 0.0115 mm. The bore and riser share a contour. The exposed terminal underside closes only its far end at the top of the copper.
