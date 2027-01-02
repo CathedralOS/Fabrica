@@ -25,6 +25,7 @@
 | Find a rim inside a transverse band | [section_profile.band](section_profile.omg) | Extremum on the cut between two inclusive limits |
 | Follow entering or leaving surfaces | [section_profile.oriented_column](section_profile.omg) | Sample one winding of a fixed section above a local height cutoff |
 | Check the position and sharpness of a rim, depression or ridge | [chord.omg](chord.omg) | Compare heights and signed rise over a fixed chord on the finished triangles |
+| Measure the steepest approach to a feature | [chord.steepest](#measure-the-steepest-approach) | Signed secant angle, centre, vertical change and separation from the next sample |
 | Locate the strongest bend in a section | [chord.locate](#locate-a-moving-ridge-or-hollow) | Peak station, signed rise and margin over the next candidate |
 | Measure how abruptly a section drops | [section_profile.peak_drop](section_profile.omg) | Largest sampled fall over a fixed span and its fraction of the full drop |
 | Compare local curves | [profile_diff.omg](profile_diff.omg) | Signed point-to-segment distances in both directions, displacement, RMS and change in turning angle |
@@ -288,6 +289,12 @@ For each uniformly sampled section, call [chord.locate](chord.omg) with a half-s
 - `lead_mm` measures the advantage of the winning rise over the next best or zero. Ties retain the first index and have zero lead. Compare lead with measurement uncertainty before interpreting an offset. With a trustworthy peak, its coordinate is `start_mm + index * pitch_mm`. The index alone gives no sub-sample precision.
 
 See the [moving ridge, tied hollows and missing hit tests](../tests/mechanics/section_profile_test.omg). Always retain the fixed-location signed reading. A perfectly sharp ridge can still sit in the wrong place.
+
+## Measure the steepest approach
+
+A rim can reach the expected height while the approach is too shallow. On a registered section, call [chord.steepest](chord.omg) with a positive pitch in millimetres, a radius in sample intervals and a direction. For example, a 0.125 mm pitch with radius 4 measures the signed slope across 1 mm at each centre. Keep that length and the window fixed across parts and references.
+
+The uphill search picks the greatest height change from left to right. The downhill search picks the least. Both return signed values, so an entirely descending run still gives a negative uphill angle. Require `valid` and `found`. A missing hit anywhere interrupts coverage. The first tied centre wins and `lead_mm` is the absolute difference in vertical change between the best two chords. If `interior` is false, the extreme is at a boundary. Widen the measured window before claiming a local maximum. Compare the [fixed height and bend](#locate-a-moving-ridge-or-hollow) separately.
 
 ## Compare two fitted profiles
 
