@@ -13,6 +13,8 @@ The [subpixel rasterizer](coverage.omg) uses two 16-bit masks in each output wor
 
 [Contact banks](../../pcb/README.md#bare-contact-banks) reveal bare laminate between their lands and keep the masked part of a copper tail covered. The card window and the pads use separate shapes. Leave those footprint IDs out of any list of separately raised pads when baking the bank as copper.
 
+A rectangular mark combines four column tests with four row tests. For a capsule, a conservative strip around the infinite line excludes distant pixels before the sixteen distance tests. A clear operation on an empty plane and a positive operation on a full plane leave the word unchanged. Keep sample positions and boundary ties consistent across both mask planes and the activity path. The [coverage tests](artwork_test.omg) compare the resulting words with independent sample counts and patterns.
+
 The [finish pass](finish.omg) clears each tile row in bulk. It interprets each complete four-byte texel as a little-endian word, so the first byte in the final image is always red. Prepare the two uniform values once per row for fully masked laminate and covered copper. A partial copper mask, any opening or any legend sample still uses the full coverage calculation. `ArtworkTests` compares direct conversion with the two-pass legend path, including tile guards and metallic alpha.
 
 The [legend pass](legend.omg) preserves masked, bare and exposed area counts in 15 bits. It reuses the other half of the pixel to accumulate positive strokes and clear images at the same 16 positions. Coverage of the resulting legend modulates the averaged material. Both paths use the [CAM artwork](../../pcb/cam/plot/README.md#legend-registration). Inspect clipped text and marks on the actual Gerbers.
