@@ -13,6 +13,7 @@
 | At what height does a lid first hit a fixed rectangular part? | [Closure clearance](#closure-clearance) · [regressions](../tests/qualification/rocking_test.omg) |
 | Will a rectangular part slide into an angled pocket? | [Insertion probe](#rectangular-insertion) · [regressions](../tests/qualification/rocking_test.omg) |
 | Does a contact face cover a pad through its stroke? | [Pad travel at both endpoints](#pad-travel-at-both-endpoints) · [tests](../tests/qualification/rocking_test.omg) |
+| Can a hinge tolerate shaft play outside the bearing? | [Journal sweep](#journal-sweep) · [tests](../tests/qualification/rocking_test.omg) |
 | How close can a rocking or hinged part come to a housing? | [Continuous surface bound](rocking.omg) · [tests](../tests/qualification/rocking_test.omg) |
 | Can a spindle tilt in any direction inside its bearing? | [Conical motion](sweeps.omg) · [tests](../tests/qualification/rocking_test.omg) |
 | Which contacts close a circuit? | [Switch constraints](constraints.omg), [sockets](socket.omg) |
@@ -94,6 +95,15 @@ Use [`rocking.hinge`](rocking.omg) on a pair of final, paired solids for a one-s
 For a unit hinge axis **u**, pivot **o** and vertex **p**, let **v** = **u** × (**p** − **o**). Along any tested unit direction **n**, the tangent interval reaches from **n** · **p** to **n** · (**p** + θ **v**), including both endpoints in either order. Expand both ends by ½ θ² ‖**v**‖ ‖**n** × **u**‖. The second derivative stays perpendicular to **u** and has magnitude ‖**v**‖, so this covers every intermediate angle. The allowance vanishes for axial motion measurements. Take the hull of the three vertex intervals to cover the whole face. A positive projected gap is another conservative lower bound on physical separation. The box bound, subdivision limits and numerical guard still apply.
 
 A valid positive lower bound applies throughout the indicated rotation. A zero bound calls for further inspection. Check initial seating and containment separately. Include the complete moving geometry and any solids added after cutting the nominal opening. [Regression cases](../tests/qualification/rocking_test.omg) cover the sense of rotation, intermediate contact with both endpoint poses clear, oblique axial and radial gaps, and invalid axes. Two 24 × 2 × 8 mm plates sheared by Y += 0.184 X have 0.32 mm initial vertical clearance. A 0.035 rad swing about Y through X = −10 mm returned a zero bound with only axial and perpendicular projections. Adding face normals raised the bound to 0.025 mm. Including the edge directions in each face plane gives 0.287 mm. Swinging 0.65 rad still drives the bound to zero. The prior box-only hinge sweep failed to certify a 0.07 mm axial gap between two oblique blocks even though the motion preserves that gap.
+
+## Journal sweep
+
+Use [`rocking.journal`](rocking.omg) when a pin running close to its bore masks the clearance needed by the rest of the lever. Pass the same inputs as `hinge` and the moving hub radius in millimetres. Check **both** results.
+
+- `complete` measures every moving triangle against the fixed assembly throughout the stroke. Apply the nominal running clearance here.
+- `exterior` repeats the sweep for every triangle extending beyond the hub cylinder. A cylinder is convex, so only triangles with all three vertices inside the guarded radius can be set aside. Keep both original face indices. A missing exterior or invalid radius leaves this result invalid.
+
+A parallel displacement of the pivot and part translates each swept point by the same vector. By the triangle inequality, subtracting the maximum displacement from `exterior.lower_mm` gives a conservative clearance for that load case. Measure the hub radius on the exported part, including tessellation error. Check bore fit and engagement independently. Tilting, flexure and elastic contact require separate models.
 
 ## Pad travel at both endpoints
 
