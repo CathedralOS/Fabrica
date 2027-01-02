@@ -94,10 +94,19 @@ die with `facing_station` to include both the height and slope change.
 
 Use a separate ring for each bevel inset. The operation offsets along
 the local face normal and rejects collapsed end radii and offsets that
-cannot be bounded away from a local fold. The existing `pocket` bounds
-only the original bar. A thickened face may exceed its reach, especially
-at the rounded free end. Check the whole motion against the finished
-housing with [hinge separation](../../design/assembly/rocking.omg).
+cannot be bounded away from a local fold. The uniform `pocket` bounds
+only the original bar. A thickened face can exceed its reach while a
+narrowed end can leave too little wall beside the opening.
+
+For a matching tool use `faced_pocket` with the same lever and facing
+as the part. This keeps the original pivot, length and contact curve.
+At mid-stroke the cut uses the exposed face normal and both displaced
+end centres. The radius allowance includes travel of the displaced
+centres and a chord allowance for the end radii and varying thickness.
+These are construction allowances. The tangent-disk proof above covers
+the uniform bar only. Check the entire stroke against the final pocket,
+including tapers and actuator openings, with
+[hinge separation](../../design/assembly/rocking.omg).
 
 [SwingCapTests](../tests/mechanics/swing_cap_test.omg) check straight, reflected and offset levers, impose a gap against the polygon edges at three positions and reject an undersized stationary opening.
 
