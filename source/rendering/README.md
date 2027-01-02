@@ -161,6 +161,14 @@ Use `turntable.part_bounds` after resolving joints to measure the occupied inter
 
 Use `registration.place` on individual points. Use `turntable.align_group` on one independent vertex range after resolving all joints. Convert the translation to scene units first. The operation rejects shared part IDs across the boundary and changes the selected part matrices together. Resolve kinematics again to restore the original placement. A visual comparison does not validate fit between the two items or route a cable between them.
 
+### Measure a visible edge
+
+After registering a camera, test a feature that did not set its pose. [edge_probe.scan](diagnostics/edge_probe.omg) reads a tightly packed RGBA8 buffer. Supply a row or column, inclusive search bounds, channel 0–3, threshold byte and crossing direction. Pixel centres start at zero. A value exactly at the threshold belongs to the high side.
+
+Check `valid` and `count` separately. Bad bounds or insufficient storage give an invalid scan. A valid scan may have no crossing. With more than one, inspect `first_px`, `last_px` and the image. A highlight, shadow or foreground object can supply an extra edge. Use the same selection rule on every trial. Subtract two positions along the same axis to obtain a span in pixels. Repeat across nearby lines and thresholds before interpreting small changes. A fractional pixel from linear interpolation is an image observation. Converting it to a length requires separate camera and depth evidence.
+
+[Regression tests](tests/edge_probe_test.omg) cover rising, falling and repeated edges, flat threshold samples, row and column strides, clipped windows and incomplete buffers. Run `omega build --offline --compare-tests --group EdgeProbeTests::run source/rendering/build.omg`.
+
 ## Inspecting an underside
 
 Turn the part and camera together with [turntable.invert](diagnostics/turntable.omg) before a CPU render. This half turn about X keeps camera coordinates unchanged while the studio lights illuminate the underside. Resolve all part matrices first. Call it again with the returned camera after the capture to restore the original scene. This inspection pass assumes no cutaway or clipping against world bounds. [The registration tests](tests/registration_test.omg) cover translation, orientation and the return trip.
