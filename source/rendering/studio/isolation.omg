@@ -1,0 +1,282 @@
+// Reversible selection of completed, independently indexed assemblies.
+// Only the leading counts are live. Retain the displaced words in the
+// same arrays until restoring the full draw. No duplicate mesh or remap.
+use mesh/mesh_packet.omg as mp;
+use mesh/mesh_scene.omg as ms;
+use mesh/vertex_reuse.omg as reuse;
+
+public data Span [copy] {
+    first: |reuse|::Prefix;
+    limit: |reuse|::Prefix;
+}
+
+machine at_most(
+    a: |reuse|::Prefix,
+    b: |reuse|::Prefix
+) -> bool8
+    reaches none
+{
+    a.vertices <= b.vertices && a.opaque <= b.opaque && a.xray <= b.xray && a.translucent <= b.translucent
+}
+
+machine plus(
+    a: |reuse|::Prefix,
+    b: |reuse|::Prefix
+) -> |reuse|::Prefix
+    reaches none
+{
+    |reuse|::Prefix {
+        vertices: a.vertices +| b.vertices,
+        opaque: a.opaque +| b.opaque,
+        xray: a.xray +| b.xray,
+        translucent: a.translucent +| b.translucent
+    }
+}
+
+machine minus(
+    a: |reuse|::Prefix,
+    b: |reuse|::Prefix
+) -> |reuse|::Prefix
+    reaches none
+{
+    |reuse|::Prefix {
+        vertices: a.vertices -| b.vertices,
+        opaque: a.opaque -| b.opaque,
+        xray: a.xray -| b.xray,
+        translucent: a.translucent -| b.translucent
+    }
+}
+
+// Each selected index must address a vertex inside the same span.
+// Validate every stream before writing even one vertex.
+machine local(
+    ids: @[u32],
+    first: u64,
+    count: u64,
+    base: u32,
+    size: u32
+) -> bool8
+    reaches none
+    terminates by count
+{
+    transition {
+        count == 0u64 -> true,
+        first >= ids.length -> false,
+        ids[first] < base || ids[first] -| base >= size -> false,
+        _ -> local(ids, first +| 1u64, count - 1u64, base, size)
+    }
+}
+
+machine aligned(
+    a: |reuse|::Prefix
+) -> bool8
+    reaches none
+{
+    a.opaque % 3u64 == 0u64 && a.xray % 3u64 == 0u64 && a.translucent % 3u64 == 0u64
+}
+
+data Review [copy] {
+    valid: bool8;
+    active: |reuse|::Prefix;
+}
+
+machine check(
+    spans: @[Span],
+    full: |reuse|::Prefix,
+    opaque: @[u32],
+    xray: @[u32],
+    trans: @[u32],
+    restore: bool8,
+    earlier: |reuse|::Prefix,
+    active: |reuse|::Prefix,
+    i: u64
+) -> Review
+    reaches none
+    requires i <= spans.length
+    terminates by spans.length - i
+{
+    let more: bool8 = i < spans.length;
+    let span: Span = match more {
+        true -> spans[i],
+        false -> Span { .. }
+    };
+    let count: |reuse|::Prefix = minus(span.limit, span.first);
+    let src: |reuse|::Prefix = match restore {
+        true -> active,
+        false -> span.first
+    };
+    let next: |reuse|::Prefix = plus(active, count);
+    let ok: bool8 = at_most(earlier, span.first) && at_most(span.first, span.limit) && at_most(span.limit, full) && aligned(span.first) && aligned(span.limit)
+        && local(opaque, src.opaque, count.opaque, src.vertices, count.vertices) && local(xray, src.xray, count.xray, src.vertices, count.vertices)
+        && local(trans, src.translucent, count.translucent, src.vertices, count.vertices);
+    transition {
+        !more -> Review { valid: active.vertices > 0u32, active: active },
+        !ok -> Review { .. },
+        _ -> check(spans, full, opaque, xray, trans, restore, span.limit, next, i + 1u64)
+    }
+}
+
+// A swap in increasing offset order packs even overlapping ranges
+// without staging. The inverse must visit the same pairs in reverse.
+machine positions(
+    vs: @mutable [|mp|::MeshVertex],
+    original: u64,
+    packed: u64,
+    count: u64,
+    restore: bool8,
+    left: u64
+)
+    reaches none
+    terminates by left
+{
+    let i: u64 = match restore {
+        true -> left -| 1u64,
+        false -> count -| left
+    };
+    let a: u64 = original +| i;
+    let b: u64 = packed +| i;
+    let more: bool8 = left > 0u64 && original != packed;
+    match more && a < vs.length && b < vs.length {
+        true -> {
+            let other: |mp|::MeshVertex = vs[b];
+            vs[b] = vs[a];
+            vs[a] = other;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> positions(vs, original, packed, count, restore, left -| 1u64),
+        false -> {}
+    }
+}
+
+machine indices(
+    ids: @mutable [u32],
+    src: u64,
+    dst: u64,
+    src_base: u32,
+    dst_base: u32,
+    count: u64,
+    restore: bool8,
+    left: u64
+)
+    reaches none
+    terminates by left
+{
+    let i: u64 = match restore {
+        true -> left -| 1u64,
+        false -> count -| left
+    };
+    let a: u64 = src +| i;
+    let b: u64 = dst +| i;
+    let more: bool8 = left > 0u64 && (src != dst || src_base != dst_base);
+    match more && a < ids.length && b < ids.length {
+        true -> {
+            let local_id: u32 = ids[a] -| src_base;
+            ids[a] = ids[b];
+            ids[b] = dst_base +| local_id;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> indices(ids, src, dst, src_base, dst_base, count, restore, left -| 1u64),
+        false -> {}
+    }
+}
+
+machine move(
+    spans: @[Span],
+    vs: @mutable [|mp|::MeshVertex],
+    opaque: @mutable [u32],
+    xray: @mutable [u32],
+    trans: @mutable [u32],
+    restore: bool8,
+    cursor: |reuse|::Prefix,
+    left: u64
+)
+    reaches none
+    terminates by left
+{
+    let i: u64 = match restore {
+        true -> left -| 1u64,
+        false -> spans.length -| left
+    };
+    mutable next: |reuse|::Prefix = cursor;
+    match left > 0u64 && i < spans.length {
+        true -> {
+            let span: Span = spans[i];
+            let n: |reuse|::Prefix = minus(span.limit, span.first);
+            next = match restore {
+                true -> minus(cursor, n),
+                false -> plus(cursor, n)
+            };
+            let src: |reuse|::Prefix = match restore {
+                true -> next,
+                false -> span.first
+            };
+            let dst: |reuse|::Prefix = match restore {
+                true -> span.first,
+                false -> cursor
+            };
+            positions(vs, src.vertices as u64, dst.vertices as u64, n.vertices as u64, restore, n.vertices as u64);
+            indices(opaque, src.opaque, dst.opaque, src.vertices, dst.vertices, n.opaque, restore, n.opaque);
+            indices(xray, src.xray, dst.xray, src.vertices, dst.vertices, n.xray, restore, n.xray);
+            indices(trans, src.translucent, dst.translucent, src.vertices, dst.vertices, n.translucent, restore, n.translucent);
+        },
+        false -> {}
+    };
+    transition left > 0u64 {
+        true -> move (spans, vs, opaque, xray, trans, restore, next, left - 1u64),
+        false -> {}
+    }
+}
+
+// Supply the original full count and the same ordered, disjoint spans
+// for both calls. Preserve the backing tails. Repartition after success.
+public machine exchange(
+    scene: @mutable |ms|::MeshScene,
+    vs: @mutable [|mp|::MeshVertex],
+    opaque: @mutable [u32],
+    xray: @mutable [u32],
+    trans: @mutable [u32],
+    full: |reuse|::Prefix,
+    spans: @[Span],
+    restore: bool8
+) -> bool8
+    reaches none
+{
+    let zero: |reuse|::Prefix = |reuse|::Prefix { .. };
+    let valid: bool8 = !scene.overflow && (full.vertices as u64) <= vs.length && full.opaque <= opaque.length && full.xray <= xray.length && full.translucent <= trans.length
+        && full.opaque <= 4294967295u64 && full.xray <= 4294967295u64 && full.translucent <= 4294967295u64 && aligned(full);
+    let r: Review = match valid {
+        true -> check(spans, full, @$opaque, @$xray, @$trans, restore, zero, zero, 0u64),
+        false -> Review { .. }
+    };
+    let from: |reuse|::Prefix = match restore {
+        true -> r.active,
+        false -> full
+    };
+    let to: |reuse|::Prefix = match restore {
+        true -> full,
+        false -> r.active
+    };
+    let live: |reuse|::Prefix = |reuse|::prefix(@$scene);
+    let ok: bool8 = to.opaque <= 4294967295u64 && to.xray <= 4294967295u64 && to.translucent <= 4294967295u64 && r.valid && at_most(from, live)
+        && at_most(live, from);
+    match ok {
+        true -> {
+            let start: |reuse|::Prefix = match restore {
+                true -> r.active,
+                false -> zero
+            };
+            move (spans, vs, opaque, xray, trans, restore, start, spans.length);
+            scene.vcount = to.vertices;
+            scene.opaque_icount = to.opaque as u32;
+            scene.xray_icount = to.xray as u32;
+            scene.trans_icount = to.translucent as u32;
+            scene.prepartitioned = false;
+        },
+        false -> {}
+    };
+    ok
+}
