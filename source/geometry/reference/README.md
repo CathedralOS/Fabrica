@@ -4,6 +4,7 @@
 
 | Task | Entry | Scope |
 | --- | --- | --- |
+| Separate a source sheet from generated stock | [paired_surface.inspect](#verify-a-paired-surface-layout) | Exact reversed triangle correspondence and complete boundary stitches |
 | Check two sources before fitting | [agreement.compare](#check-whether-two-measurement-sets-can-agree) | Minimum simultaneous peak and RMS errors at identical stations |
 | Suggest a bounded change from measured sections | [adjustment.omg](adjustment.omg) | Stream weighted observations for up to 32 CAD parameters |
 | Inspect STL or KiCad input | [ref_extract.omg](ref_extract.omg) | Bounds, slices, contours and PCB edge extraction |
@@ -23,6 +24,20 @@
 | Locate the strongest bend in a section | [chord.locate](#locate-a-moving-ridge-or-hollow) | Peak station, signed rise and margin over the next candidate |
 | Measure how abruptly a section drops | [section_profile.peak_drop](section_profile.omg) | Largest sampled fall over a fixed span and its fraction of the full drop |
 | Compare local curves | [profile_diff.omg](profile_diff.omg) | Signed point-to-segment distances in both directions, displacement, RMS and change in turning angle |
+
+## Verify a paired surface layout
+
+A thickening step may append an offset sheet and rim to a reference. A probe on the combined mesh can hit the added material. Use [paired_surface.inspect](paired_surface.omg) when the construction history predicts this layout. Keep the full mesh for clearance checks.
+
+Pass the exact corner keys in original triangle order, three `u64` values per triangle. Validate source indices before expanding them. Equal keys must mean the same position and vice versa. A packed integer XYZ triple works for a quantized source. Ignore differences in normals or crease-split vertex slots. Avoid approximate welding or a lossy hash.
+
+Supply a `Hypothesis` with `source_triangles` T and `position_pairs` P. Provide mutable `Entry` scratch for two keys per position pair and one record per distinct source edge. For valid hypotheses 2P + 3T entries suffice. Leave extra space for faster probing. The routine clears and reuses the scratch.
+
+The first T triangles must pair with the next T in order, changing the corner order from (0, 1, 2) to (0, 2, 1). The two sheets must have disjoint sets of positions in one-to-one correspondence. For each directed source edge (u, v) used exactly once, the remainder must contain one stitch (u, u′, v), (v, u′, v′) where primes identify the paired positions. Stitch order can vary.
+
+Require `verified` before using `source`, `backing` or `rim`. Each range gives a zero-based first triangle and count. A mismatch, collapsed triangle edge or exhausted scratch withholds all ranges. The result establishes consistency with the supplied layout. It cannot identify physical provenance, guarantee an exterior, or certify a solid. Count source edges with more than two incident triangles in `overfull_edges`. Even zero leaves winding, intersections and wall thickness to separate checks.
+
+Run the [layout tests](../tests/mechanics/paired_surface_test.omg) with `omega build --offline --compare-tests --group PairedSurfaceTests::run source/geometry/build.omg`.
 
 ## Check whether two measurement sets can agree
 
