@@ -2,6 +2,8 @@
 // Each split vertex gets a separate estimate. Local rays rotate with
 // the part so hinges, exploded views and controls keep their own lighting.
 use {geometry}/solid_kernel/core/types.omg as g;
+use {geometry}/solid_kernel/relations/sight.omg;
+use {geometry}/solid_kernel/relations/mesh.omg;
 use {geometry}/solid_kernel/core/collider.omg as bvh;
 use {geometry}/cad_ingest/cad_asset.omg as ca;
 use {fabrica_design}/process/sections.omg;
@@ -9,10 +11,13 @@ use {omega}/language/core/math/math.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
 use {omega}/language/core/numeric/numeric_policy.omg;
 
+const LIMIT: u64 = 131072u64;
+
 public data Work {
-    leaves: [|bvh|::BvhLeaf; 65536];
-    nodes: [|bvh|::BvhNode; 65536];
-    hits: [u32; 65536];
+    faces: [|sight|::Facet; LIMIT];
+    leaves: [|bvh|::BvhLeaf; LIMIT];
+    nodes: [|bvh|::BvhNode; LIMIT];
+    ids: [u32; LIMIT];
     weight: [f64; 65536];
     total: [f64; 65536];
     rays: [|g|::Vec3; 128];
@@ -91,9 +96,6 @@ machine quantize(
 }
 
 machine measure(
-    hdr: @|g|::SolidHeader,
-    points: @[|g|::Vec3],
-    edges: @[|g|::HalfEdge],
     tree: @|bvh|::BvhTree,
     work: @mutable Work,
     settings: Settings,
@@ -112,31 +114,37 @@ machine measure(
                 |g|::v3_add(|g|::v3_scale(source.x_dir, r.x), |g|::v3_scale(source.y_dir, r.y)),
                 |g|::v3_scale(source.normal, r.z)
             );
-            let hit: |sections|::Crossings = |sections|::indexed(
-                hdr,
-                points,
-                edges,
-                tree,
-                @work.leaves[..],
-                @work.nodes[..],
-                @mutable work.hits[..],
-                source.origin,
-                direction,
-                settings.radius_mm
-            );
-            // A grazing edge can have inconsistent entering/exiting signs.
-            // For visibility only, any intersection blocks that direction.
-            match hit.first {
-                true -> transmission(settings, hit.near_mm),
-                false -> 1.0
+            // Visibility only needs the nearest surface in either direction
+            // of winding. A contact at the horizon is still in range.
+            let size: u64 = tree.leaf_count as u64;
+            let hit: |sight|::Hit = match size > 0u64 && size <= work.faces.length {
+                true ->
+                    |sight|::cast(
+                        @work.faces[..size],
+                        @work.leaves[..],
+                        @work.nodes[..],
+                        tree,
+                        source.origin,
+                        direction,
+                        1.0e-6,
+                        settings.radius_mm + 1.0e-9,
+                        false
+                    ),
+                false -> |sight|::Hit { .. }
+            };
+            match {
+                !hit.valid -> -1.0,
+                hit.found && hit.t <= settings.radius_mm -> transmission(settings, hit.t),
+                _ -> 1.0
             }
         },
         false -> 0.0
     };
     let divisor: f64 = |g|::f64_u32(settings.count);
-    transition active {
-        true -> measure(hdr, points, edges, tree, work, settings, source, i + 1u32, sum + sky),
-        false -> sum / divisor
+    transition {
+        active && sky >= 0.0 -> measure(tree, work, settings, source, i + 1u32, sum + sky),
+        active -> -1.0,
+        _ -> sum / divisor
     }
 }
 
@@ -177,6 +185,101 @@ public machine integrate_plane(
 ) -> u64
     reaches none
 {
+    bake(hdr, points, edges, triangles, indices, vc, work, raw, end, settings, source_faces, seated, hdr, points, edges, triangles, false)
+}
+
+// Append validated triangles without concatenating half-edge arrays. The
+// primary and its blockers may each fill an entire editable solid slot.
+public machine collect(
+    hdr: @|g|::SolidHeader,
+    points: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    triangles: @[|g|::TriMeta],
+    out: @mutable [|sight|::Facet],
+    start: u64
+) -> bool8
+    reaches none
+{
+    |sections|::usable(hdr, points, edges) && |mesh|::valid(hdr, points, edges, triangles) && start +| (hdr.tcount as u64) <= out.length && add(
+        hdr,
+        points,
+        edges,
+        out,
+        start,
+        0u32
+    )
+
+    machine add(
+        hdr: @|g|::SolidHeader,
+        points: @[|g|::Vec3],
+        edges: @[|g|::HalfEdge],
+        out: @mutable [|sight|::Facet],
+        start: u64,
+        i: u32
+    ) -> bool8
+        reaches none
+        terminates by hdr.tcount -| i
+    {
+        let k: u64 = start +| (i as u64);
+        let ok: bool8 = match i < hdr.tcount && k < out.length {
+            true -> {
+                let tri: |sections|::Face = |sections|::face(hdr, points, edges, i);
+                out[k] = |sight|::Facet { origin: tri.origin, u: tri.ab, v: tri.ac };
+                tri.valid
+            },
+            false -> false
+        };
+        transition ok && i < hdr.tcount {
+            true -> add(hdr, points, edges, out, start, i + 1u32),
+            false -> i == hdr.tcount
+        }
+    }
+}
+
+// Add the seated plane to an isolated v3 payload. The blocker can be
+// a separate paired solid or a paired group of occluders.
+public machine append_seated(
+    hdr: @|g|::SolidHeader,
+    points: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    triangles: @[|g|::TriMeta],
+    indices: @[u32],
+    vc: u32,
+    work: @mutable Work,
+    raw: @mutable [u8],
+    end: u64,
+    settings: Settings,
+    other: @|g|::SolidHeader,
+    extra: @[|g|::Vec3],
+    extra_edges: @[|g|::HalfEdge],
+    extra_triangles: @[|g|::TriMeta]
+) -> u64
+    reaches none
+{
+    bake(hdr, points, edges, triangles, indices, vc, work, raw, end, settings, hdr.tcount, true, other, extra, extra_edges, extra_triangles, true)
+}
+
+machine bake(
+    hdr: @|g|::SolidHeader,
+    points: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    triangles: @[|g|::TriMeta],
+    indices: @[u32],
+    vc: u32,
+    work: @mutable Work,
+    raw: @mutable [u8],
+    end: u64,
+    settings: Settings,
+    source_faces: u32,
+    seated: bool8,
+    other: @|g|::SolidHeader,
+    extra: @[|g|::Vec3],
+    extra_edges: @[|g|::HalfEdge],
+    extra_triangles: @[|g|::TriMeta],
+    blockers: bool8
+) -> u64
+    reaches none
+{
     let n: u64 = vc as u64;
     let ic: u64 = (source_faces as u64) *| 3u64;
     let stride: u64 = match seated {
@@ -190,8 +293,14 @@ public machine integrate_plane(
     let valid: bool8 = source_faces > 0u32 && source_faces <= hdr.tcount && end == 40u64 +| stride *| n +| 2u64 *| ic && end +| n <= raw.length
         && n > 0u64 && n <= 65535u64 && ic <= indices.length && ic <= edges.length && raw.length >= 40u64 && raw[4u64] == prior && valid_range(settings)
         && hemisphere(settings.count, @mutable work.rays[..], 0u32);
-    let tree: |bvh|::BvhTree = match valid {
-        true -> |sections|::build_index(hdr, points, edges, triangles, @mutable work.leaves[..], @mutable work.nodes[..], @mutable work.hits[..]),
+    let size: u64 = (hdr.tcount as u64) +| match blockers {
+        true -> other.tcount as u64,
+        false -> 0u64
+    };
+    let complete: bool8 = valid && (!blockers || seated) && size <= work.faces.length && collect(hdr, points, edges, triangles, @mutable work.faces[..], 0u64)
+        && (!blockers || collect(other, extra, extra_edges, extra_triangles, @mutable work.faces[..], hdr.tcount as u64));
+    let tree: |bvh|::BvhTree = match complete && size <= work.faces.length {
+        true -> |sight|::index(@work.faces[..size], @mutable work.leaves[..], @mutable work.nodes[..], @mutable work.ids[..]),
         false -> |bvh|::BvhTree { overflow: true, .. }
     };
     let done: bool8 = valid && !tree.overflow && reset(work, n, 0u64) && integrate(hdr, points, edges, indices, @tree, work, settings, n, ic, 0u64)
@@ -262,7 +371,7 @@ public machine integrate_plane(
             false -> points.length
         };
         let live: bool8 = i < ic && i < 196608u64 && k < 65536u64 && k < n && pos < points.length;
-        match live {
+        let ok: bool8 = match live {
             true -> {
                 let tri: |sections|::Face = |sections|::face(hdr, points, edges, (i as u32) / 3u32);
                 let sum: |g|::Vec3 = |g|::v3_add(|g|::v3_scale(tri.origin, 3.0), |g|::v3_add(tri.ab, tri.ac));
@@ -274,13 +383,14 @@ public machine integrate_plane(
                     y_dir: |g|::v3_cross(tri.normal, tangent),
                     normal: tri.normal
                 };
-                let value: f64 = measure(hdr, points, edges, tree, w, settings, frame, 0u32, 0.0);
+                let value: f64 = measure(tree, w, settings, frame, 0u32, 0.0);
                 w.weight[k] = w.weight[k] + tri.area2;
                 w.total[k] = w.total[k] + tri.area2 * value;
+                value >= 0.0
             },
-            false -> {}
+            false -> false
         };
-        transition live {
+        transition live && ok {
             true -> integrate(hdr, points, edges, indices, tree, w, settings, n, ic, i + 1u64),
             false -> i == ic
         }
