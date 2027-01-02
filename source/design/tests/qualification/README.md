@@ -9,6 +9,7 @@
 | [MechanicalMatesTests](mechanical_mates_test.omg) | Tipped axes, contact permissions, intermediate collisions and bore clipping |
 | [RockingTests](rocking_test.omg) | Coupled plunge, tilt and unresolved contact |
 | [LocatorTests](locator_test.omg) | Threaded pin wall, two-pin registration, pitch error and remote rotation |
+| [DatumTests](datum_test.omg) | Multi-axis registration, missing measurements, residuals and degenerate anchors |
 | [OpeningRowTests](opening_row_test.omg) | Position and web bounds, missed openings, sampling gaps and output exhaustion |
 | [OpticsTests](optics_test.omg) | Prism entry, turn and exit, wet reflector, ambiguous edge and misses |
 | [ProcessTests](process_test.omg) | Walls, narrow relief on sound stock, pocketed backing, mixed and duplicate wall pairs, blocked pull, unverified material properties and overload |

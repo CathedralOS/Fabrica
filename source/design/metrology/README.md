@@ -4,6 +4,7 @@
 
 | Task | Implementation |
 | --- | --- |
+| Register sections to parallel features and planar anchors | [Datums](../datum/README.md) |
 | Compare signed local sections and projected profiles | [profile_gate.omg](profile_gate.omg) |
 | Measure pitch, width and intervening material in a row of openings | [opening_row.omg](opening_row.omg) |
 | Trace an uninterrupted height change to a side wall | [step_reach.omg](step_reach.omg) |
