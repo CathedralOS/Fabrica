@@ -13,6 +13,7 @@
 | Find both lips and obstructions through a slot | [section_profile.opening](#measure-a-clear-opening-through-a-part) | Common clear interval at a fixed X or across a finite strip |
 | Sample a regular section efficiently | [section_profile.fixed_column](#sample-a-column-once) | Multiple fixed stations with source triangles and explicit coverage |
 | Inspect both lips of a split | [joint.inspect](joint.omg) | Signed gaps, turns in plan and changes of inclination for each lip and the midpoint |
+| Compare tilt and local curvature at the same material point | [ring.patch and ring.deviation](#compare-two-surface-patches) | Signed offset and sag difference in mm, normal angle in degrees |
 | Fit a local mounting plane around an opening | [ring.fit](ring.omg) | Height, slopes and residuals in the assembly fixture |
 | Find a rim inside a transverse band | [section_profile.band](section_profile.omg) | Extremum on the cut between two inclusive limits |
 | Follow entering or leaving surfaces | [section_profile.oriented_column](section_profile.omg) | Sample one winding of a fixed section above a local height cutoff |
@@ -89,6 +90,23 @@ Use [ring.fit](ring.omg) when a part must follow a finished rim. Center a rigid 
 The least-squares plane gives height in millimetres at the frame origin plus `slope_x * x + slope_y * y`. Height follows the normal. Both slopes are dimensionless. Inspect `rms_mm`, `peak_mm` and the zero-based `worst` station before relying on the plane. A complete set of rays can still cross a bevel or a step. Check the finished mating faces separately, especially when the contact and exposed surfaces use different datums.
 
 Use [ring.alignment](ring.omg) to check two finished surfaces independently of the fit. Measure each surface at both ends of a centered span on the same axis. The rim span must cover the land span. `rise_error_mm` compares the two rises at the width of the land. `minus_gap_mm` and `plus_gap_mm` are the signed land heights above the interpolated rim at those endpoints. A translated cap can have zero rise error while both gaps are negative. Reject a missing measurement or extrapolation. [Regression tests](../tests/mechanics/section_profile_test.omg) include both cases.
+
+## Compare two surface patches
+
+At the same origin and in the same rigid frame on each mesh, use
+[`ring.patch`](ring.omg) with a common radius in millimetres and sample
+count. Place the ring on continuous material. Every station and the centre
+must hit. A patch spanning an opening, seam or different buried surface
+can give misleading results even if every ray hits material.
+
+Call `ring.deviation(reference, candidate)` and check `valid`.
+`offset_mm` measures candidate minus reference at the centre, positive
+outward. `tilt_deg` measures the angle between the two fitted outward
+normals. `sag_error_mm` compares centre height relative to the mean
+height of the surrounding ring. Check both plane residuals too. A close
+point can lie on a false ledge. A tilt can cancel out around a sharp
+ridge. Use several locations across each transition and keep the
+physical probe radius fixed between tessellations.
 
 ## Inspect a band
 
