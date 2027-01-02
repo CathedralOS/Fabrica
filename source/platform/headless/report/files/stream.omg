@@ -1,0 +1,116 @@
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+
+use {omega}/language/core/collections/slice.omg;
+
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {system}/filesystem/filesystem.omg as io;
+use {system}/filesystem/filesystem_host.omg as paths;
+
+public data Comparison [copy] {
+    case Unreadable;
+    case Different;
+    case Equal;
+}
+
+machine open(
+    path: @[u8]
+) -> |io|::OpenResult
+    blocks?
+    reaches |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataMutation + |fs|::FilesystemNamespaceMutation
+{
+    let options: |io|::OpenOptions = |io|::OpenOptions { read: true, .. };
+    let result: |io|::OpenResult = match |bytes|::no_nul(path) {
+        true -> blocks? |io|::Filesystem::open_with(path as + |paths|::Path, options),
+        false -> |io|::OpenResult::Error { kind: |io|::ErrorKind::InvalidInput }
+    };
+    result
+}
+
+machine close(
+    file: |io|::File
+) -> bool8
+    blocks?
+    reaches none
+{
+    let ok: bool8 = match blocks? |io|::Filesystem::close(file) {
+        |io|::UnitResult::Ok -> true,
+        |io|::UnitResult::Error { .. } -> false
+    };
+    ok
+}
+
+// A short successful read does not imply EOF. Only return a partial
+// chunk after a zero-byte read. An over-capacity count signals failure.
+machine fill(
+    file: |io|::File,
+    buffer: @mutable [u8],
+    at: u64
+) -> u64
+    requires buffer.length == 32768u64, at < buffer.length
+    blocks?
+    reaches |fs|::FilesystemContentRead
+    terminates by buffer.length - at
+{
+    let n: u64 = match blocks? |io|::Filesystem::read(file, @mutable buffer[at..], buffer.length - at) {
+        |io|::IoResult::Ok { count } -> count,
+        |io|::IoResult::Error { .. } -> buffer.length + 1u64
+    };
+    transition {
+        n > buffer.length - at -> buffer.length + 1u64,
+        n == 0u64 || n == buffer.length - at -> at + n,
+        _ -> blocks? fill(file, buffer, at + n)
+    }
+}
+
+machine chunks(
+    left: |io|::File,
+    right: |io|::File,
+    a: @mutable [u8; 32768],
+    b: @mutable [u8; 32768]
+) -> Comparison
+    blocks?
+    terminates?
+    reaches |fs|::FilesystemContentRead
+{
+    let n: u64 = blocks? fill(left, @mutable a[..], 0u64);
+    let m: u64 = blocks? fill(right, @mutable b[..], 0u64);
+    let equal: bool8 = n == m && n <= a.length && m <= b.length && |slice|::bytes_equal(@a[..n], @b[..m]);
+    transition {
+        n > a.length || m > b.length -> Comparison::Unreadable,
+        !equal -> Comparison::Different,
+        n < a.length -> Comparison::Equal,
+        _ -> blocks? chunks(left, right, a, b)
+    }
+}
+
+public machine compare(
+    installed: @[u8],
+    generated: @[u8]
+) -> Comparison
+    blocks?
+    terminates?
+    reaches |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataMutation + |fs|::FilesystemNamespaceMutation
+{
+    let outcome: Comparison = match blocks? open(installed) {
+        |io|::OpenResult::Error { .. } -> Comparison::Unreadable,
+        |io|::OpenResult::Ok { file as left } -> {
+            let result: Comparison = match blocks? open(generated) {
+                |io|::OpenResult::Error { .. } -> Comparison::Unreadable,
+                |io|::OpenResult::Ok { file as right } -> {
+                    mutable a: [u8; 32768];
+                    mutable b: [u8; 32768];
+                    let match_bytes: Comparison = blocks? chunks(left, right, @mutable a, @mutable b);
+                    match blocks? close(right) {
+                        true -> match_bytes,
+                        false -> Comparison::Unreadable
+                    }
+                }
+            };
+            match blocks? close(left) {
+                true -> result,
+                false -> Comparison::Unreadable
+            }
+        }
+    };
+    outcome
+}

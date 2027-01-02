@@ -1,0 +1,234 @@
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/slice.omg;
+use {system}/console/console.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {system}/filesystem/filesystem.omg as io;
+use {system}/filesystem/filesystem_host.omg as paths;
+use catalog.omg;
+
+machine failure(
+    reason: @[u8],
+    path: @[u8]
+) -> bool8
+    reaches |process|::StandardOutput
+{
+    |console|::Console::write(reason);
+    |console|::Console::write_line(path);
+    false
+}
+
+machine duplicate(
+    book: @|catalog|::Catalog,
+    name: @[u8],
+    path: @[u8]
+) -> bool8
+    reaches |process|::StandardOutput
+{
+    let i: u64 = |catalog|::find(book, name);
+    match i < book.entries.length {
+        true -> {
+            let prior: |catalog|::Entry = book.entries[i];
+            |console|::Console::write("duplicate basename ");
+            match prior.start <= prior.end && prior.end <= book.paths.length {
+                true -> {
+                    |console|::Console::write(@book.paths[prior.start..prior.end]);
+                    |console|::Console::write(" <> ");
+                },
+                false -> {}
+            };
+            |console|::Console::write_line(path);
+        },
+        false -> {}
+    };
+    i < book.entries.length
+}
+
+// Record the identity from the same metadata used for selection. Paths may
+// alias through hard links, relative components or a repeated directory.
+machine identity(
+    meta: @|io|::Metadata
+) -> |catalog|::Identity
+    reaches none
+{
+    let id: |catalog|::Identity = match meta.posix {
+        |io|::PosixMetadataResult::Ok { details } -> |catalog|::Identity { valid: true, volume: details.dev, low: details.ino, .. },
+        |io|::PosixMetadataResult::Error { .. } ->
+            match meta.windows_identity {
+                |io|::WindowsIdentityResult::Ok { details } ->
+                    |catalog|::Identity {
+                        valid: true,
+                        windows: true,
+                        volume: details.volume_serial_number,
+                        low: details.file_id_low,
+                        high: details.file_id_high
+                    },
+                |io|::WindowsIdentityResult::Error { .. } -> |catalog|::Identity { .. }
+            }
+    };
+    id
+}
+
+machine child(
+    parent: @[u8],
+    name: @[u8],
+    prefix: @[u8],
+    suffix: @[u8],
+    book: @mutable |catalog|::Catalog
+) -> bool8
+    blocks?
+    reaches |fs|::FilesystemMetadataQuery + |process|::StandardOutput
+{
+    mutable buffer: [u8; 4096];
+    let base: u64 = match parent.length > 0u64 && parent.length < buffer.length && parent[parent.length - 1u64] != 47u8 {
+        true -> {
+            buffer[parent.length] = 47u8;
+            parent.length + 1u64
+        },
+        false -> parent.length
+    };
+    let length: u64 = base +| name.length;
+    let ok: bool8 = match {
+        name.length == 0u64 || length >= buffer.length -> failure("path limit under ", parent),
+        !|slice|::copy_range::<u8>(parent, @mutable buffer[..], 0u64, 0u64, parent.length) || !|slice|::copy_range::<u8>(name, @mutable buffer[..], 0u64, base, name.length) ->
+            failure("invalid name under ", parent),
+        _ -> {
+            let path: @[u8] = @buffer[..length];
+            match |bytes|::no_nul(path) {
+                false -> failure("invalid path under ", parent),
+                true ->
+                    match blocks? |io|::Filesystem::symlink_metadata(path as + |paths|::Path) {
+                        |io|::MetadataResult::Error { .. } -> failure("unreadable ", path),
+                        |io|::MetadataResult::Ok { meta } -> {
+                            let folder: bool8 = |io|::metadata_is_dir(@meta);
+                            match {
+                                !folder && !|io|::metadata_is_file(@meta) -> failure("unsupported file type ", path),
+                                !folder && !|catalog|::selected(name, prefix, suffix) -> true,
+                                !folder && duplicate(@$book, name, path) -> false,
+                                _ -> |catalog|::append(book, path, name.length, folder, identity(@meta)) || failure("catalog limit at ", path)
+                            }
+                        }
+                    }
+            }
+        }
+    };
+    ok
+}
+
+machine entries(
+    cursor: @mutable |io|::ReadDir,
+    parent: @[u8],
+    prefix: @[u8],
+    suffix: @[u8],
+    book: @mutable |catalog|::Catalog
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs|::DirectoryEnumeration + |fs|::FilesystemMetadataQuery + |process|::StandardOutput
+{
+    let entry: |io|::DirEntryResult = blocks? |io|::Filesystem::read_dir_next(cursor);
+    transition entry {
+        |io|::DirEntryResult::End -> true,
+        |io|::DirEntryResult::Error { .. } -> failure("unreadable directory ", parent),
+        |io|::DirEntryResult::Ok { entry as next } -> blocks? advance(next, cursor, parent, prefix, suffix, book)
+    }
+
+    machine advance(
+        next: |io|::DirEntry,
+        cursor: @mutable |io|::ReadDir,
+        parent: @[u8],
+        prefix: @[u8],
+        suffix: @[u8],
+        book: @mutable |catalog|::Catalog
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |fs|::DirectoryEnumeration + |fs|::FilesystemMetadataQuery + |process|::StandardOutput
+    {
+        let ok: bool8 = match next.name_len <= next.name.length {
+            false -> failure("invalid name under ", parent),
+            true -> {
+                let name: @[u8] = @next.name[..next.name_len];
+                |slice|::bytes_equal(name, ".") || |slice|::bytes_equal(name, "..") || blocks? child(parent, name, prefix, suffix, book)
+            }
+        };
+        transition ok {
+            false -> false,
+            true -> blocks? entries(cursor, parent, prefix, suffix, book)
+        }
+    }
+}
+
+machine directory(
+    path: @[u8],
+    prefix: @[u8],
+    suffix: @[u8],
+    book: @mutable |catalog|::Catalog
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataMutation + |fs|::FilesystemNamespaceMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemMetadataQuery + |process|::StandardOutput
+{
+    let ok: bool8 = match |bytes|::no_nul(path) {
+        false -> false,
+        true ->
+            match blocks? |io|::Filesystem::open_dir(path as + |paths|::Path) {
+                |io|::OpenDirResult::Error { .. } -> failure("unreadable directory ", path),
+                |io|::OpenDirResult::Ok { directory as owner } -> {
+                    mutable cursor: |io|::ReadDir = move owner;
+                    let valid: bool8 = blocks? entries(@mutable cursor, path, prefix, suffix, book);
+                    match blocks? |io|::Filesystem::close_dir(move cursor) {
+                        |io|::UnitResult::Ok -> valid,
+                        |io|::UnitResult::Error { .. } -> failure("cannot close directory ", path)
+                    }
+                }
+            }
+    };
+    ok
+}
+
+public machine collect(
+    root: @[u8],
+    prefix: @[u8],
+    suffix: @[u8],
+    book: @mutable |catalog|::Catalog
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataMutation + |fs|::FilesystemNamespaceMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemMetadataQuery + |process|::StandardOutput
+{
+    blocks? directory(root, prefix, suffix, book) && blocks? pending(book, 0u64, prefix, suffix)
+
+    machine pending(
+        book: @mutable |catalog|::Catalog,
+        i: u64,
+        prefix: @[u8],
+        suffix: @[u8]
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataMutation + |fs|::FilesystemNamespaceMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemMetadataQuery + |process|::StandardOutput
+    {
+        let ok: bool8 = match i < book.count && i < book.entries.length {
+            false -> true,
+            true -> {
+                let item: |catalog|::Entry = book.entries[i];
+                match item.directory {
+                    false -> true,
+                    true -> {
+                        mutable path: [u8; 4096];
+                        let length: u64 = item.end -| item.start;
+                        length > 0u64 && length < path.length && |slice|::copy_range::<u8>(@book.paths[..], @mutable path[..], item.start, 0u64, length)
+                            && blocks? directory(@path[..length], prefix, suffix, book)
+                    }
+                }
+            }
+        };
+        transition {
+            !ok -> false,
+            i >= book.count -> true,
+            i >= book.entries.length -> false,
+            _ -> blocks? pending(book, i + 1u64, prefix, suffix)
+        }
+    }
+}

@@ -10,8 +10,20 @@ Build plans at root (`build.omg`, `studio_build.omg`, `mcp_build.omg`, `verify_o
 | [`reference/`](reference/) | Offline OEM `.stl`/`.obj` scan inspection, diffing, SubD fitting, STL render & lint CLIs | `ref_inspect.omg`, `ref_diff_cli.omg`, `ref_obj.omg`, `extract_shell_cli.omg`, `fit_subd_cli.omg`, `render_stl_cli.omg`, `scene_lint_cli.omg` |
 | [`mcp/`](mcp/) | `fabrica-mcp` JSON-RPC 2.0 server & JSON codec | `mcp_server.omg`, `mcp_json.omg`, `json.omg` |
 | [`media/`](media/) | Pure-Omega PNG codec, snapshots, contact sheets, and `[BEFORE|AFTER|REAL]` compare sheets | `png.omg`, `snapshot.omg`, `contact_sheet.omg`, `mesh_contact_sheet.omg`, `compare_sheet.omg`, `verify_media.omg` |
-| [`report/`](report/) | Structured report & output verification | `report.omg`, `verify_outputs.omg` |
+| [`report/`](report/) | Structured report & output verification | `report.omg`, `verify_outputs.omg`, [installed file parity](report/files/README.md) |
 | [`tests/`](tests/) | Headless unit tests | `headless_test.omg` |
+
+## Compare installed files to a clean generation
+
+Build the [standalone file verifier](report/files/README.md) and pass the two
+roots, followed by optional basename prefix and suffix filters. It checks both
+trees recursively. Layout can differ, but selected names must be unique in
+each tree and the bytes of every pair must match.
+
+```sh
+omega build --offline --build-dir build/verify-files source/platform/headless/report/files/build.omg
+build/verify-files/verify_files installed clean-output part- .stl
+```
 
 ## Screen a finished part
 
