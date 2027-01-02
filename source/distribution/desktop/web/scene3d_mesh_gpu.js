@@ -43,6 +43,20 @@ function s3dInternalColorCount(uView, ranges) {
   return requested;
 }
 
+// A revision replaces the same bounded vertex span through the lifetime
+// of a topology. Old or malformed range descriptors use every vertex.
+// The Omega producer owns deformation, ordering and units.
+function s3dVertexPatch(app, state, mem) {
+  const total = Number(app.mesh_verts_count(state)) >>> 0;
+  const first = typeof app.mesh_vertex_first === 'function' ? Number(app.mesh_vertex_first(state)) : -1;
+  const count = typeof app.mesh_vertex_count === 'function' ? Number(app.mesh_vertex_count(state)) : 0;
+  const valid = Number.isInteger(first) && first >= 0 && Number.isInteger(count) && count > 0 && first + count <= total;
+  const offset = valid ? first * 40 : 0;
+  const size = 40 * (valid ? count : total);
+  const src = (Number(app.mesh_verts_ptr(state)) >>> 0) + offset;
+  return { offset, data: new Uint8Array(mem, src, size) };
+}
+
 // One-generation RGBA8 updates are optional. Validate the entire packet
 // before issuing any writes. First draw, resize, skipped generations and
 // older producers all take the complete-texture path.
@@ -193,7 +207,7 @@ function createScene3DWebGPU(device, format) {
   }
   let shadowBindGroup = makeShadowBG();
   let bindGroup = makeBG();
-  let lastGen = -1, lastPcbGen = -1, pcbUploadedOnce = false;
+  let lastGen = -1, lastVertices = -1, lastPcbGen = -1, pcbUploadedOnce = false;
   let cachedPart = readPrepartitionedRanges(uScratch, 0, 0, 0);
 
   return {
@@ -230,6 +244,7 @@ function createScene3DWebGPU(device, format) {
       const gen = typeof app.mesh_generation === 'function' ? Number(app.mesh_generation(state)) : 0;
       let bgDirty = l2BgDirty;
       l2BgDirty = false;
+      const vertices = typeof app.mesh_vertex_revision === 'function' ? Number(app.mesh_vertex_revision(state)) : 0;
       if (gen !== lastGen) {
         const vCount = Number(app.mesh_verts_count(state));
         const vBytes = Math.max(40, vCount * 40);
@@ -253,6 +268,11 @@ function createScene3DWebGPU(device, format) {
         }
         if (totalIdx > 0) device.queue.writeBuffer(idxBuf, 0, new Uint32Array(mem, Number(app.mesh_indices_ptr(state)), totalIdx));
         lastGen = gen;
+        lastVertices = vertices;
+      } else if (vertices !== lastVertices) {
+        const patch = s3dVertexPatch(app, state, mem);
+        device.queue.writeBuffer(vertBuf, patch.offset, patch.data);
+        lastVertices = vertices;
       }
       if (typeof app.mesh_pcb_tex_ptr === 'function' && typeof app.mesh_pcb_tex_w === 'function' && typeof app.mesh_pcb_tex_h === 'function') {
         const pw = Number(app.mesh_pcb_tex_w(state)), ph = Number(app.mesh_pcb_tex_h(state));
@@ -487,7 +507,7 @@ function createScene3DWebGL2(gl) {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
 
-  let lastGen = -1, lastPcbGen = -1, pcbUploadedOnce = false;
+  let lastGen = -1, lastVertices = -1, lastPcbGen = -1, pcbUploadedOnce = false;
   let cachedPart = readPrepartitionedRanges(uScratchGl, 0, 0, 0);
 
   return {
@@ -514,6 +534,7 @@ function createScene3DWebGL2(gl) {
       gl.bindBufferBase(gl.UNIFORM_BUFFER, 1, partsBuf);
 
       const gen = typeof app.mesh_generation === 'function' ? Number(app.mesh_generation(state)) : 0;
+      const vertices = typeof app.mesh_vertex_revision === 'function' ? Number(app.mesh_vertex_revision(state)) : 0;
       if (gen !== lastGen) {
         const vCount = Number(app.mesh_verts_count(state));
         const rawOp = Number(app.mesh_opaque_count(state));
@@ -532,6 +553,12 @@ function createScene3DWebGL2(gl) {
         }
         gl.bindVertexArray(null);
         lastGen = gen;
+        lastVertices = vertices;
+      } else if (vertices !== lastVertices) {
+        const patch = s3dVertexPatch(app, state, mem);
+        gl.bindBuffer(gl.ARRAY_BUFFER, vertBuf);
+        gl.bufferSubData(gl.ARRAY_BUFFER, patch.offset, patch.data);
+        lastVertices = vertices;
       }
 
       if (typeof app.mesh_pcb_tex_ptr === 'function' && typeof app.mesh_pcb_tex_w === 'function' && typeof app.mesh_pcb_tex_h === 'function') {

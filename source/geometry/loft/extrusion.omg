@@ -4,6 +4,9 @@ use {omega}/language/core/float/float_operations.omg as floats;
 use core/sketch.omg;
 use core/domains.omg;
 use loft/loft_core.omg as core;
+use solid_kernel/core/sketch2d.omg as sk;
+use solid_kernel/core/types.omg as g;
+use solid_kernel/export/riemann_cdt.omg as cdt;
 
 // Compute a miter-clamped inward-offset 2D profile for beveled extrusion.
 machine inset_profile(
@@ -542,5 +545,254 @@ public machine append_smooth_extruded_polygon(
             true -> {},
             false -> emit_ct(tri_buf, t_cnt, base, is_top, indices, cursor, point_index + 1u64)
         }
+    }
+}
+
+// Append a closed constant-width strip with paired longitudinal stations.
+// Supply a simple CCW contour A0 .. Am Bm .. B0 in local millimetres.
+// The emitted indices depend only on station count. Both cap triangles at
+// every span must remain positively oriented, even at f32 precision.
+// Ends and caps have split normals. Each long wall has continuous normals.
+public machine append_paired_strip(
+    path: @|sk|::Sketch2D,
+    width: f64,
+    verts: @mutable [|core|::LoftVertex],
+    indices: @mutable [u32],
+    cursor: @mutable |core|::MeshCursor
+) -> bool8
+    reaches none
+{
+    let count: u64 = path.count as u64;
+    let end_vertex: u64 = (cursor.vcount as u64) +| 4u64 *| count +| 8u64;
+    let end_index: u64 = (cursor.icount as u64) +| 12u64 *| (count -| 1u64);
+    let room: bool8 = !cursor.overflow && end_vertex <= verts.length && end_vertex <= 4294967295u64 && end_index <= indices.length && end_index <= 4294967295u64;
+    mutable rounded: |sk|::Sketch2D;
+    let valid: bool8 = room && !path.overflow && count >= 4u64 && count <= path.pts.length && count % 2u64 == 0u64 && width >= 1.0e-5 && width < 1.0e5
+        && strip_narrow(path, @mutable rounded, count, 0u64) && strip_simple(@rounded, count, 0u64);
+    mutable next: |core|::MeshCursor = $cursor;
+    let area: f64 = match valid {
+        true -> strip_station(@rounded, width, verts, indices, @mutable next, 0u64, count, 1.0e10),
+        false -> -1.0
+    };
+    let complete: bool8 = !next.overflow && area > 1.0e-8 && (next.vcount as u64) == end_vertex && (next.icount as u64) == end_index;
+    match complete {
+        true -> {
+            $cursor = next;
+        },
+        false -> {
+            cursor.overflow = true;
+        }
+    };
+    complete
+}
+
+// Evaluate winding in the same precision as the emitted centimetre loft.
+machine strip_narrow(
+    path: @|sk|::Sketch2D,
+    output: @mutable |sk|::Sketch2D,
+    n: u64,
+    i: u64
+) -> bool8
+    terminates by n -| i
+    reaches none
+{
+    let ok: bool8 = match i < n && i < path.pts.length && i < path.sharp.length && i < output.pts.length {
+        true -> {
+            let p: |g|::Vec2 = path.pts[i];
+            let smooth: bool8 = path.sharp[i] == 0u8 || i == 0u64 || i + 1u64 == n || i == n / 2u64 || i + 1u64 == n / 2u64;
+            let valid: bool8 = smooth && |math|::abs_f64(p.x) < 1.0e5 && |math|::abs_f64(p.y) < 1.0e5;
+            match valid {
+                true -> {
+                    output.pts[i] = |g|::v2(10.0 * |core|::f64_of(|core|::f32_of(0.1 * p.x)), 10.0 * |core|::f64_of(|core|::f32_of(0.1 * p.y)));
+                },
+                false -> {}
+            };
+            valid
+        },
+        false -> false
+    };
+    transition ok && i < n && i +| 1u64 < n {
+        true -> strip_narrow(path, output, n, i + 1u64),
+        false -> ok
+    }
+}
+
+// A strip which doubles back over itself can pass every local orientation test.
+machine strip_simple(
+    path: @|sk|::Sketch2D,
+    n: u64,
+    i: u64
+) -> bool8
+    terminates by n -| i
+    reaches none
+{
+    let next: u64 = match i +| 1u64 < n {
+        true -> i +| 1u64,
+        false -> 0u64
+    };
+    let ok: bool8 = match i < path.pts.length && next < path.pts.length {
+        true -> {
+            let a: |g|::Vec2 = path.pts[i];
+            let b: |g|::Vec2 = path.pts[next];
+            |g|::v2_len(|g|::v2_sub(a, b)) > 1.0e-6 && strip_apart(path, n, a, b, i +| 2u64, i == 0u64)
+        },
+        false -> false
+    };
+    transition ok && i < n && i +| 1u64 < n {
+        true -> strip_simple(path, n, i + 1u64),
+        false -> ok
+    }
+}
+
+machine strip_apart(
+    path: @|sk|::Sketch2D,
+    n: u64,
+    a: |g|::Vec2,
+    b: |g|::Vec2,
+    j: u64,
+    first: bool8
+) -> bool8
+    terminates by n -| j
+    reaches none
+{
+    let next: u64 = match j +| 1u64 < n {
+        true -> j +| 1u64,
+        false -> 0u64
+    };
+    let active: bool8 = j < n && !(first && next == 0u64);
+    let clear: bool8 = match active && j < path.pts.length && next < path.pts.length {
+        true -> !|cdt|::segments_intersect_2d(a, b, path.pts[j], path.pts[next]),
+        false -> !active
+    };
+    transition active && clear && j < n {
+        true -> strip_apart(path, n, a, b, j + 1u64, first),
+        false -> clear
+    }
+}
+
+machine strip_signed(
+    a: |g|::Vec2,
+    b: |g|::Vec2,
+    c: |g|::Vec2
+) -> f64 {
+    |g|::v2_cross(|g|::v2_sub(b, a), |g|::v2_sub(c, a))
+}
+
+machine strip_face(
+    a: |g|::Vec2,
+    b: |g|::Vec2
+) -> |g|::Vec2 {
+    let q: |g|::Vec2 = |g|::v2_norm(|g|::v2_sub(b, a));
+    |g|::v2(q.y, 0.0 - q.x)
+}
+
+machine strip_wall(
+    a: |g|::Vec2,
+    b: |g|::Vec2,
+    c: |g|::Vec2,
+    start: bool8,
+    stop: bool8
+) -> |g|::Vec2 {
+    let avg: |g|::Vec2 = |g|::v2_norm(|g|::v2_add(strip_face(a, b), strip_face(b, c)));
+    transition {
+        start -> strip_face(b, c),
+        stop -> strip_face(a, b),
+        _ -> avg
+    }
+}
+
+machine strip_endcap(
+    v: @mutable [|core|::LoftVertex],
+    ids: @mutable [u32],
+    cursor: @mutable |core|::MeshCursor,
+    a: |g|::Vec2,
+    b: |g|::Vec2,
+    width: f64
+) {
+    let n: |g|::Vec2 = strip_face(a, b);
+    |core|::push_flat_quad(
+        v,
+        ids,
+        cursor,
+        |core|::v3(0.1 * a.x, 0.1 * a.y, 0.0),
+        |core|::v3(0.1 * b.x, 0.1 * b.y, 0.0),
+        |core|::v3(0.1 * b.x, 0.1 * b.y, 0.1 * width),
+        |core|::v3(0.1 * a.x, 0.1 * a.y, 0.1 * width),
+        |core|::v3(n.x, n.y, 0.0)
+    );
+}
+
+machine strip_station(
+    s: @|sk|::Sketch2D,
+    width: f64,
+    v: @mutable [|core|::LoftVertex],
+    ids: @mutable [u32],
+    cur: @mutable |core|::MeshCursor,
+    i: u64,
+    n: u64,
+    min_area: f64
+) -> f64
+    terminates by n -| i
+{
+    let j: u64 = n -| 1u64 -| i;
+    let before: u64 = i -| 1u64;
+    let after: u64 = match i +| 1u64 < j {
+        true -> i +| 1u64,
+        false -> i
+    };
+    let ba: u64 = n -| 1u64 -| before;
+    let bb: u64 = n -| 1u64 -| after;
+    let first: bool8 = i == 0u64;
+    let last: bool8 = after == i;
+    let area: f64 = match i < j && i < s.pts.length && j < s.pts.length && before < s.pts.length && after < s.pts.length && ba < s.pts.length
+            && bb < s.pts.length {
+        true -> {
+            let a: |g|::Vec2 = s.pts[i];
+            let b: |g|::Vec2 = s.pts[j];
+            let c: |g|::Vec2 = s.pts[after];
+            let d: |g|::Vec2 = s.pts[bb];
+            let u: |g|::Vec2 = strip_wall(s.pts[before], a, c, first, last);
+            let w: |g|::Vec2 = strip_wall(d, b, s.pts[ba], last, first);
+            let base: u32 = cur.vcount;
+            _ = |core|::push_loft_vertex(v, cur, 0.1 * a.x, 0.1 * a.y, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0);
+            _ = |core|::push_loft_vertex(v, cur, 0.1 * b.x, 0.1 * b.y, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0);
+            _ = |core|::push_loft_vertex(v, cur, 0.1 * a.x, 0.1 * a.y, 0.1 * width, 0.0, 0.0, 1.0, 0.0, 0.0);
+            _ = |core|::push_loft_vertex(v, cur, 0.1 * b.x, 0.1 * b.y, 0.1 * width, 0.0, 0.0, 1.0, 0.0, 0.0);
+            _ = |core|::push_loft_vertex(v, cur, 0.1 * a.x, 0.1 * a.y, 0.0, u.x, u.y, 0.0, 0.0, 0.0);
+            _ = |core|::push_loft_vertex(v, cur, 0.1 * b.x, 0.1 * b.y, 0.0, w.x, w.y, 0.0, 0.0, 0.0);
+            _ = |core|::push_loft_vertex(v, cur, 0.1 * a.x, 0.1 * a.y, 0.1 * width, u.x, u.y, 0.0, 0.0, 0.0);
+            _ = |core|::push_loft_vertex(v, cur, 0.1 * b.x, 0.1 * b.y, 0.1 * width, w.x, w.y, 0.0, 0.0, 0.0);
+            match last {
+                true -> {
+                    strip_endcap(v, ids, cur, a, b, width);
+                    match n > 0u64 && n <= s.pts.length {
+                        true -> strip_endcap(v, ids, cur, s.pts[n - 1u64], s.pts[0], width),
+                        false -> {}
+                    };
+                    min_area
+                },
+                false -> {
+                    _ = |core|::push_loft_tri(ids, cur, base, base +| 9u32, base +| 8u32);
+                    _ = |core|::push_loft_tri(ids, cur, base, base +| 1u32, base +| 9u32);
+                    _ = |core|::push_loft_tri(ids, cur, base +| 2u32, base +| 10u32, base +| 11u32);
+                    _ = |core|::push_loft_tri(ids, cur, base +| 2u32, base +| 11u32, base +| 3u32);
+                    _ = |core|::push_loft_tri(ids, cur, base +| 4u32, base +| 12u32, base +| 14u32);
+                    _ = |core|::push_loft_tri(ids, cur, base +| 4u32, base +| 14u32, base +| 6u32);
+                    _ = |core|::push_loft_tri(ids, cur, base +| 5u32, base +| 15u32, base +| 13u32);
+                    _ = |core|::push_loft_tri(ids, cur, base +| 5u32, base +| 7u32, base +| 15u32);
+                    let x: f64 = strip_signed(a, c, d);
+                    let y: f64 = strip_signed(a, d, b);
+                    match x > 0.0 && y > 0.0 {
+                        true -> |math|::min_f64(min_area, 0.5 * |math|::min_f64(x, y)),
+                        false -> -1.0
+                    }
+                }
+            }
+        },
+        false -> -1.0
+    };
+    transition !cur.overflow && !last && i < n && area > 0.0 {
+        true -> strip_station(s, width, v, ids, cur, i + 1u64, n, area),
+        false -> area
     }
 }
