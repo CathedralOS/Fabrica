@@ -1,4 +1,4 @@
-# Measuring rack and encoder motion
+# Measuring motion and clearance
 
 [Mechanical assembly](../README.md) · [Kernel solids](../../solid_kernel/README.md) · [Tests](../../tests/motion/motion_test.omg)
 
@@ -6,9 +6,18 @@ Use millimetres, radians, right-handed local XY sketches and a +Z spindle. These
 
 | Task | Entry | Result |
 | --- | --- | --- |
+| Slide stock past a round post | [axial_clearance.sweep](axial_clearance.omg) | Signed gap over the complete stroke, including end faces |
 | Size a straight rack and pinion | [involute](involute.omg) | Pitch radius, base, root, tip, theoretical contact ratio and two XY outlines |
 | Form an optical scale | [encoder](encoder.omg) | An annular, slotted solid with one axial shaft hole |
 | Measure the transmitted beam | [quadrature](quadrature.omg) | Clear rays through a rotating triangle set and signed steps from sampled states |
+
+## Straight extraction beside a post
+
+Use a local frame with the third axis parallel to the post. Centre the stock on the transverse origin. Give both axial intervals in that frame and the post centre as signed transverse offsets. Move the rectangular stock by signed `travel`. Use zero for stationary interference. All lengths must be finite, at most 10¹² mm in magnitude, with positive dimensions and ordered endpoints.
+
+Require `valid` and compare `gap` with the required allowance. A gap of zero means contact. A negative result gives the translation needed to separate the swept volumes. Inspect `axial` and `transverse` independently to see which direction constrains motion. A screw below a guide can have a negative transverse margin and still clear its underside.
+
+The test is exact for a rectangular prism translating along a finite cylinder. For a stepped stack, test each pair of bounding shapes and take the smallest result. A positive gap then gives a conservative lower bound. Inspect the solids when the bounds overlap or the stroke tilts. See the [endpoint, intermediate collision and diagonal examples](../../tests/motion/motion_test.omg).
 
 ## Rack and pinion
 
