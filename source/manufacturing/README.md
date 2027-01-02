@@ -10,6 +10,34 @@ Select an export below or start at `build.omg`.
 | [`cad/`](cad/) | Analytic STEP AP214 & dimensioned SVG blueprints | [Validated drilled stock](cad/drill_plate.omg), `step_ap214.omg`, `solid_step.omg`, `svg_blueprint.omg` |
 | [`tests/`](tests/) | Export verification tests | [ZIP and CAM tests](tests/archive_test.omg), [Gauge tests](tests/drill_plate_test.omg), `blueprint_step_test.omg`, `three_mf_test.omg` |
 
+## Exchange a swept section
+
+For constant-section stock, pass the [validated line and arc
+contour](../geometry/solid_kernel/sections/README.md#sweep-a-constant-section-with-true-arcs),
+a rigid start frame, positive sweep length in mm and part identifier
+to [section_step.write](cad/section_step.omg). Allow 1–48 ASCII letters,
+digits, hyphens or underscores in the identifier. A zero byte count
+rejects the operation. Discard any partial bytes. Provide adequate
+storage and reserve 1e−5 to 1e6 mm for the sweep length.
+
+The AP214 writer emits a closed solid in the supplied frame. Each line
+produces a planar wall, each circular arc a trimmed cylindrical wall
+and each through bore two half cylinders. Both caps and their neighbors
+share the same curved edges. An outline of N edges and H bores should
+read back as N + 2H + 2 advanced faces. Points, directions and radii
+use up to nine decimal places. This is a serialization precision.
+
+For [headless publication](../platform/headless/solid/section_export.omg)
+the writer checks the file structure, face count, one solid and one
+closed shell before writing and recording a receipt. Also open the
+result in a separate CAD system. Check the solid, orientation, bore
+axes and radii, bounds in the assembly and volume against the net
+profile area times its sweep length. Check the stock left at the
+process limits separately.
+
+Run [section export tests](tests/section_step_test.omg) with
+`omega build --offline --compare-tests --group SectionStepTests::run source/manufacturing/build.omg`.
+
 ## Bare-board Gerbers and machining
 
 Use [fab_pack.write_board_zip](archive/fab_pack.omg) for a board without sourcing or placement instructions. Provide a mutable byte buffer. A zero return means an export failed. Two layers produce nine members, four layers eleven. Both stacks include every copper layer, two masks, two legends, the profile and two Excellon files.
