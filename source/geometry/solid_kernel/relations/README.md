@@ -8,6 +8,7 @@ Check the **finished paired solid** after Boolean operations, welding and cleanu
 | --- | --- |
 | Did a cut leave an enclosed pocket or detached piece? | [shells.diagnose](shells.omg) counts components and locates the smallest one by face count. |
 | Can non-neighboring triangles or two selected regions be separated? | [separation.omg](separation.omg) bounds projected gaps using a checked [BVH](../core/collider.omg). |
+| How far is a point from the surface? | [proximity.inspect](#measure-a-point-against-a-surface) locates the closest face, edge or vertex and tests material occupancy. |
 | How close can a closed chord come to one triangle? | `segment_face` in [separation.omg](separation.omg) returns a conservative gap in mm, capped at the supplied search limit. Repeat the last triangle vertex to test two segments. Zero means unresolved. |
 | Does one connected surface reach both locations? | [reach.patch](reach.omg) follows triangles sharing a nonzero edge. |
 | Do two surfaces share an uninterrupted boundary? | [reach.seam](reach.omg) follows paired edges through their vertices. |
@@ -123,3 +124,19 @@ Use `sight.survey` to look for oblique paths through a known opening. Supply sur
 Use `sight.fan` to find the first visible part through a narrow clearance. Give each triangle an owner in the original facet order. Sample points on the limiting rim and step vectors pointing inwards. Each cast begins at `point − outside × step` and ends at `point + inside × step`. For an inclined ray, choose the step to cross one unit of axial depth. Put the start beyond every exterior face and the end beyond the protected stock. Distance to the first exposed target is measured from the start in the same units as the mesh.
 
 Check the full point count times the step count. Report misses separately from blocked rays. An uncovered target, a nearer blocker and a path missing all stock have distinct outcomes. Repeat on moving assemblies after transforming the facets and rebuilding the index. [SeparationTests](../../tests/solid_kernel/separation_test.omg) exercises all three paths and malformed input.
+
+## Measure a point against a surface
+
+Import [proximity.omg](proximity.omg). Pass the active counts of the candidate mesh and a registered reference point in the same millimetre frame.
+
+```omega
+let d: |proximity|::Result = |proximity|::inspect(@part.v[..], @part.he[..], part.hdr.vcount, part.hdr.tcount, reference_point);
+```
+
+Check `valid` first. The query rejects empty or overrun inputs, invalid position indices, nonfinite coordinates and faces whose doubled area is at most 10⁻¹⁵ mm². For a valid surface, `distance_mm` is the Euclidean distance to `point`. Equal distances retain the first zero-based `triangle` and its geometric `normal`. At a shared corner or edge the normal can be nonunique. The scan visits every triangle once per point with constant storage. Use it for sparse diagnostics. The [STL comparison](../../reference/README.md) uses a grid and shares the `closest(p, a, b, c)` projection.
+
+Only read `signed_mm` when `has_sign` is true. Positive means the candidate encloses the reference point. Negative means the point is outside the material. For a hollow part the enclosing cavity also counts as outside. This requires a complete nonintersecting boundary. Weld split shading vertices and build reciprocal halfedge pairs before requesting a sign. `paired` checks opposite directed edges, leaving unpaired or open geometry measurable unsigned. Check self-intersections and vertex fans separately.
+
+Three forward rays test crossing parity, one along +Y and two oblique. A grazing or edge hit discards that direction. At least two unambiguous rays must agree and none may disagree. `votes` counts retained directions, `odd` counts those with odd crossing parity. Within 10⁻⁹ mm of contact, or with insufficient agreement, the sign is unknown. Treat those cases as unresolved where a sign is required.
+
+Keep [fixed-station](../../reference/README.md) residuals alongside these distances. On a steep wall a vertical residual of 0.8 mm can coincide with a shortest distance below 0.08 mm. Conversely, the nearest triangle can land on the back of a thin wall or on a different feature. Inspect its coordinates and orientation before interpreting a discrepancy.
