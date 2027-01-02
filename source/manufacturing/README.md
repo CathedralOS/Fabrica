@@ -5,10 +5,21 @@ Select an export below or start at `build.omg`.
 | Door | Purpose | Modules |
 | --- | --- | --- |
 | [`archive/`](archive/) | Read and write stored ZIP32, direct Gerber and drill packages | `crc32.omg`, `zip32.omg`, [Reader](archive/stored.omg), [Plotter](archive/fab_pack.omg) |
-| [`three_mf/`](three_mf/) | 3MF container, print-bed plates, shell & XML writers | `three_mf.omg`, `three_mf_shell.omg`, `three_mf_xml.omg`, `plate_3mf.omg` |
+| [`three_mf/`](three_mf/) | 3MF container, print-bed plates, shell & XML writers | `three_mf.omg`, `three_mf_shell.omg`, `three_mf_xml.omg`, `plate_3mf.omg`, [Package members](three_mf/opc.omg), [Object inventory](three_mf/objects.omg) |
 | [`mesh/`](mesh/) | Exact position welding, binary STL and Wavefront OBJ exporters | `stl.omg`, `obj.omg`, `weld.omg`, [recover.omg](mesh/recover.omg) |
 | [`cad/`](cad/) | Analytic STEP AP214 & dimensioned SVG blueprints | [Validated drilled stock](cad/drill_plate.omg), `step_ap214.omg`, `solid_step.omg`, `svg_blueprint.omg` |
 | [`tests/`](tests/) | Export verification tests | [ZIP and CAM tests](tests/archive_test.omg), [Gauge tests](tests/drill_plate_test.omg), `blueprint_step_test.omg`, `three_mf_test.omg` |
+
+## Check a stored plate
+
+Pass the written bytes of a [print plate](three_mf/plate_3mf.omg) to
+[objects.inspect](three_mf/objects.omg). Require `valid`, the expected
+`count` and `named` for each zero-based index in build order. Supply
+XML-escaped name bytes, e.g. `A &amp; B`. The reader checks the stored
+ZIP32 headers and CRCs, fixed content types and relationships, object
+framing, and matching build IDs for 1–16 parts. It accepts Fabrica's
+canonical plate layout only. Numeric fields, mesh validity and print
+suitability require separate checks.
 
 ## Exchange a swept section
 
