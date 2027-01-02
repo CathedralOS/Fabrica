@@ -1,0 +1,186 @@
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/process_authority.omg as process;
+
+use {system}/console/console.omg;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use catalog.omg;
+use walk.omg;
+use stream.omg;
+
+data Workspace {
+    installed: |catalog|::Catalog;
+    generated: |catalog|::Catalog;
+}
+
+public data Result [copy] {
+    complete: bool8;
+    equal: u64;
+    missing: u64;
+    extra: u64;
+    mismatch: u64;
+    unreadable: u64;
+    unverified_identity: u64;
+}
+
+public machine passes(
+    status: @Result
+) -> bool8
+    reaches none
+{
+    status.complete && status.equal > 0u64 && status.missing == 0u64 && status.extra == 0u64 && status.mismatch == 0u64 && status.unreadable == 0u64
+        && status.unverified_identity == 0u64
+}
+
+machine pair(
+    left: @[u8],
+    right: @[u8],
+    result: @mutable Result
+)
+    blocks?
+    terminates?
+    reaches |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataMutation + |fs|::FilesystemNamespaceMutation + |process|::StandardOutput
+{
+    match blocks? |stream|::compare(left, right) {
+        |stream|::Comparison::Equal -> {
+            result.equal = result.equal +| 1u64;
+        },
+        |stream|::Comparison::Different -> {
+            result.mismatch = result.mismatch +| 1u64;
+            report("mismatch ", left, right);
+        },
+        |stream|::Comparison::Unreadable -> {
+            result.unreadable = result.unreadable +| 1u64;
+            report("unreadable ", left, right);
+        }
+    };
+
+    machine report(
+        message: @[u8],
+        a: @[u8],
+        b: @[u8]
+    )
+        reaches |process|::StandardOutput
+    {
+        |console|::Console::write(message);
+        |console|::Console::write(a);
+        |console|::Console::write(" <> ");
+        |console|::Console::write_line(b);
+    }
+}
+
+// Run in both directions. The first pass compares each pair once and
+// reports missing outputs. The second catches stray generated files.
+machine visit(
+    from: @|catalog|::Catalog,
+    to: @|catalog|::Catalog,
+    first: bool8,
+    result: @mutable Result,
+    i: u64
+)
+    blocks?
+    terminates?
+    reaches |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataMutation + |fs|::FilesystemNamespaceMutation + |process|::StandardOutput
+{
+    match i < from.entries.length && i < from.count {
+        false -> {},
+        true -> {
+            let f: |catalog|::Entry = from.entries[i];
+            match {
+                f.directory -> {},
+                f.start > f.base || f.base > f.end || f.end > from.paths.length -> {
+                    result.complete = false;
+                },
+                _ -> {
+                    let name: @[u8] = @from.paths[f.base..f.end];
+                    let j: u64 = |catalog|::find(to, name);
+                    match {
+                        j < to.entries.length && first -> {
+                            let g: |catalog|::Entry = to.entries[j];
+                            match |catalog|::distinct(f.identity, g.identity) && g.start <= g.end && g.end <= to.paths.length {
+                                true -> blocks? pair(@from.paths[f.start..f.end], @to.paths[g.start..g.end], result),
+                                false -> {
+                                    result.unverified_identity = result.unverified_identity +| 1u64;
+                                    |console|::Console::write("same file or unknown identity ");
+                                    |console|::Console::write_line(name);
+                                }
+                            }
+                        },
+                        j < to.entries.length -> {},
+                        first -> {
+                            result.missing = result.missing +| 1u64;
+                            |console|::Console::write("missing from generated ");
+                            |console|::Console::write_line(name);
+                        },
+                        _ -> {
+                            result.extra = result.extra +| 1u64;
+                            |console|::Console::write("extra in generated ");
+                            |console|::Console::write_line(name);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    transition i < from.count && i < from.entries.length {
+        true -> blocks? visit(from, to, first, result, i + 1u64),
+        false -> {}
+    }
+}
+
+machine inspect(
+    installed: @[u8],
+    generated: @[u8],
+    prefix: @[u8],
+    suffix: @[u8],
+    work: @mutable Workspace
+) -> Result
+    blocks?
+    terminates?
+    reaches |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataMutation + |fs|::FilesystemNamespaceMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemMetadataQuery + |process|::StandardOutput
+{
+    let a: bool8 = blocks? |walk|::collect(installed, prefix, suffix, @mutable work.installed);
+    let b: bool8 = blocks? |walk|::collect(generated, prefix, suffix, @mutable work.generated);
+    mutable status: Result = Result { complete: a && b, .. };
+    match a && b {
+        true -> {
+            match work.installed.files == 0u64 || work.generated.files == 0u64 {
+                true -> |console|::Console::write_line("empty selection in one or both roots"),
+                false -> {}
+            };
+            blocks? visit(@work.installed, @work.generated, true, @mutable status, 0u64);
+            blocks? visit(@work.generated, @work.installed, false, @mutable status, 0u64);
+        },
+        false -> {}
+    };
+    status
+}
+
+public machine verify(
+    installed: @[u8],
+    generated: @[u8],
+    prefix: @[u8],
+    suffix: @[u8]
+) -> Result
+    blocks?
+    terminates?
+    reaches |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataMutation + |fs|::FilesystemNamespaceMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemMetadataQuery + |process|::StandardOutput + |vm|::OsPageMemory
+{
+    let result: Result = match |pages|::allocate_zeroed::<Workspace>(1u64) {
+        |pages|::ZeroedAllocation::Failed -> {
+            |console|::Console::write_line("cannot allocate path catalogs");
+            Result { .. }
+        },
+        |pages|::ZeroedAllocation::Ready { storage as owner } -> {
+            mutable page: |pages|::PageBuffer<Workspace> = move owner;
+            let storage: @mutable [Workspace] = |pages|::as_mut_slice::<Workspace>(@mutable page);
+            let status: Result = match storage.length > 0u64 {
+                true -> blocks? inspect(installed, generated, prefix, suffix, @mutable storage[0u64]),
+                false -> Result { .. }
+            };
+            |pages|::release_plain::<Workspace>(move page);
+            status
+        }
+    };
+    result
+}
