@@ -33,6 +33,47 @@ Turn is the difference between the two adjacent tangent angles. This discrete in
 
 A sampled violation yields a failure. An in-limit sample remains unknown with `sampled_pass` set. Invalid masks, bad dimensions, malformed spacing, insufficient capacity or missing observations remain unknown with that flag clear. Only use point errors when `stats.valid` is true. These comparisons cannot bound unsampled regions.
 
+## Check two targets before fitting a shared profile
+
+Use [profile_gate.common_profile](profile_gate.omg) when a design demands
+the same heights at corresponding stations, for example mirror halves
+or repeated ribs. Register the observations once, put both in the same
+coordinate and normal convention, and reverse the station order of a
+reflected profile where necessary. Store target A in `reference` and
+target B in `actual`. Mark a row observed only when both are present.
+Supply one [sampling contract](#a-local-profile-contract) with equal
+positive and negative displacement allowances. Set the minimum to the
+expected selected count. Check `valid` before reading any field.
+
+For a shared height h and targets a and b, at least one absolute error
+reaches |a − b| / 2. The midpoint reaches this lower bound. For equal
+weights, the average of the two squared errors is
+`(h - (a+b)/2)² + ((a-b)/2)²`. Consequently the best achievable
+worst-profile RMS is half the RMS of the differences. The same
+pointwise midpoints achieve both optima if each height is free.
+
+- `peak_floor_mm` is the largest half-gap. `disjoint` counts pairs
+  whose allowed height intervals miss one another. Touching is allowed.
+- `rms_floor_mm` checks the shared RMS limit independently. Equal
+  positive and negative differences still contribute.
+- `turn_bound_deg` is half the largest difference in signed turn.
+  The two turns must each lie within the tolerance of one common turn.
+  This is a necessary bound. Adjacent turns share heights, and a
+  midpoint profile need not meet their angle limits.
+- `worst_index` and `worst_turn_index` are the first limiting input
+  indices, including any skipped rows in the numbering. Inspect
+  `delta_mm` and `delta_turn_deg` in the error buffer for the signed
+  differences. Respect `active` and `has_turn`.
+
+A conflict identifies inconsistent demands under the assumed frame and
+shared shape. Check registration, intentional asymmetry and instrument
+uncertainty before changing the part. Preserve the original measurements
+and [evaluate](profile_gate.omg) the candidate independently against
+each one. The diagnostic does not test nearest-segment distances, draft,
+continuity between stations or traceability, and never grants release.
+Run the [boundary and missing-data tests](../tests/qualification/profile_gate_test.omg)
+with `omega build --offline --compare-tests --group ProfileGateTests::run source/design/build.omg`.
+
 ## Rows of openings
 
 Use [opening_row.measure](opening_row.omg) to inspect a comb, vent row or connector strip. Intersect a line of sight with the finished part at ordered stations. Begin and end the trace in material. Include each station, even an undecidable one. Supply the station in millimetres and either `MATERIAL`, `AIR` or zero for unknown. Up to 1,048,576 stations are supported within ±1,000,000 mm.

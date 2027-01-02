@@ -30,3 +30,20 @@ A board-mounted control can have two different working planes. The electrical co
 3. **Check the finished parts.** At two opposite points on a flat portion of the cap, measure the height difference. Do the same on the rim with a second span. Compare the rises over equal distances. For spans `a` on the cap and `b` on the rim, the error in millimetres is `abs(capRise - rimRise * a / b)`. Repeat on the perpendicular axis. Also measure the absolute height and [swept clearance](../design/assembly/README.md). These catch a cap that has the right slope at the wrong height.
 4. **Include the neighbors.** Verify [backing and empty space](../design/assembly/README.md#prism-occupancy) separately. A correct floor can have a thin lip above it. Recheck copper, locator tooling in the machining blank, [cable clearance](../design/assembly/README.md#cable-clearance) and motion after adding a support. A post can clear the board while blocking a cutter or a wire.
 5. **Test a stale part.** Change the fixture pitch and fit the old cap without regenerating it. Record which axis fails. Rebuild from the new opening and repeat the same independent measurements. Compare [section profiles](../geometry/reference/README.md) and oblique views at a fixed scale. Leave physical reference accuracy unknown until independent measurements establish it.
+
+## Investigate a misleading pass
+
+| Observed problem | Independent measurement to keep |
+| --- | --- |
+| Two references pull a shared feature in opposite directions | [Compare the targets](../design/metrology/README.md#check-two-targets-before-fitting-a-shared-profile) in a common frame before any fit. Report the smallest possible error beside the original limits. |
+| A rim is in the right place and looks soft | Check [signed rise on a fixed chord](../geometry/reference/README.md#local-curvature-at-a-fixed-scale) and the [strongest bend](../geometry/reference/README.md#locate-a-moving-ridge-or-hollow) separately. A displaced bend and a shallow bend need different corrections. |
+| Both sides of a seam kink together | Record both [joint paths](../geometry/reference/joint.omg) in plan and elevation as well as the gap. Check the exported halves in assembly coordinates. |
+| A cut near a moving control reveals an internal contact | Keep the [emitted triangle range](../rendering/studio/README.md#check-exposure-by-emitted-range) even when a fastener, board and shell share a selection ID. Check the resolved assembly with the moving part released and pressed. |
+| A cropped section looks closed | Inspect [the full cut](../rendering/diagnostics/section.omg), including remote holes and foil rings. Count unpaired crossings and overlaps before cropping. |
+
+Freeze a known bad model and its viewing conditions. Require the new
+measurement to reject it for the observed reason. Sweep neighbouring
+angles or stations, reserve some for independent review and compare
+captures at the same scale. Report invalid coverage separately from zero
+defects. Run these inspections offline, keeping runtime geometry and
+the product-specific limits in the adapter.
