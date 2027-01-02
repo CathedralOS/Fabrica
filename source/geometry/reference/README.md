@@ -117,6 +117,8 @@ Use [line.against](line.omg) with a point and slope from the registered drawing 
 
 Use `line.fit` separately to estimate the slope in the candidate. It centres the stations, weights each reading equally and minimises squared error along the reading axis. It requires at least two distinct stations. A fixed datum accepts one or more readings. Neither operation establishes coverage. Require all intended stations before comparing. A straight part at the wrong offset can have zero fitted RMS and fail the datum check.
 
+Use [line.bow](line.omg) to estimate centre rise after accounting for slope. Supply a centre station and a positive half-span in millimetres. The reading at offset `dx` is modelled by `anchor.y + slope * dx − rise_mm * (dx / half_span_mm)²`. A positive rise places the centre above the chord. The fit uses all points, including repeated stations with their original weight. The [least-squares solver](adjustment.omg) requires three independent columns and the observations must cover both endpoints. Check RMS, peak and the station of the worst residual as well as the fitted rise. A shallow arch can coexist with an abrupt local defect.
+
 ## Fit a circular section
 
 To measure an internal wall directly on finished triangles, build a [sight index](../solid_kernel/relations/sight.omg) once. Call [circle.bore](circle.omg) with those same facets, leaves, nodes and tree. Set a rigid frame at an independently surveyed point in the void. Supply a positive search radius in mm and a buffer of 4–4096 points. The buffer size sets the number of equally spaced rays in the transverse plane, starting on the frame X axis. Avoid planes on a ledge and use multiple depths.
