@@ -141,6 +141,20 @@ For a second item resting on the same horizontal surface use `registration.on_gr
 
 If a flat target leaves perspective ambiguous, compare the independent fit with `registration.shared_depth`. Supply a fixed set of observations and a second set in its own supported frame. The search locks each distance, refits the fixed target's camera, and uses the mean squared reprojection error across both sets to rank distances. The second object can only translate horizontally and yaw. A low combined error may still sacrifice one fit. Report both errors, compare held-out points and check the distance bounds. Use measured intrinsics for calibrated metrology.
 
+To find an observation that dominates a registration, call
+[`registration.omit`](diagnostics/registration.omg) for each index.
+Number the fixed landmarks first and the mobile landmarks second.
+Pass an empty second slice for a single object. Supply scratch space for
+the larger group and leave at least four fixed and, when present, three
+mobile observations after omission. Each trial refits the camera from
+the remaining points. With a supported object the solver also refits its
+planar placement. `rms_px` covers the retained observations. Only the
+omitted point contributes to the signed `error`, after any placement.
+Check `valid` before reading either result. Compare the selected depth,
+remaining errors and the omitted point's error. A large change calls
+for checking the physical datum, pose and observed pixel. Keep the
+original observations in the report. See [single and paired tests](tests/registration_test.omg).
+
 For a complete assembly view, call [turntable.frame](diagnostics/turntable.omg) with the resolved scene, upload vertices, an orthonormal camera frame and an inset in pixels from the image edges. The solve keeps the lens and orientation fixed. It moves the eye to the intersection of the tightest opposing perspective limits across all vertices, including hidden parts and leads. Check `valid` and the nearest depth in scene units. Add a backdrop only after framing. Keep the calibrated eye when comparing against a measured photograph.
 
 Use `turntable.part_bounds` after resolving joints to measure the occupied intervals of a part, including its hidden vertices. Check `bounds_valid` before comparing support heights. Overlapping boxes alone cannot prove contact.
