@@ -13,6 +13,7 @@ Run the checks on final, paired [solid kernel](../../geometry/solid_kernel/core/
 | Trace one internal reflection | [optics.omg](optics.omg) | Measured entry, turning face, exit, outgoing direction and critical-angle margin |
 | Evaluate a shell | [surface.omg](surface.omg) | Thinnest sampled section and point, low-draft area, obstructed pull witnesses |
 | Locate straight-pull obstructions by manufacturing feature | [release.survey](release.omg) | Blocked area, projected area, opposed face labels and air gap |
+| Check a moving die against an entire part | [shadow.withdraw](shadow.omg) and [screen.withdrawal](screen.omg) | Signed draft, facing and interference by source feature |
 | Find overhangs between centroid rays | [shadow.inspect](shadow.omg) | Projected face-pair area, interior points and supported radii |
 | Solve a sectional draft envelope | [core_draw.solve](core_draw.omg) | Minimum stock, available relief, limiting depths and conflicts |
 | Inspect a thin local feature | [sections.build_index](sections.omg), [surface.localized](surface.omg) | Every selected centroid, closest parallel wall, exit ID and excluded counts |
@@ -23,6 +24,31 @@ Run the checks on final, paired [solid kernel](../../geometry/solid_kernel/core/
 | Check whether two threaded pilots can locate a board | [locator.omg](locator.omg) | Necessary diameter interval for registration and residual wall |
 | Check separate pin registration and rotation at distant contacts | [registration.omg](registration.omg) | Centered and floating seating, remote displacement with tolerance bands |
 | Check a screw joint | [fasteners.omg](fasteners.omg) | Measured grip, pilot and boss radii, floor, tip, net tension and thread shear |
+
+## Check a single withdrawal direction
+
+Use `shadow.withdraw` with the same closed mesh and buffers as
+[`shadow.inspect`](shadow.omg), a nonzero direction pointing out of the
+product, one manufacturing feature ID (1–2047) and the required draft in
+degrees (strictly between 0 and 90). Use the same direction for all features
+made by a common insert. Repeat for each ID. Only the departing faces are
+filtered. All faces remain possible blockers, including untagged stock.
+
+Check `survey.valid` first. An absent feature is invalid. `selected` counts
+tagged triangles. `survey.faces` includes the entire part. `min_dot` is
+the smallest **signed** cosine between the face normal and withdrawal
+direction. `below_draft` counts faces below the required sine, including
+reversed and numerically parallel faces. A die cannot reverse direction
+for an individual surface. Check the projected overlap pairs independently.
+An empty output slice still computes counts, areas and the largest witness.
+
+Call `screen.withdrawal` to record draft failures (5208) and blocking
+pairs (5209). A resolved obstruction records a failing face pair. With no
+such witness, insufficient draft or unresolved overlap leaves access
+unknown. Keep the whole-part pull report. This analysis only tests the
+imprint faces in one direction. It cannot establish clearance of the die
+body, shutoff, carrier, other slides or a complete tool motion sequence.
+See [the plate fixtures](../tests/sheet_test.omg).
 
 ## Constraining a core section
 
