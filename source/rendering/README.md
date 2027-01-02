@@ -127,6 +127,16 @@ frame or `registration.project` to inspect held-out points. Apply the same
 rigid pose and unit conversion to the camera as the model. Keep focal length
 in pixels. See the [known-camera and rejection tests](tests/registration_test.omg).
 
+To assess a part in several poses, fit the camera once using stationary landmarks.
+Keep all points on that part out of the anchors. For each pose call
+`registration.holdout(@fit, @targets[..], @mutable offsets[..])` with the same
+original fit. The returned fit keeps the camera and distance and reports RMS,
+worst error and index for just those targets. Each offset is predicted minus
+observed in pixels, positive to the right and down. Pass world positions after
+any assembly placement. Check validity before reading the output prefix.
+An invalid anchor fit, no targets, insufficient space, points behind the eye
+or nonfinite errors invalidate the whole comparison.
+
 For a second item resting on the same horizontal surface use `registration.on_ground`. Provide that item's already supported 3D landmark positions and at least three pixel observations. Reuse the first item's fixed camera and length unit. Each ray intersects the plane at its landmark's known Y. The solver finds the rigid planar placement with least squared horizontal error. It reports the pixel residuals separately. Both groups must share a calibrated scale for dimensional conclusions. Inspect residuals and held-out silhouettes even when a fit is valid. An unknown lens, uncertain contact heights and edited photographs can all affect the result.
 
 If a flat target leaves perspective ambiguous, compare the independent fit with `registration.shared_depth`. Supply a fixed set of observations and a second set in its own supported frame. The search locks each distance, refits the fixed target's camera, and uses the mean squared reprojection error across both sets to rank distances. The second object can only translate horizontally and yaw. A low combined error may still sacrifice one fit. Report both errors, compare held-out points and check the distance bounds. Use measured intrinsics for calibrated metrology.
