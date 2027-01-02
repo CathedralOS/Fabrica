@@ -14,6 +14,7 @@
 | Find a rim inside a transverse band | [section_profile.band](section_profile.omg) | Extremum on the cut between two inclusive limits |
 | Follow entering or leaving surfaces | [section_profile.oriented_column](section_profile.omg) | Sample one winding of a fixed section above a local height cutoff |
 | Check the position and sharpness of a rim, depression or ridge | [chord.omg](chord.omg) | Compare heights and signed rise over a fixed chord on the finished triangles |
+| Locate the strongest bend in a section | [chord.locate](#locate-a-moving-ridge-or-hollow) | Peak station, signed rise and margin over the next candidate |
 | Measure how abruptly a section drops | [section_profile.peak_drop](section_profile.omg) | Largest sampled fall over a fixed span and its fraction of the full drop |
 | Compare local curves | [profile_diff.omg](profile_diff.omg) | Signed point-to-segment distances in both directions, displacement, RMS and change in turning angle |
 
@@ -90,3 +91,13 @@ Use [chord.measure](chord.omg) with a section frame, a station and a positive ha
 Zero-initialize a `Survey`, then call `compare` for every target, even if a ray falls through a hole. Require `errors(..., expected).complete` before using the RMS or peak errors. The survey records zero-based worst indices. A negative target describes a depression. Reversed curvature produces a negative ratio. Targets within 1e-9 mm of zero contribute only to absolute errors. Check `fractions` before interpreting `minimum_fraction`. See [the sloping chord example](../tests/mechanics/section_profile_test.omg).
 
 This is a three-point section test. It cannot infer a fillet radius, certify stock or exclude folds between the rays.
+
+## Locate a moving ridge or hollow
+
+For each uniformly sampled section, call [chord.locate](chord.omg) with a half-span in sample intervals and `ridge=true` for positive rise or `false` for a hollow. At 0.125 mm pitch, 57 samples and a radius of 16 intervals evaluate 25 centres over a 3 mm search using a 4 mm chord. Compare both curves in the same frame. Record the two locations separately from the rise at the drawing station.
+
+- Require `valid` and `found` for an uninterrupted, finite section. A missing observation anywhere invalidates coverage, even if the apparent peak is far from that gap.
+- An `interior` result has the requested sign and room for another centre on either side. A maximum at the boundary needs a wider search. A complete flat row has zero rise and no interior peak.
+- `lead_mm` measures the advantage of the winning rise over the next best or zero. Ties retain the first index and have zero lead. Compare lead with measurement uncertainty before interpreting an offset. With a trustworthy peak, its coordinate is `start_mm + index * pitch_mm`. The index alone gives no sub-sample precision.
+
+See the [moving ridge, tied hollows and missing hit tests](../tests/mechanics/section_profile_test.omg). Always retain the fixed-location signed reading. A perfectly sharp ridge can still sit in the wrong place.
