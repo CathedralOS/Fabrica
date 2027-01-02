@@ -16,6 +16,7 @@ Run the checks on final, paired [solid kernel](../../geometry/solid_kernel/core/
 | Inspect a thin local feature | [sections.build_index](sections.omg), [surface.localized](surface.omg) | Every selected centroid, closest parallel wall, exit ID and excluded counts |
 | Audit opposed walls by feature pair | [surface.census](surface.omg), [screen.wall_pair](screen.omg) | All face centroids, named section minima and all other measured material |
 | Measure raised lettering or a drafted rib | [surface.raised](surface.omg), [screen.relief](screen.omg) | Opposing flank widths and the backing beneath every tagged centroid |
+| Check adjacent triangles | [facets.inspect](facets.omg) | Maximum turn and location in a selected region, number and length of edges |
 | Measure one sheet along an axis | [sheet.inspect](sheet.omg) | Thickness range, projected mean, overlapping layers and first failed station |
 | Check whether two threaded pilots can locate a board | [locator.omg](locator.omg) | Necessary diameter interval for registration and residual wall |
 | Check separate pin registration and rotation at distant contacts | [registration.omg](registration.omg) | Centered and floating seating, remote displacement with tolerance bands |
@@ -88,6 +89,12 @@ Use `rib` with the actual root section excluding its fillet, tip thickness, heig
 * `fasteners.measure` expects a point on the axis just outside the head and a direction toward the blind receiver. The bearing radius must traverse the head seat and receiver shoulder. It measures the seat, grip and blind floor, then radial sections at 10% and 90% of the pilot depth in each of 4–128 sectors. Use separate checks for tool access, shank passage and alignment.
 * `axial_margin` combines independent size extremes for the grip, pilot, outside diameter and screw length. The remaining radial section accounts for thread major diameter. Supply allowable stresses in MPa for the intended build and combined axial preload plus service demand in N. Thread capacity uses effective measured shear stress times π × minimum pilot diameter × minimum engagement. Net tension uses allowable stress times the annular area outside the major diameter. Subtract factored demand from the smaller capacity. A coupon must capture the thread form and engagement efficiency. This approximation excludes torsion, fatigue, bearing, creep, bending, crack initiation and local stress concentration.
 * Invalid input, an unresolved section or missing load data cannot yield a positive qualification. A failed sample disproves a bound. Favorable samples remain unknown under [three-valued metrology](../metrology/verdict.omg). A process choice and material ID do not establish material properties.
+
+## Check changes of slope on a finished surface
+
+Use [facets.inspect](facets.omg) on a paired solid in millimetres. It visits each undirected edge once, including triangulation diagonals. Select a closed box of edge midpoints. Supply a nonzero direction and a minimum signed cosine that **both** incident faces must meet. For example, choose +Y and a small positive cosine to exclude the vertical walls of slots from a roof inspection. Use −1 to include all orientations. An invalid mesh, invalid query or empty selection returns `valid = false`.
+
+Read `peak_deg` as the largest unsigned angle between adjacent geometric normals. The result records the halfedge, midpoint, count and total length in the selection. The normals come from vertex positions even if the metadata contain old normals. Deliberate creases belong in separate regions or outside the selection. A small angle cannot establish the correct profile, continuity across a boundary missed by the box or a minimum radius. Compare sections and thickness independently. The [sheet tests](../tests/sheet_test.omg) exercise edge pairing, orientation and invalid data.
 
 ## Verify a skin across a cutout
 
