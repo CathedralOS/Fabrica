@@ -18,6 +18,7 @@
 | Compare tilt and local curvature at the same material point | [ring.patch and ring.deviation](#compare-two-surface-patches) | Signed offset and sag difference in mm, normal angle in degrees |
 | Infer a hole or boss centre and radius from measured sections | [circle.fit](#fit-a-circular-section) | Fit, spread and deviations at corresponding stations |
 | Fit a local mounting plane around an opening | [ring.fit](ring.omg) | Height, slopes and residuals in the assembly fixture |
+| Check a circular junction and its tessellation | [revolved.inspect](#check-an-intentional-turn-around-a-circle) | Arc coverage, radial deviation, face angles, turn error and source triangles |
 | Find a rim inside a transverse band | [section_profile.band](section_profile.omg) | Extremum on the cut between two inclusive limits |
 | Follow entering or leaving surfaces | [section_profile.oriented_column](section_profile.omg) | Sample one winding of a fixed section above a local height cutoff |
 | Check the position and sharpness of a rim, depression or ridge | [chord.omg](chord.omg) | Compare heights and signed rise over a fixed chord on the finished triangles |
@@ -119,6 +120,47 @@ Use [circle.compare](circle.omg) for two registered rims sampled at **the same s
 Keep a separate budget for `station_rms_mm` and `station_peak_mm`. These measure paired Euclidean distances before fitting. Inspect the input pair at zero-based `worst`. Near a tangent, even a small change in radius can move a crossing substantially. A wrongly ordered sector can pass the fitted comparison with zero error. Callers supply the registration, correspondence and tolerances. Neither estimate bounds the unsampled surface.
 
 Require `valid`. `spread` is four times the determinant of the centred scatter matrix divided by its squared trace. It approaches zero for a line and reaches one for equal variance in every direction. Nearly singular systems fail at a determinant-to-squared-trace ratio of 10⁻¹². The numerical singularity check cannot establish adequate arc coverage. Inspect the station distribution and the sensitivity to removing a sector. [Tests](../tests/mechanics/section_profile_test.omg) cover a translated circle, a partial arc, oval data and a line.
+
+## Check an intentional turn around a circle
+
+Use [revolved.inspect](revolved.omg) to ask whether an edge follows the
+declared intersection of two turned surfaces. A plane, cone or cylinder
+has a straight generating section. Fit the section to independent data
+or read it from the drawing. For a circular fit use [circle.fit](circle.omg)
+on registered samples and retain its residuals separately.
+
+Supply a rigid station frame with its origin at the circle centre and
+its normal along the revolution axis. Give the two signed tangent angles
+in radians, from increasing radius toward the axis, for the inside and
+outside sections. A horizontal section is zero. Angles around the circle
+increase from the frame's X to Y direction. Use a sweep of `TAU` for a
+closed circle. For a trimmed arc, supply its start, sweep and permissible
+distance to each nominal endpoint.
+
+Pass vertices in mm, three half-edge start indices per triangle, active
+counts and one `Link` scratch record per candidate chord. Endpoints inside
+both the radial and station-plane limits select candidate edges. Each
+must have exactly two triangles with opposite traversal and matching
+endpoint positions. Equivalent indices and different triangle ordering
+are supported. No spatial welding closes gaps. Insufficient space,
+invalid spans, degenerate triangles and duplicate directed edges
+invalidate the survey. Require `valid && complete && passed`.
+
+- The worst radial departure includes the closest point inside each
+  segment. Looking only at the vertices would miss coarse polygons.
+- For a chord whose supporting line lies at distance `kR` from the
+  axis, the section angle `a` projects to `atan2(sin(a), k*cos(a))`.
+  This uses the actual chord and applies when the ends have been
+  clipped. It accommodates unequal angular steps.
+- Both the corrected turn and each signed face direction must meet
+  `angle_rad`. The report identifies the source triangle pairs at
+  the largest radial departure and largest angular error separately.
+
+Keep the raw facet review. A high rise can span an intentional corner,
+and a low one can miss the wrong radius. This local test cannot establish
+wall stock or design intent without an independent section.
+Run the [controls](../tests/mechanics/revolved_test.omg) with
+`omega build --offline --compare-tests --group RevolvedTests::run source/geometry/build.omg`.
 
 ## Fit a circular land
 
