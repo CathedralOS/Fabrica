@@ -12,6 +12,7 @@
 | Follow STL comparison internals | [mesh_source.omg](mesh_source.omg), [sampling.omg](sampling.omg), [distance.omg](distance.omg), [silhouette.omg](silhouette.omg), [numeric.omg](numeric.omg) | Import, sample, search, project and format numerical data |
 | Locate a registered witness in 3D | [proximity.inspect](../solid_kernel/relations/README.md#measure-a-point-against-a-surface) | Shortest triangle distance, witness, normal and optional material sign |
 | Probe finished kernel triangles | [section_profile.omg](section_profile.omg) | Orthographic extremum or intersection at one fixed station |
+| Measure a steep wall from inside an opening | [section_profile.first_forward](section_profile.omg) | Nearest nonnegative intersection along the frame normal |
 | Find both lips and obstructions through a slot | [section_profile.opening](#measure-a-clear-opening-through-a-part) | Common clear interval at a fixed X or across a finite strip |
 | Sample a regular section efficiently | [section_profile.fixed_column](#sample-a-column-once) | Multiple fixed stations with source triangles and explicit coverage |
 | Inspect both lips of a split | [joint.inspect](joint.omg) | Signed gaps, turns in plan and changes of inclination for each lip and the midpoint |
@@ -94,6 +95,12 @@ stations across its width and check the webs separately. For a finite
 gauge, check the swept volume as well. The projection includes the entire
 supplied mesh, so include other parts only when they should obstruct the
 sight line.
+
+## Read the nearest wall
+
+Use `section_profile.first_forward` when a height field crosses a steep return. Place the origin in clear space and aim the frame normal toward the return. Supply the station along `x_dir`. The ray starts at local `(station, 0, 0)`. A hit reports distance along the normal and the index of the first triangle at that distance. Faces behind the origin and edge-on triangles do not count. A crossing at the origin has zero distance.
+
+Check `valid` for mesh and frame errors, then `found` for coverage. Both windings count. Open reference sheets need no closure. Check the hit position against the feature bounds, since a ray through a hole can reach a more distant wall. Compare with `outermost(..., false)` for the highest intersection on the full line. See the [stacked sheet test](../tests/mechanics/section_profile_test.omg).
 
 ## Sample a column once
 
