@@ -2,6 +2,9 @@
 // keep the first normal/UV at each exact position. Never epsilon-weld features.
 use {omega}/language/core/float/float.omg as fbits;
 use {geometry}/loft/loft.omg;
+use {geometry}/loft/loft_core.omg as core;
+use {geometry}/cad_ingest/cad_asset.omg as ca;
+use {geometry}/solid_kernel/export/packed_solid.omg as packed;
 
 machine key(
     v: f32
@@ -113,6 +116,47 @@ public machine weld_positions(
     result
 }
 
+// A duplicate may still fit after the last available vertex slot
+// was filled. Check capacity only when a new position is needed.
+machine insert(
+    verts: @mutable [|loft|::LoftVertex],
+    slots: @mutable [u32],
+    remap: @mutable [u32],
+    v: |loft|::LoftVertex,
+    local: u64,
+    dst: u64
+) -> u64
+    reaches none
+{
+    let inserted: u64 = match local < remap.length && slots.length > 0u64 {
+        true -> {
+            let pos: u64 = find(@verts[..], @slots[..], v, hash(v), 0u64);
+            let bits: u32 = 0x7f800000u32;
+            match pos < slots.length && (key(v.px) & bits) != bits && (key(v.py) & bits) != bits && (key(v.pz) & bits) != bits {
+                true -> {
+                    let slot: u32 = slots[pos];
+                    match {
+                        slot == 0u32 && dst < verts.length && dst < 4294967295u64 -> {
+                            verts[dst] = v;
+                            slots[pos] = (dst as u32) +| 1u32;
+                            remap[local] = dst as u32;
+                            dst +| 1u64
+                        },
+                        slot != 0u32 -> {
+                            remap[local] = slot -| 1u32;
+                            dst
+                        },
+                        _ -> 0u64
+                    }
+                },
+                false -> 0u64
+            }
+        },
+        false -> 0u64
+    };
+    inserted
+}
+
 machine compact(
     verts: @mutable [|loft|::LoftVertex],
     slots: @mutable [u32],
@@ -126,29 +170,10 @@ machine compact(
     terminates by vc - i
 {
     let local: u64 = i -| first;
-    let next: u64 = match i < vc && i < verts.length && dst < 4294967295u64 && dst < verts.length && local < remap.length && slots.length > 0u64 {
+    let next: u64 = match i < vc && i < verts.length {
         true -> {
             let v: |loft|::LoftVertex = verts[i];
-            let pos: u64 = find(@verts[..], @slots[..], v, hash(v), 0u64);
-            let bits: u32 = 0x7f800000u32;
-            match pos < slots.length && (key(v.px) & bits) != bits && (key(v.py) & bits) != bits && (key(v.pz) & bits) != bits {
-                true -> {
-                    let slot: u32 = slots[pos];
-                    match slot == 0u32 {
-                        true -> {
-                            verts[dst] = v;
-                            slots[pos] = (dst as u32) +| 1u32;
-                            remap[local] = dst as u32;
-                            dst +| 1u64
-                        },
-                        false -> {
-                            remap[local] = slot -| 1u32;
-                            dst
-                        }
-                    }
-                },
-                false -> 0u64
-            }
+            insert(verts, slots, remap, v, local, dst)
         },
         false -> 0u64
     };
@@ -192,5 +217,142 @@ machine rewrite(
         i == end -> true,
         !ok -> false,
         _ -> rewrite(idx, remap, first, count, i + 1u64, end)
+    }
+}
+
+// Append one component to a manufacturing mesh, retaining the first
+// attribute record per exact placed f32 position. A separate map per
+// append keeps even coincident components distinct. The destination
+// needs room only for retained vertices. The map and power-of-two table
+// still cover the full split source. A failed append may write the tail
+// but leaves previous counts and all earlier components intact.
+public machine append_fcad(
+    encoded: @[u8],
+    frame: |ca|::AssetFrame,
+    verts: @mutable [|loft|::LoftVertex],
+    idx: @mutable [u32],
+    cur: @mutable |loft|::MeshCursor,
+    slots: @mutable [u32],
+    remap: @mutable [u32]
+) -> bool8
+    reaches none
+{
+    let h: |ca|::FcadHeader = |ca|::parse_fcad_b64_header(encoded);
+    let n: u64 = h.vcount as u64;
+    let base: u64 = cur.vcount as u64;
+    let ready: bool8 = !cur.overflow && base < verts.length && cur.icount % 3u32 == 0u32 && |ca|::fits_destination(
+        h,
+        0u32,
+        cur.icount,
+        remap.length,
+        idx.length
+    ) && n >= 3u64 && n <= slots.length && (slots.length & (slots.length -| 1u64)) == 0u64 && |packed|::canonical_text(encoded);
+    mutable end: |loft|::MeshCursor = $cur;
+    let good: bool8 = match ready && n <= remap.length {
+        false -> false,
+        true -> {
+            clear(slots, 0u64);
+            let count: u64 = read_vertices(encoded, @h, @frame, verts, slots, remap, n, 0u64, base);
+            end.vcount = (count & 0xffffffffu64) as u32;
+            count > base && count <= 4294967295u64 && read_faces(
+                encoded,
+                |ca|::FCAD_HEADER_BYTES +| n *| h.stride,
+                @remap[..n],
+                idx,
+                @mutable end,
+                h.tcount as u64,
+                0u64
+            )
+        }
+    };
+    match good {
+        true -> {
+            $cur = end;
+        },
+        false -> {
+            cur.overflow = true;
+        }
+    };
+    good
+}
+
+machine read_vertices(
+    encoded: @[u8],
+    h: @|ca|::FcadHeader,
+    frame: @|ca|::AssetFrame,
+    verts: @mutable [|loft|::LoftVertex],
+    slots: @mutable [u32],
+    remap: @mutable [u32],
+    n: u64,
+    i: u64,
+    dst: u64
+) -> u64
+    requires i <= n
+    reaches none
+    terminates by n - i
+{
+    let next: u64 = match i < n {
+        true -> {
+            let p: |ca|::PlacedVertex = |ca|::placed_vertex(
+                encoded,
+                h,
+                frame,
+                i,
+                (h.max_x - h.min_x) / 65535.0,
+                (h.max_y - h.min_y) / 65535.0,
+                (h.max_z - h.min_z) / 65535.0
+            );
+            let v: |loft|::LoftVertex = |loft|::LoftVertex {
+                px: |core|::f32_of(p.point.x),
+                py: |core|::f32_of(p.point.y),
+                pz: |core|::f32_of(p.point.z),
+                nx: |core|::f32_of(p.normal.x),
+                ny: |core|::f32_of(p.normal.y),
+                nz: |core|::f32_of(p.normal.z),
+                u: 0.5,
+                v: 0.5
+            };
+            insert(verts, slots, remap, v, i, dst)
+        },
+        false -> dst
+    };
+    transition i < n && next > 0u64 {
+        true -> read_vertices(encoded, h, frame, verts, slots, remap, n, i + 1u64, next),
+        false -> next
+    }
+}
+
+machine read_faces(
+    encoded: @[u8],
+    off: u64,
+    map: @[u32],
+    idx: @mutable [u32],
+    cur: @mutable |loft|::MeshCursor,
+    n: u64,
+    i: u64
+) -> bool8
+    requires i <= n
+    reaches none
+    terminates by n - i
+{
+    let valid: bool8 = match i < n {
+        true -> {
+            let tri: u64 = |ca|::b64_triangle(encoded, off);
+            let a: u64 = tri & 65535u64;
+            let b: u64 = (tri >> 16u64) & 65535u64;
+            let c: u64 = (tri >> 32u64) & 65535u64;
+            a < map.length && b < map.length && c < map.length && map[a] != map[b] && map[b] != map[c] && map[c] != map[a] && |loft|::push_loft_tri(
+                idx,
+                cur,
+                map[a],
+                map[b],
+                map[c]
+            )
+        },
+        false -> false
+    };
+    transition i < n && valid {
+        true -> read_faces(encoded, off +| 6u64, map, idx, cur, n, i + 1u64),
+        false -> i == n
     }
 }
