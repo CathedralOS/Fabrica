@@ -17,6 +17,7 @@ Use these operations when a continuous cover must meet a wall at existing vertic
 | Carry a recess through tessellation | [recess_track.grid](recess_track.omg) | Build tangent and rim stations from a straight run and a semicircular end. Keep the margin on the surrounding surface. |
 | Open a selected region | [rim.open_selected](rim.omg) | Give one mask byte per triangle, with nonzero for removal. Require a single retained boundary cycle. Zero means discard the scratch copy. |
 | Sweep a recess | [profile.recess](profile.omg) | Supply nonnegative distance from a point or path, run to the rim, depth at centre and convex lip radius. Returns positive drop and its signed derivative. Check `ok`. Both arcs are tangent at the join and horizontal at the ends. |
+| Round one profile corner | [profile.tangent_arc and arc_point](profile.omg) | Fit a circular fillet between two bounded straight segments. |
 | Round an inclined land | [profile.inclined_land, arc_point and project_land](profile.omg) | Join three directed lines with two circular arcs. The radii can differ and the turns can have either sign. [Check the available runs](#inclined-lands) before lofting. |
 | Round a return | [profile.tangent_return](profile.omg) | Cut two meeting Hermite spans at local parameters strictly between 0 and 1. The result keeps the lead and tail at their original positions and connects them with a tangent cubic. Check `ok`, then sample the three spans with [trace](profile.omg), sharing endpoints. |
 | Set a local wall offset | [profile.inset](profile.omg) | Supply the outward normals of the two planes and a positive thickness. Their common inward displacement is limited by the requested miter ratio. Opposing normals, zero normals and over-limit miters fail. |
@@ -222,6 +223,8 @@ feature, crease threshold and displacement limit.
 The componentwise interpolator preserves the range of each coordinate between knots. It does not certify arc-length spacing, global surface injectivity or dimensional agreement with a donor. Explicit derivatives can overshoot. Choose sampling density using section error and verify the resulting triangles.
 
 ### Inclined lands
+
+For a single corner, pass three ordered 2D points and a radius in millimetres to `tangent_arc(a, b, c, radius_mm)`. The fillet rounds B, travelling from A toward C. A zero `radius_mm` in the result signals failure. The same constraints on available length, finite coordinates and tangent resolution apply as for each corner of an inclined land. Use `arc_point` for the returned arc and check `ok` before consuming each sample.
 
 Give `inclined_land(a, b, c, d, first_mm, second_mm)` four ordered 2D points in millimetres. The sharp corners at B and C define the slope of the shelf between them. A and D bound the available wall lengths. Each radius uses a setback of `r × tan(|turn| / 2)` along each neighboring line. Check `Land.ok` before using the result. Nonfinite inputs, nonpositive radii, collinear directions, unresolvable tangencies, exhausted runs and intersecting arms fail. All three remaining straight runs and both setbacks must exceed 1e−10 mm. The absolute sine of each turn must exceed 1e−12.
 
