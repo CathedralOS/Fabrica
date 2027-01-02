@@ -126,6 +126,8 @@ regular surface. Inspect the final solid for folds, facets and wall thickness.
 
 Use `formed.opposed(row, return_bow)` to set an independent rise outward along negative Y. The offset and height refer to the original rectangle. The two spans then have centre coordinates `offset + height/2 + bow` and `offset − height/2 − return_bow`. This family has 64 stations. Apply it to every row including any straight ends with zero rise. A mixed-count loft or draft check fails. A land can compare different counts because it tests every point against every edge.
 
+Use `formed.rounded_return(row, radius)` for a different corner radius along negative Y. The positive-Y edge keeps the section radius. Both radii must be positive, fit the narrower width after flare and sum to less than the height. The side tangencies stay in order even when one radius spans more than half the height. This preserves the 48 or 64 corresponding stations. Recheck `nesting.draft` after changing radii since a wider section can cut back inside its neighbour near a corner. See the [profile and withdrawal tests](../../tests/solid_kernel/formed_test.omg).
+
 To fit measured intermediate depths, apply `formed.crowned(row, blend)`. The blend ranges from 0 (the default parabola) to 1 (quartic). At the positive-Y edge the nominal rise is `bow × (1 − u²) × (1 + blend × u²)`, with `u = 2x / width` before flare. Both profiles have the same peak rise and end displacement. Use interior samples to constrain the blend. The finite set of vertices need not include the peak itself. Check intermediate positions on the finished part.
 
 ## Incline a section
