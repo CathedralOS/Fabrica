@@ -16,7 +16,7 @@ Entry facade [`kernel.omg`](kernel.omg) + 6 focused doors.
 | [`ops/`](ops/) | Primitives, extrude/revolve/sweep, bevel/fillet, hollow shelling, 3D parting split, master solids, mechanical & CSG builders | `solid_prims.omg`, `solid_sweep.omg`, `solid_bevel.omg`, `solid_bevel_math.omg`, `solid_shell.omg`, `solid_parting.omg`, [solid_panel.omg](ops/solid_panel.omg), `solid_master.omg`, `solid_mech.omg`, `solid_csg_builder.omg` |
 | [`sections/`](sections/README.md) | Survey interpolation, tangent and crease joins, local offsets and replacement surfaces sharing a wall | [profile.omg](sections/profile.omg), [rim.omg](sections/rim.omg), [bridge.omg](sections/bridge.omg) |
 | [`relations/`](relations/README.md) | Connected surface patches, shared seams, endpoint witnesses and dihedral limits | [reach.omg](relations/reach.omg), [tests](../tests/solid_kernel/relations_test.omg) |
-| [`export/`](export/) | Crease-aware rendering, binary STL and FCAD v2 triangle parity | [solid_export.omg](export/solid_export.omg), [packed_solid.omg](export/packed_solid.omg), [headless compiler guide](../../platform/headless/solid/README.md) |
+| [`export/`](export/) | Crease-aware rendering, binary STL and FCAD v2 triangle parity | [solid_export.omg](export/solid_export.omg), [corner normals](export/corner.omg), [packed_solid.omg](export/packed_solid.omg), [headless compiler guide](../../platform/headless/solid/README.md) |
 
 ## Turn a shaft or an annular guide
 
@@ -79,3 +79,9 @@ For C columns and R rows provide exactly C × R stations, 2CR vertices, 4CR − 
 [solid_parting.inspect_offset](ops/solid_parting.omg) compares triangle normals in the original and freshly offset solids. Call it directly after `build_offset_cavity_solid`, before any operation that changes triangle order. Require both topology reports and the orientation report to pass. Empty or unequal buffers fail coverage. A face rotated through 90° or more fails even when the output still encloses positive volume. Use `first_failed` to locate the source triangle, then inspect its local radius, wall offset and station spacing.
 
 This linear check has no scratch allocation. It does not establish global nonintersection or wall thickness. Verify those independently against the finished shell.
+
+### Diagnosing ripples around a bend
+
+Compare a flat render with the exported corner normals under identical grazing light. If the flat mesh has a kink, inspect the actual stations and triangle angles. For a highlight that splits only on the smooth mesh, check whether the same topological vertex gets different normals inside one continuous sector.
+
+Both export paths walk adjacent freeform triangles up to a local crease, protected edge, material change or surface boundary. The sum starts at a deterministic edge and weights each face by its angle at the vertex. Varying the radial sampling distance alone must leave the shared normal unchanged. Planes and analytic surfaces retain their own normals. Run [`curved_fan_uses_local_dihedrals`](../tests/solid_kernel/solid_bevel_export_test.omg) in `SolidBevelExportTests::run` for a four-face example with both smooth and split cases.
