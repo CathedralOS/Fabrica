@@ -1,0 +1,196 @@
+// Insert a swept recess after offsetting. Surface points come from a
+// section track evaluated on the caller's own substrate. Only faces
+// of the connecting annulus may change their diagonals.
+use solid/solid_arena.omg as arena;
+use solid/annulus.omg;
+use {geometry}/solid_kernel/core/types.omg as g;
+use {geometry}/solid_kernel/core/solid_core.omg as core;
+use {geometry}/solid_kernel/sections/rim.omg;
+use {geometry}/solid_kernel/sections/recess_track.omg as track;
+use {geometry}/solid_kernel/sections/subdivide.omg as local;
+
+machine triangle(
+    sl: @mutable |arena|::SolidSlot,
+    f: |g|::TriMeta,
+    x: u64,
+    y: u64,
+    z: u64
+) -> bool8 {
+    x < sl.v.length && y < sl.v.length && z < sl.v.length && |core|::add_tri(
+        @mutable sl.hdr,
+        @sl.v[..],
+        @mutable sl.he[..],
+        @mutable sl.t[..],
+        x as u32,
+        y as u32,
+        z as u32,
+        f.face_group,
+        f.face_op_id,
+        f.face_tags,
+        f.surf_id,
+        f.mat_id
+    ) != |g|::INVALID_U32
+}
+
+machine rows(
+    sl: @mutable |arena|::SolidSlot,
+    q: @|track|::Grid,
+    points: @[|g|::Vec3],
+    f: |g|::TriMeta,
+    base: u64,
+    loop_ids: @mutable [u32],
+    row: u64,
+    j: u64,
+    fuel: u64
+) -> bool8
+    terminates by fuel
+{
+    let k: u64 = |track|::index(q, row, j);
+    let p: |g|::Vec3 = match k < points.length {
+        true -> points[k],
+        false -> |g|::v3_zero()
+    };
+    let id: u32 = |core|::add_vert(@mutable sl.hdr, @mutable sl.v[..], p);
+    let a: u64 = base +| |track|::index(q, row -| 1u64, j -| 1u64);
+    let b: u64 = base +| |track|::index(q, row, j -| 1u64);
+    let c: u64 = base +| |track|::index(q, row, j);
+    let d: u64 = base +| |track|::index(q, row -| 1u64, j);
+    let index: u64 = match {
+        row == q.rows -> j,
+        j == q.last -> q.last +| (q.rows -| row),
+        j == 0u64 -> q.last +| q.rows +| row,
+        _ -> loop_ids.length
+    };
+    match index < loop_ids.length {
+        true -> {
+            loop_ids[index] = id;
+        },
+        false -> {}
+    };
+    let ok: bool8 = k < points.length && (id as u64) == c && (row == 0u64 || j == 0u64 || (triangle(sl, f, a, b, c) && (a == d || triangle(sl, f, a, c, d))));
+    transition {
+        !ok || fuel == 0u64 -> false,
+        j < q.last && (row > 0u64 || j < q.samples.rail) -> rows(sl, q, points, f, base, loop_ids, row, j + 1u64, fuel - 1u64),
+        row < q.rows -> rows(sl, q, points, f, base, loop_ids, row + 1u64, 0u64, fuel - 1u64),
+        _ -> true
+    }
+}
+
+// All selected triangles must share one wall material and smooth group.
+// Supply one entry per face in mask and exactly grid.vertices points.
+// Use a scratch slot. Discard on failure and check the finished shell for
+// interference and wall thickness independently of the pairing report.
+public machine replace(
+    sl: @mutable |arena|::SolidSlot,
+    w: @mutable |arena|::SolidCsgWork,
+    frame: @|g|::Frame3,
+    q: @|track|::Grid,
+    points: @[|g|::Vec3],
+    mask: @[u8]
+) -> |g|::SolidVerifyReport
+    reaches none
+{
+    mutable links: [|rim|::Link; 32768];
+    mutable outer: [u32; |annulus|::LIMIT];
+    mutable inner: [u32; |annulus|::LIMIT];
+    let n: u64 = sl.hdr.tcount as u64;
+    let first: u64 = locate(mask, 0u64);
+    let recipe: |track|::Grid = |track|::grid(q.tool, q.samples);
+    let valid: bool8 = recipe.ok && q.ok && q.rows == recipe.rows && q.last == recipe.last && q.vertices == recipe.vertices && q.perimeter == recipe.perimeter
+        && q.angle == recipe.angle && q.radius == recipe.radius;
+    let ready: bool8 = valid && mask.length == n && first < n && first < sl.t.length && q.vertices == points.length && points.length <= sl.v.length
+        && q.perimeter <= inner.length && same(@sl.t[..], mask, sl.t[first], first);
+    let style: |g|::TriMeta = match first < sl.t.length {
+        true -> sl.t[first],
+        false -> |g|::TriMeta { .. }
+    };
+    let m: u64 = match ready && first < n && n <= mask.length {
+        true -> |rim|::open_selected(@mutable sl.hdr, @mutable sl.v[..], @mutable sl.he[..], @mutable sl.t[..], mask, @mutable links[..], @mutable outer[..]),
+        false -> 0u64
+    };
+    let base: u64 = sl.hdr.vcount as u64;
+    let built: bool8 = m > 0u64 && q.perimeter <= inner.length && rows(sl, q, points, style, base, @mutable inner[..q.perimeter], 0u64, 0u64, q.vertices);
+    let start: u64 = sl.hdr.tcount as u64;
+    let joined: bool8 = built && m <= outer.length && q.perimeter <= inner.length && |annulus|::join(sl, frame, @outer[..m], @inner[..q.perimeter], style);
+    mutable chosen: [u8; 65536];
+    mutable seen: [u32; 32768];
+    let filled: bool8 = joined && |arena|::slot_pair(sl, w).ok;
+    let ok: bool8 = match filled {
+        true -> {
+            mark(@mutable chosen[..], start, sl.hdr.tcount as u64);
+            // There is no prior surface inside this connecting strip.
+            // The ear clip is only an initial triangulation in projection.
+            // Long fans across a concave boundary can fold past 90 degrees
+            // in 3D. Exchange diagonals by projected quality alone, keeping
+            // all original points, both rims and the track faces locked.
+            let settings: |local|::Projection = |local|::Projection {
+                normal: frame.normal,
+                min_fold_dot: -1.0,
+                max_move_mm: |g|::HUGE_F64 * 0.5,
+                rounds: 32u32
+            };
+            let report: |local|::Retile = |local|::improve(@sl.hdr, @sl.v[..], @mutable sl.he[..], @mutable sl.t[..], @settings, @chosen[..], @mutable seen[..]);
+            report.ok
+        },
+        false -> false
+    };
+    transition ok {
+        true -> |arena|::slot_pair(sl, w),
+        false -> |g|::SolidVerifyReport { .. }
+    }
+}
+
+machine mark(
+    mask: @mutable [u8],
+    i: u64,
+    n: u64
+)
+    terminates by n -| i
+{
+    match i < n && i < mask.length {
+        true -> {
+            mask[i] = 1u8;
+        },
+        false -> {}
+    };
+    transition i < n {
+        true -> mark(mask, i + 1u64, n),
+        false -> {}
+    }
+}
+
+machine locate(
+    mask: @[u8],
+    i: u64
+) -> u64
+    terminates by mask.length -| i
+{
+    transition {
+        i >= mask.length -> mask.length,
+        i < mask.length && mask[i] != 0u8 -> i,
+        _ -> locate(mask, i + 1u64)
+    }
+}
+
+machine same(
+    faces: @[|g|::TriMeta],
+    mask: @[u8],
+    style: |g|::TriMeta,
+    i: u64
+) -> bool8
+    terminates by mask.length -| i
+{
+    let ok: bool8 = match i < mask.length && i < faces.length && mask[i] != 0u8 {
+        true -> {
+            let t: |g|::TriMeta = faces[i];
+            t.face_group == style.face_group && t.face_op_id == style.face_op_id && t.mat_id == style.mat_id && t.face_tags == style.face_tags
+                && t.surf_id == style.surf_id
+        },
+        false -> i < faces.length
+    };
+    transition {
+        i == mask.length -> true,
+        ok && i < mask.length -> same(faces, mask, style, i + 1u64),
+        _ -> false
+    }
+}
