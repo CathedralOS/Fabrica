@@ -11,6 +11,7 @@
 | Do two extruded profiles clear each other with registration error? | [Profile prisms](#profile-prisms) · [regressions](../tests/qualification/profile_prism_test.omg) |
 | What happens between the travel stops? | [Continuous motion checks](sweeps.omg) |
 | At what height does a lid first hit a fixed rectangular part? | [Closure clearance](#closure-clearance) · [regressions](../tests/qualification/rocking_test.omg) |
+| Does an entire rectangular volume contain material or air? | [Prism occupancy](#prism-occupancy) · [tests](../tests/qualification/rocking_test.omg) |
 | Will a rectangular part slide into an angled pocket? | [Insertion probe](#rectangular-insertion) · [regressions](../tests/qualification/rocking_test.omg) |
 | Does a contact face cover a pad through its stroke? | [Pad travel at both endpoints](#pad-travel-at-both-endpoints) · [tests](../tests/qualification/rocking_test.omg) |
 | Can a hinge tolerate shaft play outside the bearing? | [Journal sweep](#journal-sweep) · [tests](../tests/qualification/rocking_test.omg) |
@@ -173,6 +174,16 @@ Use [closure.measure](closure.omg) for a rectangular leading face approaching a 
 Each triangle is projected to the local frame and [clipped](../../geometry/solid_kernel/relations/clip.omg) to the full column. The smallest local Z gives the first contact relative to the seat. The model expands both half sizes and decreases the returned gap by 0.0000001 mm as numerical guards. Require `valid` before interpreting the result. With `found` set, `face` and `point` identify the limiting triangle and world-space contact. Positive `gap_mm` means more travel is possible. A negative result can indicate a transit obstruction even for separated final solids. With no hit, the entire column misses this shell and the gap has no finite reported value.
 
 This checks closure along one axis. Use the insertion probe below for motion oblique to the box and check other bodies, tool access, deformation and insertion order independently.
+
+## Prism occupancy
+
+Use [`sweeps.occupancy`](sweeps.omg) for a required volume in a closed, outward-oriented, non-self-intersecting solid. The inputs match [rectangular insertion](#rectangular-insertion). Supply zero translation to test a fixed region such as a minimum web behind a pocket.
+
+The entire swept volume is connected. Once the full boundary test excludes every triangle, classifying the initial centre classifies the whole region. [Opposed rays](../process/sections.omg) must agree on whether they enter or leave material. The same test is used in [annular inspection](bore.omg).
+
+- Require `inside` for uninterrupted stock or `outside` for uninterrupted void.
+- When both are false, inspect `passage`. An obstructing triangle, an invalid input or an ambiguous classification prevents either conclusion. Tangencies count as obstructions.
+- [Regression tests](../tests/qualification/rocking_test.omg) cover a stationary web, a translated gauge ending across a boundary, a sweep that leaves and returns to air and invalid dimensions.
 
 ## Rectangular insertion
 
