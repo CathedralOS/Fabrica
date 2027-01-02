@@ -32,6 +32,22 @@ samples describe a chord of the same freeform surface. Use `round` for an
 analytic shoulder or taper. This distinction affects normal continuity and
 vertex sharing. STL and faceted STEP retain the same physical triangles.
 
+Use `turned.corrugate` to fill a run of sampled rings for a grip or
+annular seal. Specify the outer and inner crest radii, axial height at
+the axis, quadratic fall per mm of radius squared, groove depth and
+period count. The output runs inward on the upper face. Include both
+end stations and use an even number of spans per pitch, at least four.
+The axial offset from the crest envelope is
+`depth × (cos(2π × phase) − 1) / 2`. The half-pitch station reaches full
+depth relative to that envelope. A sloping envelope can shift the true
+extrema. Discard the output if the call fails.
+
+With N spans per pitch and radial step h, the axial interpolation error
+on a meridian is bounded by
+`abs(fall) × h² / 4 + depth × π² / (4N²)` from the maximum absolute
+second derivative. Angular chord error is separate. Inspect the
+finished part across the seam and at the contact surface.
+
 Choose 16 to 128 angular samples divisible by every facet count. Each flat
 then has both endpoints and shares vertices with the adjacent rings. The
 builder labels curved transitions to polygons as freeform so a cylinder
