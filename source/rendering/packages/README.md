@@ -14,6 +14,15 @@ Run [CanTests](electrolytic_test.omg) with `omega build --offline --compare-test
 
 Use [profile_board.emit_drilled](../parts/profile_board.omg) with `ALL_DRILLS` when assembling plated land contacts. The substrate cuts every barrel as negative space. Its wall follows the recorded drill or axial slot with shared tangent normals. On a 0.30 mm drill, eight chords bound the inward radial error to 0.0115 mm. The bore and riser share a contour. The exposed terminal underside closes only its far end at the top of the copper.
 
+For direct wires on rectangular plated terminals, call
+[profile_board.open_land](../parts/profile_board.omg) with the same board,
+drill index, frame and part ID. Use `COMPONENTS` or `ALL_DRILLS` for the
+substrate. The two faces carry the specified foil thickness around the
+actual drill or slot. The plated wall continues to both outside faces.
+The tool must fit strictly inside the land even with its copper offset.
+The [through-hole test](../tests/pcba_test.omg) casts rays through the
+open bore, through the foil and alongside the land. No solder is assumed.
+
 Both [formed leads](../parts/quad_flat_pack.omg) and [can tabs](electrolytic.omg) use [raised_land.inspect](raised_land.omg). A raised rectangular land may include one same-net plated cut entirely underneath a supported flat. Multiple cuts, partly exposed drills, nonplated cuts and wrong-net plated holes require a different drawing or emitter. The caller must discard an invalid assembly. For sizing and process review separately obtain the [bearing report](../../pcb/footprints/bearing.omg). No fill, cap plating or solder is assumed.
 
 [FormedLeadsTests](../tests/pcba_test.omg) and [CanTests](electrolytic_test.omg) check registered through-drills with an [independent ray](bore_probe.omg) from below. A 1.600 mm board and 0.035 mm land must let the ray see the foot at 1.635 mm inside the bore and the substrate at 0 mm just outside it.
