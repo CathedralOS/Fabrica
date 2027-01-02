@@ -232,6 +232,10 @@ Follow A to `first.start`, sample the first arc, retain the `length_mm` straight
 
 Use `project_land` to register an existing point against the complete finite profile in millimetres. Keep the returned `Land` unchanged, including A and D in `start` and `finish`. The projection compares all three bounded segments and both circular arcs. A turn only accepts radial projections within its angular span. A segment ends exactly at each adjacent arc endpoint. The result includes the unit tangent in travel order. Equal distances keep the earlier candidate. For uncertain correspondences, verify the distance and the order of projected stations separately. Invalid input produces `ok = false`.
 
+Use `land_chord` to decide whether to split a straight edge along this guide. Supply its section endpoints and a `ChordLimit`. Set `support_mm` to the largest offset trusted at either endpoint, `sag_mm` to the positional tolerance and `slope` to the tangent of the permitted change over half an edge. An invalid query returns `ok = false`. Check `supported` separately. An endpoint beyond a finite end or too far off the survey, or a projected target that folds the span, leaves the chord unsupported.
+
+The suggested point offsets the projected midpoint by the mean signed normal offset at the two ends. This follows local taper. Either excessive displacement or excessive slope sets `refine`. The midpoint test cannot bound deviation along the full interval. Verify the result against independent sections, remaining wall stock and tool access. A tighter exterior approximation can consume material needed by an adjoining joint.
+
 [Land tests](../../tests/solid_kernel/land_test.omg) cover signed turns, input limits, finite ends and opposing arms. Run `omega build --offline --compare-tests --group LandTests::run source/geometry/build.omg`.
 
 ### Keep a rim in the mesh

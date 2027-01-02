@@ -235,15 +235,87 @@ public machine localized(
 ) -> Local
     reaches none
 {
-    let ok: bool8 = !tree.overflow && |ray|::usable(hdr, points, edges) && |ray|::finite_point(region.min) && |ray|::finite_point(region.max)
-        && region.min.x <= region.max.x && region.min.y <= region.max.y && region.min.z <= region.max.z;
+    let step: f64 = 1.0 / 3.0;
+    let center: [|g|::Vec2; 1] = [|g|::v2(step, step)];
+    localized_samples(hdr, points, edges, tree, leaves, nodes, hits, region, search_mm, @center[..])
+}
+
+// The centroid and six interior points approaching the three vertices
+// and edge midpoints. The coordinates are weights for the second and
+// third corners of a face. Avoid the edges where incident normals differ.
+public machine corner_stencil(
+    inset: f64,
+    out: @mutable [|g|::Vec2]
+) -> bool8
+    reaches none
+{
+    let far: f64 = 1.0 - 2.0 * inset;
+    let mid: f64 = 0.5 * (1.0 - inset);
+    // Require strictly interior locations even after rounding.
+    let valid: bool8 = out.length == 7u64 && inset > 0.0 && inset < 1.0 / 3.0 && far + inset < 1.0 && mid + mid < 1.0 && far > mid && mid > inset;
+    match valid && out.length == 7u64 {
+        true -> {
+            out[0u64] = |g|::v2(1.0 / 3.0, 1.0 / 3.0);
+            out[1u64] = |g|::v2(inset, inset);
+            out[2u64] = |g|::v2(far, inset);
+            out[3u64] = |g|::v2(inset, far);
+            out[4u64] = |g|::v2(mid, mid);
+            out[5u64] = |g|::v2(mid, inset);
+            out[6u64] = |g|::v2(inset, mid);
+        },
+        false -> {}
+    };
+    valid
+}
+
+// Select faces by centroid, then cast every requested interior point
+// along its face normal. A box may therefore sample just beyond its
+// boundary. Use measured, missed and grazing counts to report coverage.
+public machine localized_samples(
+    hdr: @|g|::SolidHeader,
+    points: @[|g|::Vec3],
+    edges: @[|g|::HalfEdge],
+    tree: @|bvh|::BvhTree,
+    leaves: @[|bvh|::BvhLeaf],
+    nodes: @[|bvh|::BvhNode],
+    hits: @mutable [u32],
+    region: |g|::Aabb3,
+    search_mm: f64,
+    stencil: @[|g|::Vec2]
+) -> Local
+    reaches none
+{
+    let ok: bool8 = stencil.length > 0u64 && stencil.length <= 65535u64 && (hdr.tcount as u64) *| stencil.length <= 4294967295u64 && interior(stencil, 0u64)
+        && !tree.overflow && |ray|::usable(hdr, points, edges) && |ray|::finite_point(region.min) && |ray|::finite_point(region.max) && region.min.x <= region.max.x
+        && region.min.y <= region.max.y && region.min.z <= region.max.z;
     mutable result: Local = Local { valid: ok, .. };
     match ok {
-        true -> scan(hdr, points, edges, tree, leaves, nodes, hits, region, search_mm, @mutable result, 0u32),
+        true -> scan(hdr, points, edges, tree, leaves, nodes, hits, region, search_mm, stencil, @mutable result, 0u32),
         false -> {}
     };
     result.valid = result.valid && result.probes > 0u32 && result.ambiguous == 0u32;
     result
+
+    machine interior(
+        samples: @[|g|::Vec2],
+        i: u64
+    ) -> bool8
+        reaches none
+        terminates by samples.length -| i
+    {
+        let ok: bool8 = match i < samples.length {
+            true -> {
+                let p: |g|::Vec2 = samples[i];
+                p.x > 0.0 && p.y > 0.0 && p.x + p.y < 1.0
+            },
+            false -> false
+        };
+        transition {
+            i == samples.length -> true,
+            ok && i < samples.length -> interior(samples, i + 1u64),
+            _ -> false
+        }
+    }
 
     machine scan(
         hdr: @|g|::SolidHeader,
@@ -255,6 +327,7 @@ public machine localized(
         hits: @mutable [u32],
         region: |g|::Aabb3,
         search_mm: f64,
+        stencil: @[|g|::Vec2],
         result: @mutable Local,
         i: u32
     )
@@ -267,17 +340,51 @@ public machine localized(
                 let p: |g|::Vec3 = |g|::v3_add(tri.origin, |g|::v3_scale(|g|::v3_add(tri.ab, tri.ac), 1.0 / 3.0));
                 result.valid = result.valid && tri.valid;
                 match |g|::aabb_overlaps(region, |g|::aabb_point(p)) {
-                    true -> {
-                        let exit: |ray|::Crossings = |ray|::indexed(hdr, points, edges, tree, leaves, nodes, hits, p, |g|::v3_neg(tri.normal), search_mm);
-                        _ = observe(result, p, i, @exit);
-                    },
+                    true -> measure_face(hdr, points, edges, tree, leaves, nodes, hits, tri, search_mm, stencil, result, i, 0u64),
                     false -> {}
                 };
             },
             false -> {}
         };
         transition i < hdr.tcount {
-            true -> scan(hdr, points, edges, tree, leaves, nodes, hits, region, search_mm, result, i + 1u32),
+            true -> scan(hdr, points, edges, tree, leaves, nodes, hits, region, search_mm, stencil, result, i + 1u32),
+            false -> {}
+        }
+    }
+
+    machine measure_face(
+        hdr: @|g|::SolidHeader,
+        points: @[|g|::Vec3],
+        edges: @[|g|::HalfEdge],
+        tree: @|bvh|::BvhTree,
+        leaves: @[|bvh|::BvhLeaf],
+        nodes: @[|bvh|::BvhNode],
+        hits: @mutable [u32],
+        tri: |ray|::Face,
+        search_mm: f64,
+        stencil: @[|g|::Vec2],
+        result: @mutable Local,
+        face: u32,
+        i: u64
+    )
+        reaches none
+        terminates by stencil.length -| i
+    {
+        match i < stencil.length {
+            true -> {
+                let a: |g|::Vec2 = stencil[i];
+                let offset: |g|::Vec3 = match a.x == a.y {
+                    true -> |g|::v3_scale(|g|::v3_add(tri.ab, tri.ac), a.x),
+                    false -> |g|::v3_add(|g|::v3_scale(tri.ab, a.x), |g|::v3_scale(tri.ac, a.y))
+                };
+                let p: |g|::Vec3 = |g|::v3_add(tri.origin, offset);
+                let exit: |ray|::Crossings = |ray|::indexed(hdr, points, edges, tree, leaves, nodes, hits, p, |g|::v3_neg(tri.normal), search_mm);
+                _ = observe(result, p, face, @exit);
+            },
+            false -> {}
+        };
+        transition i < stencil.length {
+            true -> measure_face(hdr, points, edges, tree, leaves, nodes, hits, tri, search_mm, stencil, result, face, i + 1u64),
             false -> {}
         }
     }
