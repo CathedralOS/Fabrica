@@ -247,6 +247,20 @@ machine compare_rows(
     }
 }
 
+// All profile operations use the same support and sampling rules.
+machine support(
+    rows: @[Station],
+    mask: u32,
+    minimum: u32,
+    max_pitch_mm: f64,
+    stats: @mutable Statistics
+) -> bool8
+    reaches none
+{
+    rows.length <= MAX_STATIONS && minimum >= 3u32 && mask != 0u32 && (mask & (mask -| 1u32)) == 0u32 && max_pitch_mm > 0.0 && plausible(max_pitch_mm)
+        && validate(rows, mask, max_pitch_mm, 0u64, 0u32, stats) && stats.count >= minimum
+}
+
 // Caller must ignore scratch when valid=false. Permit overlapping feature
 // memberships in input but require exactly one selection bit per comparison.
 public machine compare(
@@ -259,8 +273,7 @@ public machine compare(
     reaches none
 {
     mutable stats: Statistics = Statistics { min_delta_mm: 1.0e30, max_delta_mm: -1.0e30, .. };
-    let valid: bool8 = rows.length <= MAX_STATIONS && rows.length <= scratch.length && minimum >= 3u32 && mask != 0u32 && (mask & (mask -| 1u32)) == 0u32
-        && max_pitch_mm > 0.0 && plausible(max_pitch_mm) && validate(rows, mask, max_pitch_mm, 0u64, 0u32, @mutable stats) && stats.count >= minimum;
+    let valid: bool8 = rows.length <= scratch.length && support(rows, mask, minimum, max_pitch_mm, @mutable stats);
     match valid {
         true -> {
             compare_rows(rows, mask, scratch, @mutable stats, 0u64, 0u64, 0u64);
@@ -272,4 +285,113 @@ public machine compare(
         }
     };
     stats
+}
+
+// Two profiles use the same direction, pitch and feature mask after
+// registration. Each contains its own target and measured geometry.
+// Values describe sampled residuals only. No alignment is fitted here.
+public data Paired [copy] {
+    valid: bool8;
+    count: u32;
+    common_rms_mm: f64;
+    differential_rms_mm: f64;
+    pooled_rms_mm: f64;
+    target_half_gap_rms_mm: f64;
+    actual_half_gap_rms_mm: f64;
+    common_peak_mm: f64;
+    common_index: u64;
+    differential_peak_mm: f64;
+    differential_index: u64;
+}
+
+public machine paired(
+    first: @[Station],
+    second: @[Station],
+    mask: u32,
+    minimum: u32,
+    max_pitch_mm: f64
+) -> Paired
+    reaches none
+{
+    mutable a: Statistics = Statistics { .. };
+    mutable b: Statistics = Statistics { .. };
+    mutable r: Paired = Paired { .. };
+    let ready: bool8 = first.length == second.length && support(first, mask, minimum, max_pitch_mm, @mutable a) && support(
+        second,
+        mask,
+        minimum,
+        max_pitch_mm,
+        @mutable b
+    );
+    match ready && accumulate(first, second, mask, @mutable r, 0u64) && r.count == a.count && r.count == b.count && r.count >= 3u32 {
+        true -> {
+            let n: f64 = |floats|::F64::from_u32(r.count);
+            r.common_rms_mm = |math|::sqrt_f64(r.common_rms_mm / n);
+            r.differential_rms_mm = |math|::sqrt_f64(r.differential_rms_mm / n);
+            r.pooled_rms_mm = |math|::sqrt_f64(r.pooled_rms_mm / n);
+            r.target_half_gap_rms_mm = |math|::sqrt_f64(r.target_half_gap_rms_mm / n);
+            r.actual_half_gap_rms_mm = |math|::sqrt_f64(r.actual_half_gap_rms_mm / n);
+            r.valid = true;
+        },
+        false -> {
+            r = Paired { .. };
+        }
+    };
+    r
+
+    machine accumulate(
+        first: @[Station],
+        second: @[Station],
+        mask: u32,
+        r: @mutable Paired,
+        i: u64
+    ) -> bool8
+        reaches none
+        terminates by first.length -| i
+    {
+        let ok: bool8 = match i < first.length && i < second.length {
+            true -> {
+                let left: Station = first[i];
+                let right: Station = second[i];
+                let enabled: bool8 = (left.mask & mask) != 0u32;
+                match enabled {
+                    true -> {
+                        let x: f64 = left.actual - left.reference;
+                        let y: f64 = right.actual - right.reference;
+                        let common: f64 = 0.5 * (x + y);
+                        let diff: f64 = 0.5 * (x - y);
+                        let source: f64 = 0.5 * (left.reference - right.reference);
+                        let built: f64 = 0.5 * (left.actual - right.actual);
+                        r.common_rms_mm = r.common_rms_mm + common * common;
+                        r.differential_rms_mm = r.differential_rms_mm + diff * diff;
+                        r.pooled_rms_mm = r.pooled_rms_mm + 0.5 * (x * x + y * y);
+                        r.target_half_gap_rms_mm = r.target_half_gap_rms_mm + source * source;
+                        r.actual_half_gap_rms_mm = r.actual_half_gap_rms_mm + built * built;
+                        match r.count == 0u32 || |math|::abs_f64(common) > |math|::abs_f64(r.common_peak_mm) {
+                            true -> {
+                                r.common_peak_mm = common;
+                                r.common_index = i;
+                            },
+                            false -> {}
+                        };
+                        match r.count == 0u32 || |math|::abs_f64(diff) > |math|::abs_f64(r.differential_peak_mm) {
+                            true -> {
+                                r.differential_peak_mm = diff;
+                                r.differential_index = i;
+                            },
+                            false -> {}
+                        };
+                        r.count = r.count +| 1u32;
+                    },
+                    false -> {}
+                };
+                left.u == right.u && enabled == ((right.mask & mask) != 0u32)
+            },
+            false -> i == first.length && i == second.length
+        };
+        transition ok && i < first.length {
+            true -> accumulate(first, second, mask, r, i + 1u64),
+            false -> ok
+        }
+    }
 }

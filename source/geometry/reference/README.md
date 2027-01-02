@@ -108,3 +108,34 @@ For each uniformly sampled section, call [chord.locate](chord.omg) with a half-s
 - `lead_mm` measures the advantage of the winning rise over the next best or zero. Ties retain the first index and have zero lead. Compare lead with measurement uncertainty before interpreting an offset. With a trustworthy peak, its coordinate is `start_mm + index * pitch_mm`. The index alone gives no sub-sample precision.
 
 See the [moving ridge, tied hollows and missing hit tests](../tests/mechanics/section_profile_test.omg). Always retain the fixed-location signed reading. A perfectly sharp ridge can still sit in the wrong place.
+
+## Compare two fitted profiles
+
+Use [profile_diff.paired](profile_diff.omg) when repeated features follow
+a common design. Each input contains a measured reference height and an
+actual height at every station. Express heights with the same positive
+direction. Mirror the coordinates first for opposite hands. Both arrays
+must have identical station coordinates and the same selected rows.
+The [profile comparison](profile_diff.omg) rules for coverage, spacing,
+masks and minimum run length still apply. Any missing selected point
+invalidates the result. This operation takes linear time and no scratch.
+
+For signed errors e₁ and e₂, the common error is (e₁ + e₂) / 2.
+The differential error is (e₁ − e₂) / 2. The sum of their squared RMS
+values equals the mean squared error across both profiles. Inspect the
+first signed peak of each in the input arrays using the zero-based
+indices. Swapping hands reverses the differential sign.
+
+- A shared height adjustment can reduce the common error. Check board
+  and control datums before moving a surface.
+- The differential error includes both deliberate and unwanted
+  asymmetry. Inspect the target and actual half-gap RMS separately.
+  If the manufactured shape is symmetric, target disagreement alone
+  produces differential error. A pair of asymmetric parts may match
+  both targets exactly.
+- A small mean can hide errors of opposite sign. Keep the [individual
+  profile limits and shared target checks](../../design/metrology/README.md)
+  and inspect each trace. This diagnostic never estimates registration
+  or grants a pass.
+
+See [coverage and sign tests](../tests/mechanics/section_profile_test.omg).
