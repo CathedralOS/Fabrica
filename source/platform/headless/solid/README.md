@@ -5,6 +5,7 @@ A product compiler owns its dimensions, mating frames, operations and physical p
 | Step | Entry | Invariant |
 | --- | --- | --- |
 | Author | [solid_arena.omg](solid_arena.omg) | Construct a `SolidSlot` in millimetres. Keep inputs, scratch and result slots distinct. Check each Boolean and the intended geometric change. |
+| Make a drafted cutter | [draft_die.omg](draft_die.omg) | Verify nested sections and a closed, positively oriented loft before a Boolean. |
 | Prepare | [finish.omg](finish.omg) | Run `finish_mm` once on each completed part with an explicit tolerance. The N64 uses 0.001 mm. Check the report before any export. |
 | Locate a detached piece | [shells.diagnose](../../../geometry/solid_kernel/relations/README.md#locate-detached-faces) | If finishing fails, inspect the smallest component before resetting the slot. A sealed internal void can have zero open edges. |
 | Check | [kernel](../../../geometry/solid_kernel/README.md) | Inspect the finished geometry at all datums. Require expected feature count, wall sections, positive volume and fit. |
@@ -153,3 +154,28 @@ compare both draw directions, partial and zero weights, runout and
 invalid profiles. On curved walls the actual draft depends on the
 profile, tessellation and seam slope. Check the finished tool path and
 thickness on both parts, especially where the reinforcement ends.
+
+## Make an opposing die for a housing
+
+A draftable sleeve can still leave a reverse ledge when it hits a
+sloping shell. Carry the outer run inside the shell, retaining stock
+for wall thickness and screw supports. Remove the excess from the
+opposing direction before joining the sleeve to the shell.
+
+Use [draft_die.build](draft_die.omg) with a rigid draw frame, 2–24
+[formed sections](../../../geometry/solid_kernel/sections/README.md),
+a positive minimum angle in degrees and a material ID. Order the stations
+from the widest mouth to the narrowest tip along the frame normal.
+Supply a separate tool slot and CSG workspace. The
+[nesting test](../../../geometry/solid_kernel/sections/nesting.omg)
+checks the full contours against both possible triangulations.
+The same rows form the cutter. Inspect `draft` for the limiting span
+and `solid` for the paired topology. Only `ready` permits using the
+slot. Degenerate triangles reject a die even when the volume and
+edge pairs are valid. A rejection clears its header, including any prior die.
+
+After subtracting, check the actual material removed, wall stock, release
+and access on the joined housing. An independently drafted tool can
+still leave an obstruction where two surfaces meet. The
+[tests](../tests/draft_die_test.omg) exercise an off-axis mouth,
+non-rigid draw, hidden reversal, insufficient angle and stale result.
