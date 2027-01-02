@@ -17,6 +17,7 @@
 | Inspect both lips of a split | [joint.inspect](joint.omg) | Signed gaps, turns in plan and changes of inclination for each lip and the midpoint |
 | Compare tilt and local curvature at the same material point | [ring.patch and ring.deviation](#compare-two-surface-patches) | Signed offset and sag difference in mm, normal angle in degrees |
 | Infer a hole or boss centre and radius from measured sections | [circle.fit and circle.bore](#fit-a-circular-section) | Fit, spread and deviations at corresponding stations |
+| Separate draft error from a displaced section | [line.fit and line.against](#compare-a-section-with-a-straight-datum) | Slope, projected RMS and signed peak at a fixed station |
 | Fit a local mounting plane around an opening | [ring.fit](ring.omg) | Height, slopes and residuals in the assembly fixture |
 | Check a circular junction and its tessellation | [revolved.inspect](#check-an-intentional-turn-around-a-circle) | Arc coverage, radial deviation, face angles, turn error and source triangles |
 | Find a rim inside a transverse band | [section_profile.band](section_profile.omg) | Extremum on the cut between two inclusive limits |
@@ -108,6 +109,12 @@ A constant gap can follow a kink. Two opposite bends can also cancel in the midp
 3. Read the signed minimum and maximum gaps and their indices. A negative gap reports overlap along the probe. Read the worst plan turn and the change of inclination of the upper, lower and midpoint curves. Angles are absolute degrees at the reported interior indices. Each inclination uses the chord length in plan, so a bending outline alone does not steepen the slope. These are sampled, projected measurements. Check wall stock, tooling and the assembled fit separately.
 
 [Tests](../tests/mechanics/section_profile_test.omg) include a kink with a constant gap, opposing bends that cross and a sloping joint following an angled path.
+
+## Compare a section with a straight datum
+
+Use [line.against](line.omg) with a point and slope from the registered drawing or reference section. Supply positions in millimetres as `(station, reading)` pairs. The error is the measured reading minus the predicted reading at the same station. Positive values indicate excess on the reading axis. The first largest absolute error sets `worst` and `signed_peak_mm`. Check `valid` before using any field.
+
+Use `line.fit` separately to estimate the slope in the candidate. It centres the stations, weights each reading equally and minimises squared error along the reading axis. It requires at least two distinct stations. A fixed datum accepts one or more readings. Neither operation establishes coverage. Require all intended stations before comparing. A straight part at the wrong offset can have zero fitted RMS and fail the datum check.
 
 ## Fit a circular section
 
