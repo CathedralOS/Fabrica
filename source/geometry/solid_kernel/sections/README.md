@@ -6,6 +6,7 @@ Use these operations when a continuous cover must meet a wall at existing vertic
 
 | Task | Operation | Contract |
 | --- | --- | --- |
+| Fit an inset plate to a pocket | [Tangent outlines](#offset-a-tangent-outline) | Signed radii, shared tangents and corresponding stations through a range of offsets. |
 | Preserve analytic arcs and bores | [Contour and radial sweep](#sweep-a-constant-section-with-true-arcs) | Validate the section, then sample with separate outer and inner sag limits |
 | Fit a printed field to a convex die | [print_field.partition](print_field.omg) | Two straight rails span the field. The returned end caps and the field cover its CCW face once. Check the physical mounting bed separately. |
 | Close a through-section | [solid_sweep.loft_loop](../ops/solid_sweep.omg) | Supply at least three equally sampled, consistently wound sections with aligned vertex indices. For a washer, supply outer base, outer top, inner top and inner base. The last ring joins the first with no caps. Reject unequal counts, overflowed sketches and short slices. Pair the half-edges and inspect folds separately. |
@@ -267,6 +268,27 @@ Call `resample(frame, columns, source, heights, target, max_extension, out)`. Ea
 Each straight source segment is rotated before intersecting assembly Z. The routine checks strictly increasing projected Z in **every** column, even outside the target interval. A fold means the rotated survey cannot provide one continuous height for that draw direction. Change the frame or retain a 3D tool. A finite nonnegative `max_extension` permits extending just the first or last segment by that distance along assembly Z. Use zero to forbid extrapolation. The caller must keep the extensions outside critical stock.
 
 Check `Report.ok` before cutting. On success `extension` is the largest distance used. On failure output is untouched. Use `folded`, `beyond`, zero-based `column` and `source_row` to locate a reversed span or excessive extension. Other failures include nonfinite data, mismatched dimensions and collapsed station spacing. See [PitchTests](../../tests/solid_kernel/pitch_test.omg) for signed rotations, analytic planes and negative controls.
+
+## Offset a tangent outline
+
+Use [parallel.section](parallel.omg) for a plate, a clearance pocket and the smaller profile at the end of a bevel. List the supporting circles in counterclockwise perimeter order. Each [corner](parallel.omg) specifies centre X, centre Y, signed radius in millimetres and minimum chord count. Use a positive radius for an outside turn and a negative one for an inside turn. The solver constructs the common tangent between each pair, including the last and first.
+
+For example, this slot is 30 × 10 mm before the 0.3 mm inset.
+
+```omega
+let ends: [|parallel|::Corner; 2] = [
+    |parallel|::corner(10.0, 0.0, 5.0, 4u32),
+    |parallel|::corner(-10.0, 0.0, 5.0, 4u32)
+];
+let f: |parallel|::Family = |parallel|::Family { least_mm: 0.0, most_mm: 0.5, sag_mm: 0.02 };
+let part: |parallel|::Section = |parallel|::section(@ends[..], f, 0.3);
+```
+
+Use the same family for every section. Subtracting the same inset from each signed radius leaves each tangent direction fixed. The largest outside arc occurs at the least inset and the largest inside arc occurs at the most inset. Sizing chords on those two limits keeps stations paired even when the required count would change on an individual curve.
+
+Require `valid`. The analytic path is `edges[..count]` with area `area_mm2`. Pass it directly to a [constant section exchange](#sweep-a-constant-section-with-true-arcs). Use `sketch` for lofts and check `peak_mm` against the requested sag. Each corner contributes one directed arc and one straight line. Include both arc endpoints in the sketch budget. A failed call returns an empty path and empty sketch with overflow set.
+
+Supply 2–64 corners, a minimum of 1–128 chords per arc and a strictly positive sag limit. No turn may collapse, exceed 180° or exhaust the 512-point sketch. The minimum straight tangent length is 0.000001 mm. The solver checks both limiting contours and each requested section for crossings. Inspect the finished mesh, its separation from mating parts and intermediate motion independently. Tests include a growing internal fillet, missing tangents and an unachievable chord tolerance.
 
 ## Sweep a constant section with true arcs
 
