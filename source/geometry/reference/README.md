@@ -15,7 +15,7 @@
 | Sample a regular section efficiently | [section_profile.fixed_column](#sample-a-column-once) | Multiple fixed stations with source triangles and explicit coverage |
 | Inspect both lips of a split | [joint.inspect](joint.omg) | Signed gaps, turns in plan and changes of inclination for each lip and the midpoint |
 | Compare tilt and local curvature at the same material point | [ring.patch and ring.deviation](#compare-two-surface-patches) | Signed offset and sag difference in mm, normal angle in degrees |
-| Infer a hole or boss centre and radius from measured sections | [circle.fit](#fit-a-circular-section) | Fit, radial errors and point spread in a registered plane |
+| Infer a hole or boss centre and radius from measured sections | [circle.fit](#fit-a-circular-section) | Fit, spread and deviations at corresponding stations |
 | Fit a local mounting plane around an opening | [ring.fit](ring.omg) | Height, slopes and residuals in the assembly fixture |
 | Find a rim inside a transverse band | [section_profile.band](section_profile.omg) | Extremum on the cut between two inclusive limits |
 | Follow entering or leaving surfaces | [section_profile.oriented_column](section_profile.omg) | Sample one winding of a fixed section above a local height cutoff |
@@ -98,6 +98,10 @@ A constant gap can follow a kink. Two opposite bends can also cancel in the midp
 Give [circle.fit](circle.omg) at least three noncollinear points in the same 2D frame, in mm. A split opening can supply one point from each half at each lateral station. Register the halves before fitting and reject missing hits. For a row of openings, fit each one separately. Compare centre displacement, radius and residuals against the board and the mating part before moving either.
 
 The fit minimizes the sum of squared differences of **squared** radii using centred coordinates. It then measures each actual radial error in mm, reporting the RMS, absolute peak and zero-based worst index. Each point carries the same weight. Repeating a station increases its influence. The algebraic fit can bias an incomplete noisy arc. Reserve separate stations for checking the proposed solid.
+
+Use [circle.compare](circle.omg) for two registered rims sampled at **the same stations, in the same order**. It rejects unequal counts or invalid fits. Check both spreads and radial residuals. `centre_shift_mm` is unsigned and `radius_change_mm` is actual minus reference. Their sum after taking the absolute radius change gives `fitted_gap_mm`, the greatest distance between the two ideal circumferences at matching angles.
+
+Keep a separate budget for `station_rms_mm` and `station_peak_mm`. These measure paired Euclidean distances before fitting. Inspect the input pair at zero-based `worst`. Near a tangent, even a small change in radius can move a crossing substantially. A wrongly ordered sector can pass the fitted comparison with zero error. Callers supply the registration, correspondence and tolerances. Neither estimate bounds the unsampled surface.
 
 Require `valid`. `spread` is four times the determinant of the centred scatter matrix divided by its squared trace. It approaches zero for a line and reaches one for equal variance in every direction. Nearly singular systems fail at a determinant-to-squared-trace ratio of 10⁻¹². The numerical singularity check cannot establish adequate arc coverage. Inspect the station distribution and the sensitivity to removing a sector. [Tests](../tests/mechanics/section_profile_test.omg) cover a translated circle, a partial arc, oval data and a line.
 
