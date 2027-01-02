@@ -4,6 +4,7 @@
 
 | Task | Entry | Scope |
 | --- | --- | --- |
+| Check two sources before fitting | [agreement.compare](#check-whether-two-measurement-sets-can-agree) | Minimum simultaneous peak and RMS errors at identical stations |
 | Suggest a bounded change from measured sections | [adjustment.omg](adjustment.omg) | Stream weighted observations for up to 32 CAD parameters |
 | Inspect STL or KiCad input | [ref_extract.omg](ref_extract.omg) | Bounds, slices, contours and PCB edge extraction |
 | Compare two STL files | [ref_diff.omg](ref_diff.omg) | Area sampling, surface distance and raster silhouettes |
@@ -21,6 +22,14 @@
 | Locate the strongest bend in a section | [chord.locate](#locate-a-moving-ridge-or-hollow) | Peak station, signed rise and margin over the next candidate |
 | Measure how abruptly a section drops | [section_profile.peak_drop](section_profile.omg) | Largest sampled fall over a fixed span and its fraction of the full drop |
 | Compare local curves | [profile_diff.omg](profile_diff.omg) | Signed point-to-segment distances in both directions, displacement, RMS and change in turning angle |
+
+## Check whether two measurement sets can agree
+
+Pass equally long, nonempty arrays of **registered** scalar readings in millimetres to [agreement.compare](agreement.omg). Match station, direction, datum and units first. Use the same strictly positive peak and RMS limits for both sources. Check `valid` before using any field. Missing or nonfinite readings invalidate the comparison. Do not substitute a nearest point for an absent crossing.
+
+The triangle inequality bounds the larger of the two residual norms below by half the norm of the difference. The pointwise midpoint attains both bounds for unrestricted readings. The routine reports these minima, the first index of the largest discrepancy and the number of stations at which the minimum peak error reaches or exceeds the limit. A distributed error can violate the RMS budget even when every individual interval overlaps. Both limits are strict.
+
+An incompatible pair proves that no design can meet both sets at those tolerances. Inspect the two originals, registrations and processing histories. A compatible pair only establishes that numerical readings could fit. A continuous surface, mold or moving assembly may impose stronger restrictions. Keep the two comparisons with the finished part separate. See [symmetric, tied and incomplete examples](../tests/mechanics/section_profile_test.omg).
 
 ## Local coordinates
 
