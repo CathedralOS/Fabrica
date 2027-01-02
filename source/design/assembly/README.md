@@ -20,8 +20,17 @@
 | How close can a rocking or hinged part come to a housing? | [Continuous surface bound](rocking.omg) · [tests](../tests/qualification/rocking_test.omg) |
 | Can a spindle tilt in any direction inside its bearing? | [Conical motion](sweeps.omg) · [tests](../tests/qualification/rocking_test.omg) |
 | Which contacts close a circuit? | [Switch constraints](constraints.omg), [sockets](socket.omg) |
+| Do foil, formed feet and substrate meet at every measured site? | [Material layers](#material-layers) · [tests](../tests/light_leak_lint_test.omg) |
 | Are components supported by the top of the board? | [Seating](seating.omg) · [scene adapter](../lint/realism_lint.omg) · [regressions](../tests/realism_lint_test.omg) |
 | What defines the reference envelope? | [Reference features](reference_spec.omg) |
+
+## Material layers
+
+Use [seating.layer](seating.omg) once per material in a stack. Supply the resolved assembly's opaque vertex and index buffers with live counts, the part matrices, the owner ID and the required material bits. Provide a positive scale from mesh units to mm. Sites are registered world X and Z in mm. Start below and end above the interval of interest. Each sample casts along +Y. Choose the same sites and independent height targets for mating layers.
+
+Supply scratch space for every selected index and one `Column` per site. Check `valid` before reading the results. Missing stock, short buffers, partial triangles, hidden geometry and overlapping tolerance windows cannot pass. A well-formed layer missed at a site has `valid` true, `passed` false, and a positive `missed` count. Inspect `first_miss` separately from `worst`. Both are zero-based. Only use output columns if the survey is valid.
+
+The lower and upper intersections of each hit column must lie within tolerance of the specified surfaces. Every intersection must be near one of them. The latter check catches a split layer with the correct outer dimensions. Repeated hits at a shared triangle edge are harmless. `peak_mm` covers both tests over hit columns. Use `passed` to require complete coverage. This is a sampled geometric check. It cannot establish continuity between sample points, solder wetting, contact pressure or electrical performance.
 
 ## Profile prisms
 

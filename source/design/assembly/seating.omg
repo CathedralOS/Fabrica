@@ -2,6 +2,9 @@
 // edge-connected faces. A common point alone cannot bear a component.
 use {omega}/language/core/math/math.omg;
 use {omega}/language/core/float/float_operations.omg as floats;
+use lint/light_leak_geom.omg as geom;
+use {fabrica_rendering}/mesh/mesh_packet.omg as mp;
+use {fabrica_rendering}/mesh/mesh_partition.omg as partition;
 
 public data Report [copy] {
     passed: bool8;
@@ -251,5 +254,225 @@ public machine report(
             true -> collect(g, top, max_gap, r, i + 1u64),
             false -> {}
         }
+    }
+}
+
+// Inspect a material layer in the resolved opaque assembly. All site
+// coordinates, limits and distances use Y-up world millimetres. Keep the
+// registration independent of the part under inspection.
+public data Layer [copy] {
+    owner: u32;
+    material: u32;
+    unit_to_mm: f64;
+    start_mm: f64;
+    bottom_mm: f64;
+    top_mm: f64;
+    end_mm: f64;
+    tolerance_mm: f64;
+}
+
+public data Site [copy] {
+    x_mm: f64;
+    z_mm: f64;
+}
+
+public data Column [copy] {
+    hit: bool8;
+    low_mm: f64;
+    high_mm: f64;
+    extra_mm: f64;
+}
+
+public data Coverage [copy] {
+    valid: bool8;
+    passed: bool8;
+    missed: u64;
+    first_miss: u64;
+    worst: u64;
+    peak_mm: f64;
+}
+
+public machine layer(
+    verts: @[|mp|::MeshVertex],
+    vc: u32,
+    indices: @[u32],
+    ic: u32,
+    mats: @[|mp|::PartMatrix],
+    spec: Layer,
+    sites: @[Site],
+    selected: @mutable [u32],
+    columns: @mutable [Column]
+) -> Coverage
+    reaches none
+{
+    let tol: f64 = spec.tolerance_mm;
+    let ready: bool8 = sites.length > 0u64 && sites.length <= columns.length && spec.unit_to_mm > 0.0 && bounded(spec.unit_to_mm) && tol >= 0.0
+        && spec.start_mm >= -1.0e9 && spec.end_mm <= 1.0e9 && spec.start_mm + |geom|::EPS_T < spec.bottom_mm - tol && spec.bottom_mm + tol < spec.top_mm - tol
+        && spec.top_mm + tol < spec.end_mm && prepare(sites, columns, 0u64);
+    let part: |partition|::Selection = match ready {
+        true -> |partition|::select_indices(verts, vc, indices, ic, spec.owner, spec.material, selected),
+        false -> |partition|::Selection { .. }
+    };
+    let n: u32 = part.icount / 3u32;
+    let scene: |geom|::SceneSpec = |geom|::SceneSpec { n_op: n, total: n, vc: vc as u64, scale: spec.unit_to_mm, .. };
+    mutable r: Coverage = Coverage { .. };
+    let valid: bool8 = part.valid && n > 0u32 && scan(verts, @selected[..], mats, @scene, @spec, sites, columns, 0u32);
+    match valid {
+        true -> {
+            summarize(@spec, @columns[..], sites.length, @mutable r, 0u64);
+            r.valid = true;
+            r.passed = r.missed == 0u64 && r.peak_mm <= tol;
+        },
+        false -> {}
+    };
+    r
+}
+
+machine bounded(
+    x: f64
+) -> bool8
+    reaches none
+{
+    x >= -1.0e9 && x <= 1.0e9
+}
+
+machine prepare(
+    sites: @[Site],
+    out: @mutable [Column],
+    i: u64
+) -> bool8
+    reaches none
+    terminates by sites.length -| i
+{
+    let ok: bool8 = match i < sites.length && i < out.length {
+        true -> {
+            out[i] = Column { .. };
+            bounded(sites[i].x_mm) && bounded(sites[i].z_mm)
+        },
+        false -> false
+    };
+    transition ok && i < sites.length {
+        true -> prepare(sites, out, i + 1u64),
+        false -> i == sites.length
+    }
+}
+
+machine scan(
+    verts: @[|mp|::MeshVertex],
+    indices: @[u32],
+    mats: @[|mp|::PartMatrix],
+    scene: @|geom|::SceneSpec,
+    spec: @Layer,
+    sites: @[Site],
+    out: @mutable [Column],
+    i: u32
+) -> bool8
+    requires i < scene.total
+    reaches none
+    terminates by scene.total - i
+{
+    let tri: |geom|::TriW = |geom|::fetch_tri(i, scene, verts, indices, indices, indices, mats);
+    let valid: bool8 = tri.valid && bounded(tri.p0x) && bounded(tri.p0y) && bounded(tri.p0z) && bounded(tri.p1x) && bounded(tri.p1y) && bounded(tri.p1z)
+        && bounded(tri.p2x) && bounded(tri.p2y) && bounded(tri.p2z);
+    match valid {
+        true -> cast(@tri, spec, sites, out, 0u64),
+        false -> {}
+    };
+    transition {
+        !valid -> false,
+        i + 1u32 < scene.total -> scan(verts, indices, mats, scene, spec, sites, out, i + 1u32),
+        _ -> true
+    }
+}
+
+machine cast(
+    tri: @|geom|::TriW,
+    spec: @Layer,
+    sites: @[Site],
+    out: @mutable [Column],
+    i: u64
+)
+    reaches none
+    terminates by sites.length -| i
+{
+    match i < sites.length && i < out.length {
+        true -> {
+            let ray: |geom|::Ray3 = |geom|::Ray3 {
+                ox: sites[i].x_mm,
+                oy: spec.start_mm,
+                oz: sites[i].z_mm,
+                dy: 1.0,
+                ..
+            };
+            let t: f64 = |geom|::ray_tri_t(@ray, tri, spec.end_mm - spec.start_mm);
+            match t < spec.end_mm - spec.start_mm {
+                true -> {
+                    let y: f64 = spec.start_mm + t;
+                    let prev: Column = out[i];
+                    let e: f64 = |math|::min_f64(|math|::abs_f64(y - spec.bottom_mm), |math|::abs_f64(y - spec.top_mm));
+                    // A split layer can have the expected extrema while
+                    // exposing extra interfaces inside the stack.
+                    out[i] = Column {
+                        hit: true,
+                        low_mm: match prev.hit {
+                            true -> |math|::min_f64(prev.low_mm, y),
+                            false -> y
+                        },
+                        high_mm: match prev.hit {
+                            true -> |math|::max_f64(prev.high_mm, y),
+                            false -> y
+                        },
+                        extra_mm: |math|::max_f64(prev.extra_mm, e)
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition i < sites.length {
+        true -> cast(tri, spec, sites, out, i + 1u64),
+        false -> {}
+    }
+}
+
+machine summarize(
+    spec: @Layer,
+    out: @[Column],
+    count: u64,
+    r: @mutable Coverage,
+    i: u64
+)
+    reaches none
+    terminates by count -| i
+{
+    match i < count && i < out.length {
+        true -> {
+            let c: Column = out[i];
+            let a: f64 = |math|::abs_f64(c.low_mm - spec.bottom_mm);
+            let b: f64 = |math|::abs_f64(c.high_mm - spec.top_mm);
+            let e: f64 = |math|::max_f64(c.extra_mm, |math|::max_f64(a, b));
+            match {
+                !c.hit -> {
+                    match r.missed == 0u64 {
+                        true -> {
+                            r.first_miss = i;
+                        },
+                        false -> {}
+                    };
+                    r.missed = r.missed +| 1u64;
+                },
+                e > r.peak_mm -> {
+                    r.worst = i;
+                    r.peak_mm = e;
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+    transition i < count {
+        true -> summarize(spec, out, count, r, i + 1u64),
+        false -> {}
     }
 }
